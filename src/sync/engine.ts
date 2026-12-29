@@ -1,17 +1,16 @@
 import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
-import { Commit, DeviceHead, type Op } from "../core/schema";
-import { createFileDraft, packFile, unpackFile } from "../crypto/blob";
+import { type Commit, DeviceHead, type Op } from "../core/schema";
+import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode } from "../crypto/bytes";
-import { encodeMetadata } from "../crypto/envelope";
 import type { StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
+import { publish, resume } from "./outbox";
 import {
   blobId,
   blobKey,
   commitKey,
   commits,
-  headBytes,
   headKey,
   heads,
   paths,
@@ -21,6 +20,7 @@ import {
 } from "./protocol";
 import type { VaultSession } from "./vault";
 export interface Disk {
+  read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes): Promise<void>;
 }
 export class SyncEngine {
@@ -53,73 +53,24 @@ export class SyncEngine {
     }
   }
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
-    return this.exclusive(async () => {
-      const {
-        session: { vaultId, keys },
-        remote,
-        state,
-        deviceId,
-      } = this;
-      const p = normalizeSyncPath(path).path;
-      if (p.toLowerCase().split("/")[0] === ".obsidian")
-        throw new Error("Excluded path");
-      const seen = (await state.getSeen()) ?? {};
-      const seq = (seen[deviceId] ?? 0) + 1;
-      const blob = await packFile(
-        keys,
-        vaultId,
-        data,
-        await createFileDraft(data),
-        async ({ blobId: hash, bytes }) => {
-          await remote.put(
-            blobKey(hash),
-            bytes.buffer,
-            "application/octet-stream",
-            { signal, chunk: bytes[4] === 2 }
-          );
-        }
-      );
-      const c = parse(Commit, {
-        formatVersion: 1,
-        vaultId,
-        deviceId,
-        seq,
-        seen,
-        createdAtMs: Date.now(),
-        ops: [
-          {
-            kind: "put",
-            path: p,
-            blob,
-            mtimeMs,
-            baseBlob: state.files.get(p)?.blob,
-          },
-        ],
-      });
-      const bytes = await encodeMetadata(keys.metaKey, vaultId, 4, c);
-      await remote.put(
-        commitKey(deviceId, seq),
-        bytes.buffer,
-        "application/octet-stream",
-        { signal, createOnly: true }
-      );
-      const head = await remote.put(
-        headKey(deviceId),
-        headBytes(deviceId, seq),
-        "application/json",
-        { signal }
-      );
-      await state.commit({
-        ...updates(state, c),
-        seen: { ...seen, [deviceId]: seq },
-        headEtags: { ...(await state.getHeadEtags()), [deviceId]: head.etag },
-      });
-      return c;
-    });
+    return this.exclusive(() =>
+      publish(
+        this,
+        { path: normalizeSyncPath(path).path, data, mtimeMs },
+        signal
+      )
+    );
+  }
+  change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
+    return this.exclusive(() => publish(this, op, signal));
+  }
+  recover(signal?: AbortSignal) {
+    return this.exclusive(() => resume(this, signal));
   }
   pull(signal?: AbortSignal) {
     return this.exclusive(async () => {
       const { remote, state, session } = this;
+      await resume(this, signal);
       const seen = (await state.getSeen()) ?? {};
       const etags = (await state.getHeadEtags()) ?? {};
       const queue: Commit[] = [];

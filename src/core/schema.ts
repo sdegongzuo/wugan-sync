@@ -167,6 +167,7 @@ export const OutboxEntry = v.pipe(
       "Ack",
     ]),
     commitBytesSha256: v.optional(hash),
+    commitBytes: v.optional(v.instance(Uint8Array)),
     blobs: v.array(draft),
     createdAtMs: int(),
   }),

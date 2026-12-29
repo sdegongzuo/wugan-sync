@@ -86,7 +86,7 @@ pnpm build       # 生产构建输出 main.js
 
 ### M2：冲突合并、崩溃恢复与活跃编辑器保护
 
-- [ ] **M2.1 Outbox 确定性崩溃恢复（`src/sync/outbox.ts`）**
+- [x] **M2.1 Outbox 确定性崩溃恢复（`src/sync/outbox.ts`）**
   - 实现 `Preparing -> BlobsUploaded -> CommitUploaded -> HeadUploaded -> Ack` 状态机。
   - 在 `Preparing` 落盘 `fileSeedBase64`、`targetBlobIds` 与 `uploadedIndices`，崩溃重启复用 `fileSeedBase64` 经 HKDF 派生相同 nonce，保证分片与 manifest `blobId` 比特级幂等续传；远端同 `seq` hash 不一致时停机报错。
 - [ ] **M2.2 分层冲突合并与跨平台裁决（`src/sync/conflict-resolver.ts`）**
