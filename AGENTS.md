@@ -73,7 +73,7 @@ pnpm build       # 生产构建输出 main.js
 
 ### M1：S3/OSS 适配器与最小端到端同步
 
-- [ ] **M1.1 `RemoteStore` 接口与内存假远端（`src/remote/`）**
+- [x] **M1.1 `RemoteStore` 接口与内存假远端（`src/remote/`）**
   - 定义 `RemoteStore`（`list` 含 `startAfter`、`head`、`get` 含 `etag`、`put` 含 `createOnly`、`delete`，均支持 `AbortSignal`）。
   - 实现 `FakeRemoteStore`（支持模拟 `createOnly` 并发竞争、ETag、分片中断、429/503 重试与故障注入）。
 - [ ] **M1.2 S3 / OSS 兼容适配器（`src/remote/s3-store.ts`）**

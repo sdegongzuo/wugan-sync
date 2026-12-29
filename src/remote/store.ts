@@ -1,0 +1,74 @@
+export type RemoteObject = {
+  key: string;
+  etag: string;
+  size: number;
+  modifiedAtMs: number;
+};
+export type Download = RemoteObject & { body: ArrayBuffer };
+export type Options = { signal?: AbortSignal };
+export type PutOptions = Options & { createOnly?: boolean; chunk?: boolean };
+export interface RemoteStore {
+  list(
+    prefix: string,
+    options?: Options & { startAfter?: string }
+  ): Promise<RemoteObject[]>;
+  head(key: string, signal?: AbortSignal): Promise<RemoteObject | null>;
+  get(
+    key: string,
+    options?: Options & { etag?: string }
+  ): Promise<Download | null>;
+  put(
+    key: string,
+    body: ArrayBuffer,
+    contentType: string,
+    options?: PutOptions
+  ): Promise<RemoteObject>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
+}
+export class RemoteError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code = ""
+  ) {
+    super(`Remote request failed (${status}) ${code}`);
+  }
+}
+export function checkAbort(signal?: AbortSignal) {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+}
+export function delay(ms: number, signal?: AbortSignal) {
+  checkAbort(signal);
+  return new Promise<void>((resolve, reject) => {
+    function abort() {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+export async function retry<T>(
+  run: () => Promise<T>,
+  signal?: AbortSignal,
+  base = 200
+) {
+  for (let attempt = 0; ; attempt++) {
+    checkAbort(signal);
+    try {
+      const result = await run();
+      checkAbort(signal);
+      return result;
+    } catch (e) {
+      checkAbort(signal);
+      if (
+        attempt >= 3 ||
+        !(e instanceof RemoteError && [408, 429, 503].includes(e.status))
+      )
+        throw e;
+      await delay(base * 2 ** attempt * (0.5 + Math.random()), signal);
+    }
+  }
+}
