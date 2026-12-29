@@ -141,6 +141,7 @@ export async function importConfigText(
 const limit = (min: number, max: number) =>
   v.optional(v.pipe(v.number(), v.integer(), v.minValue(min), v.maxValue(max)));
 const scopeSchema = v.object({
+  allowPaths: v.optional(v.array(v.string())),
   ignorePrefixes: v.optional(v.array(v.string())),
   ignoreSuffixes: v.optional(v.array(v.string())),
   maxFileSizeMb: limit(1, 4096),

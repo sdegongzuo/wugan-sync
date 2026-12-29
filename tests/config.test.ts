@@ -188,6 +188,7 @@ test("encrypted config rejects wrong password and tampering", async () => {
 test("scope survives encrypted transfer and excludes unrelated fields", async () => {
   const scope = {
     ignorePrefixes: ["private"],
+    allowPaths: ["private/one.md"],
     ignoreSuffixes: [".tmp"],
     maxFileSizeMb: 10,
     mobileMaxTextKb: 32,

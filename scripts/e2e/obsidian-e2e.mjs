@@ -591,7 +591,7 @@ async function step(index, total, title, fn) {
 }
 
 async function main() {
-  const totalSteps = 10;
+  const totalSteps = 11;
   const startedAt = Date.now();
   const obsidianBin = await resolveObsidianBin();
   await ensureBuilt();
@@ -1320,6 +1320,125 @@ async function main() {
 
     await step(
       10,
+      totalSteps,
+      "文件菜单忽略、诊断面板单文件放行与批量删除恢复",
+      async () => {
+        await pageA.bringToFront();
+        await pageA.call(async () => {
+          for (let i = 0; i < 5; i++)
+            await window.app.vault.create(`guard-${i}.md`, `safe-${i}`);
+        });
+        await syncAndWait(pageA);
+        await pageA.waitFor(
+          () =>
+            !!document.querySelector('.nav-file-title[data-path="guard-0.md"]'),
+          [],
+          { timeoutMs: 5000, label: "file explorer item" }
+        );
+        await pageA.call(() =>
+          document
+            .querySelector('.nav-file-title[data-path="guard-0.md"]')
+            .dispatchEvent(
+              new MouseEvent("contextmenu", {
+                bubbles: true,
+                cancelable: true,
+                clientX: 80,
+                clientY: 200,
+                button: 2,
+              })
+            )
+        );
+        await pageA.waitFor(
+          () =>
+            [...document.querySelectorAll(".menu-item")].some((el) =>
+              el.textContent.includes("加入同步忽略")
+            ),
+          [],
+          { timeoutMs: 5000, label: "ignore menu" }
+        );
+        await pageA.call(() => {
+          [...document.querySelectorAll(".menu-item")]
+            .find((el) => el.textContent.includes("加入同步忽略"))
+            .click();
+        });
+        await waitNoticeAny(pageA, ["同步范围设置已保存"]);
+        await clearNotices(pageA);
+        await pageA.call(() => {
+          window.app.commands.executeCommandById("wugan-sync:open-sync-status");
+          [...document.querySelectorAll(".modal summary")]
+            .find((el) => el.textContent.includes("未同步"))
+            .click();
+        });
+        await pageA.waitFor(
+          () =>
+            [...document.querySelectorAll(".modal .setting-item")].some(
+              (el) =>
+                el.textContent.includes("guard-0.md") &&
+                el.textContent.includes("仅放行此文件")
+            ),
+          [],
+          { timeoutMs: 5000, label: "diagnostics reason" }
+        );
+        await pageA.call(() => {
+          [...document.querySelectorAll(".modal button")]
+            .find((el) => el.textContent === "仅放行此文件")
+            .click();
+        });
+        await waitNoticeAny(pageA, ["同步范围设置已保存"]);
+        await closeAllModals(pageA);
+        await syncAndWait(pageA);
+        await pageA.call(async () => {
+          const vault = window.app.vault;
+          for (let i = 0; i < 5; i++)
+            await vault.delete(vault.getAbstractFileByPath(`guard-${i}.md`));
+          window.app.commands.executeCommandById("wugan-sync:sync-now");
+        });
+        await pageA.waitFor(
+          () =>
+            [...document.querySelectorAll(".modal button")].some(
+              (el) => el.textContent === "从云端恢复"
+            ),
+          [],
+          { timeoutMs: 10000, label: "bulk review" }
+        );
+        await pageA.call(() => {
+          const restore = [...document.querySelectorAll(".modal button")].find(
+            (el) => el.textContent === "从云端恢复"
+          );
+          restore.click();
+        });
+        await pageA.waitFor(
+          () =>
+            [...document.querySelectorAll(".modal button")].some(
+              (el) => el.textContent === "确认丢弃本地变更"
+            ),
+          [],
+          { timeoutMs: 3000, label: "restore armed" }
+        );
+        await sleep(600);
+        await pageA.call(() => {
+          [...document.querySelectorAll(".modal button")]
+            .find((el) => el.textContent === "确认丢弃本地变更")
+            .click();
+        });
+        await pageA.waitFor(
+          () =>
+            Array.from({ length: 5 }, (_, i) =>
+              window.app.vault.getAbstractFileByPath(`guard-${i}.md`)
+            ).every(Boolean),
+          [],
+          { timeoutMs: 10000, label: "restored notes" }
+        );
+        for (let i = 0; i < 5; i++)
+          assert(
+            (await readFile(join(vaultADir, `guard-${i}.md`), "utf8")) ===
+              `safe-${i}`,
+            "restored note content"
+          );
+      }
+    );
+    await step(
+      11,
       totalSteps,
       "真实 Obsidian WebDAV 后端双库同步与零未捕获异常校验",
       async () => {

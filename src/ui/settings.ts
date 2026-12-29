@@ -47,6 +47,7 @@ export type Settings = Omit<
   confirmIncomingDeletes?: boolean;
   provider: Config["provider"] | "webdav";
   ignorePrefixes?: string[];
+  allowPaths?: string[];
   ignoreSuffixes?: string[];
   maxFileSizeMb?: number;
   mobileMaxTextKb?: number;
@@ -65,6 +66,7 @@ function clamped(value: unknown, min: number, max: number, fallback: number) {
 }
 export function scopeSettings(c: Partial<Settings>) {
   return {
+    allowPaths: normalizeIgnoreList(c.allowPaths, normalizeIgnorePrefix),
     ignorePrefixes: normalizeIgnoreList(
       c.ignorePrefixes,
       normalizeIgnorePrefix
@@ -420,6 +422,7 @@ export interface Actions {
 }
 function scopePrefs(settings: Settings): Partial<Settings> {
   return {
+    allowPaths: settings.allowPaths,
     ignorePrefixes: settings.ignorePrefixes,
     ignoreSuffixes: settings.ignoreSuffixes,
     maxFileSizeMb: settings.maxFileSizeMb,
@@ -534,6 +537,7 @@ export class SettingsTab extends PluginSettingTab {
       return this.draft.confirmIncomingDeletes !== false;
     if (key === "ignorePrefixes")
       return (this.draft.ignorePrefixes ?? []).join("\n");
+    if (key === "allowPaths") return (this.draft.allowPaths ?? []).join("\n");
     if (key === "ignoreSuffixes")
       return (this.draft.ignoreSuffixes ?? []).join("\n");
     if (key === "maxFileSizeMb") return this.draft.maxFileSizeMb ?? 100;
@@ -571,6 +575,13 @@ export class SettingsTab extends PluginSettingTab {
     }
     if (key === "syncObsidianConfig") {
       this.draft.syncObsidianConfig = value === true;
+      return;
+    }
+    if (key === "allowPaths") {
+      this.draft.allowPaths = normalizeIgnoreList(
+        String(value ?? "").split(/\r?\n/),
+        normalizeIgnorePrefix
+      );
       return;
     }
     if (key === "ignorePrefixes") {
@@ -752,6 +763,16 @@ export class SettingsTab extends PluginSettingTab {
           key: "ignoreSuffixes",
           placeholder: ".log\n.bak",
           rows: 3,
+        },
+      },
+      {
+        name: "同步范围 · 单文件放行（每行一个）",
+        desc: "完整路径优先于自定义忽略规则，仍受系统保护和大小限制。",
+        control: {
+          type: "textarea",
+          key: "allowPaths",
+          placeholder: "archive/note.md",
+          rows: 2,
         },
       },
       {
@@ -944,6 +965,17 @@ export class SettingsTab extends PluginSettingTab {
         })
       );
     const scope = scopeSettings(config);
+    new Setting(el)
+      .setName("同步范围 · 单文件放行（每行一个）")
+      .setDesc("完整路径优先于自定义忽略规则，仍受系统保护和大小限制。")
+      .addTextArea((t) =>
+        t.setValue(scope.allowPaths.join("\n")).onChange((v) => {
+          config.allowPaths = normalizeIgnoreList(
+            v.split(/\r?\n/),
+            normalizeIgnorePrefix
+          );
+        })
+      );
     new Setting(el)
       .setName("同步范围 · 忽略目录前缀（每行一个）")
       .addTextArea((t) => {

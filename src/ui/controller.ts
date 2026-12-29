@@ -36,7 +36,7 @@ import {
   restoreVersion,
 } from "../sync/history";
 import type { Change } from "../sync/outbox";
-import { required } from "../sync/protocol";
+import { paths, required } from "../sync/protocol";
 import { type RunHooks, Scheduler, withLock } from "../sync/scheduler";
 import {
   createSnapshot,
@@ -158,14 +158,15 @@ export class Controller implements Actions {
     if (Platform.isAndroidApp) return "android";
     return Platform.isMobile ? "mobile" : "desktop";
   }
+  private scopePolicy(settings = this.settings) {
+    return createScopePolicy({
+      ...scopeSettings(settings),
+      mobile: Platform.isMobile,
+      configDir: this.plugin.app.vault.configDir,
+    });
+  }
   private applyDiskScope(settings = this.settings) {
-    this.disk.setScope(
-      createScopePolicy({
-        ...scopeSettings(settings),
-        mobile: Platform.isMobile,
-        configDir: this.plugin.app.vault.configDir,
-      })
-    );
+    this.disk.setScope(this.scopePolicy(settings));
   }
   private deviceLabel(deviceId: string) {
     return formatDeviceLabel(
@@ -613,9 +614,111 @@ export class Controller implements Actions {
       label: (deviceId) => this.deviceLabel(deviceId),
     }).open();
   }
+  prioritize(path: string) {
+    if (!this.cycle || !this.scheduler) {
+      new Notice("请先解锁同步");
+      return;
+    }
+    if (this.disk.ignored(path)) {
+      new Notice("此文件被忽略，请在同步状态中检查规则");
+      return;
+    }
+    const file = this.plugin.app.vault.getAbstractFileByPath(path);
+    if (
+      !file ||
+      !("stat" in file) ||
+      this.disk.exceedsLimit((file as import("obsidian").TFile).stat.size, path)
+    ) {
+      new Notice("文件不存在或超过同步大小上限");
+      return;
+    }
+    this.cycle.prioritize(normalizeSyncPath(path).path);
+    this.sync();
+  }
+  async changeFileRule(path: string, allow: boolean) {
+    try {
+      const policy = this.scopePolicy();
+      if (
+        policy.protectedPath(path) ||
+        (!policy.ignored(path) && this.disk.ignored(path))
+      )
+        throw new Error("受保护的文件不能更改规则");
+      const key = normalizeSyncPath(path).foldPath;
+      const prefs = scopeSettings(this.settings);
+      const ignorePrefixes = prefs.ignorePrefixes.filter((p) => p !== key);
+      const allowPaths = prefs.allowPaths.filter((p) => p !== key);
+      if (!allow) ignorePrefixes.push(key);
+      else if (
+        this.scopePolicy({
+          ...this.settings,
+          ignorePrefixes,
+          allowPaths,
+        }).ignored(path)
+      )
+        allowPaths.push(key);
+      await this.applyScope({ ...this.settings, ignorePrefixes, allowPaths });
+      if (allow) {
+        this.cycle?.notify(path);
+        this.scheduler?.edit(true);
+      }
+    } catch (err) {
+      new Notice(message(err));
+    }
+  }
+  private async diagnostics() {
+    const [skipped, isolations, pending, outbox] = await Promise.all([
+      this.state.getScopeSkipped(),
+      this.state.getIsolations(),
+      this.state.pending(),
+      this.state.outbox(),
+    ]);
+    const policy = this.scopePolicy();
+    const rows = new Map<
+      string,
+      { path: string; reason: string; allow: boolean; local: boolean }
+    >();
+    const files = new Map(
+      this.plugin.app.vault
+        .getFiles()
+        .map((file) => [file.path, file.stat.size])
+    );
+    const add = (path: string, reason: string, allow = false) => {
+      rows.set(path, { path, reason, allow, local: files.has(path) });
+    };
+    for (const path of this.cycle?.pendingPaths ?? []) add(path, "本地待推送");
+    for (const row of outbox) {
+      for (const draft of row.blobs) add(draft.path, "等待上传完成");
+      for (const op of row.ops ?? [])
+        for (const path of paths(op)) add(path, "等待提交确认");
+    }
+    for (const row of pending)
+      for (const path of paths(row.op)) add(path, "等待写入本地");
+    for (const path of Object.keys(skipped)) add(path, "云端变更待重新检查");
+    for (const path of new Set([...files.keys(), ...Object.keys(skipped)])) {
+      const size = files.get(path);
+      const remote = this.state.files.get(path)?.blob.plainSize;
+      const reason = policy.rule(path);
+      if (reason) add(path, reason, !policy.protectedPath(path));
+      else if (this.disk.ignored(path)) add(path, "隔离保护");
+      else if (policy.exceedsLimit(Math.max(size ?? 0, remote ?? 0), path))
+        add(path, `超过大小上限 · ${policy.effectiveLimit(path) / 1024} KiB`);
+      else if (
+        size !== undefined &&
+        !this.state.files.has(path) &&
+        !rows.has(path)
+      )
+        add(path, "尚未建立同步记录");
+    }
+    for (const [path, source] of Object.entries(isolations))
+      add(path, `隔离保护 · 原路径 ${source}`);
+    return [...rows.values()];
+  }
   openStatus() {
     void this.refreshDevices();
     new StatusModal(this.plugin.app, this.statusSnapshot(), {
+      diagnostics: () => this.diagnostics(),
+      allowFile: (path) => this.changeFileRule(path, true),
+      prioritize: (path) => this.prioritize(path),
       sync: () => this.sync(),
       openSettings: () => this.openSettings(),
       lock: () => {
@@ -997,6 +1100,7 @@ export class Controller implements Actions {
     });
     const updated = scopeSettings(next);
     const changed =
+      previous.allowPaths.join("\n") !== updated.allowPaths.join("\n") ||
       previous.ignorePrefixes.join("\n") !==
         updated.ignorePrefixes.join("\n") ||
       previous.ignoreSuffixes.join("\n") !==
@@ -1044,7 +1148,9 @@ export class Controller implements Actions {
       if (this.manual === controller) this.manual = undefined;
     }
   }
-  history = () => {
+  history = () =>
+    this.fileHistory(this.plugin.app.workspace.getActiveFile()?.path);
+  fileHistory(path?: string) {
     const engine = this.engine;
     if (!engine) {
       new Notice("请先解锁");
@@ -1055,14 +1161,13 @@ export class Controller implements Actions {
       new Notice("同步尚未就绪，请稍后再试");
       return;
     }
-    const file = this.plugin.app.workspace.getActiveFile();
-    if (!file) {
+    if (!path) {
       new Notice("请先打开一篇笔记");
       return;
     }
     let target: string;
     try {
-      target = normalizeSyncPath(file.path).path;
+      target = normalizeSyncPath(path).path;
     } catch (err) {
       new Notice(message(err));
       return;
@@ -1129,7 +1234,7 @@ export class Controller implements Actions {
           }),
       }).open();
     })();
-  };
+  }
   openRecycle = () => {
     const engine = this.engine;
     if (!engine) {

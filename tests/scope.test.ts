@@ -9,6 +9,34 @@ import { SyncEngine } from "../src/sync/engine";
 
 type Policy = ReturnType<typeof createScopePolicy>;
 
+test("exact exceptions preserve sibling filters, protected paths and size caps", () => {
+  const policy = createScopePolicy({
+    ignorePrefixes: ["archive"],
+    ignoreSuffixes: [".log"],
+    allowPaths: [
+      "Archive/one.log",
+      ".git/a",
+      ".obsidian/plugins/wugan-sync/data.json",
+      "x.tmp",
+    ],
+    maxFileSizeMb: 1,
+  });
+  expect(policy.rule("archive/one.log")).toBeUndefined();
+  expect(policy.ignored("archive/ONE.log")).toBe(false);
+  expect(policy.ignored("archive/two.log")).toBe(true);
+  expect(policy.rule("archive/two.log")).toContain("archive");
+  expect(policy.rule("two.log")).toContain(".log");
+  expect(policy.exceedsLimit(2 * 1024 * 1024, "archive/one.log")).toBe(true);
+  for (const path of [
+    ".git/a",
+    ".obsidian/plugins/wugan-sync/data.json",
+    "x.tmp",
+  ]) {
+    expect(policy.protectedPath(path)).toBe(true);
+    expect(policy.ignored(path)).toBe(true);
+  }
+});
+
 function scopedDisk(files: Map<string, string>, initial: Policy) {
   let policy = initial;
   const writes: string[] = [];

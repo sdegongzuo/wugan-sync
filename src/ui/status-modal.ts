@@ -23,6 +23,11 @@ export interface StatusSnapshot {
 }
 
 export interface StatusActions {
+  diagnostics: () => Promise<
+    { path: string; reason: string; allow: boolean; local: boolean }[]
+  >;
+  allowFile: (path: string) => Promise<void>;
+  prioritize: (path: string) => void;
   sync: () => void;
   openSettings: () => void;
   lock: () => void;
@@ -109,6 +114,68 @@ export class StatusModal extends Modal {
       );
     }
 
+    const details = root.createEl("details");
+    details.createEl("summary", { text: "未同步 / 已跳过" });
+    const panel = details.createDiv();
+    let revision = 0;
+    const refresh = async () => {
+      const current = ++revision;
+      panel.empty();
+      panel.setText("正在检查…");
+      try {
+        const rows = await a.diagnostics();
+        if (current !== revision || !details.isConnected) return;
+        panel.empty();
+        new Setting(panel)
+          .setName(`共 ${rows.length} 项`)
+          .addButton((b) => b.setButtonText("刷新").onClick(refresh));
+        let offset = 0;
+        const more = () => {
+          for (const row of rows.slice(offset, offset + 50)) {
+            const item = new Setting(panel)
+              .setName(row.path)
+              .setDesc(row.reason);
+            if (row.local)
+              item.addButton((b) =>
+                b.setButtonText("打开").onClick(() => {
+                  this.close();
+                  a.openFile(row.path);
+                })
+              );
+            if (row.allow)
+              item.addButton((b) =>
+                b.setButtonText("仅放行此文件").onClick(async () => {
+                  b.setDisabled(true);
+                  await a.allowFile(row.path);
+                  await refresh();
+                })
+              );
+            else if (row.local && row.reason === "本地待推送")
+              item.addButton((b) =>
+                b.setButtonText("优先同步").onClick(() => {
+                  this.close();
+                  a.prioritize(row.path);
+                })
+              );
+          }
+          offset += 50;
+          if (offset < rows.length) {
+            const next = new Setting(panel).addButton((b) =>
+              b.setButtonText("加载更多").onClick(() => {
+                next.settingEl.remove();
+                more();
+              })
+            );
+          }
+        };
+        more();
+      } catch {
+        if (current === revision) panel.setText("检查失败，请重新展开重试");
+      }
+    };
+    details.ontoggle = () => {
+      if (details.open) void refresh();
+    };
     if (s.conflicts.length) {
       new Setting(root)
         .setName(`冲突收件箱（${s.conflicts.length}）`)

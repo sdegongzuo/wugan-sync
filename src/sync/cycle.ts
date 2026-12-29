@@ -38,6 +38,12 @@ export class Cycle {
   get pending() {
     return this.dirty.size;
   }
+  get pendingPaths() {
+    return [...this.dirty];
+  }
+  prioritize(path: string) {
+    this.dirty = new Set([path, ...this.dirty]);
+  }
   constructor(
     private e: SyncEngine,
     private disk: CycleDisk

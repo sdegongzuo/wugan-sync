@@ -1,4 +1,4 @@
-import { Plugin } from "obsidian";
+import { Plugin, TFile } from "obsidian";
 import { type SecretStore, StateStore } from "./local/state-store";
 import { Controller } from "./ui/controller";
 import { SettingsTab } from "./ui/settings";
@@ -33,6 +33,30 @@ export default class WuganSyncPlugin extends Plugin {
       void controller.dispose();
     });
     await controller.init();
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        if (!(file instanceof TFile)) return;
+        const path = file.path;
+        menu.addItem((item) =>
+          item
+            .setTitle("查看云端历史")
+            .setIcon("history")
+            .onClick(() => controller.fileHistory(path))
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("优先同步此文件")
+            .setIcon("cloud-upload")
+            .onClick(() => controller.prioritize(path))
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("加入同步忽略")
+            .setIcon("cloud-off")
+            .onClick(() => controller.changeFileRule(path, false))
+        );
+      })
+    );
     this.addSettingTab(new SettingsTab(this.app, this, controller));
     this.addRibbonIcon("cloud", "无感同步状态", () => controller.openStatus());
     this.addCommand({

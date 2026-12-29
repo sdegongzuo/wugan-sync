@@ -2,6 +2,7 @@ import { normalizeSyncPath } from "./path";
 
 export type ScopeSettings = {
   ignorePrefixes?: string[];
+  allowPaths?: string[];
   ignoreSuffixes?: string[];
   maxFileSizeMb?: number;
   mobileMaxTextKb?: number;
@@ -72,6 +73,9 @@ export function normalizeIgnoreList(
   return [...new Set((values ?? []).map(normalize).filter((item) => !!item))];
 }
 export function createScopePolicy(settings: ScopeSettings = {}) {
+  const allowedPaths = new Set(
+    normalizeIgnoreList(settings.allowPaths, normalizeIgnorePrefix)
+  );
   const configDir =
     (settings.configDir ?? ".obsidian")
       .trim()
@@ -111,7 +115,7 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       return "";
     }
   }
-  function ignored(input: string) {
+  function ignored(input: string, protectedOnly = false) {
     const foldPath = fold(input);
     if (!foldPath) return true;
     const segments = foldPath.split("/");
@@ -143,6 +147,7 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
         rel.startsWith("themes/");
       if (!allowed) return true;
     }
+    if (protectedOnly || allowedPaths.has(foldPath)) return false;
     if (
       prefixes.some(
         (prefix) => foldPath === prefix || foldPath.startsWith(`${prefix}/`)
@@ -166,5 +171,20 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
   function exceedsLimit(size: number, path = "") {
     return size > effectiveLimit(path);
   }
-  return { ignored, effectiveLimit, exceedsLimit };
+  function rule(path: string) {
+    if (ignored(path, true)) return "系统保护或未开放的配置文件";
+    const key = fold(path);
+    if (allowedPaths.has(key)) return;
+    const prefix = prefixes.find((p) => p === key || key.startsWith(`${p}/`));
+    if (prefix) return `忽略路径 · ${prefix}`;
+    const suffix = suffixes.find((s) => key.endsWith(s));
+    if (suffix) return `忽略后缀 · ${suffix}`;
+  }
+  return {
+    ignored: (path: string) => ignored(path),
+    protectedPath: (path: string) => ignored(path, true),
+    rule,
+    effectiveLimit,
+    exceedsLimit,
+  };
 }
