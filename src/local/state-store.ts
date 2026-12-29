@@ -2,8 +2,21 @@ import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
 import { BlobRef, ConflictEntry, Op, OutboxEntry } from "../core/schema";
 import type { Seen } from "../core/vector";
-import { type Bytes, decode, gunzip, gzip, utf8 } from "../crypto/bytes";
+import {
+  type Bytes,
+  decode,
+  gunzip,
+  gzip,
+  random,
+  sha256,
+  utf8,
+} from "../crypto/bytes";
 import type { Keys } from "../crypto/keys";
+
+export type SecretStore = {
+  getSecret(id: string): string | null;
+  setSecret(id: string, secret: string): void;
+};
 
 type FileRow = {
   path: string;
@@ -14,6 +27,7 @@ type FileRow = {
 };
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
+type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
 type Batch = {
   deviceId?: string;
   snapshot?: { seen: Seen; createdAtMs: number };
@@ -70,6 +84,49 @@ function write(
     }
   });
 }
+function parseCredentials(value: unknown): Credentials | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.accessKeyId !== "string" ||
+    typeof record.secretAccessKey !== "string"
+  )
+    return undefined;
+  return {
+    accessKeyId: record.accessKeyId,
+    secretAccessKey: record.secretAccessKey,
+  };
+}
+function asBytes(value: unknown): Bytes | undefined {
+  if (!(value instanceof Uint8Array)) return undefined;
+  return new Uint8Array(value);
+}
+function parseEncryptedCredentials(
+  value: unknown
+): EncryptedCredentials | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.v !== 1) return undefined;
+  const iv = asBytes(record.iv);
+  const data = asBytes(record.data);
+  if (!iv || !data || iv.length !== 12 || data.length < 16) return undefined;
+  return { v: 1, iv, data };
+}
+function isAesKey(value: unknown): value is CryptoKey {
+  if (typeof value !== "object" || value === null) return false;
+  const key = value as Partial<CryptoKey>;
+  return (
+    key.extractable === false &&
+    key.type === "secret" &&
+    key.algorithm?.name === "AES-GCM"
+  );
+}
+async function secretId(appId: string) {
+  return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-creds`;
+}
+function credAad(appId: string) {
+  return utf8(`wugan-cred-v1:${appId}`);
+}
 function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
   const meta =
     old === 0 ? db.createObjectStore("meta") : tx.objectStore("meta");
@@ -77,7 +134,7 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
     const backup = meta.getAllKeys();
     backup.onsuccess = () => {
       for (const k of backup.result) {
-        if (k === "keys" || k === "credentials") continue;
+        if (k === "keys" || k === "credentials" || k === "credKey") continue;
         const entry = meta.get(k) as IDBRequest<unknown>;
         entry.onsuccess = () => meta.put(entry.result, ["backup-v1", k]);
       }
@@ -109,7 +166,9 @@ export class StateStore {
   private volatileKeys?: Keys;
   private constructor(
     private db: IDBDatabase,
-    private limit: number
+    private limit: number,
+    private appId: string,
+    private secrets?: SecretStore
   ) {}
   get files(): ReadonlyMap<string, FileRow> {
     return this.rows;
@@ -122,7 +181,11 @@ export class StateStore {
       (a, b) => b.detectedAtMs - a.detectedAtMs
     );
   }
-  static async open(appId: string, limit = 32 * 1024 * 1024) {
+  static async open(
+    appId: string,
+    limit = 32 * 1024 * 1024,
+    secrets?: SecretStore
+  ) {
     if (
       !appId.trim() ||
       !Number.isSafeInteger(limit) ||
@@ -135,7 +198,7 @@ export class StateStore {
       if (req.transaction) upgrade(req.result, req.transaction, e.oldVersion);
     };
     const db = await request<IDBDatabase>(req);
-    const store = new StateStore(db, limit);
+    const store = new StateStore(db, limit, appId, secrets);
     db.onversionchange = () => store.close();
     try {
       const files = await request<FileRow[]>(
@@ -210,19 +273,132 @@ export class StateStore {
   getVaultId() {
     return this.meta<string>("vaultId");
   }
-  getCredentials() {
-    return this.meta<Credentials>("credentials");
-  }
-  setCredentials(c: Credentials | null) {
+  private clearIdbCredentials() {
     return write(this.db, ["meta"], (tx) => {
       const m = tx.objectStore("meta");
-      if (c)
-        m.put(
-          { accessKeyId: c.accessKeyId, secretAccessKey: c.secretAccessKey },
-          "credentials"
-        );
-      else m.delete("credentials");
+      m.delete("credentials");
+      m.delete("credKey");
     });
+  }
+  private async writeIdbCredentials(c: Credentials) {
+    const pair: Credentials = {
+      accessKeyId: c.accessKeyId,
+      secretAccessKey: c.secretAccessKey,
+    };
+    const existing = await this.meta<unknown>("credKey");
+    const key = isAesKey(existing)
+      ? existing
+      : await crypto.subtle.generateKey(
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+    const iv = random(12);
+    const data = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: credAad(this.appId) },
+        key,
+        utf8(JSON.stringify(pair))
+      )
+    );
+    const box: EncryptedCredentials = { v: 1, iv, data };
+    try {
+      await write(this.db, ["meta"], (tx) => {
+        const m = tx.objectStore("meta");
+        if (!isAesKey(existing)) m.put(key, "credKey");
+        m.put(box, "credentials");
+      });
+    } catch (e) {
+      if ((e as { name?: unknown } | null)?.name !== "DataCloneError") throw e;
+      await write(this.db, ["meta"], (tx) => {
+        const m = tx.objectStore("meta");
+        m.delete("credKey");
+        m.put(pair, "credentials");
+      });
+    }
+  }
+  private async readIdbCredentials(): Promise<{
+    credentials?: Credentials;
+    legacy: boolean;
+  }> {
+    const raw = await this.meta<unknown>("credentials");
+    if (!raw) return { legacy: false };
+    const box = parseEncryptedCredentials(raw);
+    if (box) {
+      const key = await this.meta<unknown>("credKey");
+      if (!isAesKey(key)) return { legacy: false };
+      try {
+        const plain = new Uint8Array(
+          await crypto.subtle.decrypt(
+            {
+              name: "AES-GCM",
+              iv: box.iv,
+              additionalData: credAad(this.appId),
+            },
+            key,
+            box.data
+          )
+        );
+        return {
+          credentials: parseCredentials(JSON.parse(decode(plain))),
+          legacy: false,
+        };
+      } catch {
+        return { legacy: false };
+      }
+    }
+    const plain = parseCredentials(raw);
+    return plain ? { credentials: plain, legacy: true } : { legacy: false };
+  }
+  async getCredentials(): Promise<Credentials | undefined> {
+    if (this.secrets) {
+      const id = await secretId(this.appId);
+      try {
+        const raw = this.secrets.getSecret(id);
+        if (raw) {
+          const parsed = parseCredentials(JSON.parse(raw));
+          if (parsed) return parsed;
+        }
+      } catch {}
+      const { credentials } = await this.readIdbCredentials();
+      if (credentials) {
+        try {
+          this.secrets.setSecret(id, JSON.stringify(credentials));
+          await this.clearIdbCredentials();
+        } catch {}
+      }
+      return credentials;
+    }
+    const { credentials, legacy } = await this.readIdbCredentials();
+    if (credentials && legacy)
+      await this.writeIdbCredentials(credentials).catch(() => undefined);
+    return credentials;
+  }
+  async setCredentials(c: Credentials | null) {
+    if (!c) {
+      if (this.secrets) {
+        try {
+          this.secrets.setSecret(await secretId(this.appId), "");
+        } catch {}
+      }
+      await this.clearIdbCredentials();
+      return;
+    }
+    const pair: Credentials = {
+      accessKeyId: c.accessKeyId,
+      secretAccessKey: c.secretAccessKey,
+    };
+    if (this.secrets) {
+      try {
+        this.secrets.setSecret(
+          await secretId(this.appId),
+          JSON.stringify(pair)
+        );
+        await this.clearIdbCredentials();
+        return;
+      } catch {}
+    }
+    await this.writeIdbCredentials(pair);
   }
   async deviceId() {
     let id: string = "";

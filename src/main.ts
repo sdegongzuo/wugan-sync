@@ -1,14 +1,33 @@
 import { Plugin } from "obsidian";
-import { StateStore } from "./local/state-store";
+import { type SecretStore, StateStore } from "./local/state-store";
 import { Controller } from "./ui/controller";
 import { SettingsTab } from "./ui/settings";
+
+function secretStorage(app: unknown): SecretStore | undefined {
+  const candidate: unknown =
+    typeof app === "object" && app !== null
+      ? Reflect.get(app, "secretStorage")
+      : undefined;
+  if (
+    typeof candidate === "object" &&
+    candidate !== null &&
+    typeof Reflect.get(candidate, "getSecret") === "function" &&
+    typeof Reflect.get(candidate, "setSecret") === "function"
+  )
+    return candidate as SecretStore;
+  return undefined;
+}
 
 export default class WuganSyncPlugin extends Plugin {
   async onload() {
     const appId: unknown = Reflect.get(this.app, "appId") as unknown;
     if (typeof appId !== "string" || !appId.trim())
       throw new Error("无法识别当前 Vault");
-    const state = await StateStore.open(appId);
+    const state = await StateStore.open(
+      appId,
+      undefined,
+      secretStorage(this.app)
+    );
     const controller = new Controller(this, appId, state);
     this.register(() => {
       void controller.dispose();

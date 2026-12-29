@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { gzip, utf8 } from "../src/crypto/bytes";
-import { StateStore } from "../src/local/state-store";
+import { type SecretStore, StateStore } from "../src/local/state-store";
 
 const hash = "0".repeat(64);
 const file = {
@@ -164,4 +164,177 @@ test("upgrade metadata-only v1 preserving identity and backup", async () => {
   });
   expect(backup.result).toBe("prior");
   db.close();
+});
+
+async function rawMeta(appId: string, key: string): Promise<unknown> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const r = indexedDB.open(`wugan-sync-${appId}`);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  try {
+    return await new Promise<unknown>((resolve, reject) => {
+      const req = db.transaction("meta").objectStore("meta").get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function putRawMeta(appId: string, key: string, value: unknown) {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const r = indexedDB.open(`wugan-sync-${appId}`);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("meta", "readwrite");
+      tx.objectStore("meta").put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function memorySecrets(): SecretStore & { map: Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getSecret(id) {
+      if (!/^[a-z0-9-]+$/.test(id)) throw new Error("Invalid secret ID");
+      return map.get(id) ?? null;
+    },
+    setSecret(id, secret) {
+      if (!/^[a-z0-9-]+$/.test(id)) throw new Error("Invalid secret ID");
+      if (secret) map.set(id, secret);
+      else map.delete(id);
+    },
+  };
+}
+
+test("IndexedDB credentials are encrypted with non-extractable key and migrate legacy plaintext", async () => {
+  const appId = "cred-encrypted";
+  const s = await StateStore.open(appId);
+  await s.setCredentials({ accessKeyId: "ak-1", secretAccessKey: "sk-1" });
+  s.close();
+
+  const raw = (await rawMeta(appId, "credentials")) as Record<string, unknown>;
+  const key = (await rawMeta(appId, "credKey")) as CryptoKey;
+  expect(raw.v).toBe(1);
+  expect(raw.accessKeyId).toBeUndefined();
+  expect(raw.secretAccessKey).toBeUndefined();
+  expect(key.extractable).toBe(false);
+
+  const reopened = await StateStore.open(appId);
+  expect(await reopened.getCredentials()).toEqual({
+    accessKeyId: "ak-1",
+    secretAccessKey: "sk-1",
+  });
+  await reopened.setCredentials(null);
+  expect(await reopened.getCredentials()).toBeUndefined();
+  reopened.close();
+  expect(await rawMeta(appId, "credentials")).toBeUndefined();
+  expect(await rawMeta(appId, "credKey")).toBeUndefined();
+
+  await putRawMeta(appId, "credentials", {
+    accessKeyId: "legacy-ak",
+    secretAccessKey: "legacy-sk",
+  });
+  const migrated = await StateStore.open(appId);
+  expect(await migrated.getCredentials()).toEqual({
+    accessKeyId: "legacy-ak",
+    secretAccessKey: "legacy-sk",
+  });
+  migrated.close();
+  const upgraded = (await rawMeta(appId, "credentials")) as Record<
+    string,
+    unknown
+  >;
+  expect(upgraded.v).toBe(1);
+  expect(upgraded.secretAccessKey).toBeUndefined();
+});
+
+test("IndexedDB credentials fall back cleanly when CryptoKey cannot be cloned", async () => {
+  const appId = "cred-clone-fallback";
+  const s = await StateStore.open(appId);
+  const spy = vi
+    .spyOn(IDBObjectStore.prototype, "put")
+    .mockImplementationOnce(() => {
+      throw new DOMException("unsupported", "DataCloneError");
+    });
+  try {
+    await s.setCredentials({ accessKeyId: "ak-fb", secretAccessKey: "sk-fb" });
+  } finally {
+    spy.mockRestore();
+  }
+  s.close();
+  const reopened = await StateStore.open(appId);
+  expect(await reopened.getCredentials()).toEqual({
+    accessKeyId: "ak-fb",
+    secretAccessKey: "sk-fb",
+  });
+  reopened.close();
+});
+
+test("SecretStorage isolates vaults by appId, migrates IDB credentials, and falls back on error", async () => {
+  const secrets = memorySecrets();
+  const a = await StateStore.open("VaultA", undefined, secrets);
+  const b = await StateStore.open("vaulta", undefined, secrets);
+  await a.setCredentials({ accessKeyId: "ak-A", secretAccessKey: "sk-A" });
+  expect(await b.getCredentials()).toBeUndefined();
+  expect(secrets.map.size).toBe(1);
+  expect(await rawMeta("VaultA", "credentials")).toBeUndefined();
+  expect(await rawMeta("VaultA", "credKey")).toBeUndefined();
+  await a.setCredentials(null);
+  expect(await a.getCredentials()).toBeUndefined();
+  expect(secrets.map.size).toBe(0);
+  a.close();
+  b.close();
+
+  const legacyId = "cred-migrate-secret";
+  const plainStore = await StateStore.open(legacyId);
+  await plainStore.setCredentials({
+    accessKeyId: "ak-old",
+    secretAccessKey: "sk-old",
+  });
+  plainStore.close();
+
+  const upgraded = await StateStore.open(legacyId, undefined, secrets);
+  expect(await upgraded.getCredentials()).toEqual({
+    accessKeyId: "ak-old",
+    secretAccessKey: "sk-old",
+  });
+  upgraded.close();
+  expect(secrets.map.size).toBe(1);
+  expect(await rawMeta(legacyId, "credentials")).toBeUndefined();
+  expect(await rawMeta(legacyId, "credKey")).toBeUndefined();
+
+  const broken: SecretStore = {
+    getSecret() {
+      throw new Error("unavailable");
+    },
+    setSecret() {
+      throw new Error("unavailable");
+    },
+  };
+  const fallback = await StateStore.open("cred-secret-err", undefined, broken);
+  await fallback.setCredentials({
+    accessKeyId: "ak-err",
+    secretAccessKey: "sk-err",
+  });
+  expect(await fallback.getCredentials()).toEqual({
+    accessKeyId: "ak-err",
+    secretAccessKey: "sk-err",
+  });
+  fallback.close();
+  const raw = (await rawMeta("cred-secret-err", "credentials")) as Record<
+    string,
+    unknown
+  >;
+  expect(raw.v).toBe(1);
 });
