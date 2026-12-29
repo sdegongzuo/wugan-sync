@@ -21,6 +21,7 @@ export interface Disk {
 }
 export class SyncEngine {
   private busy = false;
+  private checkedEmptyHeads = false;
   private constructor(
     readonly remote: RemoteStore,
     readonly state: StateStore,
@@ -75,7 +76,9 @@ export class SyncEngine {
       const retired =
         !!seen[this.deviceId] &&
         !listHeads.some((o) => o.key === headKey(this.deviceId));
-      const fresh = !Object.keys(seen).length && listHeads.length > 0;
+      const fresh =
+        !Object.keys(seen).length &&
+        (listHeads.length > 0 || !this.checkedEmptyHeads);
       const changedHeads = listHeads.filter(
         (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
       );
@@ -85,6 +88,7 @@ export class SyncEngine {
       );
       if (retired || gap || fresh) {
         await catchup(this, listHeads, seen, retired, retired || gap, signal);
+        this.checkedEmptyHeads = listHeads.length === 0;
         seen = (await state.getSeen()) ?? {};
         etags = (await state.getHeadEtags()) ?? {};
       }

@@ -170,7 +170,8 @@ export async function catchup(
   signal?: AbortSignal
 ) {
   const all: Snapshot[] = [];
-  for (const obj of await e.remote.list(snapshots, { signal })) {
+  const candidates = await e.remote.list(snapshots, { signal });
+  for (const obj of candidates) {
     try {
       all.push(await loadSnapshot(e, obj, signal));
     } catch (err) {
@@ -183,7 +184,7 @@ export async function catchup(
       await validSnapshots(e, await readHeads(e, list, signal), all, signal)
     );
   if (!best) {
-    if (requiredSnapshot)
+    if (requiredSnapshot || (!list.length && candidates.length))
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return;
   }

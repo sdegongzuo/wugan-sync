@@ -75,6 +75,14 @@ test("90-day device needs three covering snapshots and rotates identity on retur
     (await manualGC(active, { desktop: true, execute: true })).devices
   ).toEqual([id]);
   expect(await r.head(headKey(id))).toBeNull();
+  const fresh = await StateStore.open("after-archive");
+  const newcomer = await SyncEngine.open(r, fresh, session, disk);
+  await newcomer.pull();
+  expect(fresh.files.has("old.md")).toBe(true);
+  r.calls.length = 0;
+  await newcomer.pull();
+  expect(r.calls.map((c) => c.key)).toEqual(["wugan/heads/"]);
+  fresh.close();
   await old.pull();
   expect(old.deviceId).not.toBe(id);
   expect((await old.push("new.md", utf8("new"), 2)).seq).toBe(1);
