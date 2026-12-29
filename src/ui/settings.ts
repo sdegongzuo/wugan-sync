@@ -44,6 +44,7 @@ export type Settings = Omit<
   "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
 > & {
   background: boolean;
+  confirmIncomingDeletes?: boolean;
   provider: Config["provider"] | "webdav";
   ignorePrefixes?: string[];
   ignoreSuffixes?: string[];
@@ -104,6 +105,7 @@ export function publicSettings(c: Partial<Settings>): Settings {
     region: c.region ?? "us-east-1",
     root: c.root ?? "",
     background: c.background !== false,
+    confirmIncomingDeletes: c.confirmIncomingDeletes !== false,
     virtualHost: c.virtualHost === true,
     ...scopeSettings(c),
   };
@@ -528,6 +530,8 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "root") return this.draft.root;
     if (key === "virtualHost") return this.draft.virtualHost;
     if (key === "background") return this.draft.background;
+    if (key === "confirmIncomingDeletes")
+      return this.draft.confirmIncomingDeletes !== false;
     if (key === "ignorePrefixes")
       return (this.draft.ignorePrefixes ?? []).join("\n");
     if (key === "ignoreSuffixes")
@@ -559,6 +563,10 @@ export class SettingsTab extends PluginSettingTab {
     }
     if (key === "background") {
       this.draft.background = value === true;
+      return;
+    }
+    if (key === "confirmIncomingDeletes") {
+      this.draft.confirmIncomingDeletes = value === true;
       return;
     }
     if (key === "syncObsidianConfig") {
@@ -637,6 +645,7 @@ export class SettingsTab extends PluginSettingTab {
     new ImportConfigModal(this.app, (bundle) => {
       this.draft = {
         ...scopePrefs(this.actions.settings),
+        confirmIncomingDeletes: this.actions.settings.confirmIncomingDeletes,
         ...bundle.settings,
       };
       this.credentials = bundle.credentials;
@@ -719,6 +728,11 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "定时检查远端",
         control: { type: "toggle", key: "background" },
+      },
+      {
+        name: "确认云端批量删除",
+        desc: "关闭后仅提醒。保存同步范围后生效。",
+        control: { type: "toggle", key: "confirmIncomingDeletes" },
       },
       {
         name: "同步范围 · 忽略目录前缀（每行一个）",
@@ -921,6 +935,14 @@ export class SettingsTab extends PluginSettingTab {
         config.background = v;
       })
     );
+    new Setting(el)
+      .setName("确认云端批量删除")
+      .setDesc("关闭后仅提醒。保存同步范围后生效。")
+      .addToggle((t) =>
+        t.setValue(config.confirmIncomingDeletes !== false).onChange((v) => {
+          config.confirmIncomingDeletes = v;
+        })
+      );
     const scope = scopeSettings(config);
     new Setting(el)
       .setName("同步范围 · 忽略目录前缀（每行一个）")

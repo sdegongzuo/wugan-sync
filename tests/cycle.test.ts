@@ -8,6 +8,107 @@ import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
 
+test("bulk guard restores local edits without publishing and blocks inbound deletes before seen advances", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  async function device(name: string) {
+    const state = await StateStore.open(name);
+    const files = new Map<string, Uint8Array<ArrayBuffer>>();
+    const disk = {
+      list: () =>
+        [...files].map(([path, data]) => ({
+          path,
+          size: data.length,
+          mtimeMs: 1,
+        })),
+      async read(path: string) {
+        const data = files.get(path);
+        return data ? { data, mtimeMs: 1 } : null;
+      },
+      async apply(
+        op: import("../src/core/schema").Op,
+        data?: Uint8Array<ArrayBuffer>,
+        expected?: string | null
+      ) {
+        if (op.kind === "rename") throw new Error("unexpected");
+        const actual = files.get(op.path);
+        if (
+          expected !== undefined &&
+          (actual ? await sha256(actual) : null) !== expected
+        )
+          throw new Error("Local file changed");
+        if (data) files.set(op.path, data);
+        else files.delete(op.path);
+      },
+    };
+    const engine = await SyncEngine.open(remote, state, session, disk);
+    const cycle = new Cycle(engine, disk);
+    return {
+      engine,
+      state,
+      files,
+      cycle,
+      run: () => cycle.run(new AbortController().signal),
+    };
+  }
+  const a = await device("bulk-a"),
+    b = await device("bulk-b");
+  const paths = Array.from({ length: 20 }, (_, i) => `note-${i}.md`);
+  for (const p of paths) a.files.set(p, utf8(p));
+  await a.run();
+  await b.run();
+  for (const p of paths) {
+    a.files.delete(p);
+    a.cycle.notify(p);
+  }
+  a.files.set(paths[0], utf8("changed"));
+  a.engine.bulkGuard = async () => "pause";
+  await expect(a.run()).rejects.toThrow("已暂停");
+  expect(a.cycle.pending).toBe(20);
+  a.engine.bulkGuard = async (review) => {
+    expect(review.deleted).toHaveLength(19);
+    expect(review.modified).toEqual([paths[0]]);
+    return "restore";
+  };
+  const apply = a.engine.disk.apply;
+  a.engine.disk.apply = async (op, data, expected) => {
+    if (op.kind === "put" && a.files.size === 19)
+      throw new Error("restore interrupted");
+    await apply(op, data, expected);
+  };
+  await expect(a.run()).rejects.toThrow("restore interrupted");
+  a.engine.disk.apply = apply;
+  a.engine.bulkGuard = async (review) => {
+    expect(review.deleted.length + review.modified.length).toBe(1);
+    return "restore";
+  };
+  expect((await a.run()).pushed).toBe(0);
+  expect(await a.state.getBulkRestore()).toBeUndefined();
+  expect(a.files).toEqual(b.files);
+  expect(a.cycle.pending).toBe(0);
+  expect((await a.run()).pushed).toBe(0);
+  for (const p of paths) {
+    a.files.delete(p);
+    a.cycle.notify(p);
+  }
+  a.engine.bulkGuard = async () => "continue";
+  expect((await a.run()).pushed).toBe(20);
+  const before = await b.state.getSeen();
+  b.engine.bulkGuard = async (review) => {
+    expect(review.inbound).toBe(true);
+    return "pause";
+  };
+  await expect(b.run()).rejects.toThrow("已暂停");
+  expect(b.files.size).toBe(20);
+  expect(await b.state.getSeen()).toEqual(before);
+  b.engine.bulkGuard = async () => "continue";
+  await b.run();
+  expect(b.files.size).toBe(0);
+  a.state.close();
+  b.state.close();
+});
+
 test("initial scan, no-op cycle, offline retry, rename and deletion", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();

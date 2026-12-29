@@ -11,6 +11,7 @@ import { decode, randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
 import { applyCommit } from "./apply";
+import { reviewBatch } from "./bulk-guard";
 import type { SyncEngine } from "./engine";
 import { commitKey, commits, headKey, required } from "./protocol";
 export const snapshots = "wugan/snapshots/";
@@ -255,6 +256,18 @@ export async function catchup(
   }
   const picked = await loadSnapshot(e, best.obj, signal);
   const target = new Map(picked.files.map((f) => [f.path, f]));
+  if (e.bulkGuard) {
+    const deletions: { kind: "delete"; path: string }[] = [];
+    for (const [path, current] of e.state.files) {
+      if (
+        !target.has(path) &&
+        (picked.seen[current.lastCommit.deviceId] ?? 0) >=
+          current.lastCommit.seq
+      )
+        deletions.push({ kind: "delete", path });
+    }
+    await reviewBatch(e, deletions, true, signal);
+  }
   const files = [];
   const removeFiles: string[] = [];
   const conflicts: ConflictEntry[] = [];

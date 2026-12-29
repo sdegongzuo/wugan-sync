@@ -11,6 +11,7 @@ import { type Bytes, sha256 } from "../crypto/bytes";
 import type { ScopeSkipped, StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
+import { type BulkGuard, reviewBatch } from "./bulk-guard";
 import { conflictId, encodeBytesBase64 } from "./conflicts";
 import {
   readDeviceProfile,
@@ -38,6 +39,7 @@ export interface Disk {
   size?(path: string): Promise<number | null> | number | null;
 }
 export class SyncEngine {
+  bulkGuard?: BulkGuard;
   private busy = false;
   private checkedEmptyHeads = false;
   private constructor(
@@ -114,7 +116,8 @@ export class SyncEngine {
   applyBatch(changes: Change[], signal?: AbortSignal) {
     return this.exclusive(async () => {
       await this.requireNoResolution();
-      return publishMany(this, changes, signal);
+      const approved = await reviewBatch(this, changes, false, signal);
+      return publishMany(this, approved, signal);
     });
   }
   recover(signal?: AbortSignal, resolutionRecovery = false) {
@@ -531,6 +534,15 @@ export class SyncEngine {
         const count = queue.length;
         const ordered = orderCommits(queue, seen);
         const folded = foldCommits(ordered, state.files);
+        if (this.bulkGuard)
+          await reviewBatch(
+            this,
+            ordered.flatMap((c) =>
+              (folded.get(c) ?? []).filter((op) => op.kind === "delete")
+            ),
+            true,
+            signal
+          );
         const merged = new Set<string>();
         const conflicts = new Map<string, ConflictEntry>();
         const resolvedConflicts = new Set<string>();

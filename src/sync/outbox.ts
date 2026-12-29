@@ -25,7 +25,13 @@ import {
   updates,
 } from "./protocol";
 
-type Edit = { path: string; data?: Bytes; size?: number; mtimeMs: number };
+type Edit = {
+  path: string;
+  data?: Bytes;
+  size?: number;
+  mtimeMs: number;
+  expectedHash?: string;
+};
 export type Change = Edit | Exclude<Op, { kind: "put" }>;
 const binary = "application/octet-stream";
 const maxBatchBytes = 16 * 1024 * 1024;
@@ -233,6 +239,8 @@ async function publishChunk(
       if (disk.exceedsLimit?.(source.length, path) === true)
         throw new Error("File exceeds local size limit");
       const draft = await createFileDraft(source);
+      if (change.expectedHash && draft.plainSha256 !== change.expectedHash)
+        throw new Error("Local file changed");
       sources.push(source);
       blobs.push({
         ...draft,
@@ -261,6 +269,8 @@ async function publishChunk(
     } else {
       const prior = current(change.path);
       if (!prior) throw new Error("Invalid structural change");
+      if (engine.bulkGuard && (await disk.read?.(change.path)))
+        throw new Error("Local file changed");
       live.set(change.path, null);
       ops.push({ ...change, baseBlob: prior.blob });
     }

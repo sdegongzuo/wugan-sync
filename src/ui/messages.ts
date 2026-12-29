@@ -62,6 +62,14 @@ export function connectionError(err: unknown) {
 
 export function classifyError(err: unknown): ClassifiedError {
   const raw = message(err);
+  if (raw.startsWith("批量变更已暂停"))
+    return {
+      kind: "busy",
+      code: "bulk-paused",
+      userMessage: raw,
+      action: "retry",
+      notifyInBackground: false,
+    };
   const name = err instanceof Error ? err.name : "";
   const status = statusOf(err);
   if (raw === "Editor busy" || raw === "Local file changed")

@@ -45,6 +45,7 @@ import {
   snapshots,
 } from "../sync/snapshot-manager";
 import { connect, type VaultSession } from "../sync/vault";
+import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
 import { HistoryModal } from "./history-modal";
@@ -268,6 +269,16 @@ export class Controller implements Actions {
     this.engine = engine;
     this.applyDiskScope();
     this.locked = false;
+    engine.bulkGuard = async (review, signal) => {
+      if (this.bulkPaused) return "pause";
+      if (review.inbound && this.settings.confirmIncomingDeletes === false) {
+        new Notice(`正在接收云端批量删除，共 ${review.deleted.length} 个文件`);
+        return "continue";
+      }
+      const decision = await confirmBulk(this.plugin.app, review, signal);
+      if (decision === "pause" && !signal?.aborted) this.bulkPaused = true;
+      return decision;
+    };
     const cycle = new Cycle(engine, this.disk);
     this.cycle = cycle;
     this.renderStatus();
@@ -276,6 +287,8 @@ export class Controller implements Actions {
       this.appId,
       this.state,
       async (signal, progress) => {
+        if (this.bulkPaused)
+          throw new Error("批量变更已暂停，请点击立即同步重新确认");
         this.syncingText = "⟳ 同步中";
         this.waiting = false;
         this.issue = undefined;
@@ -776,7 +789,9 @@ export class Controller implements Actions {
     if (this.disposed || this.locked || this.engine) return;
     await this.start(engine.remote, engine.session);
   }
+  private bulkPaused = false;
   sync() {
+    this.bulkPaused = false;
     if (!this.scheduler) {
       new Notice(
         this.locked ? "请先在无感同步设置中解锁" : "同步尚未就绪，请稍后再试"
@@ -935,6 +950,7 @@ export class Controller implements Actions {
         if (!row || row.blob.plainSha256 !== digest)
           changes.push({
             path: file.path,
+            expectedHash: digest,
             size: actual.data.length,
             mtimeMs: actual.mtimeMs,
           });
@@ -977,6 +993,7 @@ export class Controller implements Actions {
     const next = publicSettings({
       ...this.settings,
       ...scopeSettings(input),
+      confirmIncomingDeletes: input.confirmIncomingDeletes !== false,
     });
     const updated = scopeSettings(next);
     const changed =

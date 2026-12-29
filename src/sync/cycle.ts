@@ -335,6 +335,7 @@ export class Cycle {
           if (!has || next !== hash) {
             changes.push({
               path,
+              expectedHash: next,
               size: actual.data.length,
               mtimeMs: actual.mtimeMs,
             });
@@ -343,7 +344,9 @@ export class Cycle {
         }
       }
       onProgress?.({ phase: "push", done: 0, total: changes.length });
-      if (changes.length) await e.applyBatch(changes, signal);
+      const published = changes.length
+        ? await e.applyBatch(changes, signal)
+        : [];
       onProgress?.({
         phase: "push",
         done: changes.length,
@@ -352,7 +355,7 @@ export class Cycle {
       onProgress?.({ phase: "snapshot" });
       await snapshotIfDue(e, signal, this.pending);
       const summary: CycleSummary = {
-        pushed: changes.length,
+        pushed: published.reduce((sum, c) => sum + c.ops.length, 0),
         pulled: report.commits,
         merged: [...this.carriedMerged],
         conflicts: [...this.carriedConflicts.values()],

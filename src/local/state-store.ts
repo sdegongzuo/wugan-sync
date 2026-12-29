@@ -65,6 +65,7 @@ type Batch = {
   seen?: Seen;
   vaultId?: string;
   salvage?: SalvageState | null;
+  bulkRestore?: string[] | null;
   resolution?: PendingResolution | null;
   scopeSkipped?: ScopeSkipped;
 };
@@ -291,6 +292,9 @@ export class StateStore {
   }
   getSalvage() {
     return this.meta<SalvageState>("salvage");
+  }
+  getBulkRestore() {
+    return this.meta<string[]>("bulkRestore");
   }
   getResolution() {
     return this.meta<PendingResolution>("resolution");
@@ -581,6 +585,8 @@ export class StateStore {
       if (batch.vaultId) m.put(batch.vaultId, "vaultId");
       if (batch.salvage === null) m.delete("salvage");
       else if (batch.salvage) m.put(batch.salvage, "salvage");
+      if (batch.bulkRestore === null) m.delete("bulkRestore");
+      else if (batch.bulkRestore) m.put(batch.bulkRestore, "bulkRestore");
       if (batch.resolution === null) m.delete("resolution");
       else if (batch.resolution) m.put(batch.resolution, "resolution");
       if (batch.scopeSkipped !== undefined) {
