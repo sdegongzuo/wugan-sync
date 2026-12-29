@@ -92,7 +92,7 @@ pnpm build       # 生产构建输出 main.js
 - [x] **M2.2 分层冲突合并与跨平台裁决（`src/sync/conflict-resolver.ts`）**
   - 安装 `node-diff3`，实现 L0（快进）→ L1（行级）→ L2（无 lookbehind 捕获组 `split(/([。！？；.!?;，,\n])/)` + `Intl.Segmenter` 特性检测二次合并，附 Frontmatter/代码围栏/表格列数安全护栏）→ L3（硬冲突双保留 `.conflict-<deviceId>-<时间>.md`）。
   - 实现 **Modify > Delete** 裁决、`rename` vs `modify` 裁决、以及大小写不敏感 FS 的两步大小写重命名与并发大小写碰撞裁决。
-- [ ] **M2.3 活跃编辑器保护与 Vault 适配（`src/local/vault-adapter.ts`）**
+- [x] **M2.3 活跃编辑器保护与 Vault 适配（`src/local/vault-adapter.ts`）**
   - 接入 Obsidian Vault 事件与 `.obsidian/**` 默认忽略规则。
   - 实现 2 秒打字冷却、IME 组合期间禁止覆写、`vault.process()` 保留光标位置。
   - 验收：3 设备并发仿真测试 0 丢字、无 lookbehind 正则静态/单测验证、中文长段落无感合并、分片各阶段注入崩溃均可保证 `blobId` 比特级幂等续传。

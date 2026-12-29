@@ -55,11 +55,15 @@ export function updates(state: StateStore, c: Commit) {
       path: string;
       blob: BlobRef;
       mtimeMs: number;
-      lastCommit: { deviceId: string; seq: number };
+      lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
     }
   >();
   const removed = new Set<string>();
-  const lastCommit = { seq: c.seq, deviceId: c.deviceId };
+  const lastCommit = {
+    createdAtMs: c.createdAtMs,
+    seq: c.seq,
+    deviceId: c.deviceId,
+  };
   for (const op of c.ops) {
     if (op.kind === "put")
       files.set(op.path, {

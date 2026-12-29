@@ -10,7 +10,7 @@ type FileRow = {
   foldPath: string;
   mtimeMs: number;
   blob: BlobRef;
-  lastCommit: { deviceId: string; seq: number };
+  lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
 };
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };

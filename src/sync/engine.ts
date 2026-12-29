@@ -1,27 +1,23 @@
 import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
 import { type Commit, DeviceHead, type Op } from "../core/schema";
-import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
-import { checkAbort, type RemoteStore } from "../remote/store";
+import type { RemoteStore } from "../remote/store";
+import { applyCommit } from "./apply";
 import { publish, resume } from "./outbox";
 import {
-  blobId,
-  blobKey,
   commitKey,
   commits,
   headKey,
   heads,
-  paths,
   readCommit,
   required,
-  updates,
 } from "./protocol";
 import type { VaultSession } from "./vault";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
-  apply(op: Op, content?: Bytes): Promise<void>;
+  apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
 }
 export class SyncEngine {
   private busy = false;
@@ -118,36 +114,7 @@ export class SyncEngine {
         );
         if (i < 0) throw new Error("Missing causal dependency");
         const [c] = queue.splice(i, 1);
-        const pending = await state.pending();
-        const changes = updates(state, c);
-        for (const op of c.ops) {
-          const touched = paths(op);
-          if (
-            touched.some(
-              (p) =>
-                p.toLowerCase().split("/")[0] === ".obsidian" ||
-                pending.some((row) => paths(row.op).includes(p))
-            )
-          )
-            throw new Error("Protected local path");
-          const prior = state.files.get(touched[0]);
-          if (
-            blobId(prior?.blob) !== blobId(op.baseBlob) ||
-            (op.kind === "rename" && state.files.has(op.to))
-          )
-            throw new Error("Conflict requires resolution");
-          const bytes =
-            op.kind === "put"
-              ? await unpackFile(
-                  session.keys,
-                  session.vaultId,
-                  op.blob,
-                  (hash) => required(remote, blobKey(hash), signal)
-                )
-              : undefined;
-          checkAbort(signal);
-          await this.disk.apply(op, bytes);
-        }
+        const changes = await applyCommit(this, c, signal);
         seen[c.deviceId] = c.seq;
         await state.commit({ ...changes, seen });
       }

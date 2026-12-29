@@ -1,0 +1,167 @@
+import type { App, Plugin, TFile } from "obsidian";
+import { normalizeSyncPath } from "../core/path";
+import type { Op } from "../core/schema";
+import { type Bytes, decode, sha256 } from "../crypto/bytes";
+import { renameSteps } from "../sync/conflict-resolver";
+import type { Disk } from "../sync/engine";
+
+export class EditorGuard {
+  private composing = false;
+  private last = -Infinity;
+  input() {
+    this.last = Date.now();
+  }
+  composition(active: boolean) {
+    this.composing = active;
+    this.input();
+  }
+  check(active: boolean) {
+    if (this.composing || (active && Date.now() - this.last < 2000))
+      throw new Error("Editor busy");
+  }
+}
+export class VaultAdapter implements Disk {
+  readonly guard = new EditorGuard();
+  constructor(private app: App) {}
+  ignored(path: string) {
+    const root = path.split("/")[0].toLowerCase();
+    return (
+      [".obsidian", ".trash", this.app.vault.configDir.toLowerCase()].includes(
+        root
+      ) || path.endsWith(".__wugan_case_tmp__")
+    );
+  }
+  watch(
+    plugin: Plugin,
+    notify: (path: string, structural: boolean, old?: string) => void
+  ) {
+    const { vault } = this.app;
+    for (const event of ["input", "keydown"] as const)
+      plugin.registerDomEvent(document, event, () => this.guard.input(), true);
+    plugin.registerDomEvent(
+      document,
+      "compositionstart",
+      () => this.guard.composition(true),
+      true
+    );
+    plugin.registerDomEvent(
+      document,
+      "compositionend",
+      () => this.guard.composition(false),
+      true
+    );
+    const send = (p: string, structural: boolean, old?: string) => {
+      if (!this.ignored(p)) notify(normalizeSyncPath(p).path, structural, old);
+      else if (old && !this.ignored(old))
+        notify(normalizeSyncPath(old).path, true);
+    };
+    plugin.registerEvent(vault.on("modify", (f) => send(f.path, false)));
+    plugin.registerEvent(vault.on("create", (f) => send(f.path, true)));
+    plugin.registerEvent(vault.on("delete", (f) => send(f.path, true)));
+    plugin.registerEvent(
+      vault.on("rename", (f, old) =>
+        send(
+          f.path,
+          true,
+          this.ignored(old) ? undefined : normalizeSyncPath(old).path
+        )
+      )
+    );
+  }
+  list() {
+    return this.app.vault
+      .getFiles()
+      .filter((f) => !this.ignored(f.path))
+      .map((f) => ({
+        path: normalizeSyncPath(f.path).path,
+        mtimeMs: f.stat.mtime,
+        size: f.stat.size,
+      }));
+  }
+  private file(path: string) {
+    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+      throw new Error("Protected local path");
+    const f = this.app.vault.getAbstractFileByPath(path);
+    if (f && !("stat" in f)) throw new Error("Folder collision");
+    return f as TFile | null;
+  }
+  async read(path: string) {
+    const file = this.file(path);
+    if (!file) return null;
+    const mtimeMs = file.stat.mtime;
+    const data = new Uint8Array(await this.app.vault.readBinary(file));
+    if (file.stat.mtime !== mtimeMs || file.path.normalize("NFC") !== path)
+      throw new Error("Local file changed");
+    return { data, mtimeMs };
+  }
+  private async folders(path: string) {
+    const parts = path.split("/");
+    parts.pop();
+    let dir = "";
+    for (const p of parts) {
+      dir = dir ? `${dir}/${p}` : p;
+      if (!this.app.vault.getAbstractFileByPath(dir))
+        await this.app.vault.createFolder(dir);
+    }
+  }
+  async apply(op: Op, content?: Bytes, expected?: string | null) {
+    const { vault, workspace } = this.app;
+    const path = op.kind === "rename" ? op.from : op.path;
+    const target = op.kind === "rename" ? op.to : path;
+    const guard = () =>
+      this.guard.check(
+        [path, target].includes(workspace.getActiveFile()?.path ?? "")
+      );
+    guard();
+    if (this.ignored(target)) throw new Error("Protected local path");
+    if (op.kind !== "delete") await this.folders(target);
+    const current = await this.read(path);
+    const file = this.file(path);
+    const digest = current ? await sha256(current.data) : null;
+    guard();
+    if (
+      file?.stat.mtime !== current?.mtimeMs ||
+      (expected !== undefined && expected !== digest)
+    )
+      throw new Error("Local file changed");
+    if (op.kind === "delete") {
+      if (file) await vault.trash(file, false);
+      return;
+    }
+    if (op.kind === "rename") {
+      if (!file) throw new Error("Missing rename source");
+      const steps = renameSteps(path, target);
+      for (const dest of steps) {
+        const other = vault.getAbstractFileByPath(dest);
+        if (other && other !== file) throw new Error("Rename collision");
+      }
+      try {
+        for (const dest of steps) {
+          guard();
+          await vault.rename(file, dest);
+        }
+      } catch (e) {
+        if (file.path === steps[0] && steps.length === 2)
+          await vault.rename(file, path);
+        throw e;
+      }
+      return;
+    }
+    if (!content) throw new Error("Missing content");
+    const options = { mtime: op.mtimeMs };
+    if (!file) await vault.createBinary(path, content.slice().buffer, options);
+    else if (path.toLowerCase().endsWith(".md") && current) {
+      const before = decode(current.data);
+      const next = decode(content);
+      await vault.process(
+        file,
+        (text) => {
+          guard();
+          if (text !== before) throw new Error("Local file changed");
+          return next;
+        },
+        options
+      );
+    } else await vault.modifyBinary(file, content.slice().buffer, options);
+  }
+}
