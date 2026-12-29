@@ -28,13 +28,27 @@ type Batch = {
   vaultId?: string;
 };
 type Cached = { blobId: string; bytes: Bytes; used: number };
+type Lease = { owner: string; until: number };
 const version = 2;
 const stores = ["meta", "files", "pending", "outbox", "textBaseCache"];
 
-function request<T>(req: IDBRequest<T>): Promise<T> {
+function toError(value: unknown, fallback: string): Error {
+  if (value instanceof Error) return value;
+  let message = fallback;
+  let name = "Error";
+  if (typeof value === "object" && value !== null) {
+    if ("message" in value && typeof value.message === "string")
+      message = value.message;
+    if ("name" in value && typeof value.name === "string") name = value.name;
+  }
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+function request<T>(req: IDBRequest): Promise<T> {
   return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => resolve(req.result as T);
+    req.onerror = () => reject(toError(req.error, "IndexedDB request failed"));
   });
 }
 function write(
@@ -50,7 +64,7 @@ function write(
       run(tx);
     } catch (e) {
       tx.abort();
-      reject(e);
+      reject(toError(e, "IndexedDB write failed"));
     }
   });
 }
@@ -62,7 +76,7 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
     backup.onsuccess = () => {
       for (const k of backup.result) {
         if (k === "keys" || k === "credentials") continue;
-        const entry = meta.get(k);
+        const entry = meta.get(k) as IDBRequest<unknown>;
         entry.onsuccess = () => meta.put(entry.result, ["backup-v1", k]);
       }
       meta.put(version, "schemaVersion");
@@ -109,11 +123,11 @@ export class StateStore {
     req.onupgradeneeded = (e) => {
       if (req.transaction) upgrade(req.result, req.transaction, e.oldVersion);
     };
-    const db = await request(req);
+    const db = await request<IDBDatabase>(req);
     const store = new StateStore(db, limit);
     db.onversionchange = () => store.close();
     try {
-      const files: FileRow[] = await request(
+      const files = await request<FileRow[]>(
         db.transaction("files").objectStore("files").getAll()
       );
       for (const row of files) store.rows.set(row.path, row);
@@ -131,7 +145,7 @@ export class StateStore {
     let acquired = false;
     await write(this.db, ["meta"], (tx) => {
       const meta = tx.objectStore("meta");
-      const r = meta.get("syncLease");
+      const r = meta.get("syncLease") as IDBRequest<Lease | undefined>;
       r.onsuccess = () => {
         const current = r.result;
         if (renew && current?.owner !== owner) return;
@@ -192,7 +206,7 @@ export class StateStore {
     let id: string = "";
     await write(this.db, ["meta"], (tx) => {
       const m = tx.objectStore("meta");
-      const r = m.get("deviceId");
+      const r = m.get("deviceId") as IDBRequest<string | undefined>;
       r.onsuccess = () => {
         id = r.result ?? crypto.randomUUID();
         if (!r.result) m.put(id, "deviceId");
@@ -233,12 +247,12 @@ export class StateStore {
     }
   }
   async pending(): Promise<Pending[]> {
-    return request(
+    return request<Pending[]>(
       this.db.transaction("pending").objectStore("pending").getAll()
     );
   }
   async outbox(): Promise<OutboxEntry[]> {
-    return request(
+    return request<OutboxEntry[]>(
       this.db.transaction("outbox").objectStore("outbox").getAll()
     );
   }
@@ -276,7 +290,7 @@ export class StateStore {
   private touch(fn: (cache: IDBObjectStore, used: number) => void) {
     return write(this.db, ["textBaseCache", "meta"], (tx) => {
       const meta = tx.objectStore("meta");
-      const counter = meta.get("cacheAccess");
+      const counter = meta.get("cacheAccess") as IDBRequest<number | undefined>;
       counter.onsuccess = () => {
         const used = (counter.result ?? 0) + 1;
         meta.put(used, "cacheAccess");

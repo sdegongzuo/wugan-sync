@@ -107,7 +107,7 @@ export async function applyCommit(
   }
   for (const op of c.ops) {
     const touched = paths(op);
-    if (touched.some((p) => p.toLowerCase().split("/")[0] === ".obsidian"))
+    if (touched.some((p) => disk.ignored?.(p) === true))
       throw new Error("Protected local path");
     const path = touched[0];
     const prior = state.files.get(path);

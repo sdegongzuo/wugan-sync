@@ -6,6 +6,7 @@ import {
   type Plugin,
   PluginSettingTab,
   Setting,
+  type SettingDefinitionItem,
 } from "obsidian";
 import type { Config } from "../remote/sign";
 import { classifyError, message, ProgressNotice } from "./messages";
@@ -129,32 +130,249 @@ export interface Actions {
   setAutoGC?: (enabled: boolean) => Promise<void>;
   statusSummary: () => string;
 }
+const providerOptions: Record<string, string> = {
+  s3: "S3 / MinIO",
+  oss: "阿里云 OSS",
+  r2: "Cloudflare R2",
+  webdav: "WebDAV",
+};
 export class SettingsTab extends PluginSettingTab {
+  private draft: Settings;
+  private credentials: Credentials;
   constructor(
     app: App,
     plugin: Plugin,
     private actions: Actions
   ) {
     super(app, plugin);
+    this.draft = { ...actions.settings };
+    this.credentials = { ...actions.credentials };
+  }
+  private resetDraft() {
+    this.draft = { ...this.actions.settings };
+    this.credentials = { ...this.actions.credentials };
+  }
+  private refresh() {
+    const tab = this as unknown as { update?: () => void };
+    if (typeof tab.update === "function") tab.update();
+    else this.renderLegacy();
+  }
+  getControlValue(key: string): unknown {
+    if (key === "accessKeyId" || key === "secretAccessKey")
+      return this.credentials[key];
+    if (key === "provider") return this.draft.provider;
+    if (key === "endpoint") return this.draft.endpoint;
+    if (key === "region") return this.draft.region;
+    if (key === "bucket") return this.draft.bucket;
+    if (key === "root") return this.draft.root;
+    if (key === "virtualHost") return this.draft.virtualHost;
+    if (key === "background") return this.draft.background;
+    return undefined;
+  }
+  setControlValue(key: string, value: unknown): void {
+    if (key === "accessKeyId" || key === "secretAccessKey") {
+      this.credentials[key] = typeof value === "string" ? value : "";
+      return;
+    }
+    if (key === "provider") {
+      const provider: Settings["provider"] =
+        value === "oss" || value === "r2" || value === "webdav" ? value : "s3";
+      this.draft.provider = provider;
+      if (provider === "r2") this.draft.region = "auto";
+      this.refresh();
+      return;
+    }
+    if (key === "virtualHost") {
+      this.draft.virtualHost = value === true;
+      return;
+    }
+    if (key === "background") {
+      this.draft.background = value === true;
+      return;
+    }
+    const text = typeof value === "string" ? value.trim() : "";
+    if (key === "endpoint") this.draft.endpoint = text;
+    else if (key === "region") this.draft.region = text;
+    else if (key === "bucket") this.draft.bucket = text;
+    else if (key === "root") this.draft.root = text;
+  }
+  private openEnable() {
+    const a = this.actions;
+    new Prompt(this.app, "解锁或创建仓库", ["同步口令"], async ([password]) => {
+      const progress = new ProgressNotice("正在验证连接与口令…");
+      try {
+        await a.enable({ ...this.draft }, { ...this.credentials }, password);
+        progress.done("已解锁并开始同步");
+        this.resetDraft();
+        this.refresh();
+      } catch (err) {
+        const text = classifyError(err).userMessage;
+        progress.fail(text);
+        throw new Error(text);
+      }
+    }).open();
+  }
+  private async lockNow() {
+    await this.actions.lock();
+    this.resetDraft();
+    this.refresh();
+  }
+  private toggleAutoGC() {
+    const a = this.actions;
+    const configure = a.setAutoGC;
+    if (!configure) return;
+    if (a.autoGCEnabled) {
+      void configure(false)
+        .then(() => {
+          this.refresh();
+        })
+        .catch((err: unknown) => {
+          new Notice(message(err));
+        });
+      return;
+    }
+    new Prompt(
+      this.app,
+      "确认启用自动清理",
+      [
+        {
+          label: "输入 DELETE 授权自动删除",
+          secret: false,
+          placeholder: "DELETE",
+        },
+      ],
+      async ([confirm]) => {
+        if (confirm !== "DELETE") throw new Error("未确认");
+        await configure(true);
+        this.refresh();
+      }
+    ).open();
+  }
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    const items: SettingDefinitionItem[] = [
+      {
+        name: "同步状态",
+        render: (setting) => {
+          setting.settingEl.empty();
+          setting.settingEl.createEl("p", {
+            text: this.actions.statusSummary(),
+            cls: "wugan-status-summary",
+          });
+        },
+      },
+      {
+        name: "服务商",
+        control: {
+          type: "dropdown",
+          key: "provider",
+          options: providerOptions,
+        },
+      },
+      {
+        name: "服务地址（含 https://，不含桶名）",
+        control: { type: "text", key: "endpoint" },
+      },
+      {
+        name: "区域（OSS 示例 cn-hangzhou）",
+        visible: () => this.draft.provider !== "webdav",
+        control: { type: "text", key: "region" },
+      },
+      {
+        name: "存储桶",
+        visible: () => this.draft.provider !== "webdav",
+        control: { type: "text", key: "bucket" },
+      },
+      {
+        name: "远端目录前缀（可选）",
+        control: { type: "text", key: "root" },
+      },
+      {
+        name: "Access Key ID / WebDAV 用户名",
+        desc: "仅保存在此设备",
+        control: { type: "secret", key: "accessKeyId" },
+      },
+      {
+        name: "Secret Access Key / WebDAV 应用密码",
+        desc: "仅保存在此设备",
+        control: { type: "secret", key: "secretAccessKey" },
+      },
+      {
+        name: "使用桶名子域名（OSS 强制开启）",
+        visible: () => this.draft.provider !== "webdav",
+        control: { type: "toggle", key: "virtualHost" },
+      },
+      {
+        name: "定时检查远端",
+        control: { type: "toggle", key: "background" },
+      },
+      {
+        name: "端到端加密",
+        desc: "首次连接空桶将创建加密仓库并开始双向同步。请妥善保存口令，遗失无法恢复。",
+        render: (setting) => {
+          setting.addButton((b) =>
+            b
+              .setButtonText("保存并解锁")
+              .setCta()
+              .onClick(() => this.openEnable())
+          );
+        },
+      },
+      {
+        name: "密钥管理",
+        render: (setting) => {
+          setting
+            .addButton((b) =>
+              b.setButtonText("修改口令").onClick(this.actions.changePassword)
+            )
+            .addButton((b) =>
+              b.setButtonText("锁定").onClick(() => {
+                void this.lockNow();
+              })
+            );
+        },
+      },
+    ];
+    if (this.actions.desktop)
+      items.push({
+        name: "手动清理",
+        desc: "先预览，确认后才会删除远端对象。",
+        render: (setting) => {
+          setting.addButton((b) =>
+            b.setButtonText("预览").onClick(this.actions.clean)
+          );
+        },
+      });
+    if (__WUGAN_V2__ && this.actions.setAutoGC)
+      items.push({
+        name: "v2 自动清理（仅本设备）",
+        desc: "需开启定时检查。连续两次相隔至少 24 小时的扫描确认后，自动永久删除超过 37 天的孤立对象。请先备份并升级所有设备。",
+        render: (setting) => {
+          setting.addButton((b) =>
+            b
+              .setButtonText(this.actions.autoGCEnabled ? "关闭" : "启用")
+              .onClick(() => this.toggleAutoGC())
+          );
+        },
+      });
+    return items;
   }
   display() {
+    this.renderLegacy();
+  }
+  private renderLegacy() {
+    this.resetDraft();
     const el = this.containerEl;
     el.empty();
     const a = this.actions;
+    const config = this.draft;
+    const credentials = this.credentials;
     el.createEl("p", {
       text: a.statusSummary(),
       cls: "wugan-status-summary",
     });
-    const config = { ...a.settings };
-    const credentials = { ...a.credentials };
     new Setting(el).setName("服务商").addDropdown((d) =>
       d
-        .addOptions({
-          s3: "S3 / MinIO",
-          oss: "阿里云 OSS",
-          r2: "Cloudflare R2",
-          webdav: "WebDAV",
-        })
+        .addOptions(providerOptions)
         .setValue(config.provider)
         .onChange((v) => {
           config.provider = v as Settings["provider"];
@@ -220,32 +438,15 @@ export class SettingsTab extends PluginSettingTab {
           .setButtonText("保存并解锁")
           .setCta()
           .onClick(() => {
-            new Prompt(
-              this.app,
-              "解锁或创建仓库",
-              ["同步口令"],
-              async ([password]) => {
-                const progress = new ProgressNotice("正在验证连接与口令…");
-                try {
-                  await a.enable(config, credentials, password);
-                  progress.done("已解锁并开始同步");
-                  this.display();
-                } catch (err) {
-                  const text = classifyError(err).userMessage;
-                  progress.fail(text);
-                  throw new Error(text);
-                }
-              }
-            ).open();
+            this.openEnable();
           })
       );
     new Setting(el)
       .setName("密钥管理")
       .addButton((b) => b.setButtonText("修改口令").onClick(a.changePassword))
       .addButton((b) =>
-        b.setButtonText("锁定").onClick(async () => {
-          await a.lock();
-          this.display();
+        b.setButtonText("锁定").onClick(() => {
+          void this.lockNow();
         })
       );
     if (a.desktop)
@@ -253,43 +454,16 @@ export class SettingsTab extends PluginSettingTab {
         .setName("手动清理")
         .setDesc("先预览，确认后才会删除远端对象。")
         .addButton((b) => b.setButtonText("预览").onClick(a.clean));
-    const configure = a.setAutoGC;
-    if (__WUGAN_V2__ && configure)
+    if (__WUGAN_V2__ && a.setAutoGC)
       new Setting(el)
         .setName("v2 自动清理（仅本设备）")
         .setDesc(
           "需开启定时检查。连续两次相隔至少 24 小时的扫描确认后，自动永久删除超过 37 天的孤立对象。请先备份并升级所有设备。"
         )
         .addButton((b) =>
-          b
-            .setButtonText(a.autoGCEnabled ? "关闭" : "启用")
-            .onClick(async () => {
-              if (a.autoGCEnabled) {
-                try {
-                  await configure(false);
-                  this.display();
-                } catch (err) {
-                  new Notice(message(err));
-                }
-                return;
-              }
-              new Prompt(
-                this.app,
-                "确认启用自动清理",
-                [
-                  {
-                    label: "输入 DELETE 授权自动删除",
-                    secret: false,
-                    placeholder: "DELETE",
-                  },
-                ],
-                async ([confirm]) => {
-                  if (confirm !== "DELETE") throw new Error("未确认");
-                  await configure(true);
-                  this.display();
-                }
-              ).open();
-            })
+          b.setButtonText(a.autoGCEnabled ? "关闭" : "启用").onClick(() => {
+            this.toggleAutoGC();
+          })
         );
   }
 }

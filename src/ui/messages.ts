@@ -174,12 +174,12 @@ export class ProgressNotice {
     this.hideAfter(ms);
   }
   close() {
-    clearTimeout(this.timer);
+    window.clearTimeout(this.timer);
     this.notice.hide();
   }
   private hideAfter(ms: number) {
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.notice.hide(), ms);
+    window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(() => this.notice.hide(), ms);
   }
 }
 

@@ -5,7 +5,7 @@ import { SettingsTab } from "./ui/settings";
 
 export default class WuganSyncPlugin extends Plugin {
   async onload() {
-    const appId = Reflect.get(this.app, "appId");
+    const appId: unknown = Reflect.get(this.app, "appId") as unknown;
     if (typeof appId !== "string" || !appId.trim())
       throw new Error("无法识别当前 Vault");
     const state = await StateStore.open(appId);

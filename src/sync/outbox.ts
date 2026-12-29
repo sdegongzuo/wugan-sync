@@ -80,13 +80,13 @@ async function publishChunk(
   changes: Change[],
   signal?: AbortSignal
 ) {
-  const { state, deviceId } = engine;
+  const { state, deviceId, disk } = engine;
   if ((await state.outbox()).length)
     throw new Error("Recover outbox before pushing");
   const targets = changes.flatMap((change) =>
     "data" in change ? [change.path] : paths(change)
   );
-  if (targets.some((p) => p.toLowerCase().split("/")[0] === ".obsidian"))
+  if (targets.some((p) => disk.ignored?.(p) === true))
     throw new Error("Excluded path");
   const seen = (await state.getSeen()) ?? {};
   const seq = (seen[deviceId] ?? 0) + 1;

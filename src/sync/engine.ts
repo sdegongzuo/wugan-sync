@@ -18,6 +18,7 @@ import type { VaultSession } from "./vault";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
+  ignored?(path: string): boolean;
 }
 export class SyncEngine {
   private busy = false;

@@ -1,4 +1,3 @@
-import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { CHUNK_SIZE } from "../core/schema";
 import { decode, utf8 } from "../crypto/bytes";
 import { base64 } from "../crypto/keys";
@@ -13,6 +12,7 @@ import {
   type RemoteStore,
   retry,
 } from "./store";
+import { isRecord, parseXml, xmlText } from "./xml";
 
 const encode = (path: string) =>
   validPath(path).split("/").map(encodeURIComponent).join("/");
@@ -136,25 +136,28 @@ export class WebDavStore implements RemoteStore {
         if (dir === prefix.slice(0, prefix.lastIndexOf("/") + 1)) return [];
         throw new Error("WebDAV directory disappeared");
       }
-      const xml = decode(new Uint8Array(response.arrayBuffer));
-      if (
-        response.status !== 207 ||
-        /<!DOCTYPE/i.test(xml) ||
-        XMLValidator.validate(xml) !== true
-      )
+      const body = decode(new Uint8Array(response.arrayBuffer));
+      if (response.status !== 207) throw new Error("Invalid WebDAV response");
+      let parsed: unknown;
+      try {
+        parsed = parseXml(body, {
+          removeNSPrefix: true,
+          parseTagValue: false,
+          isArray: (k) => k === "response" || k === "propstat",
+        });
+      } catch {
         throw new Error("Invalid WebDAV response");
-      const entries = new XMLParser({
-        removeNSPrefix: true,
-        parseTagValue: false,
-        isArray: (k) => k === "response" || k === "propstat",
-      }).parse(xml).multistatus?.response;
+      }
+      const multistatus = isRecord(parsed) ? parsed.multistatus : undefined;
+      const entries = isRecord(multistatus) ? multistatus.response : undefined;
       if (!Array.isArray(entries)) throw new Error("Missing WebDAV responses");
       const parent = decodeURIComponent(new URL(url).pathname);
       let self = false;
-      for (const item of entries) {
-        if (typeof item.href !== "string" || !item.href)
-          throw new Error("Invalid WebDAV href");
-        const href = new URL(item.href, url);
+      for (const rawItem of entries) {
+        if (!isRecord(rawItem)) throw new Error("Invalid WebDAV response");
+        const itemHref = xmlText(rawItem.href);
+        if (!itemHref) throw new Error("Invalid WebDAV href");
+        const href = new URL(itemHref, url);
         const name = decodeURIComponent(href.pathname).replace(/\/$/, "");
         if (
           href.origin !== new URL(url).origin ||
@@ -163,14 +166,21 @@ export class WebDavStore implements RemoteStore {
           /%2f/i.test(href.pathname)
         )
           throw new Error("Invalid WebDAV path");
-        const props: Record<string, string> = {};
-        for (const stat of item.propstat ?? [])
-          if (/\s200\b/.test(stat.status)) Object.assign(props, stat.prop);
+        const props: Record<string, unknown> = {};
+        const stats = Array.isArray(rawItem.propstat) ? rawItem.propstat : [];
+        for (const rawStat of stats) {
+          if (!isRecord(rawStat)) throw new Error("Invalid WebDAV response");
+          const status = xmlText(rawStat.status);
+          if (status && /\s200\b/.test(status) && isRecord(rawStat.prop))
+            for (const [propKey, propValue] of Object.entries(rawStat.prop))
+              props[propKey] = propValue;
+        }
         if (props.resourcetype === undefined)
           throw new Error("Missing WebDAV resource type");
-        const collection = Object.keys(props.resourcetype).includes(
-          "collection"
-        );
+        const collection =
+          typeof props.resourcetype === "object" && props.resourcetype !== null
+            ? "collection" in props.resourcetype
+            : false;
         if (name === parent.slice(0, -1) && collection) {
           self = true;
           continue;
@@ -187,9 +197,9 @@ export class WebDavStore implements RemoteStore {
           out.push(
             info(
               key,
-              props.getetag,
-              props.getcontentlength,
-              props.getlastmodified
+              xmlText(props.getetag) ?? null,
+              xmlText(props.getcontentlength) ?? null,
+              xmlText(props.getlastmodified) ?? null
             )
           );
       }

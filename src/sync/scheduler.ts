@@ -34,7 +34,7 @@ export async function withLock(
   }
   const owner = crypto.randomUUID();
   if (!(await state.lease(owner, 30000))) throw new Error("Vault busy");
-  const timer = setInterval(() => {
+  const timer = window.setInterval(() => {
     state.lease(owner, 30000, true).then(
       (ok) => {
         if (!ok) controller.abort();
@@ -46,7 +46,7 @@ export async function withLock(
     checkAbort(signal);
     await run(signal);
   } finally {
-    clearInterval(timer);
+    window.clearInterval(timer);
     await state.lease(owner, 0).catch(() => undefined);
   }
 }
@@ -95,7 +95,7 @@ export class Scheduler {
     else this.idle();
   }
   private clear() {
-    clearTimeout(this.timer);
+    window.clearTimeout(this.timer);
     this.due = Infinity;
   }
   edit(structural: boolean) {
@@ -117,7 +117,7 @@ export class Scheduler {
     if (this.due <= deadline) return;
     this.clear();
     this.due = deadline;
-    this.timer = setTimeout(() => {
+    this.timer = window.setTimeout(() => {
       this.clear();
       void this.now();
     }, ms);

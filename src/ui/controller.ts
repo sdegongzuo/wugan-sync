@@ -156,7 +156,8 @@ export class Controller implements Actions {
   }
   async init() {
     if (this.setAutoGC) this.autoGCEnabled = !!(await this.state.autoGC());
-    this.settings = publicSettings((await this.plugin.loadData()) ?? {});
+    const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
+    this.settings = publicSettings(stored ?? {});
     this.credentials = (await this.state.getCredentials()) ?? this.credentials;
     this.renderStatus();
     this.disk.watch(this.plugin, (p, structural, old) => {

@@ -40,10 +40,10 @@ export function delay(ms: number, signal?: AbortSignal) {
   checkAbort(signal);
   return new Promise<void>((resolve, reject) => {
     function abort() {
-      clearTimeout(timer);
+      window.clearTimeout(timer);
       reject(new DOMException("Aborted", "AbortError"));
     }
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       signal?.removeEventListener("abort", abort);
       resolve();
     }, ms);

@@ -1,5 +1,4 @@
 import { md5 } from "@noble/hashes/legacy.js";
-import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { CHUNK_SIZE } from "../core/schema";
 import { decode, sha256, utf8 } from "../crypto/bytes";
@@ -15,6 +14,7 @@ import {
   type RemoteStore,
   retry,
 } from "./store";
+import { isRecord, parseXml, xmlText } from "./xml";
 
 type Response = Pick<RequestUrlResponse, "status" | "headers" | "arrayBuffer">;
 export type Transport = (req: RequestUrlParam) => Promise<Response>;
@@ -24,15 +24,15 @@ type Request = Options & {
   headers?: Fields;
   body?: ArrayBuffer;
 };
-function xml(response: Response) {
+function xml(response: Response): Record<string, unknown> {
   const text = decode(new Uint8Array(response.arrayBuffer));
-  if (/<!DOCTYPE/i.test(text) || XMLValidator.validate(text) !== true)
-    throw new Error("Invalid XML response");
-  return new XMLParser({
+  const parsed = parseXml(text, {
     parseTagValue: false,
     trimValues: false,
     isArray: (k) => k === "Contents",
-  }).parse(text);
+  });
+  if (!isRecord(parsed)) throw new Error("Invalid XML response");
+  return parsed;
 }
 function info(key: string, response: Response, size?: number): RemoteObject {
   const headers = new Headers(response.headers);
@@ -128,25 +128,36 @@ export class S3Store implements RemoteStore {
       const page = xml(
         await this.request("GET", "", { query, signal })
       ).ListBucketResult;
-      if (!page || !["true", "false"].includes(page.IsTruncated))
+      if (!isRecord(page)) throw new Error("Invalid list response");
+      const truncated = xmlText(page.IsTruncated);
+      if (truncated !== "true" && truncated !== "false")
         throw new Error("Invalid list response");
-      for (const obj of page.Contents ?? []) {
+      const contents = page.Contents ?? [];
+      if (!Array.isArray(contents)) throw new Error("Invalid list response");
+      for (const raw of contents) {
+        if (!isRecord(raw)) throw new Error("Invalid list entry");
+        const key = xmlText(raw.Key);
+        const etag = xmlText(raw.ETag);
+        const size = xmlText(raw.Size);
+        const lastModified = xmlText(raw.LastModified);
         if (
-          !obj.Key?.startsWith(query.prefix) ||
-          !obj.ETag ||
-          !Number.isSafeInteger(Number(obj.Size)) ||
-          !Number.isFinite(Date.parse(obj.LastModified))
+          !key?.startsWith(query.prefix) ||
+          !etag ||
+          !size ||
+          !Number.isSafeInteger(Number(size)) ||
+          !lastModified ||
+          !Number.isFinite(Date.parse(lastModified))
         )
           throw new Error("Invalid list entry");
         out.push({
-          key: validPath(obj.Key.slice(this.prefix.length)),
-          etag: obj.ETag,
-          size: Number(obj.Size),
-          modifiedAtMs: Date.parse(obj.LastModified),
+          key: validPath(key.slice(this.prefix.length)),
+          etag,
+          size: Number(size),
+          modifiedAtMs: Date.parse(lastModified),
         });
       }
-      if (page.IsTruncated === "false") return out;
-      const token = page.NextContinuationToken;
+      if (truncated === "false") return out;
+      const token = xmlText(page.NextContinuationToken);
       if (!token || tokens.has(token))
         throw new Error("Invalid continuation token");
       tokens.add(token);
@@ -234,7 +245,8 @@ export class S3Store implements RemoteStore {
           signal,
         })
       );
-      if (!result.DeleteResult || result.DeleteResult.Error)
+      const deleted = result.DeleteResult;
+      if (!isRecord(deleted) || deleted.Error)
         throw new Error("Batch delete incomplete");
     }
   }

@@ -26,9 +26,8 @@ export class VaultAdapter implements Disk {
   ignored(path: string) {
     const root = path.split("/")[0].toLowerCase();
     return (
-      [".obsidian", ".trash", this.app.vault.configDir.toLowerCase()].includes(
-        root
-      ) || path.endsWith(".__wugan_case_tmp__")
+      [".trash", this.app.vault.configDir.toLowerCase()].includes(root) ||
+      path.endsWith(".__wugan_case_tmp__")
     );
   }
   watch(
@@ -153,7 +152,7 @@ export class VaultAdapter implements Disk {
     )
       throw new Error("Local file changed");
     if (op.kind === "delete") {
-      if (file) await vault.trash(file, false);
+      if (file) await this.app.fileManager.trashFile(file);
       return;
     }
     if (op.kind === "rename") {
