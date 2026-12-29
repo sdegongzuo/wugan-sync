@@ -52,7 +52,7 @@ export class StatusModal extends Modal {
     const stateLine = overview.createEl("p", {
       text: `当前状态：${s.stateText}`,
     });
-    stateLine.style.fontWeight = "600";
+    stateLine.addClass("wugan-strong");
     if (s.stateTitle) stateLine.title = s.stateTitle;
     overview.createEl("p", { text: `远端：${s.provider} · ${s.remote}` });
     const last = s.lastSync;
@@ -127,17 +127,18 @@ export class StatusModal extends Modal {
       }
     }
 
-    const logTitle = root.createEl("p", { text: "最近动态" });
-    logTitle.style.fontWeight = "600";
-    logTitle.style.marginTop = "16px";
+    root.createEl("p", {
+      text: "最近动态",
+      cls: "wugan-log-title",
+    });
     if (!s.log.length) {
       root.createEl("p", { text: "暂无同步记录" });
     } else {
       for (const entry of s.log.slice(0, 20)) {
         const line = root.createEl("p", {
           text: `${formatClock(entry.atMs)} · ${entry.summary}`,
+          cls: "wugan-log-line",
         });
-        line.style.margin = "2px 0";
         const detail = [
           entry.detail,
           entry.paths?.length ? entry.paths.join("、") : undefined,

@@ -48,10 +48,7 @@ export class HistoryModal extends Modal {
         : "未找到该路径的云端历史版本。",
     });
     if (!this.versions.length) return;
-    const list = root.createDiv();
-    list.style.maxHeight = "40vh";
-    list.style.overflowY = "auto";
-    list.style.marginBottom = "12px";
+    const list = root.createDiv({ cls: "wugan-history-list" });
     const detail = root.createDiv();
     let selected: HistoryVersion | undefined;
     let armOverwrite = false;
@@ -63,17 +60,16 @@ export class HistoryModal extends Modal {
       armOverwrite = false;
       detail.empty();
       detail.createEl("p", { text: describe(v) });
-      const pre = detail.createEl("pre", { text: "解密预览中…" });
-      pre.style.maxHeight = "30vh";
-      pre.style.overflow = "auto";
-      pre.style.whiteSpace = "pre-wrap";
-      pre.style.wordBreak = "break-word";
+      const pre = detail.createEl("pre", {
+        text: "解密预览中…",
+        cls: "wugan-history-preview",
+      });
       const row = detail.createDiv();
       const copy = row.createEl("button", { text: "恢复为副本" });
       const overwrite = row.createEl("button", {
         text: "恢复为当前文件",
+        cls: "wugan-history-overwrite",
       });
-      overwrite.style.marginLeft = "8px";
       buttons = { copy, overwrite };
       if (!v.blob) {
         pre.textContent = "该记录没有可恢复的正文。";
@@ -133,10 +129,6 @@ export class HistoryModal extends Modal {
         text: describe(v),
         cls: "wugan-history-item",
       });
-      item.style.display = "block";
-      item.style.width = "100%";
-      item.style.textAlign = "left";
-      item.style.marginBottom = "4px";
       item.onclick = () => {
         for (const child of Array.from(list.children))
           child.classList.remove("mod-cta");

@@ -141,11 +141,10 @@ export class SettingsTab extends PluginSettingTab {
     const el = this.containerEl;
     el.empty();
     const a = this.actions;
-    const summary = el.createEl("p", {
+    el.createEl("p", {
       text: a.statusSummary(),
       cls: "wugan-status-summary",
     });
-    summary.style.fontWeight = "600";
     const config = { ...a.settings };
     const credentials = { ...a.credentials };
     new Setting(el).setName("服务商").addDropdown((d) =>

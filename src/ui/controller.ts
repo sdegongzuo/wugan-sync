@@ -328,7 +328,7 @@ export class Controller implements Actions {
       createFragment((fragment) => {
         fragment.appendText(`${c.userMessage} `);
         const link = fragment.createEl("a", { text: label });
-        link.style.cursor = "pointer";
+        link.addClass("wugan-clickable");
         link.onclick = () => {
           notice.hide();
           if (action === "open-settings") this.openSettings();
@@ -364,7 +364,7 @@ export class Controller implements Actions {
             `「${item.source}」已保留较新版本，旧版另存为冲突副本 `
           );
           const link = fragment.createEl("a", { text: "[打开副本]" });
-          link.style.cursor = "pointer";
+          link.addClass("wugan-clickable");
           link.onclick = () => {
             notice.hide();
             void this.plugin.app.workspace.openLinkText(item.copy, "", false);
@@ -379,7 +379,7 @@ export class Controller implements Actions {
       createFragment((fragment) => {
         fragment.appendText(`本次同步产生 ${items.length} 个冲突副本 `);
         const link = fragment.createEl("a", { text: "[查看列表]" });
-        link.style.cursor = "pointer";
+        link.addClass("wugan-clickable");
         link.onclick = () => {
           notice.hide();
           this.openStatus();

@@ -1,0 +1,34 @@
+.wugan-clickable {
+  cursor: pointer;
+}
+.wugan-strong,
+.wugan-status-summary {
+  font-weight: 600;
+}
+.wugan-history-list {
+  max-height: 40vh;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+.wugan-history-preview {
+  max-height: 30vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.wugan-history-overwrite {
+  margin-left: 8px;
+}
+.wugan-history-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin-bottom: 4px;
+}
+.wugan-log-title {
+  font-weight: 600;
+  margin-top: 16px;
+}
+.wugan-log-line {
+  margin: 2px 0;
+}

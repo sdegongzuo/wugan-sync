@@ -1,4 +1,10 @@
-# 无感同步
+# Wugan Sync (无感同步)
+
+Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.5.0 and later. It supports S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV, with a Web Crypto binary envelope and per-vault IndexedDB state. Try it in a separate test vault first and keep an offline backup.
+
+To install locally, build the plugin and copy `main.js`, `manifest.json`, and `styles.css` into `<vault>/.obsidian/plugins/wugan-sync/`, then enable **Wugan Sync** in Obsidian's community plugin settings.
+
+详见下方中文说明。
 
 面向 Obsidian 1.5.0 及以上版本的加密同步插件（开发中）。支持 S3 兼容存储、R2、阿里云 OSS 和 WebDAV。建议先在独立测试库中验证，并保留离线备份。
 
@@ -17,7 +23,7 @@ pnpm check      # Biome 检查
 
 ## 本地安装
 
-构建后，把 `main.js` 和 `manifest.json` 复制到你的 vault 目录：
+构建后，把 `main.js`、`manifest.json` 和 `styles.css` 复制到你的 vault 目录：
 
 ```
 <vault>/.obsidian/plugins/wugan-sync/
