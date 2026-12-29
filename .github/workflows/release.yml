@@ -1,0 +1,65 @@
+name: Release Obsidian Plugin
+
+on:
+  push:
+    tags:
+      - "*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify tag matches manifest.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const tag = process.env.GITHUB_REF_NAME;
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            if (!/^\d+\.\d+\.\d+$/.test(tag)) {
+              console.error(`Invalid tag "${tag}". Obsidian requires SemVer without a "v" prefix (e.g. 0.1.0).`);
+              process.exit(1);
+            }
+            if (tag !== manifest.version) {
+              console.error(`Tag (${tag}) does not match manifest.json version (${manifest.version}).`);
+              process.exit(1);
+            }
+          '
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Build plugin
+        run: pnpm build
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ASSETS=("main.js" "manifest.json")
+          if [ -f "styles.css" ]; then
+            ASSETS+=("styles.css")
+          fi
+          gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
