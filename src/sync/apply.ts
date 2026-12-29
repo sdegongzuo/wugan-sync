@@ -1,44 +1,91 @@
 import type { BlobRef, Commit, Op } from "../core/schema";
+import { compareStamp } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
 import { caseCollision, conflictPath, mergeText } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
+
+type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
+function numbered(path: string, n: number | string) {
+  const dot = path.lastIndexOf(".");
+  const pos = dot > path.lastIndexOf("/") + 1 ? dot : path.length;
+  return `${path.slice(0, pos)}-${n}${path.slice(pos)}`;
+}
 export async function applyCommit(
   engine: SyncEngine,
   c: Commit,
   signal?: AbortSignal
 ) {
   const { disk, state, remote, session } = engine;
-  const pending = await state.pending();
   const accepted: Op[] = [];
-  const extra: Op[] = [];
+  const pending: Pending[] = [];
   const load = (blob: BlobRef) =>
     unpackFile(session.keys, session.vaultId, blob, (hash) =>
       required(remote, blobKey(hash), signal)
     );
-  async function copy(path: string, blob: BlobRef, bytes: Bytes, stamp = c) {
-    const name = conflictPath(path, stamp);
-    const existing = await disk.read?.(name);
-    if (existing && (await sha256(existing.data)) === (await sha256(bytes)))
+  async function copy(
+    path: string,
+    blob: BlobRef | undefined,
+    bytes: Bytes,
+    stamp: { deviceId: string; createdAtMs: number } = c
+  ) {
+    const digest = await sha256(bytes);
+    const base = conflictPath(path, stamp);
+    const short = digest.slice(0, 6);
+    for (let n = 0; n < 2000; n++) {
+      const name =
+        n === 0
+          ? base
+          : n <= 1000
+            ? numbered(base, n)
+            : numbered(base, `${short}${n === 1001 ? "" : `-${n - 1001}`}`);
+      const existing = await disk.read?.(name);
+      if (existing) {
+        if ((await sha256(existing.data)) === digest) return;
+        continue;
+      }
+      const ref: BlobRef = blob ?? {
+        kind: "single",
+        blobId: digest,
+        plainSha256: digest,
+        plainSize: bytes.length,
+        cipherSize: bytes.length,
+      };
+      await disk.apply(
+        { kind: "put", blob: ref, path: name, mtimeMs: stamp.createdAtMs },
+        bytes,
+        null
+      );
       return;
-    if (existing) throw new Error("Conflict copy exists");
-    await disk.apply(
-      { kind: "put", blob, path: name, mtimeMs: stamp.createdAtMs },
-      bytes,
-      null
-    );
+    }
+    throw new Error("Conflict copy exists");
+  }
+  async function available(path: string) {
+    for (let n = 0; n < 1000; n++) {
+      const name = n === 0 ? path : numbered(path, n);
+      const fold = name.toLowerCase();
+      if (
+        !state.files.has(name) &&
+        ![...state.files.values()].some((row) => row.foldPath === fold) &&
+        !(await disk.read?.(name))
+      )
+        return name;
+    }
+    throw new Error("Conflict copy exists");
+  }
+  function queueRename(from: string, to: string, baseBlob: BlobRef) {
+    pending.push({
+      opId: crypto.randomUUID(),
+      op: { kind: "rename", from, to, baseBlob },
+      retries: 0,
+      createdAtMs: Date.now(),
+    });
   }
   for (const op of c.ops) {
     const touched = paths(op);
-    if (
-      touched.some(
-        (p) =>
-          p.toLowerCase().split("/")[0] === ".obsidian" ||
-          pending.some((row) => paths(row.op).includes(p))
-      )
-    )
+    if (touched.some((p) => p.toLowerCase().split("/")[0] === ".obsidian"))
       throw new Error("Protected local path");
     const path = touched[0];
     const prior = state.files.get(path);
@@ -57,9 +104,63 @@ export async function applyCommit(
       if (changed && digest !== null) continue;
       await disk.apply(op, undefined, digest);
     } else if (op.kind === "rename") {
-      if (!prior || state.files.has(op.to)) throw new Error("Rename conflict");
-      if (changed && actual) await copy(path, prior.blob, actual.data);
-      await disk.apply(op, undefined, digest);
+      const base = op.baseBlob ?? prior?.blob;
+      const targetRow = state.files.get(op.to);
+      const targetActual = await disk.read?.(op.to);
+      if (targetActual) {
+        const targetHash = await sha256(targetActual.data);
+        const keep =
+          targetHash !== digest && (!base || targetHash !== base.plainSha256);
+        if (keep)
+          await copy(
+            op.to,
+            targetRow?.blob ?? base ?? prior?.blob,
+            targetActual.data
+          );
+        await disk.apply(
+          { kind: "delete", path: op.to, baseBlob: targetRow?.blob },
+          undefined,
+          targetHash
+        );
+      }
+      if (actual) {
+        if (changed && prior) await copy(path, prior.blob, actual.data);
+        await disk.apply(op, undefined, digest);
+        if (prior) accepted.push(op);
+        else if (base)
+          accepted.push({
+            kind: "put",
+            path: op.to,
+            blob: base,
+            mtimeMs: actual.mtimeMs,
+          });
+        continue;
+      }
+      if (actual === undefined) {
+        if (prior) {
+          await disk.apply(op, undefined, digest);
+          accepted.push(op);
+        }
+        continue;
+      }
+      if (base) {
+        const bytes = await load(base);
+        checkAbort(signal);
+        await disk.apply(
+          { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+          bytes,
+          null
+        );
+        if (prior)
+          accepted.push({ kind: "delete", path, baseBlob: prior.blob });
+        accepted.push({
+          kind: "put",
+          path: op.to,
+          blob: base,
+          mtimeMs: c.createdAtMs,
+        });
+      }
+      continue;
     } else {
       const incoming = await load(op.blob);
       checkAbort(signal);
@@ -81,17 +182,19 @@ export async function applyCommit(
           },
           { path, ...c }
         );
+        const to = await available(decision.rename.to);
         if (decision.loser.path === path) {
-          await disk.apply({ ...op, path: decision.rename.to }, incoming, null);
-          accepted.push(op, decision.rename);
+          await disk.apply({ ...op, path: to }, incoming, null);
+          accepted.push(op);
+          queueRename(path, to, op.blob);
           continue;
         }
         await disk.apply(
-          decision.rename,
+          { ...decision.rename, to },
           undefined,
           collision.blob.plainSha256
         );
-        extra.push(decision.rename);
+        queueRename(collision.path, to, collision.blob);
       }
       let output = incoming;
       if (changed && actual) {
@@ -107,10 +210,24 @@ export async function applyCommit(
           merged = mergeText(decode(actual.data), base, decode(incoming));
         }
         if (merged === undefined) {
-          await copy(path, op.blob, incoming);
-          continue;
+          const localCommitted = !!prior && digest === prior.blob.plainSha256;
+          if (!localCommitted) {
+            await copy(path, op.blob, incoming, c);
+            continue;
+          }
+          const localStamp = {
+            deviceId: prior.lastCommit.deviceId,
+            createdAtMs: prior.lastCommit.createdAtMs ?? 0,
+          };
+          if (compareStamp(localStamp, c) < 0) {
+            await copy(path, prior.blob, actual.data, localStamp);
+          } else {
+            await copy(path, op.blob, incoming, c);
+            continue;
+          }
+        } else {
+          output = utf8(merged);
         }
-        output = utf8(merged);
       } else if (changed && !disk.read)
         throw new Error("Conflict requires local read");
       checkAbort(signal);
@@ -120,5 +237,5 @@ export async function applyCommit(
     }
     accepted.push(op);
   }
-  return updates(state, { ...c, ops: [...extra, ...accepted] });
+  return { ...updates(state, { ...c, ops: accepted }), pending };
 }

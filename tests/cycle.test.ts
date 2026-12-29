@@ -1,10 +1,11 @@
-import { expect, test } from "vitest";
-import { utf8 } from "../src/crypto/bytes";
+import { expect, test, vi } from "vitest";
+import { sha256, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
+import { commitKey, readCommit } from "../src/sync/protocol";
 
 test("initial scan, no-op cycle, offline retry, rename and deletion", async () => {
   const { keys, meta } = await createVault("pw");
@@ -59,4 +60,314 @@ test("initial scan, no-op cycle, offline retry, rename and deletion", async () =
   expect(state.files.size).toBe(0);
   expect(await remote.list("wugan/commits/")).toHaveLength(4);
   state.close();
+});
+test("initial scan deletes files removed while closed", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const state = await StateStore.open("cycle-closed");
+  const files = new Map([["x.md", "one"]]);
+  const disk = {
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(p: string) {
+      const text = files.get(p);
+      return text ? { data: utf8(text), mtimeMs: 1 } : null;
+    },
+    async apply() {
+      throw new Error("unexpected");
+    },
+  };
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  await new Cycle(engine, disk).run(new AbortController().signal);
+  expect(state.files.has("x.md")).toBe(true);
+  files.clear();
+  await new Cycle(engine, disk).run(new AbortController().signal);
+  expect(state.files.has("x.md")).toBe(false);
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  state.close();
+});
+test("initial import batches ops into one commit and head write", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const state = await StateStore.open("cycle-batch");
+  const files = new Map([
+    ["a.md", "a"],
+    ["b.md", "bb"],
+    ["c.md", "ccc"],
+  ]);
+  const disk = {
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(p: string) {
+      const text = files.get(p);
+      return text ? { data: utf8(text), mtimeMs: 1 } : null;
+    },
+    async apply() {
+      throw new Error("unexpected");
+    },
+  };
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  await new Cycle(engine, disk).run(new AbortController().signal);
+  const commits = await remote.list("wugan/commits/");
+  expect(commits).toHaveLength(1);
+  expect(
+    remote.calls.filter(
+      (c) => c.method === "put" && c.key.startsWith("wugan/heads/")
+    )
+  ).toHaveLength(1);
+  const obj = await remote.get(commitKey(engine.deviceId, 1));
+  if (!obj) throw new Error("Missing commit");
+  const commit = await readCommit(
+    session,
+    new Uint8Array(obj.body),
+    engine.deviceId,
+    1
+  );
+  expect(commit.ops.map((op) => op.kind)).toEqual(["put", "put", "put"]);
+  expect(commit.ops.map((op) => (op.kind === "put" ? op.path : ""))).toEqual([
+    "a.md",
+    "b.md",
+    "c.md",
+  ]);
+  state.close();
+});
+test("large change sets split into commits of at most 256 ops", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const state = await StateStore.open("cycle-split");
+  const hash = "0".repeat(64);
+  const rows = Array.from({ length: 260 }, (_, i) => ({
+    path: `n${i}.md`,
+    mtimeMs: 1,
+    blob: {
+      kind: "single" as const,
+      blobId: hash,
+      plainSha256: hash,
+      plainSize: 0,
+      cipherSize: 34,
+    },
+    lastCommit: { deviceId: "seed", seq: 1 },
+  }));
+  await state.commit({ files: rows });
+  const disk = {
+    list: () => [],
+    async read() {
+      return null;
+    },
+    async apply() {},
+  };
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  await new Cycle(engine, disk).run(new AbortController().signal);
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  expect(state.files.size).toBe(0);
+  const first = await remote.get(commitKey(engine.deviceId, 1));
+  const second = await remote.get(commitKey(engine.deviceId, 2));
+  if (!first || !second) throw new Error("Missing commits");
+  const c1 = await readCommit(
+    session,
+    new Uint8Array(first.body),
+    engine.deviceId,
+    1
+  );
+  const c2 = await readCommit(
+    session,
+    new Uint8Array(second.body),
+    engine.deviceId,
+    2
+  );
+  expect(c1.ops).toHaveLength(256);
+  expect(c2.ops).toHaveLength(4);
+  state.close();
+});
+test("rename followed by recreating the old path keeps op order", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const state = await StateStore.open("cycle-order");
+  const files = new Map([["x.md", "old"]]);
+  const disk = {
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(p: string) {
+      const text = files.get(p);
+      return text ? { data: utf8(text), mtimeMs: 1 } : null;
+    },
+    async apply() {
+      throw new Error("unexpected");
+    },
+  };
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  const cycle = new Cycle(engine, disk);
+  const signal = new AbortController().signal;
+  await cycle.run(signal);
+  files.set("y.md", "old");
+  files.set("x.md", "new");
+  cycle.notify("y.md", "x.md");
+  await cycle.run(signal);
+  expect(state.files.get("y.md")?.blob.plainSha256).toBe(
+    await sha256(utf8("old"))
+  );
+  expect(state.files.get("x.md")?.blob.plainSha256).toBe(
+    await sha256(utf8("new"))
+  );
+  const obj = await remote.get(commitKey(engine.deviceId, 2));
+  if (!obj) throw new Error("Missing commit");
+  const commit = await readCommit(
+    session,
+    new Uint8Array(obj.body),
+    engine.deviceId,
+    2
+  );
+  expect(commit.ops.map((op) => op.kind)).toEqual(["rename", "put"]);
+  state.close();
+});
+
+function syncDisk(files: Map<string, string>) {
+  return {
+    files,
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(path: string) {
+      const text = files.get(path);
+      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
+    },
+    async apply(
+      op: Parameters<SyncEngine["disk"]["apply"]>[0],
+      content?: Uint8Array
+    ) {
+      if (op.kind === "put") {
+        if (!content) throw new Error("missing content");
+        files.set(op.path, new TextDecoder().decode(content));
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const text = files.get(op.from);
+        if (text === undefined) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, text);
+      }
+    },
+  };
+}
+test("cycle pulls before pushing so later local edits win without fake concurrency", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["同步测试.md", "111223"]]);
+  const filesB = new Map<string, string>();
+  const diskA = syncDisk(filesA);
+  const diskB = syncDisk(filesB);
+  const stateA = await StateStore.open("cycle-order-a");
+  const stateB = await StateStore.open("cycle-order-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  const cycleA = new Cycle(a, diskA);
+  const cycleB = new Cycle(b, diskB);
+  const signal = new AbortController().signal;
+  await cycleA.run(signal);
+  await cycleB.run(signal);
+  expect(filesB.get("同步测试.md")).toBe("111223");
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("同步测试.md", "111223啊啊");
+    cycleA.notify("同步测试.md");
+    await cycleA.run(signal);
+    filesB.set("同步测试.md", "111223呵呵");
+    cycleB.notify("同步测试.md");
+    now = 2000;
+    await cycleB.run(signal);
+    const obj = await remote.get(commitKey(b.deviceId, 1));
+    if (!obj) throw new Error("Missing commit");
+    const commit = await readCommit(
+      session,
+      new Uint8Array(obj.body),
+      b.deviceId,
+      1
+    );
+    expect(commit.seen[a.deviceId]).toBe(2);
+    now = 3000;
+    await cycleA.run(signal);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(filesA.get("同步测试.md")).toBe("111223呵呵");
+  expect(filesB.get("同步测试.md")).toBe("111223呵呵");
+  const conflictsA = [...filesA.keys()].filter((key) =>
+    key.includes(".conflict-")
+  );
+  const conflictsB = [...filesB.keys()].filter((key) =>
+    key.includes(".conflict-")
+  );
+  expect(conflictsA).toHaveLength(1);
+  expect(conflictsB).toHaveLength(1);
+  expect(conflictsA[0]).toBe(conflictsB[0]);
+  expect(filesA.get(conflictsA[0])).toBe("111223啊啊");
+  stateA.close();
+  stateB.close();
+});
+test("concurrent hard conflict converges to later edit with one deduped conflict copy", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["同步测试.md", "111223"]]);
+  const filesB = new Map<string, string>();
+  const diskA = syncDisk(filesA);
+  const diskB = syncDisk(filesB);
+  const stateA = await StateStore.open("cycle-hard-a");
+  const stateB = await StateStore.open("cycle-hard-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  await a.push("同步测试.md", utf8("111223"), 1);
+  await b.pull();
+  expect(filesB.get("同步测试.md")).toBe("111223");
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("同步测试.md", "111223啊啊");
+    await a.push("同步测试.md", utf8("111223啊啊"), 1);
+    now = 2000;
+    filesB.set("同步测试.md", "111223呵呵");
+    await b.push("同步测试.md", utf8("111223呵呵"), 2);
+    now = 3000;
+    await new Cycle(a, diskA).run(new AbortController().signal);
+    now = 4000;
+    await new Cycle(b, diskB).run(new AbortController().signal);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(filesA.get("同步测试.md")).toBe("111223呵呵");
+  expect(filesB.get("同步测试.md")).toBe("111223呵呵");
+  const conflictsA = [...filesA.keys()].filter(
+    (key) =>
+      key.includes(".conflict-") && filesA.get(key)?.includes("111223啊啊")
+  );
+  const conflictsB = [...filesB.keys()].filter(
+    (key) =>
+      key.includes(".conflict-") && filesB.get(key)?.includes("111223啊啊")
+  );
+  expect(conflictsA).toHaveLength(1);
+  expect(conflictsB).toHaveLength(1);
+  expect(new Set([...conflictsA, ...conflictsB]).size).toBe(1);
+  stateA.close();
+  stateB.close();
 });
