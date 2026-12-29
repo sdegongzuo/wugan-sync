@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
@@ -9,6 +9,36 @@ import { commitKey } from "../src/sync/protocol";
 
 const { keys, meta } = await createVault("pw");
 const session = { keys, vaultId: meta.vaultId };
+test("long offline draft restores swept objects before publishing", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("swept-draft");
+  const data = utf8("old");
+  const e = await SyncEngine.open(remote, state, session, {
+    async apply() {},
+    async read() {
+      return { data, mtimeMs: 1 };
+    },
+  });
+  remote.before = (c) => {
+    if (c.method === "put" && c.key.includes("/commits/"))
+      throw new Error("offline");
+  };
+  const clock = vi
+    .spyOn(Date, "now")
+    .mockReturnValue(Date.now() - 40 * 86400000);
+  try {
+    await expect(e.push("x", data, 1)).rejects.toThrow("offline");
+  } finally {
+    clock.mockRestore();
+  }
+  remote.before = undefined;
+  const [obj] = await remote.list("wugan/blobs/");
+  await remote.delete(obj.key);
+  await e.recover();
+  expect(await remote.head(obj.key)).not.toBeNull();
+  expect(await state.outbox()).toEqual([]);
+  state.close();
+});
 test.each([1, 2, 3, 4, 5])(
   "lost response after PUT %i survives restart",
   async (n) => {

@@ -23,7 +23,7 @@ export interface RemoteStore {
     contentType: string,
     options?: PutOptions
   ): Promise<RemoteObject>;
-  delete(key: string, signal?: AbortSignal): Promise<void>;
+  delete(key: string, signal?: AbortSignal, etag?: string): Promise<void>;
 }
 export class RemoteError extends Error {
   constructor(

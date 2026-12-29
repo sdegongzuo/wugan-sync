@@ -26,6 +26,7 @@ function info(
     modifiedAtMs = Date.parse(date ?? "");
   if (
     !etag ||
+    etag.startsWith("W/") ||
     !length ||
     !Number.isSafeInteger(size) ||
     size < 0 ||
@@ -266,7 +267,12 @@ export class WebDavStore implements RemoteStore {
       throw new Error("WebDAV write unconfirmed");
     return meta;
   }
-  async delete(key: string, signal?: AbortSignal) {
-    await this.request("DELETE", this.root + objectKey(key), signal);
+  async delete(key: string, signal?: AbortSignal, etag?: string) {
+    await this.request(
+      "DELETE",
+      this.root + objectKey(key),
+      signal,
+      etag ? { "if-match": etag } : {}
+    );
   }
 }

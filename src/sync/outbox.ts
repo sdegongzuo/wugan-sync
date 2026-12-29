@@ -131,6 +131,14 @@ export async function resume(
     )
       throw new Error("Missing remote commit");
     let data: Bytes | undefined;
+    if (
+      !exists &&
+      row.blobs.length &&
+      Date.now() - row.createdAtMs >= 30 * 86400000
+    ) {
+      row.state = "Preparing";
+      for (const blob of row.blobs) blob.uploadedIndices = [];
+    }
     if (row.state === "Preparing" && row.blobs.length) {
       if (!disk.read) throw new Error("Recovery requires local file access");
       const draft = row.blobs[0];

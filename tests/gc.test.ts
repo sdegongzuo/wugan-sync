@@ -5,9 +5,77 @@ import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { SyncEngine } from "../src/sync/engine";
-import { manualGC } from "../src/sync/gc-manager";
+import { backgroundGC, manualGC } from "../src/sync/gc-manager";
 import { blobKey, headBytes, headKey } from "../src/sync/protocol";
 import { createSnapshot } from "../src/sync/snapshot-manager";
+
+test.each(["stable", "head", "replacement"])(
+  "automatic GC guards two scans: %s",
+  async (mode) => {
+    const { keys, meta } = await createVault("pw");
+    const r = new FakeRemoteStore();
+    const state = await StateStore.open(`auto-${mode}`);
+    const { vaultId } = meta;
+    const e = await SyncEngine.open(
+      r,
+      state,
+      { keys, vaultId },
+      { async apply() {} }
+    );
+    const signal = new AbortController().signal;
+    const run = () => backgroundGC(e, true, signal);
+    await run();
+    await state.setAutoGC({ vaultId, checkedAt: 0 });
+    await backgroundGC(e, false, signal);
+    expect(r.calls).toHaveLength(0);
+    const day = 86400000;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now - 40 * day);
+    try {
+      const orphan = blobKey("d".repeat(64));
+      await r.put(orphan, utf8("x").buffer, "binary");
+      await r.put(
+        "wugan/vault.json",
+        utf8(JSON.stringify(meta)).buffer,
+        "application/json"
+      );
+      await e.push("safe.md", utf8("safe"), 1);
+      await createSnapshot(e);
+      clock.mockReturnValue(now);
+      await run();
+      expect((await state.autoGC())?.digest).toBeTruthy();
+      r.calls.length = 0;
+      clock.mockReturnValue(now + day - 1);
+      await run();
+      expect(r.calls).toHaveLength(0);
+      clock.mockReturnValue(now + day);
+      if (mode === "head") {
+        r.after = (call) => {
+          if (call.method === "head" && call.key === orphan)
+            void r.put(headKey("new"), headBytes("new", 0), "application/json");
+        };
+        await expect(run()).rejects.toThrow("PreSweepRecheck");
+        r.after = undefined;
+      } else if (mode === "replacement") {
+        r.before = (call) => {
+          if (call.method === "delete")
+            void r.put(orphan, utf8("new").buffer, "binary");
+        };
+        await expect(run()).rejects.toThrow("412");
+      } else {
+        expect((await run())?.blobs).toEqual([orphan]);
+      }
+      expect(!!(await r.head(orphan))).toBe(mode !== "stable");
+      expect((await r.list("wugan/blobs/")).length).toBe(
+        mode === "stable" ? 1 : 2
+      );
+      expect(await r.head(headKey(e.deviceId))).not.toBeNull();
+    } finally {
+      clock.mockRestore();
+      state.close();
+    }
+  }
+);
 
 test("full scan pins unannounced chunks and recheck aborts on a new head", async () => {
   const { keys, meta } = await createVault("pw");

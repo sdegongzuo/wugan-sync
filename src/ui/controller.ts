@@ -10,7 +10,7 @@ import { RemoteError, type RemoteStore } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
 import { Cycle } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
-import { manualGC } from "../sync/gc-manager";
+import { backgroundGC, manualGC } from "../sync/gc-manager";
 import { required } from "../sync/protocol";
 import { Scheduler, withLock } from "../sync/scheduler";
 import {
@@ -29,6 +29,7 @@ import {
 } from "./settings";
 
 const path = "wugan/vault.json";
+declare const __WUGAN_V2__: boolean;
 async function metadata(remote: RemoteStore, signal?: AbortSignal) {
   return parse(
     VaultMeta,
@@ -37,6 +38,22 @@ async function metadata(remote: RemoteStore, signal?: AbortSignal) {
 }
 export class Controller implements Actions {
   desktop = Platform.isDesktop;
+  autoGCEnabled = false;
+  setAutoGC =
+    __WUGAN_V2__ && this.desktop
+      ? async (enabled: boolean) => {
+          const engine = this.engine;
+          if (!engine) throw new Error("请先解锁");
+          await this.exclusive(async () => {
+            await this.state.setAutoGC(
+              enabled
+                ? { vaultId: engine.session.vaultId, checkedAt: 0 }
+                : undefined
+            );
+            this.autoGCEnabled = enabled;
+          });
+        }
+      : undefined;
   settings: Settings = publicSettings({});
   credentials: Credentials = { accessKeyId: "", secretAccessKey: "" };
   private scheduler?: Scheduler;
@@ -56,6 +73,7 @@ export class Controller implements Actions {
     this.disk = new VaultAdapter(plugin.app);
   }
   async init() {
+    if (this.setAutoGC) this.autoGCEnabled = !!(await this.state.autoGC());
     this.settings = publicSettings((await this.plugin.loadData()) ?? {});
     this.credentials = (await this.state.getCredentials()) ?? this.credentials;
     this.status.setText("同步已锁定");
@@ -118,6 +136,24 @@ export class Controller implements Actions {
           verified = true;
         }
         await cycle.run(signal);
+        if (
+          __WUGAN_V2__ &&
+          this.desktop &&
+          this.settings.background &&
+          this.autoGCEnabled &&
+          !cycle.pending
+        ) {
+          try {
+            const cleaned = await backgroundGC(engine, this.desktop, signal);
+            if (cleaned)
+              new Notice(
+                `后台清理完成，已删除 ${cleaned.blobs.length} 个孤立对象`
+              );
+          } catch (err) {
+            if (signal.aborted) throw err;
+            new Notice(`后台清理中止：${message(err)}`);
+          }
+        }
         this.status.title = "";
         if (cycle.pending) {
           this.status.setText(`☁ 待同步 ${cycle.pending}`);

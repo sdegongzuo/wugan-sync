@@ -79,8 +79,10 @@ export class FakeRemoteStore implements RemoteStore {
       return { ...meta };
     });
   }
-  delete(key: string, signal?: AbortSignal) {
+  delete(key: string, signal?: AbortSignal, etag?: string) {
     return this.execute({ method: "delete", key }, signal, () => {
+      if (etag && this.objects.get(key)?.etag !== etag)
+        throw new RemoteError(412);
       this.objects.delete(key);
     });
   }

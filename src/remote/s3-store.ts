@@ -203,9 +203,12 @@ export class S3Store implements RemoteStore {
       return info(key, r, body.byteLength);
     }, options.signal);
   }
-  async delete(key: string, signal?: AbortSignal) {
+  async delete(key: string, signal?: AbortSignal, etag?: string) {
     if (!key) throw new Error("Empty object key");
-    await this.request("DELETE", key, { signal });
+    await this.request("DELETE", key, {
+      signal,
+      headers: etag ? { "if-match": etag } : {},
+    });
   }
   async deleteMany(keys: string[], signal?: AbortSignal) {
     for (let i = 0; i < keys.length; i += 500) {

@@ -150,6 +150,18 @@ export class StateStore {
   private meta<T>(key: string): Promise<T | undefined> {
     return request(this.db.transaction("meta").objectStore("meta").get(key));
   }
+  autoGC() {
+    return this.meta<{ vaultId: string; checkedAt: number; digest?: string }>(
+      "autoGC"
+    );
+  }
+  setAutoGC(value?: { vaultId: string; checkedAt: number; digest?: string }) {
+    return write(this.db, ["meta"], (tx) => {
+      const meta = tx.objectStore("meta");
+      if (value) meta.put(value, "autoGC");
+      else meta.delete("autoGC");
+    });
+  }
   getSeen() {
     return this.meta<Seen>("seen");
   }

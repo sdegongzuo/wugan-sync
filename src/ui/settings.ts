@@ -7,6 +7,8 @@ import {
   Setting,
 } from "obsidian";
 import type { Config } from "../remote/sign";
+
+declare const __WUGAN_V2__: boolean;
 export type Settings = Omit<
   Config,
   "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
@@ -87,6 +89,8 @@ export interface Actions {
   changePassword: () => void;
   clean: () => void;
   desktop: boolean;
+  autoGCEnabled: boolean;
+  setAutoGC?: (enabled: boolean) => Promise<void>;
 }
 export class SettingsTab extends PluginSettingTab {
   constructor(
@@ -200,5 +204,37 @@ export class SettingsTab extends PluginSettingTab {
         .setName("手动清理")
         .setDesc("先预览，确认后才会删除远端对象。")
         .addButton((b) => b.setButtonText("预览").onClick(a.clean));
+    const configure = a.setAutoGC;
+    if (__WUGAN_V2__ && configure)
+      new Setting(el)
+        .setName("v2 自动清理（仅本设备）")
+        .setDesc(
+          "需开启定时检查。连续两次相隔至少 24 小时的扫描确认后，自动永久删除超过 37 天的孤立对象。请先备份并升级所有设备。"
+        )
+        .addButton((b) =>
+          b
+            .setButtonText(a.autoGCEnabled ? "关闭" : "启用")
+            .onClick(async () => {
+              if (a.autoGCEnabled) {
+                try {
+                  await configure(false);
+                  this.display();
+                } catch (err) {
+                  new Notice(message(err));
+                }
+                return;
+              }
+              new Prompt(
+                this.app,
+                "确认启用自动清理",
+                ["输入 DELETE 授权自动删除"],
+                async ([confirm]) => {
+                  if (confirm !== "DELETE") throw new Error("未确认");
+                  await configure(true);
+                  this.display();
+                }
+              ).open();
+            })
+        );
   }
 }

@@ -578,4 +578,4 @@ WebDAV 实现同一 `RemoteStore` 接口。服务地址指向已有的 HTTPS 集
 5. 所有本地存储与锁均按 `app.appId` 隔离；`deviceId`、云存储密钥与不可导出子密钥严禁落入 Vault 目录的 `data.json`；v1 默认忽略 `.obsidian/**`。
 6. 加密模式不做跨设备内容去重，也不维护跨周期 `blobsMeta` 表；重命名/移动仍零正文流量。
 7. 并发删除与修改遵循 **Modify > Delete（编辑优先）**；中文长段落启用无 lookbehind 的 L2 句/词级二次合并与语法安全护栏。
-8. v1 保持只增不删（Append-only），仅提供桌面端手动清理（Dry-run + 扫描全量现存 commit + `PreSweepRecheck` 防竞态）；自动后台 GC 留待 v2。
+8. v1 保持只增不删（Append-only），仅提供桌面端手动清理（Dry-run + 扫描全量现存 commit + `PreSweepRecheck` 防竞态）。v2 实验构建在桌面端显式授权后，复用单库同步锁和全量扫描。授权、上次检查时间和候选摘要存入本机 meta。要求有效快照、存在 Head、无未发布提交和本地积压。两次相隔至少 24 小时的候选清单一致后重新生成计划，逐对象复查并带 If-Match 删除超过 37 天的孤立 blob。自动流程不清理 Head 或 commit。尚未发布且超过 30 天的 Outbox 恢复时重新上传分片，避免引用已被清理的对象。

@@ -100,6 +100,16 @@ test.runIf(port)(
     expect(files.get("中文.md")).toEqual(utf8("你好"));
     expect(await y.pull()).toBe(0);
     expect((await remote.list("wugan/commits/")).length).toBe(2);
+    const probe = await remote.put(
+      "wugan/probe",
+      utf8("test").buffer,
+      "application/octet-stream"
+    );
+    await expect(
+      remote.delete(probe.key, undefined, '"stale"')
+    ).rejects.toMatchObject({ status: 412 });
+    await remote.delete(probe.key, undefined, probe.etag);
+    expect(await remote.head(probe.key)).toBeNull();
     a.close();
     b.close();
   },
