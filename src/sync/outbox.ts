@@ -89,9 +89,12 @@ function chunkChanges(changes: Change[]) {
 async function publishChunk(
   engine: SyncEngine,
   changes: Change[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowPendingResolution = false
 ) {
   const { state, deviceId, disk } = engine;
+  if (!allowPendingResolution && (await state.getResolution()))
+    throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
   if ((await state.outbox()).length)
     throw new Error("Recover outbox before pushing");
   const targets = changes.flatMap((change) =>
@@ -153,18 +156,22 @@ async function publishChunk(
 export async function publish(
   engine: SyncEngine,
   change: Change,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowPendingResolution = false
 ) {
-  return publishChunk(engine, [change], signal);
+  return publishChunk(engine, [change], signal, allowPendingResolution);
 }
 export async function publishMany(
   engine: SyncEngine,
   changes: Change[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowPendingResolution = false
 ) {
   const commits: Commit[] = [];
   for (const chunk of chunkChanges(changes))
-    commits.push(await publishChunk(engine, chunk, signal));
+    commits.push(
+      await publishChunk(engine, chunk, signal, allowPendingResolution)
+    );
   return commits;
 }
 async function verify(
@@ -184,7 +191,8 @@ async function verify(
 }
 export async function resume(
   engine: SyncEngine,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowPendingResolution = false
 ): Promise<void> {
   const { state, session, deviceId, disk } = engine;
   for (const item of await state.outbox()) {
@@ -246,7 +254,8 @@ export async function resume(
             continue;
           changes.push(op);
         }
-        if (changes.length) await publishMany(engine, changes, signal);
+        if (changes.length)
+          await publishMany(engine, changes, signal, allowPendingResolution);
         continue;
       }
       sources = found;

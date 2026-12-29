@@ -7,6 +7,10 @@ import { loadConflict, resolveConflict } from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
+import {
+  createSnapshot,
+  snapshotBlockReason,
+} from "../src/sync/snapshot-manager";
 
 type Session = { keys: Keys; vaultId: string };
 function diskOf(files: Map<string, string>): Disk & {
@@ -317,6 +321,215 @@ test("persisted concat resolution resumes after reopen without duplicated append
   } finally {
     clock.mockRestore();
   }
+  b.state.close();
+});
+test("conflict retry preserves edits made after an interrupted resolution", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["x.md", "base"]]);
+  const diskA = diskOf(filesA);
+  const stateA = await StateStore.open("conflict-edit-a");
+  const aEngine = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await device(remote, session);
+  await aEngine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("x.md", "left");
+    await aEngine.push("x.md", utf8("left"), 1);
+    now = 2000;
+    b.files.set("x.md", "right");
+    await b.engine.push("x.md", utf8("right"), 2);
+    now = 3000;
+    await aEngine.pull();
+    expect(stateA.getConflicts()).toHaveLength(1);
+    const [entry] = stateA.getConflicts();
+    remote.before = (call) => {
+      if (call.method === "put") throw new Error("offline");
+    };
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "concat" })
+    ).rejects.toThrow("offline");
+    filesA.set("x.md", `${filesA.get("x.md")}\nnew edit`);
+    remote.before = undefined;
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "concat" })
+    ).rejects.toThrow("再次修改");
+    expect(filesA.get("x.md")).toBe("right\n\nleft\nnew edit");
+    expect(stateA.getConflicts()).toHaveLength(1);
+    expect(await stateA.getResolution()).toBeUndefined();
+    expect(await stateA.outbox()).toEqual([]);
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
+  b.state.close();
+});
+test("conflict retry rejects when the reserved main sequence was consumed", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["x.md", "base"]]);
+  const diskA = diskOf(filesA);
+  const stateA = await StateStore.open("conflict-seq-a");
+  const aEngine = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await device(remote, session);
+  await aEngine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("x.md", "left");
+    await aEngine.push("x.md", utf8("left"), 1);
+    now = 2000;
+    b.files.set("x.md", "right");
+    await b.engine.push("x.md", utf8("right"), 2);
+    now = 3000;
+    await aEngine.pull();
+    const [entry] = stateA.getConflicts();
+    const spy = vi
+      .spyOn(aEngine, "pushResolution")
+      .mockRejectedValueOnce(new Error("crash"));
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "concat" })
+    ).rejects.toThrow("crash");
+    const saved = await stateA.getResolution();
+    if (!saved?.mainSeq) throw new Error("Missing reserved sequence");
+    spy.mockRestore();
+    await stateA.commit({ resolution: null });
+    await aEngine.push("other.md", utf8("unrelated"), 1);
+    await stateA.commit({ resolution: saved });
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "concat" })
+    ).rejects.toThrow("内容与预期不一致");
+    expect(stateA.getConflicts()).toHaveLength(1);
+    expect(await stateA.getResolution()).toBeUndefined();
+    const obj = await remote.get(commitKey(aEngine.deviceId, saved.mainSeq));
+    if (!obj) throw new Error("Missing unrelated commit");
+    const commit = await readCommit(
+      session,
+      new Uint8Array(obj.body),
+      aEngine.deviceId,
+      saved.mainSeq
+    );
+    expect(commit.ops).toMatchObject([{ kind: "put", path: "other.md" }]);
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
+  b.state.close();
+});
+test("conflict retry rejects when the reserved copy sequence was consumed", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["x.md", "base"]]);
+  const diskA = diskOf(filesA);
+  const stateA = await StateStore.open("conflict-copy-seq-a");
+  const aEngine = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await device(remote, session);
+  await aEngine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("x.md", "left");
+    await aEngine.push("x.md", utf8("left"), 1);
+    now = 2000;
+    b.files.set("x.md", "right");
+    await b.engine.push("x.md", utf8("right"), 2);
+    now = 3000;
+    await aEngine.pull();
+    const [entry] = stateA.getConflicts();
+    const spy = vi
+      .spyOn(aEngine, "pushResolution")
+      .mockRejectedValueOnce(new Error("crash"));
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "save-copy" })
+    ).rejects.toThrow("crash");
+    const saved = await stateA.getResolution();
+    if (!saved?.copySeq || !saved.copyPath)
+      throw new Error("Missing reserved copy sequence");
+    spy.mockRestore();
+    await stateA.commit({ resolution: null });
+    await aEngine.push("other.md", utf8("unrelated"), 1);
+    await stateA.commit({ resolution: saved });
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "save-copy" })
+    ).rejects.toThrow("内容与预期不一致");
+    expect(stateA.getConflicts()).toHaveLength(1);
+    expect(await stateA.getResolution()).toBeUndefined();
+    expect(filesA.has(saved.copyPath)).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
+  b.state.close();
+});
+test("pending resolution blocks snapshots and pushes and Cycle resumes it first", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["x.md", "base"]]);
+  const diskA = diskOf(filesA);
+  const stateA = await StateStore.open("conflict-cycle-a");
+  const aEngine = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await device(remote, session);
+  await aEngine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("x.md", "left");
+    await aEngine.push("x.md", utf8("left"), 1);
+    now = 2000;
+    b.files.set("x.md", "right");
+    await b.engine.push("x.md", utf8("right"), 2);
+    now = 3000;
+    await aEngine.pull();
+    const [entry] = stateA.getConflicts();
+    const spy = vi
+      .spyOn(aEngine, "pushResolution")
+      .mockRejectedValueOnce(new Error("crash"));
+    await expect(
+      resolveConflict(aEngine, entry.id, { kind: "concat" })
+    ).rejects.toThrow("crash");
+    const saved = await stateA.getResolution();
+    if (!saved?.mainSeq) throw new Error("Missing reserved sequence");
+    expect(await snapshotBlockReason(aEngine)).toBe("存在未完成的冲突解决操作");
+    await expect(createSnapshot(aEngine)).rejects.toThrow("冲突解决");
+    await expect(aEngine.push("other.md", utf8("blocked"), 1)).rejects.toThrow(
+      "冲突解决"
+    );
+    await expect(aEngine.pull()).rejects.toThrow("冲突解决");
+    spy.mockRestore();
+    filesA.set("other.md", "z");
+    const cycle = new Cycle(aEngine, diskA);
+    cycle.notify("other.md");
+    await cycle.run(new AbortController().signal);
+    expect(stateA.getConflicts()).toEqual([]);
+    expect(await stateA.getResolution()).toBeUndefined();
+    expect(filesA.get("x.md")).toBe("right\n\nleft");
+    const obj = await remote.get(commitKey(aEngine.deviceId, saved.mainSeq));
+    if (!obj) throw new Error("Missing resolution commit");
+    const commit = await readCommit(
+      session,
+      new Uint8Array(obj.body),
+      aEngine.deviceId,
+      saved.mainSeq
+    );
+    expect(commit.ops).toMatchObject([
+      { kind: "put", path: "x.md", blob: { plainSha256: saved.mainSha256 } },
+    ]);
+    await b.engine.pull();
+    expect(b.files.get("x.md")).toBe("right\n\nleft");
+    expect(b.files.get("other.md")).toBe("z");
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
   b.state.close();
 });
 test("incoming case collision loser is stored and renamed remotely", async () => {

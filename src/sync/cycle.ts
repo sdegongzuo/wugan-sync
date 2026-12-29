@@ -2,6 +2,7 @@ import type { ConflictEntry } from "../core/schema";
 import { sha256 } from "../crypto/bytes";
 import type { VaultAdapter } from "../local/vault-adapter";
 import { checkAbort } from "../remote/store";
+import { resumePendingResolution } from "./conflicts";
 import type { SyncEngine } from "./engine";
 import type { Change } from "./outbox";
 import { snapshotIfDue } from "./snapshot-manager";
@@ -122,6 +123,7 @@ export class Cycle {
     const startedAt = Date.now();
     const { e, disk } = this;
     onProgress?.({ phase: "probe" });
+    await resumePendingResolution(e, signal);
     onProgress?.({ phase: "pull" });
     const report = await e.pull(signal);
     for (const path of report.merged) this.carriedMerged.add(path);

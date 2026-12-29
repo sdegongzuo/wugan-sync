@@ -54,6 +54,134 @@ test("causal coverage beats newer wall time", () => {
   expect(selectSnapshot([a, b])).toBe(b);
   expect(selectSnapshot([a, { ...a, deviceId: "b", seen: { b: 1 } }])).toBe(a);
 });
+test("snapshot selection filters causally dominated candidates globally", () => {
+  const base = {
+    formatVersion: 1 as const,
+    vaultId: "v",
+    files: [],
+  };
+  const s1 = {
+    ...base,
+    deviceId: "a",
+    createdAtMs: 1000,
+    contentHash: "s1",
+    seen: { a: 2 },
+  };
+  const s2 = {
+    ...base,
+    deviceId: "c",
+    createdAtMs: 2000,
+    contentHash: "s2",
+    seen: { c: 1 },
+  };
+  const s3 = {
+    ...base,
+    deviceId: "a",
+    createdAtMs: 3000,
+    contentHash: "s3",
+    seen: { a: 1 },
+  };
+  expect(selectSnapshot([s1, s2, s3])).toBe(s2);
+});
+function deleteRawMeta(appId: string, key: string) {
+  return new Promise<void>((resolve, reject) => {
+    const open = indexedDB.open(`wugan-sync-${appId}`);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("meta", "readwrite");
+      tx.objectStore("meta").delete(key);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error);
+      };
+    };
+  });
+}
+test("local state from an older store cannot create trusted snapshots", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const files = new Map<string, string>();
+  let state = await StateStore.open("untrusted-local");
+  let engine = await SyncEngine.open(remote, state, session, textDisk(files));
+  await engine.push("a.md", utf8("old"), 1);
+  state.close();
+  await deleteRawMeta("untrusted-local", "snapshotGuard");
+  state = await StateStore.open("untrusted-local");
+  engine = await SyncEngine.open(remote, state, session, textDisk(files));
+  expect(await state.snapshotTrusted()).toBe(false);
+  expect(await snapshotBlockReason(engine)).toContain("旧版本");
+  await expect(createSnapshot(engine)).rejects.toThrow("旧版本");
+  await snapshotIfDue(engine);
+  expect(await remote.list("wugan/snapshots/")).toEqual([]);
+  state.close();
+});
+test("catchup picks the global causally maximal snapshot among three candidates", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const stateA = await StateStore.open("three-snap-a");
+  const stateC = await StateStore.open("three-snap-c");
+  const a = await SyncEngine.open(remote, stateA, session, textDisk(new Map()));
+  const c = await SyncEngine.open(remote, stateC, session, textDisk(new Map()));
+  const clock = vi.spyOn(Date, "now");
+  let s1: string;
+  let s2: string;
+  let rowA1: unknown;
+  try {
+    clock.mockReturnValue(500);
+    await a.push("a.md", utf8("a1"), 1);
+    rowA1 = { ...stateA.files.get("a.md") };
+    await a.push("a.md", utf8("a2"), 2);
+    clock.mockReturnValue(1000);
+    s1 = await createSnapshot(a);
+    clock.mockReturnValue(2000);
+    await c.push("c.md", utf8("c1"), 1);
+    s2 = await createSnapshot(c);
+  } finally {
+    clock.mockRestore();
+  }
+  const s3 = {
+    formatVersion: 1 as const,
+    vaultId: session.vaultId,
+    deviceId: "snap-old",
+    createdAtMs: 3000,
+    seen: { [a.deviceId]: 1 },
+    files: [rowA1],
+    guard: "strict-v1" as const,
+  };
+  const bytes = await encodeMetadata(
+    session.keys.metaKey,
+    session.vaultId,
+    5,
+    s3
+  );
+  const hash = await sha256(bytes);
+  const s3Key = `wugan/snapshots/3000-snap-old-${hash}.json.gz.enc`;
+  await remote.put(s3Key, bytes.buffer, "application/octet-stream");
+  const filesD = new Map<string, string>();
+  const stateD = await StateStore.open("three-snap-d");
+  const d = await SyncEngine.open(remote, stateD, session, textDisk(filesD));
+  remote.calls.length = 0;
+  await d.pull();
+  const gets = remote.calls
+    .filter(
+      (call) => call.method === "get" && call.key.startsWith("wugan/snapshots/")
+    )
+    .map((call) => call.key);
+  expect(new Set(gets)).toEqual(new Set([s1, s2, s3Key]));
+  expect(gets[gets.length - 1]).toBe(s2);
+  expect(filesD.get("a.md")).toBe("a2");
+  expect(filesD.get("c.md")).toBe("c1");
+  stateA.close();
+  stateC.close();
+  stateD.close();
+});
 test("retention gap catches up from snapshot then resumes incremental", async () => {
   const { keys, meta } = await createVault("pw");
   const session = { keys, vaultId: meta.vaultId };

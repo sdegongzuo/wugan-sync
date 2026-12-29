@@ -51,25 +51,52 @@ export class SyncEngine {
       this.busy = false;
     }
   }
+  private async requireNoResolution() {
+    if (await this.state.getResolution())
+      throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
+  }
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
+    return this.exclusive(async () => {
+      await this.requireNoResolution();
+      return publish(
+        this,
+        { path: normalizeSyncPath(path).path, data, mtimeMs },
+        signal
+      );
+    });
+  }
+  pushResolution(
+    path: string,
+    data: Bytes,
+    mtimeMs: number,
+    signal?: AbortSignal
+  ) {
     return this.exclusive(() =>
       publish(
         this,
         { path: normalizeSyncPath(path).path, data, mtimeMs },
-        signal
+        signal,
+        true
       )
     );
   }
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
-    return this.exclusive(() => publish(this, op, signal));
+    return this.exclusive(async () => {
+      await this.requireNoResolution();
+      return publish(this, op, signal);
+    });
   }
   applyBatch(changes: Change[], signal?: AbortSignal) {
-    return this.exclusive(() => publishMany(this, changes, signal));
-  }
-  recover(signal?: AbortSignal) {
     return this.exclusive(async () => {
+      await this.requireNoResolution();
+      return publishMany(this, changes, signal);
+    });
+  }
+  recover(signal?: AbortSignal, allowPendingResolution = false) {
+    return this.exclusive(async () => {
+      if (!allowPendingResolution) await this.requireNoResolution();
       if (await this.state.getSalvage()) {
-        await this.completeSalvage(signal);
+        await this.completeSalvage(signal, allowPendingResolution);
         return;
       }
       const seen = (await this.state.getSeen()) ?? {};
@@ -77,7 +104,7 @@ export class SyncEngine {
         const list = await this.remote.list(heads, { signal });
         if (!list.some((o) => o.key === headKey(this.deviceId))) return;
       }
-      await resume(this, signal);
+      await resume(this, signal, allowPendingResolution);
     });
   }
   private affectedPaths(old: OutboxEntry[]) {
@@ -92,7 +119,10 @@ export class SyncEngine {
     }
     return [...affected];
   }
-  private async completeSalvage(signal?: AbortSignal) {
+  private async completeSalvage(
+    signal?: AbortSignal,
+    allowPendingResolution = false
+  ) {
     const { state, disk } = this;
     const salvage = await state.getSalvage();
     if (!salvage) return;
@@ -103,11 +133,18 @@ export class SyncEngine {
         salvage: { affected: salvage.affected, oldSeqs: [] },
       });
     }
-    if ((await state.outbox()).length) await resume(this, signal);
+    if ((await state.outbox()).length)
+      await resume(this, signal, allowPendingResolution);
+    const held = new Set(
+      [...state.conflicts.values()]
+        .filter((entry) => entry.mode === "local-held")
+        .map((entry) => entry.path)
+    );
     const changes: Change[] = [];
     if (disk.read) {
       for (const path of salvage.affected) {
         checkAbort(signal);
+        if (held.has(path)) continue;
         const row = state.files.get(path);
         const actual = await disk.read(path);
         if (actual) {
@@ -122,11 +159,13 @@ export class SyncEngine {
       }
     }
     checkAbort(signal);
-    if (changes.length) await publishMany(this, changes, signal);
+    if (changes.length)
+      await publishMany(this, changes, signal, allowPendingResolution);
     await state.commit({ salvage: null });
   }
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
+      await this.requireNoResolution();
       const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};

@@ -334,6 +334,29 @@ test("retired rotation crash after old outbox cleanup still publishes salvage ch
   b.state.close();
   c.state.close();
 });
+test("salvage preserves local-held conflict paths for user resolution", async () => {
+  const remote = new FakeRemoteStore();
+  const session = await connect(remote, "pw");
+  const a = await engineDevice("conv-salvage-held-a", remote, session);
+  const b = await engineDevice("conv-salvage-held-b", remote, session);
+  a.files.set("x.md", "base");
+  await a.engine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  b.files.set("x.md", "local-new");
+  a.files.set("x.md", "remote-new");
+  await a.engine.push("x.md", utf8("remote-new"), 2);
+  await b.engine.pull();
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(b.state.getConflicts()[0].mode).toBe("local-held");
+  await b.state.commit({ salvage: { affected: ["x.md"], oldSeqs: [] } });
+  await b.engine.recover();
+  expect(await b.state.getSalvage()).toBeUndefined();
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(b.files.get("x.md")).toBe("local-new");
+  expect(await remote.list(`wugan/commits/${b.engine.deviceId}/`)).toEqual([]);
+  a.state.close();
+  b.state.close();
+});
 test("device missing causal dependency enters snapshot catchup automatically", async () => {
   const remote = new FakeRemoteStore();
   const session = await connect(remote, "pw");

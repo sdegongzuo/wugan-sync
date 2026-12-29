@@ -35,8 +35,11 @@ export type PendingResolution = {
   phase: "prepared" | "copying" | "copy-pushed" | "pushing";
   path: string;
   nextBytes: Bytes;
+  diskSha256: string | null;
+  mainSha256: string;
   copyPath?: string;
   copyBytes?: Bytes;
+  copySha256?: string;
   now: number;
   copySeq?: number;
   mainSeq?: number;
@@ -145,6 +148,7 @@ function credAad(appId: string) {
 function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
   const meta =
     old === 0 ? db.createObjectStore("meta") : tx.objectStore("meta");
+  if (old === 0) meta.put("strict-v1", "snapshotGuard");
   if (old === 1) {
     const backup = meta.getAllKeys();
     backup.onsuccess = () => {
@@ -283,6 +287,9 @@ export class StateStore {
   }
   getResolution() {
     return this.meta<PendingResolution>("resolution");
+  }
+  async snapshotTrusted() {
+    return (await this.meta<string>("snapshotGuard")) === "strict-v1";
   }
   private clearIdbCredentials() {
     return write(this.db, ["meta"], (tx) => {

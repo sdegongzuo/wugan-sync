@@ -42,7 +42,10 @@ function key(s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash">) {
 export async function snapshotBlockReason(e: SyncEngine, pending = 0) {
   if ((await e.state.outbox()).length) return "存在待发布的本地变更";
   if ((await e.state.pending()).length) return "存在待处理的本地结构变更";
+  if (await e.state.getResolution()) return "存在未完成的冲突解决操作";
   if (e.state.conflicts.size) return "存在未解决冲突";
+  if (!(await e.state.snapshotTrusted()))
+    return "本地状态来自旧版本，需要完整重新同步后才能生成可信快照";
   if (pending > 0) return "存在待同步变更";
 }
 export async function createSnapshot(
@@ -138,7 +141,9 @@ export function newest(
         : 1)
   );
 }
-export function selectSnapshot(items: Snapshot[]) {
+export function selectSnapshot<
+  T extends Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash" | "seen">,
+>(items: T[]) {
   return items
     .filter((a) => !items.some((b) => happensBefore(a.seen, b.seen)))
     .sort(newest)[0];
@@ -219,30 +224,30 @@ export async function catchup(
     Snapshot,
     "createdAtMs" | "deviceId" | "contentHash" | "seen" | "guard"
   >;
-  let best: { choice: Choice; obj: RemoteObject } | undefined;
+  const valid: { choice: Choice; obj: RemoteObject }[] = [];
   for (const obj of candidates) {
     checkAbort(signal);
     try {
       const snapshot = await loadSnapshot(e, obj, signal);
       if (!snapshotValid(snapshot, heads, sets)) continue;
-      const choice: Choice = {
-        createdAtMs: snapshot.createdAtMs,
-        deviceId: snapshot.deviceId,
-        contentHash: snapshot.contentHash,
-        seen: snapshot.seen,
-        guard: snapshot.guard,
-      };
-      if (
-        !best ||
-        happensBefore(best.choice.seen, choice.seen) ||
-        (!happensBefore(choice.seen, best.choice.seen) &&
-          newest(best.choice, choice) > 0)
-      )
-        best = { choice, obj };
+      valid.push({
+        choice: {
+          createdAtMs: snapshot.createdAtMs,
+          deviceId: snapshot.deviceId,
+          contentHash: snapshot.contentHash,
+          seen: snapshot.seen,
+          guard: snapshot.guard,
+        },
+        obj,
+      });
     } catch (err) {
       if (signal?.aborted) throw err;
     }
   }
+  const bestChoice = selectSnapshot(valid.map((item) => item.choice));
+  const best = bestChoice
+    ? valid.find((item) => item.choice === bestChoice)
+    : undefined;
   if (!best) {
     if (requiredSnapshot || (!list.length && candidates.length))
       throw new Error("需要一台已有完整数据的设备在线生成快照");

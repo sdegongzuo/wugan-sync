@@ -12,7 +12,7 @@ import type { PendingResolution } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { shortConflictPath } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
-import { blobKey, required } from "./protocol";
+import { blobKey, commitKey, readCommit, required } from "./protocol";
 
 export type ResolveAction =
   | { kind: "keep-current" }
@@ -205,21 +205,92 @@ function blobRef(data: Bytes, digest: string): BlobRef {
     cipherSize: data.length,
   };
 }
-async function ensureDiskBytes(
+async function failResolution(
+  engine: SyncEngine,
+  message: string
+): Promise<never> {
+  await engine.state.commit({ resolution: null });
+  throw new Error(message);
+}
+async function ensurePlannedDisk(
   engine: SyncEngine,
   path: string,
   bytes: Bytes,
+  plannedSha: string,
+  baseSha: string | null,
   mtimeMs: number
 ) {
-  const target = await sha256(bytes);
   const actual = await engine.disk.read?.(path);
   const actualSha = actual ? await sha256(actual.data) : null;
-  if (actualSha === target) return;
+  if (actualSha === plannedSha) return;
+  if (actualSha !== baseSha)
+    await failResolution(
+      engine,
+      "冲突解决中断后文件已被再次修改，已保留当前内容，请重新确认解决方式"
+    );
   await engine.disk.apply(
-    { kind: "put", path, blob: blobRef(bytes, target), mtimeMs },
+    { kind: "put", path, blob: blobRef(bytes, plannedSha), mtimeMs },
     bytes,
     actualSha
   );
+}
+async function commitMatches(
+  engine: SyncEngine,
+  seq: number,
+  path: string,
+  sha: string,
+  signal?: AbortSignal
+) {
+  const obj = await engine.remote.get(commitKey(engine.deviceId, seq), {
+    signal,
+  });
+  if (!obj) return false;
+  let commit: Commit;
+  try {
+    commit = await readCommit(
+      engine.session,
+      new Uint8Array(obj.body),
+      engine.deviceId,
+      seq
+    );
+  } catch {
+    return failResolution(
+      engine,
+      "冲突解决提交身份不一致，已保留冲突，请重新确认解决方式"
+    );
+  }
+  const matched = commit.ops.some(
+    (op) => op.kind === "put" && op.path === path && op.blob.plainSha256 === sha
+  );
+  if (!matched)
+    return failResolution(
+      engine,
+      "冲突解决提交内容与预期不一致，已保留冲突，请重新确认解决方式"
+    );
+  return true;
+}
+async function ensurePublished(
+  engine: SyncEngine,
+  res: PendingResolution,
+  seq: number,
+  path: string,
+  bytes: Bytes,
+  sha: string,
+  signal?: AbortSignal
+) {
+  if (await commitMatches(engine, seq, path, sha, signal)) return;
+  const seen = (await engine.state.getSeen())?.[engine.deviceId] ?? 0;
+  if (seen >= seq || seen + 1 !== seq)
+    await failResolution(
+      engine,
+      "冲突解决提交序号已被其他变更占用，已保留冲突，请重新确认解决方式"
+    );
+  await engine.pushResolution(path, bytes, res.now, signal);
+  if (!(await commitMatches(engine, seq, path, sha, signal)))
+    await failResolution(
+      engine,
+      "冲突解决提交未生成预期内容，已保留冲突，请重新确认解决方式"
+    );
 }
 async function resumeResolution(
   engine: SyncEngine,
@@ -227,35 +298,66 @@ async function resumeResolution(
   signal?: AbortSignal
 ): Promise<{ path: string; copyPath?: string }> {
   const { state } = engine;
-  if ((await state.outbox()).length) await engine.recover(signal);
+  if ((await state.outbox()).length) await engine.recover(signal, true);
+  let res = initial;
   const entry = state.conflicts.get(initial.entryId);
   if (!entry) {
     await state.commit({ resolution: null });
     return { path: initial.path, copyPath: initial.copyPath };
   }
-  let res = initial;
   const persist = async (patch: Partial<typeof res>) => {
     res = { ...res, ...patch };
     checkAbort(signal);
     await state.commit({ resolution: res });
   };
   if (res.copyPath && res.copyBytes) {
-    await ensureDiskBytes(engine, res.copyPath, res.copyBytes, res.now);
-    if (res.phase === "prepared" || res.phase === "copying") {
-      if (res.phase === "prepared") {
-        const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
-        await persist({ phase: "copying", copySeq: seen + 1 });
-      }
+    const copySha = res.copySha256 ?? (await sha256(res.copyBytes));
+    await ensurePlannedDisk(
+      engine,
+      res.copyPath,
+      res.copyBytes,
+      copySha,
+      null,
+      res.now
+    );
+    if (res.phase === "prepared") {
       const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
-      if (!res.copySeq || seen < res.copySeq) {
-        await engine.push(res.copyPath, res.copyBytes, res.now, signal);
-      }
-      await persist({ phase: "copy-pushed" });
+      await persist({ phase: "copying", copySeq: res.copySeq ?? seen + 1 });
     }
+    if (res.phase === "copying") {
+      if (!res.copySeq) {
+        const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
+        await persist({ copySeq: seen + 1 });
+      }
+      await ensurePublished(
+        engine,
+        res,
+        res.copySeq as number,
+        res.copyPath,
+        res.copyBytes,
+        copySha,
+        signal
+      );
+      await persist({ phase: "copy-pushed" });
+    } else if (
+      res.copySeq &&
+      !(await commitMatches(engine, res.copySeq, res.copyPath, copySha, signal))
+    )
+      await failResolution(
+        engine,
+        "冲突副本提交缺失，已保留冲突，请重新确认解决方式"
+      );
   } else if (res.phase === "copying") {
     await persist({ phase: "copy-pushed" });
   }
-  await ensureDiskBytes(engine, res.path, res.nextBytes, res.now);
+  await ensurePlannedDisk(
+    engine,
+    res.path,
+    res.nextBytes,
+    res.mainSha256,
+    res.diskSha256,
+    res.now
+  );
   if (res.phase !== "pushing") {
     if (entry.mode === "local-held" && entry.other.blob && entry.other.seq) {
       await state.commit({
@@ -274,14 +376,31 @@ async function resumeResolution(
       });
     }
     const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
-    await persist({ phase: "pushing", mainSeq: seen + 1 });
+    await persist({ phase: "pushing", mainSeq: res.mainSeq ?? seen + 1 });
   }
-  const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
-  if (!res.mainSeq || seen < res.mainSeq) {
-    await engine.push(res.path, res.nextBytes, res.now, signal);
+  if (!res.mainSeq) {
+    const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
+    await persist({ mainSeq: seen + 1 });
   }
+  await ensurePublished(
+    engine,
+    res,
+    res.mainSeq as number,
+    res.path,
+    res.nextBytes,
+    res.mainSha256,
+    signal
+  );
   await state.commit({ removeConflicts: [entry.id], resolution: null });
   return { path: res.path, copyPath: res.copyPath };
+}
+export async function resumePendingResolution(
+  engine: SyncEngine,
+  signal?: AbortSignal
+) {
+  const pending = await engine.state.getResolution();
+  if (!pending) return;
+  await resumeResolution(engine, pending, signal);
 }
 export async function resolveConflict(
   engine: SyncEngine,
@@ -330,13 +449,18 @@ export async function resolveConflict(
     nextBytes = utf8(action.text);
   }
   const now = Date.now();
-  const resolution = {
+  const live = await engine.disk.read?.(entry.path);
+  const resolution: PendingResolution = {
     entryId,
-    phase: "prepared" as const,
+    phase: "prepared",
     path: entry.path,
     nextBytes,
+    diskSha256: live ? await sha256(live.data) : null,
+    mainSha256: await sha256(nextBytes),
     now,
-    ...(copyPath && copyBytes ? { copyPath, copyBytes } : {}),
+    ...(copyPath && copyBytes
+      ? { copyPath, copyBytes, copySha256: await sha256(copyBytes) }
+      : {}),
   };
   checkAbort(signal);
   await engine.state.commit({ resolution });
