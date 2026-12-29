@@ -65,6 +65,7 @@ pnpm check      # Biome check
 ## Design document
 
 - [Wugan Sync architecture design (v1)](docs/design.md)
+- [阿里云 OSS 配置引导](docs/aliyun-oss.md)
 
 ## License
 
