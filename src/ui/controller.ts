@@ -286,6 +286,7 @@ export class Controller implements Actions {
           await verifyKeys(meta, session.keys);
           verified = true;
         }
+        await this.disk.refreshHidden();
         const summary = await cycle.run(signal, (p) => {
           this.syncingText = syncingLabel(p);
           this.renderStatus();

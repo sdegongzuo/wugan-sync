@@ -82,11 +82,35 @@ export class VaultAdapter implements Disk {
   private persistChain: Promise<void> = Promise.resolve();
   private isolationPersistFailed = false;
   private isolationIntegrityFailed = false;
+  private hiddenSnapshot?: Map<string, { mtimeMs: number; size: number }>;
+  private hiddenScanChain: Promise<void> = Promise.resolve();
+  private hiddenNotify?: (
+    path: string,
+    structural: boolean,
+    old?: string
+  ) => void;
   constructor(
     private app: App,
     private store?: IsolationStore
   ) {}
-  private isolationTargetExists(key: string) {
+  private concealed(path: string) {
+    const top = path.split("/")[0].toLowerCase();
+    const configDir = this.app.vault.configDir
+      .replace(/^\/+|\/+$/g, "")
+      .toLowerCase();
+    return top === configDir || top.startsWith(".");
+  }
+  private async hiddenStat(path: string) {
+    const adapter = this.app.vault.adapter;
+    if (!adapter?.stat) return null;
+    try {
+      return await adapter.stat(path);
+    } catch {
+      return null;
+    }
+  }
+  private async isolationTargetExists(key: string) {
+    if (this.concealed(key)) return !!(await this.hiddenStat(key));
     const { vault } = this.app;
     if (vault.getAbstractFileByPath(key)) return true;
     return vault.getFiles().some((f) => {
@@ -107,7 +131,7 @@ export class VaultAdapter implements Disk {
     this.isolationPersistFailed = false;
     this.isolationIntegrityFailed = false;
     for (const key of flattened.keys()) {
-      if (!this.isolationTargetExists(key)) {
+      if (!(await this.isolationTargetExists(key))) {
         this.isolationIntegrityFailed = true;
         break;
       }
@@ -155,8 +179,85 @@ export class VaultAdapter implements Disk {
     return this.scope ? this.scope.exceedsLimit(size, path) : false;
   }
   async size(path: string) {
+    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+      return null;
+    if (this.concealed(path)) {
+      const stat = await this.hiddenStat(path);
+      return stat?.type === "file" ? stat.size : null;
+    }
     const file = this.file(path);
     return file ? file.stat.size : null;
+  }
+  private async collectHidden(
+    snapshot: Map<string, { mtimeMs: number; size: number }>
+  ) {
+    const adapter = this.app.vault.adapter;
+    if (!adapter?.list || !adapter.stat) return;
+    const addFile = async (path: string) => {
+      let normalized: string;
+      try {
+        normalized = normalizeSyncPath(path).path;
+      } catch {
+        return;
+      }
+      if (!this.concealed(normalized) || this.ignored(normalized)) return;
+      const stat = await adapter.stat(normalized);
+      if (stat?.type === "file")
+        snapshot.set(normalized, { mtimeMs: stat.mtime, size: stat.size });
+    };
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 32) return;
+      let listed: { files: string[]; folders: string[] };
+      try {
+        listed = await adapter.list(dir);
+      } catch {
+        return;
+      }
+      for (const file of listed.files ?? []) await addFile(file);
+      for (const folder of listed.folders ?? []) await walk(folder, depth + 1);
+    };
+    let root: { files: string[]; folders: string[] } = {
+      files: [],
+      folders: [],
+    };
+    try {
+      root = await adapter.list("");
+    } catch {}
+    for (const file of root.files ?? []) {
+      const base = file.split("/").pop() ?? "";
+      if (base.startsWith(".")) await addFile(file);
+    }
+    const configDir = this.app.vault.configDir.replace(/^\/+|\/+$/g, "");
+    if (configDir) await walk(configDir, 0);
+  }
+  async scanHidden(
+    notify?: (
+      path: string,
+      structural: boolean,
+      old?: string,
+      size?: number
+    ) => void
+  ) {
+    const run = async () => {
+      const next = new Map<string, { mtimeMs: number; size: number }>();
+      await this.collectHidden(next);
+      const previous = this.hiddenSnapshot;
+      this.hiddenSnapshot = next;
+      if (!previous || !notify) return;
+      for (const [path, stat] of next) {
+        const old = previous.get(path);
+        if (!old) notify(path, true, undefined, stat.size);
+        else if (old.mtimeMs !== stat.mtimeMs || old.size !== stat.size)
+          notify(path, false, undefined, stat.size);
+      }
+      for (const path of previous.keys())
+        if (!next.has(path)) notify(path, true);
+    };
+    this.hiddenScanChain = this.hiddenScanChain.catch(() => {}).then(run);
+    return this.hiddenScanChain;
+  }
+  async refreshHidden() {
+    await this.scanHidden(this.hiddenNotify);
   }
   watch(
     plugin: Plugin,
@@ -212,6 +313,14 @@ export class VaultAdapter implements Disk {
       else if (old && !outOfScope(old, size))
         notify(normalizeSyncPath(old).path, true);
     };
+    this.hiddenNotify = notify;
+    plugin.registerDomEvent(window, "focus", () => {
+      void this.refreshHidden();
+    });
+    plugin.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "visible") void this.refreshHidden();
+    });
+    void this.scanHidden();
     const relocate = async (from: string, to: string) => {
       const normFrom = normalizeSyncPath(from).path;
       const normTo = normalizeSyncPath(to).path;
@@ -251,14 +360,17 @@ export class VaultAdapter implements Disk {
   }
   list() {
     this.assertIsolationSafe();
-    return this.app.vault
+    const listed = this.app.vault
       .getFiles()
-      .filter((f) => !this.ignored(f.path))
+      .filter((f) => !this.ignored(f.path) && !this.concealed(f.path))
       .map((f) => ({
         path: normalizeSyncPath(f.path).path,
         mtimeMs: f.stat.mtime,
         size: f.stat.size,
       }));
+    for (const [path, stat] of this.hiddenSnapshot ?? [])
+      if (!this.ignored(path)) listed.push({ path, ...stat });
+    return listed;
   }
   private file(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
@@ -267,7 +379,7 @@ export class VaultAdapter implements Disk {
     if (f && !("stat" in f)) return null;
     return f as TFile | null;
   }
-  private isolationName(path: string, isFolder: boolean) {
+  private async isolationName(path: string, isFolder: boolean) {
     const slash = path.lastIndexOf("/");
     const dot = path.lastIndexOf(".");
     const pos = !isFolder && dot > slash + 1 ? dot : path.length;
@@ -275,9 +387,28 @@ export class VaultAdapter implements Disk {
     const ext = path.slice(pos);
     for (let n = 1; n < 1000; n++) {
       const candidate = `${stem} (冲突隔离${n === 1 ? "" : ` ${n}`})${ext}`;
-      if (!this.app.vault.getAbstractFileByPath(candidate)) return candidate;
+      if (!(await this.isolationTargetExists(candidate))) return candidate;
     }
     throw new Error("无法隔离冲突项");
+  }
+  private async isolateHidden(from: string, folder: boolean) {
+    const to = await this.isolationName(from, folder);
+    const key = normalizeSyncPath(to).path;
+    const normFrom = normalizeSyncPath(from).path;
+    const source = resolveIn(this.isolations, normFrom);
+    const snapshot = new Map(this.isolations);
+    moveMappings(this.isolations, normFrom, key);
+    this.isolations.set(key, source);
+    try {
+      await this.persistIsolations();
+      await this.app.vault.adapter.rename(from, to);
+      await this.scanHidden();
+    } catch (err) {
+      this.isolations = snapshot;
+      await this.persistIsolations().catch(() => {});
+      throw err;
+    }
+    this.onIsolation?.(from, to);
   }
   private async isolateLocal(from: string, item: TAbstractFile) {
     const folder = !("stat" in item);
@@ -287,7 +418,7 @@ export class VaultAdapter implements Disk {
           .map((f) => normalizeSyncPath(f.path).path)
           .filter((p) => p.startsWith(`${from}/`))
       : [];
-    const to = this.isolationName(from, folder);
+    const to = await this.isolationName(from, folder);
     const key = normalizeSyncPath(to).path;
     const normFrom = normalizeSyncPath(from).path;
     const source = resolveIn(this.isolations, normFrom);
@@ -316,15 +447,38 @@ export class VaultAdapter implements Disk {
     let dir = "";
     for (const part of parts) {
       dir = dir ? `${dir}/${part}` : part;
+      if (this.concealed(dir)) {
+        if ((await this.hiddenStat(dir))?.type === "file")
+          await this.isolateHidden(dir, false);
+        continue;
+      }
       const existing = vault.getAbstractFileByPath(dir);
       if (existing && "stat" in existing)
         await this.isolateLocal(dir, existing);
+    }
+    if (this.concealed(target)) {
+      if ((await this.hiddenStat(target))?.type === "folder")
+        await this.isolateHidden(target, true);
+      return;
     }
     const atTarget = vault.getAbstractFileByPath(target);
     if (atTarget && !("stat" in atTarget))
       await this.isolateLocal(target, atTarget);
   }
   async read(path: string) {
+    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+      throw new Error("Protected local path");
+    if (this.concealed(path)) {
+      const before = await this.hiddenStat(path);
+      if (before?.type !== "file") return null;
+      const data = new Uint8Array(
+        await this.app.vault.adapter.readBinary(path)
+      );
+      const after = await this.hiddenStat(path);
+      if (!after || after.mtime !== before.mtime || after.size !== before.size)
+        throw new Error("Local file changed");
+      return { data, mtimeMs: before.mtime };
+    }
     const file = this.file(path);
     if (!file) return null;
     const mtimeMs = file.stat.mtime;
@@ -339,9 +493,65 @@ export class VaultAdapter implements Disk {
     let dir = "";
     for (const p of parts) {
       dir = dir ? `${dir}/${p}` : p;
-      if (!this.app.vault.getAbstractFileByPath(dir))
+      if (this.concealed(path)) {
+        if (!(await this.hiddenStat(dir)))
+          await this.app.vault.adapter.mkdir(dir);
+      } else if (!this.app.vault.getAbstractFileByPath(dir))
         await this.app.vault.createFolder(dir);
     }
+  }
+  private async applyHidden(
+    op: Op,
+    path: string,
+    target: string,
+    content?: Bytes,
+    expected?: string | null,
+    guard?: () => void
+  ) {
+    const adapter = this.app.vault.adapter;
+    const exists = async (p: string) =>
+      (await this.hiddenStat(p))?.type === "file";
+    if (op.kind !== "delete") {
+      await this.prepareTarget(target);
+      await this.folders(target);
+    }
+    const current = op.kind === "put" ? await this.read(path) : null;
+    const digest = current ? await sha256(current.data) : null;
+    guard?.();
+    if (op.kind === "put" && expected !== undefined && expected !== digest)
+      throw new Error("Local file changed");
+    if (op.kind === "delete") {
+      if (await exists(path)) await adapter.remove(path);
+      await this.scanHidden();
+      return;
+    }
+    if (op.kind === "rename") {
+      if (!(await exists(path))) throw new Error("Missing rename source");
+      if (
+        (await exists(target)) &&
+        path.toLowerCase() === target.toLowerCase() &&
+        path !== target
+      ) {
+        const temp = `${path}.__wugan_case_tmp__`;
+        await adapter.rename(path, temp);
+        try {
+          await adapter.rename(temp, target);
+        } catch (err) {
+          await adapter.rename(temp, path).catch(() => {});
+          throw err;
+        }
+      } else {
+        if (await exists(target)) throw new Error("Rename collision");
+        await adapter.rename(path, target);
+      }
+      await this.scanHidden();
+      return;
+    }
+    if (!content) throw new Error("Missing content");
+    guard?.();
+    const options = { mtime: op.mtimeMs };
+    await adapter.writeBinary(target, content.slice().buffer, options);
+    await this.scanHidden();
   }
   async apply(op: Op, content?: Bytes, expected?: string | null) {
     const { vault, workspace } = this.app;
@@ -353,6 +563,13 @@ export class VaultAdapter implements Disk {
     };
     guard();
     if (this.ignored(target)) throw new Error("Protected local path");
+    if (
+      this.concealed(target) ||
+      (op.kind === "rename" && this.concealed(path))
+    ) {
+      await this.applyHidden(op, path, target, content, expected, guard);
+      return;
+    }
     if (op.kind !== "delete") {
       await this.prepareTarget(target);
       await this.folders(target);
