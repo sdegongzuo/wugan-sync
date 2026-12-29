@@ -4,7 +4,7 @@
 
 ## 1. 目标与边界
 
-面向个人 Obsidian 知识库（0–30,000+ 篇笔记，从空库起步到大型知识库，2–5 台设备），运行在桌面 Electron 与移动端 WebView（建议 `minAppVersion >= 1.5.0`）。
+面向个人 Obsidian 知识库（0–30,000+ 篇笔记，从空库起步到大型知识库，2–5 台设备），运行在桌面 Electron 与移动端 WebView（要求 `minAppVersion >= 1.5.0`，`manifest.json` 与 `versions.json` 保持同步）。
 
 | 场景               | 目标体验                          | 设计手段                                           |
 | :----------------- | :-------------------------------- | :------------------------------------------------- |
@@ -23,12 +23,12 @@
 1. **本地优先**：Obsidian 里的文件是唯一事实来源，远端只是可合并的副本。
 2. **私有对象仓库**：远端不将笔记原样散落在桶根目录，而是采用插件自管理的私有对象仓库（内容寻址 blob/分片 + 设备提交流 + 快照）；如需人工浏览远端内容，后续可提供独立只读导出工具。
 3. **不可变对象**：blob、分片、manifest、commit、snapshot 一旦写入就不修改；每台设备只覆盖自己的 `head.json`。
-4. **单写者流**：每台设备只写自己的提交流，天然避开 OSS 不支持 `If-Match` 条件写的问题。
+4. **单写者流**：每台设备只写自己的提交流，天然避开对象存储普遍缺少通用 `If-Match` 条件写的问题。
 5. **内容寻址**：重命名/移动只改元数据，不传输正文。
 6. **浏览器优先**：只使用 Web API 与 Obsidian API，不依赖 Node.js 内置模块，默认兼容移动端。
 7. **失败可恢复**：先写分片/blob，再写 commit，最后更新 head；任何一步中断都不会破坏已提交状态。
 8. **核心纯函数化**：协议、合并、状态转换不依赖 Obsidian，便于单元测试和多设备模拟。
-9. **零信任远端与凭据隔离**：文件名、路径、正文默认全部端到端加密；设备 ID 与云存储密钥绝不落入 Vault 目录的 `data.json`。
+9. **零信任远端与凭据隔离**：文件名、路径、正文默认全部端到端加密；设备 ID 与云存储密钥绝不落入 Vault 目录的 `data.json`，本地状态严格按 `app.appId` 隔离。
 
 ## 3. 技术选型（最新稳定方案）
 
@@ -38,11 +38,11 @@
 | 构建        | esbuild 0.28，CJS 单文件 `main.js`                                                 | Obsidian 插件标准产物，构建快                             |
 | 规范/格式化 | Biome 2                                                                            | 一体化 lint + format，速度快                              |
 | 单元测试    | Vitest + fake-indexeddb                                                            | ESM/TS 原生、快、适合纯核心与 IndexedDB 测试              |
-| 本地状态    | 原生 IndexedDB + 内存 write-through 索引 + `navigator.locks`                       | 单事务批量写、防多实例并发，无多余封装层                  |
+| 本地状态    | 原生 IndexedDB（按 `app.appId` 分库）+ 内存 write-through 索引 + Web Locks/租约锁  | 多 Vault 严格隔离、单事务批量写、防多实例并发             |
 | 加密        | Web Crypto 原生 `AES-256-GCM` + `PBKDF2-SHA256`（600k）+ 信封加密（`HKDF-SHA256`） | 零 WASM/Worker 打包负担、iOS 零 OOM；预留 `argon2id` 扩展 |
 | 压缩        | 原生 `CompressionStream("gzip")`                                                   | 只压缩 commit/snapshot 元数据与本地文本基线，不压缩正文   |
 | 网络        | Obsidian `requestUrl` 优先，`RemoteStore` 抽象                                     | 避免 CORS，不依赖 Node 内置模块                           |
-| 三方合并    | `node-diff3` + 段落内句/词级二次合并（封装在 `ConflictResolver`）                  | 兼顾标准行级合并与中文长段落无感合并                      |
+| 三方合并    | `node-diff3` + 无 lookbehind 句/词级二次合并（封装在 `ConflictResolver`）          | 兼容老 iOS WebView，兼顾中文长段落无感合并                |
 | UI          | Obsidian 原生 DOM/Setting API                                                      | 无额外框架、移动端一致                                    |
 
 目标运行环境：桌面 Electron + 移动端 WebView；不引入 Node.js 内置模块、不依赖 Electron 专属 API。
@@ -51,13 +51,13 @@
 
 ```mermaid
 flowchart TD
-    UI["Obsidian 生命周期 / 设置页 / 状态栏"] --> SCH["Scheduler 调度器 (navigator.locks)"]
+    UI["Obsidian 生命周期 / 设置页 / 状态栏"] --> SCH["Scheduler 调度器 (Web Locks / 租约锁)"]
     SCH --> ENG["SyncEngine 同步引擎"]
     ENG --> LOC["LocalVaultAdapter 本地文件适配"]
-    ENG --> STATE["StateStore (IndexedDB)"]
+    ENG --> STATE["StateStore (wugan-sync-<appId>)"]
     ENG --> CRYPTO["CryptoProvider (Web Crypto)"]
     ENG --> REMOTE["RemoteStore 接口"]
-    REMOTE --> S3["S3 兼容适配器 (OSS/R2/AWS/COS/MinIO)"]
+    REMOTE --> S3["S3 / OSS 兼容适配器 (OSS/R2/AWS/COS/MinIO)"]
     REMOTE --> WD["WebDAV 适配器 (后续)"]
     ENG --> CONFLICT["ConflictResolver 分层冲突合并"]
     ENG --> SNAP["SnapshotManager 快照/断层恢复"]
@@ -66,9 +66,9 @@ flowchart TD
 模块边界：
 
 - `src/core/`：纯类型、错误、ID、路径规范化与因果向量工具，不导入 Obsidian。
-- `src/local/`：Vault 事件监听、活跃编辑器保护、本地 IndexedDB 状态与设备私有凭据存储。
-- `src/crypto/`：KDF、信封加密、AEAD、单对象/分片编解码，不接触网络。
-- `src/remote/`：`RemoteStore` 接口 + S3 适配器，后续可替换成 WebDAV。
+- `src/local/`：Vault 事件监听、活跃编辑器保护、按 `app.appId` 隔离的本地 IndexedDB 状态与私有凭据存储。
+- `src/crypto/`：KDF、信封加密、18B 二进制信封 AEAD、独立分片与确定性 nonce 派生，不接触网络。
+- `src/remote/`：`RemoteStore` 接口 + S3/OSS 适配器，后续可替换成 WebDAV。
 - `src/sync/`：commit 编解码、拉取/推送、分层冲突合并、快照/断层追赶、同步状态机。
 - `src/ui/`：设置页、状态栏、Notice。
 - `src/main.ts`：只做组装和生命周期注册。
@@ -106,18 +106,20 @@ interface VaultMeta {
     kdf: "pbkdf2-sha256" | "argon2id"; // v1 默认 "pbkdf2-sha256"
     params: Record<string, number>;    // 如 { iterations: 600000 }
     salt: string;                      // base64(16B)
-    wrappedMasterKey: string;          // 用 KDF 派生的 KEK 加密的 32B 随机 vaultMasterKey（nonce||ct||tag）
-    keyCheck: string;                  // 用 metaKey 加密固定常量 "wugan-key-check-v1"（AAD=vaultId）
+    wrappedMasterKey: string;          // base64(12B nonce || ct || 16B tag)，由 KEK 包裹随机 32B vaultMasterKey
+    keyCheck: string;                  // base64(12B nonce || ct || 16B tag)，由 metaKey 加密 "wugan-key-check-v1"（AAD=vaultId）
   };
 }
 ```
 
 不包含明文密码、原始密钥、文件名或正文。
 
-**空桶并发初始化防脑裂规则**：
-1. 首次初始化空桶写入 `wugan/vault.json` 时，优先附带 `If-None-Match: *` 条件头（AWS S3、Cloudflare R2、阿里云 OSS 均支持）。
-2. 若后端返回 `412 Precondition Failed`，说明另一台设备已抢先初始化，本机立即 `GET wugan/vault.json` 并按云端配置校验口令。
-3. 若后端不支持条件写，则采用「先 `GET` 确认不存在 → `PUT` → 延迟 500ms 再 `GET` 回读校验 `vaultId`」兜底；回读 `vaultId` 与本地不一致时，放弃本地刚生成的密钥并改用云端 `vault.json`。
+**空桶并发初始化防脑裂规则（按 Provider 适配条件创建）**：
+1. 首次初始化空桶写入 `wugan/vault.json` 时，调用 `put(..., { createOnly: true })`：
+   - AWS S3 / Cloudflare R2 / MinIO 等标准 S3 后端：映射为 `If-None-Match: *`；
+   - 阿里云 OSS：映射为 `x-oss-forbid-overwrite: true`（S3 兼容端点如不支持 `If-None-Match: *` 则走 OSS 专用头）。
+2. 若后端返回 `412 Precondition Failed` 或 `409 Conflict`（对象已存在），说明另一台设备已抢先初始化，本机立即 `GET wugan/vault.json` 并按云端配置校验口令。
+3. 若后端不支持条件创建头，则降级为「先 `GET` 确认不存在 → `PUT` → 延迟 500ms 再 `GET` 回读校验 `vaultId`」作为最后防线；回读 `vaultId` 与本地不一致时，放弃本地刚生成的密钥并改用云端 `vault.json`。
 
 ### 5.2 `head.json`
 
@@ -154,14 +156,14 @@ interface Commit {
 type BlobRef =
   | {
       kind: "single";
-      blobId: string;        // 加密模式为密文字节 SHA-256；明文模式为明文 SHA-256
+      blobId: string;        // 加密模式为完整存储对象字节 SHA-256；明文模式为明文 SHA-256
       plainSha256: string;
       plainSize: number;
       cipherSize: number;
     }
   | {
       kind: "chunked";
-      manifestBlobId: string; // 指向加密的 ChunkManifest 对象
+      manifestBlobId: string; // 指向加密的 ChunkManifest 存储对象 SHA-256
       plainSha256: string;
       plainSize: number;
       chunkSize: number;      // 固定 4 MiB
@@ -185,38 +187,51 @@ type Op =
 - **v1 不同步空文件夹**：不定义 `mkdir` / `rmdir` op；删除目录下最后一个文件后按平台习惯保留或清理空父目录，避免各端目录树语义漂移。
 - **路径规范化（`normalizeSyncPath`）**：所有写入 Commit、Snapshot 与 IndexedDB `files` 的路径必须：
   1. 统一分隔符为 `/`、去除首尾 `/`、拒绝 `..` 与控制字符；
-  2. 强制执行 `path.normalize("NFC")`（消除 macOS NFD 分解字符导致的幽灵重复文件）；
+  2. 强制执行 `canonicalPath.normalize("NFC")`（使用 `String.prototype.normalize`，严禁误用 Node `path` 模块），消除 macOS NFD 分解字符导致的幽灵重复文件；
   3. 在本地 `files` 表维护 `foldPath = canonicalPath.toLowerCase()` 二级索引，用于 macOS/Windows 大小写碰撞检测。
 
-### 5.4 Blob 与大文件独立内容寻址分片
+### 5.4 统一二进制加密信封与大文件独立分片
 
-为了避免 Obsidian `requestUrl` 全量 `ArrayBuffer` 缓冲导致移动端 OOM，并避开 S3 Multipart Upload 单片 ≥ 5 MiB 的协议下限，大文件采用**独立分片对象 + Manifest**：
+#### 统一加密对象二进制信封（18B 明文头，无循环依赖）
+所有加密对象（`blob-single`、`blob-chunk`、`blob-manifest`、`commit`、`snapshot`）均采用同一套定长明文头格式，所有 AEAD nonce 统一为 **96-bit（12 字节）**：
 
+```text
+Offset  Size   Field
+0       4B     magic       = ASCII "WGN1" (0x57 0x47 0x4E 0x31)
+4       1B     objectType  = 0x01(blob-single) | 0x02(blob-chunk) | 0x03(blob-manifest) | 0x04(commit) | 0x05(snapshot)
+5       1B     flags       = 0x00（预留位）
+6       12B    nonce       = 该对象独立的 96-bit AES-256-GCM nonce（明文存放）
+18      N B    ciphertext  = AES-256-GCM 密文
+18+N    16B    tag         = AES-256-GCM 认证标签
+```
+
+- **对象 ID 定义**：加密模式下 `blobId = SHA-256(完整存储对象字节)`（包含 18B 明文头 + 密文 + 16B tag）；明文模式下 `blobId = SHA-256(明文字节)`。
+- **AAD 严格绑定**（解密方先读取 18B 明文头取得 `nonce` 再构造 AAD，彻底消除循环依赖）：
+  - `blob-single` / `blob-manifest` / `commit` / `snapshot`：`AAD = encode("WGN1", vaultId, objectType, nonce)`
+  - `blob-chunk`：`AAD = encode("WGN1", vaultId, objectType, manifestNonce, chunkIndex, totalChunks, chunkNonce)`（其中 `manifestNonce` 取自 `ChunkManifest` 对象明文头 `[6..18)`，`chunkNonce` 取自当前分片对象明文头 `[6..18)`，防止分片被篡改、重排、截断或跨文件移植）。
+
+#### 大文件独立内容寻址分片
+为了避免 Obsidian `requestUrl` 全量 `ArrayBuffer` 缓冲导致移动端 OOM，并避开 S3 Multipart Upload 单片 ≥ 5 MiB 的协议下限：
 - `SINGLE_BLOB_MAX_PLAIN_BYTES = 4 * 1024 * 1024`（4 MiB）。
-- **明文 `<= 4 MiB`**：保持单对象存储于 `wugan/blobs/<blobId>`（`kind: "single"`）。
-- **明文 `> 4 MiB`**：按 `4 MiB` 切分为独立分片，**每片独立加密并独立上传**为 `wugan/blobs/<chunkBlobId>`；再将分片清单 `ChunkManifest` 用 `metaKey` 加密后写入 `wugan/blobs/<manifestBlobId>`：
+- **明文 `<= 4 MiB`**：直接打包为 `objectType = 0x01` 单对象写入 `wugan/blobs/<blobId>`。
+- **明文 `> 4 MiB`**：按 `4 MiB` 切分为独立分片，每片打包为 `objectType = 0x02` 写入 `wugan/blobs/<chunkBlobId>`；再将分片清单 `ChunkManifest` 用 `metaKey` 打包为 `objectType = 0x03` 写入 `wugan/blobs/<manifestBlobId>`：
 
 ```ts
 interface ChunkManifest {
   formatVersion: 1;
-  manifestNonce: string;      // base64(16B)，绑定整份文件的 AAD 根
   plainSha256: string;
   plainSize: number;
   chunks: Array<{
     index: number;            // 0..chunkCount-1
-    blobId: string;           // 该分片密文字节 SHA-256
+    blobId: string;           // 该分片完整存储对象字节的 SHA-256
     plainSize: number;
-    cipherSize: number;
+    cipherSize: number;       // 含 18B 明文头与 16B tag
   }>;
 }
 ```
 
-- **单次请求体积封顶**：每次 `requestUrl` 传输严格不超过 `4 MiB + 28 B`（`nonce(12) + tag(16)`），天然支持大文件按片断点续传。
-- **AAD 严格绑定**：
-  - 单对象：`AAD = encode("wugan-v1", vaultId, "blob-single", blobNonce)`
-  - 分片对象：`AAD = encode("wugan-v1", vaultId, "blob-chunk", manifestNonce, chunkIndex, totalChunks)`（防止分片被篡改、重排、截断或跨文件移植）
-  - Manifest 对象：`AAD = encode("wugan-v1", vaultId, "blob-manifest", manifestNonce)`
-- **不做跨设备去重，也不维护跨周期 `blobsMeta` 复用表**：加密模式坚持标准随机 nonce；重命名/移动由 `rename` op 保证零正文流量，同时彻底根除「本地复用旧 blobId 撞上远端 GC 删除」的悬空指针竞态。
+- **单次请求体积封顶**：每次 `requestUrl` 传输严格不超过 `4 MiB + 34 B`（18B 明文头 + 16B tag），天然支持大文件按片断点续传。
+- **不做跨设备去重，也不维护跨周期 `blobsMeta` 复用表**：加密模式坚持标准随机种子；重命名/移动由 `rename` op 保证零正文流量，同时根除「本地复用旧 blobId 撞上远端 GC 删除」的悬空指针竞态。
 
 ## 6. 同步协议
 
@@ -272,7 +287,9 @@ sequenceDiagram
 ### 6.3 冷启动、超窗口降级追赶（`SNAPSHOT_CATCHUP`）与僵尸设备清理
 
 - 任意设备每累计 200 个 commit 或每 24 小时，后台生成一次全量快照：`snapshots/<snapshotId>.json.gz[.enc]`，包含完整规范化文件表、`BlobRef` 和生成时的 `seen` 向量。
-- 快照不可变；`snapshotId` 包含 `<createdAtMs>-<deviceId>-<contentHash>`。选择快照时不依赖单一时钟，而是筛选格式版本/vaultId 匹配、因果 `seen` 不被其他候选支配、且从该 `seen` 到当前 heads 之间所需 commit 仍完整保留的快照。
+- 快照不可变；`snapshotId` 包含 `<createdAtMs>-<deviceId>-<contentHash>`。选择快照时不依赖单一时钟，而是：
+  1. 筛选格式版本 / `vaultId` 匹配、且从其 `seen` 到当前 heads 之间所需 commit 仍完整保留的候选快照；
+  2. 选择因果 `seen` 不被其他候选支配的快照；若存在多个互不支配的并发快照，按确定性 tie-breaker **`(createdAtMs DESC, deviceId ASC, contentHash ASC)`** 择一，保证多设备收敛到同一快照。
 
 **长期离线设备复活状态机（`SNAPSHOT_CATCHUP`）**：
 当新设备冷启动，或任意远端设备 `d` 满足 `localSeen[d] < remoteHead[d].minRetainedSeq - 1`（且 `minRetainedSeq > 1`），或本机自身的远端 `head` 已被归档清理时，自动进入降级追赶流程，绝不因缺口报错卡死：
@@ -298,7 +315,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **L0 快速通道** | `local === remote` 或单边等于 `base` | 直接快进，零计算开销 |
 | **L1 行级合并** | 双方均修改文本 | 按 `\n` 切分调用 `node-diff3`；无冲突块则直接输出 |
-| **L2 句/词级二次合并** | L1 存在冲突块，且三方片段均 ≤ 64 KiB、非二进制 | 仅对冲突块做细粒度切分：优先按中英文句读标点 `/(?<=[。！？；.!?;，,\n])/` 切分跑三方合并；若仍冲突，尝试 `Intl.Segmenter(undefined, { granularity: "word" })` |
+| **L2 句/词级二次合并** | L1 存在冲突块，且三方片段均 ≤ 64 KiB、非二进制 | 仅对冲突块做细粒度切分：先用**无 lookbehind 捕获组** `split(/([。！？；.!?;，,\n])/)` 将标点拼回前段跑三方合并（兼容 iOS < 16.4）；若仍冲突，对 `Intl.Segmenter` 做特性检测（`typeof Intl !== "undefined" && "Segmenter" in Intl`），支持时按词切分再合并，不支持则直接回退 L3 |
 | **L3 硬冲突双保留** | L2 仍有重叠编辑、缺少 `base`、超时或未通过语法护栏 | 保留本地内容（**绝不向活跃编辑器插入 `<<<<<<<`**），远端写入 `原名.conflict-<deviceId>-<YYYYMMDD-HHmmss>.md` 并轻提示 |
 
 **L2 语法安全护栏（任一不满足即直接回退 L3）**：
@@ -324,9 +341,9 @@ sequenceDiagram
 - commit key 使用 12 位补零序号，读取方用一次 List + `StartAfter` 定位缺口，避免每个 commit 一次 List。
 - 离线很久产生大量 commit 时，后续版本可增加不可变 segment 对象打包连续 seq 区间；v1 先用单 commit 对象，保持协议简单。
 
-### 6.6 崩溃恢复与 Outbox 加密幂等
+### 6.6 崩溃恢复与 Outbox 分片确定性幂等
 
-本地 IndexedDB 维护 `outbox`，在任何远端写入前先持久化本次待提交内容与**确定性加密材料**：
+本地 IndexedDB 维护 `outbox`，在任何远端写入前先持久化本次待提交内容与 **16B 随机加密种子 `fileSeedBase64`**：
 
 ```text
 Preparing -> BlobsUploaded -> CommitUploaded -> HeadUploaded -> Ack
@@ -341,7 +358,7 @@ interface OutboxEntry {
     path: string;
     plainSha256: string;
     kind: "single" | "chunked";
-    nonceBase64: string;        // 单对象 blobNonce 或分片 manifestNonce
+    fileSeedBase64: string;     // CSPRNG 16B 随机种子，用于 HKDF 确定性派生全部 12B nonce
     targetBlobIds: string[];    // 含 manifestBlobId 与各 chunkBlobId
     uploadedIndices: number[];  // 支持大文件分片断点续传
   }>;
@@ -349,8 +366,16 @@ interface OutboxEntry {
 }
 ```
 
+**确定性 12B Nonce 派生规则（HKDF-SHA256）**：
+- 单对象：`blobNonce = HKDF-SHA256(ikm = fileSeed, salt = vaultId, info = "wugan-single-nonce-v1", len = 12)`
+- 分片对象：
+  - `manifestNonce = HKDF-SHA256(ikm = fileSeed, salt = vaultId, info = "wugan-manifest-nonce-v1", len = 12)`
+  - `chunkNonce(i) = HKDF-SHA256(ikm = fileSeed, salt = vaultId, info = "wugan-chunk-nonce-v1" || uint32BE(i), len = 12)`
+
+由此保证：跨文件由 128-bit 随机 `fileSeed` 隔离，同文件内不同分片绝不复用 `(contentKey, nonce)`；且任意分片在崩溃重启后重算出的密文与 `blobId` **严格比特级一致**，无需在 `outbox` 存 N 个独立 nonce。
+
 恢复规则：
-- **崩溃在 `Preparing`**：检查每个待传文件的当前磁盘 `plainSha256`。若一致，**必须复用 `nonceBase64`** 重新加密并跳过 `uploadedIndices` 已上传分片，保证产物 `blobId` 比特级一致、不产生孤儿密文；若磁盘已被用户再次改动，直接作废本次 `Preparing` 草稿，重新打包当前最新状态。
+- **崩溃在 `Preparing`**：检查每个待传文件的当前磁盘 `plainSha256`。若一致，**复用 `fileSeedBase64`** 派生相同 nonce 并跳过 `uploadedIndices` 已上传分片，保证 `chunkBlobId` 和 `manifestBlobId` 比特级一致、不产生孤儿密文；若磁盘已被用户再次改动，直接作废本次 `Preparing` 草稿，重新打包当前最新状态。
 - **崩溃在 `BlobsUploaded` / `CommitUploaded` / `HeadUploaded`**：冻结的 commit 内容不可变更，严格按原 `seq` 和 `commitBytesSha256` 续传到 `Ack`；期间新产生的本地编辑一律进入 `seq + 1`。
 - **防覆盖校验**：启动扫描 `outbox` 恢复半提交时，若远端同一 `seq` 内容 hash 与 `outbox` 不一致，立即停止同步并报告损坏，绝不自动覆盖。
 
@@ -362,30 +387,35 @@ interface OutboxEntry {
   - Snapshot：至少保留最近 3 个有效快照或 30 天；快照引用的所有 blob/manifest/chunk 全部视为 pinned。
 - **无锁安全 GC 状态机（Mark → Recheck → Sweep）**：
   1. **`SnapshotHeadsT0`**：`List wugan/heads/`，记录所有设备的 `(deviceId, etag)` 映射 `headsAtT0`。
-  2. **`BuildReachableSet`**：遍历全部保留期内的 `snapshots/`、`commits/` 与本地 `outbox`，收集可达引用集合 `ReachableSet`；遇到 `kind: "chunked"` 时必须展开 `manifestBlobId` 及其全部 `chunks[].blobId`。
+  2. **`BuildReachableSet`**：遍历 `wugan/snapshots/` 全部保留快照、**`wugan/commits/` 下全部现存 commit 对象**（不仅限于 `heads` 当前指向，防止漏掉已上传 commit 但尚未更新 head 的半提交对象）以及本地 `outbox`，收集可达引用集合 `ReachableSet`；遇到 `kind: "chunked"` 时必须展开 `manifestBlobId` 及其全部 `chunks[].blobId`。
   3. **`ScanCandidates`**：列举 `wugan/blobs/`，仅挑选 `blobId ∉ ReachableSet` 且对象年龄大于 **37 天**（`30 天保留期 + 7 天安全缓冲`）的候选对象。
   4. **`PreSweepRecheck`（防并发竞态屏障）**：执行删除前再次 `List wugan/heads/` 得到 `headsAtT1`。**只要任意设备的 `etag` 相对 `headsAtT0` 发生变化或出现新设备，立即中止本轮 Sweep**，不删除任何对象。
   5. **`ExecuteSweep`**：按批删除（单次上限 500 个），遇错立即停止。
 
-## 7. 本地状态（IndexedDB）与凭据隔离
+## 7. 本地状态（按 Vault 隔离的 IndexedDB）与凭据隔离
 
-### 7.1 凭据与设备身份隔离（严禁落入 `data.json`）
+### 7.1 多 Vault 命名空间与凭据隔离（严禁落入 `data.json`）
 
-Obsidian 插件默认的 `.obsidian/plugins/wugan-sync/data.json` 位于 Vault 目录内，极易随网盘备份或 Git 泄露，甚至在跨设备复制时造成两台设备共用同一 `deviceId`（直接击穿单写者日志假设）。因此强制分层存储：
-- **仅存设备本地（IndexedDB / `localStorage` / 平台安全存储，绝不写入 Vault 目录）**：`deviceId`、S3 `accessKeyId` / `secretAccessKey`、以及 `extractable: false` 的 Web Crypto `CryptoKey`（派生后的 `vaultMasterKey` / `contentKey` / `metaKey`）。
+Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin 的 IndexedDB 和 `localStorage`。此外，插件默认的 `.obsidian/plugins/wugan-sync/data.json` 位于 Vault 目录内，极易随网盘备份或 Git 泄露，甚至在跨设备复制时导致两台设备共用同一 `deviceId`（击穿单写者日志假设）。
+
+因此强制以 Obsidian 本地 Vault 标识 **`app.appId`** 作为所有本地存储的隔离根（不依赖远端 `vaultId` 初始化顺序）：
+- **IndexedDB 数据库名**：`wugan-sync-${app.appId}`
+- **单机互斥锁名**：`wugan-sync:${app.appId}`
+- **`localStorage` 降级键前缀**：`wugan-sync:${app.appId}:*`
+- **仅存设备本地（绝不写入 Vault 目录的 `data.json`）**：`deviceId`、S3 `accessKeyId` / `secretAccessKey`、以及 `extractable: false` 的派生子密钥 `contentKey` / `metaKey`。
 - **可存 `data.json`**：仅放非敏感、可跨端共享的偏好设置（如防抖时长、忽略规则、状态栏显示选项）。
 
-### 7.2 IndexedDB 数据库 `wugan-sync`
+### 7.2 IndexedDB 数据库 `wugan-sync-${app.appId}`
 
-独立数据库 `wugan-sync`，精简为 5 张表（不缓存二进制附件、不维护跨周期 `blobsMeta`）：
+每个本地 Vault 拥有独立的 5 表数据库（不缓存二进制附件、不维护跨周期 `blobsMeta`）：
 
-| store           | key      | value                                                                                 |
-| :-------------- | :------- | :------------------------------------------------------------------------------------ |
-| `meta`          | 固定 key | `schemaVersion`、`vaultId`、`deviceId`、`seen` 向量、`crypto` 参数、不可导出 `CryptoKey` |
-| `files`         | `path`   | 已同步文件表：`blob`（`BlobRef`）、`foldPath`（索引）、`mtimeMs`、`lastCommit`        |
-| `pending`       | `opId`   | 待推送 op、重试次数、创建时间                                                         |
-| `outbox`        | `seq`    | 待提交 commit 字节/hash、确定性加密 `nonceBase64`、分片上传进度、当前状态             |
-| `textBaseCache` | `blobId` | **仅存 Markdown 文本基线**（gzip 压缩，20–50 MiB 有界 LRU），绝不缓存二进制附件       |
+| store           | key      | value                                                                                         |
+| :-------------- | :------- | :-------------------------------------------------------------------------------------------- |
+| `meta`          | 固定 key | `schemaVersion`、`vaultId`、`deviceId`、`seen` 向量、`crypto` 参数、不可导出 `contentKey/metaKey` |
+| `files`         | `path`   | 已同步文件表：`blob`（`BlobRef`）、`foldPath`（索引）、`mtimeMs`、`lastCommit`                |
+| `pending`       | `opId`   | 待推送 op、重试次数、创建时间                                                                 |
+| `outbox`        | `seq`    | 待提交 commit 字节/hash、`fileSeedBase64`、分片上传进度、当前状态                             |
+| `textBaseCache` | `blobId` | **仅存本机 Markdown 文本基线**（gzip 压缩，20–50 MiB 有界 LRU），仅服务本机三方合并，不跨设备共享 |
 
 写入策略：
 - 启动时把 `files` 索引加载到内存 Map，运行期 write-through。
@@ -403,22 +433,23 @@ Obsidian 插件默认的 `.obsidian/plugins/wugan-sync/data.json` 位于 Vault �
 1. **默认开启端到端加密（信封加密架构）**：
    - 初始化 Vault 时，由 CSPRNG 生成随机 32 字节 **`vaultMasterKey`**；
    - 用户口令 + `vault.json` 中随机 16 字节 `salt`，经原生 Web Crypto **`PBKDF2-SHA256`（600,000 次迭代）** 派生出 **`kek`（Key Encryption Key）**；
-   - 使用 `kek` 加密包裹 `vaultMasterKey` 得到 `wrappedMasterKey` 写入 `vault.json`（`kdf` 字段预留 `"argon2id"` 以便未来按需升级，v1 不引入 WASM/Worker 负担）。
+   - 使用 `kek`（12B 随机 nonce）加密包裹 `vaultMasterKey` 得到 `wrappedMasterKey` 写入 `vault.json`（`kdf` 字段预留 `"argon2id"` 以便未来按需升级，v1 不引入 WASM/Worker 负担）。
 2. **子密钥派生与口令校验**：
-   - `HKDF-SHA256(vaultMasterKey, info)` 派生出 `contentKey`、`metaKey` 两把子密钥；
-   - `vault.json` 中的 `keyCheck` 使用 `metaKey` 加密固定常量 `"wugan-key-check-v1"`（AAD 绑定 `vaultId`）；新设备接入或解锁时先解密校验 `keyCheck`，口令错误立即明确提示。
+   - `HKDF-SHA256(vaultMasterKey, info)` 派生出 `contentKey`、`metaKey` 两把子密钥（`extractable: false`）；
+   - 派生完成后立即清零内存中的 32B 原始 `vaultMasterKey`；
+   - `vault.json` 中的 `keyCheck` 使用 `metaKey`（12B 随机 nonce）加密固定常量 `"wugan-key-check-v1"`（AAD 绑定 `vaultId`）；新设备接入或解锁时先解密校验 `keyCheck`，口令错误立即明确提示。
 3. **对象级标准 `AES-256-GCM`**：
-   - commit / snapshot 使用随机 96-bit nonce；
-   - 单对象 blob 与大文件 4 MiB 独立分片均使用独立随机 96-bit nonce 与严格 AAD 绑定（见 5.4）。
+   - 所有加密对象统一使用 5.4 定义的 **18B 明文头二进制信封** + 12B（96-bit）nonce + 严格 AAD 绑定。
 4. **加密范围**：
    - blob / 分片：正文加密；
    - commit / snapshot / ChunkManifest：文件名、路径、元数据加密；
    - `head` 与 `vault.json`：仅含设备 id、序号、KDF 参数与加密后的 `wrappedMasterKey`/`keyCheck`，不含路径/正文。
-5. **完整性与密钥驻留**：
+5. **完整性与密钥驻留（含旧 WebView 降级）**：
    - 解密后校验内容 hash 与 `plainSha256` / `blobId` 对应关系；损坏对象拒绝覆盖本地文件并标记为待恢复；
-   - 解锁后的 `CryptoKey` 以 `extractable: false` 存于本地 IndexedDB，锁定/卸载时清除。
-6. **零迁移修改密码**：
-   - 受益于信封加密，用户修改口令时只需用新口令派生的 `newKek` 重新包裹同一个 32 字节 `vaultMasterKey` 并更新 `vault.json`，**< 100ms 完成，无需重传任何历史 blob 或 commit**。
+   - 日常仅将 `extractable: false` 的 `contentKey` / `metaKey` 存入当前 Vault 的 IndexedDB；若老版本 WebView 不支持向 IndexedDB 结构化克隆 `CryptoKey`，则降级为仅内存驻留（重启插件后重新输入口令解锁），锁定/卸载时立即清除。
+6. **零迁移修改密码（自洽无冲突）**：
+   - 修改口令时**强制要求用户输入「旧口令 + 新口令」**：用旧口令临时派生 `oldKek` 解包 `vault.json` 中的 `wrappedMasterKey` 还原内存中的 32B 原始 `vaultMasterKey`，立即用新口令派生的 `newKek` 重新加密包裹写回 `vault.json`，随后立即 `fill(0)` 清零内存中的原始字节；
+   - 整个过程 **< 100ms 完成，无需重传任何历史 blob 或 commit**，且与日常仅存 `extractable: false` 子密钥完全自洽。
 7. **密码丢失不可恢复**：明确提示用户保存恢复密码；不提供后门密钥托管。
 
 ## 9. 调度与无感体验
@@ -438,9 +469,11 @@ Obsidian 插件默认的 `.obsidian/plugins/wugan-sync/data.json` 位于 Vault �
 - 只有不可自愈错误弹 Notice：凭证失效、桶权限拒绝、密码错误、远端格式不兼容、快照缺失。
 - 普通离线/超时/重试只在状态栏展示，不打断写作。
 
-### 9.3 调度器与单机并发锁
+### 9.3 调度器与单机并发锁（含降级）
 
-- 同步引擎入口统一通过 **`navigator.locks.request("wugan-sync:" + vaultId, { ifAvailable: true }, ...)`** 获取单机互斥锁，天然防止桌面多窗口或重入并发写坏 `outbox` 和 IndexedDB。
+- 同步引擎入口按当前 Vault 获取单机互斥锁：
+  - 优先使用 `navigator.locks?.request("wugan-sync:" + app.appId, { ifAvailable: true }, ...)`；
+  - 若运行环境不支持 Web Locks，降级为基于 `wugan-sync-${app.appId}`（或带 `app.appId` 前缀的 `localStorage`）的 **TTL 租约锁**（心跳续租 + 超时抢占），天然防止同库多窗口或重入并发写坏 `outbox` 和 IndexedDB，且不阻塞同一机器上的其他 Vault。
 - 同一时刻只允许一个同步循环；正在同步时新事件只标记 `dirty`，结束后补跑。
 - 本地写入优先于远端拉取，避免用户刚写的内容被远端旧版本覆盖。
 - 同步循环可取消：插件卸载、切换 vault、锁定/修改密码时立即触发 `AbortController` 并清理定时器。
@@ -451,7 +484,7 @@ Obsidian 插件默认的 `.obsidian/plugins/wugan-sync/data.json` 位于 Vault �
 
 ```ts
 interface PutOptions {
-  ifNoneMatch?: "*"; // 仅用于 vault.json 首次防脑裂初始化；后端不支持时降级回读校验
+  createOnly?: boolean; // 仅用于 vault.json 首次防脑裂初始化（S3/R2 映射为 If-None-Match: *，OSS 映射为 x-oss-forbid-overwrite: true）
   signal?: AbortSignal;
 }
 
@@ -469,12 +502,12 @@ interface RemoteStore {
 }
 ```
 
-S3 兼容适配器（v1 首选）：
+S3 / OSS 兼容适配器（v1 首选）：
 
 - 传输优先走 Obsidian `requestUrl`，避免浏览器 CORS 问题，且不依赖 Node.js 内置模块。
 - 大文件已拆分为独立 4 MiB 分片对象，无需 S3 Multipart Upload（避开 5 MiB 分片下限与 `requestUrl` OOM）。
 - 支持 SigV4 签名；HTTPS 下可选 `UNSIGNED-PAYLOAD` 减少移动端上传前 SHA-256 计算，网关拒绝时自动回退。
-- 阿里云 OSS：默认 Virtual-Hosted Style；`DeleteObjects` 必须带 `Content-MD5`；批量删除按 500–1000 个 key 分片。
+- 阿里云 OSS：默认 Virtual-Hosted Style；`createOnly` 映射为 `x-oss-forbid-overwrite: true`；`DeleteObjects` 必须带 `Content-MD5`；批量删除按 500–1000 个 key 分片。
 - 由于采用单写者 head + 不可变 blob，**日常同步不依赖 `If-Match` 条件写，也不需要 `CopyObject` 重命名**：OSS 原生可用，重命名零流量由内容寻址天然保证。
 - 对 `wugan/heads/`、`wugan/snapshots/`、`wugan/vault.json` 请求带 `Cache-Control: no-cache`，避免自定义域名/CDN 缓存陈旧 ETag。
 - 重试：对 429/503/网络超时做指数退避 + 抖动；上传并发双车道（小文件 16；大文件分片桌面 4 / 移动 2）。
@@ -483,23 +516,23 @@ S3 兼容适配器（v1 首选）：
 
 ## 11. 测试与验证策略
 
-- **单元测试**：schema 校验、路径 NFC 规范化与大小写碰撞裁决、commit 编解码、因果向量比较、分层三方合并（含中文长段落、Frontmatter/代码围栏护栏、Delete vs. Modify）、快照选择、信封加密与分片 AEAD 固定测试向量。
-- **假远端与故障注入**：内存 `FakeRemoteStore` 模拟空库 0 文件初始化、空桶并发初始化脑裂、多设备并发、分片中断续传、丢包、重复 PUT、ETag 变化、超窗口断层复活（`SNAPSHOT_CATCHUP`）、GC 期间并发写入中止（`PreSweepRecheck`）。
-- **多设备仿真**：3 台设备并发修改同一文件、离线超 30 天重连、僵尸设备回收复活、删除与重命名竞争、大小写碰撞收敛。
-- **本地存储测试**：IndexedDB 适配器（`fake-indexeddb`）验证单事务批量提交、Outbox 确定性加密重试幂等与 schema 迁移。
-- **性能门槛**：万级文件无变更探针 0 次 IDB 写入；单篇笔记保存到远端 commit 可见 ≤ 300ms（同区 OSS 目标）；主线程同步逻辑单次 < 8ms；大文件上传单请求严格 ≤ 4 MiB + 28 B。
+- **单元测试**：schema 校验、路径 NFC 规范化（`String.prototype.normalize`）与大小写碰撞裁决、commit 编解码、因果向量比较、分层三方合并（含无 lookbehind 正则验证、中文长段落、Frontmatter/代码围栏护栏、Delete vs. Modify）、并发快照 tie-breaker、18B 加密信封 + 12B nonce + AAD、`fileSeed` HKDF 派生与旧/新口令信封改密固定测试向量。
+- **假远端与故障注入**：内存 `FakeRemoteStore` 模拟空库 0 文件初始化、空桶并发初始化脑裂（`createOnly` 与回读兜底）、多设备并发、分片崩溃重试 `blobId` 比特级一致、丢包、重复 PUT、ETag 变化、超窗口断层复活（`SNAPSHOT_CATCHUP`）、GC 扫描全量现存 commit 与并发写入中止（`PreSweepRecheck`）。
+- **多设备与多 Vault 仿真**：3 台设备并发修改同一文件、同一 origin 下多 Vault（不同 `app.appId`）IndexedDB/锁隔离、离线超 30 天重连、僵尸设备回收复活、删除与重命名竞争、大小写碰撞收敛。
+- **本地存储测试**：IndexedDB 适配器（`fake-indexeddb`）验证单事务批量提交、Outbox 确定性加密重试幂等、TTL 租约锁降级与 schema 迁移。
+- **性能门槛**：万级文件无变更探针 0 次 IDB 写入；单篇笔记保存到远端 commit 可见 ≤ 300ms（同区 OSS 目标）；主线程同步逻辑单次 < 8ms；大文件上传单请求严格 ≤ 4 MiB + 34 B。
 - **每个里程碑**：`pnpm typecheck`、`pnpm build`、`pnpm check`、`pnpm test` 全绿。
 
 ## 12. 实施路线图
 
-| 阶段   | 交付                                                                                                       | 验收标准                                                          |
-| :----- | :--------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------- |
-| **M0** | 脚手架、StateStore（5 表）、信封加密 CryptoProvider（PBKDF2-SHA256）、独立分片编解码、路径规范化、Vitest   | 单测覆盖编解码、信封加密/改密、分片 AAD、IndexedDB 迁移与凭据隔离 |
-| **M1** | S3 适配器、空库/空桶防脑裂初始化、单对象/分片推送与拉取、单设备端到端                                      | 0 篇起即可同步；大文件分片断点续传；无变更探针只 List heads       |
-| **M2** | 分层三方合并（L0–L3）、Modify > Delete、大小写碰撞、活跃编辑器保护、离线队列、Outbox 确定性崩溃恢复      | 多设备并发仿真 0 丢字；中文段落减少误冲突；崩溃重启比特级幂等续传 |
-| **M3** | 因果快照生成、`SNAPSHOT_CATCHUP` 断层降级追赶、僵尸 Head 清理与手动安全 GC（Dry-run + Recheck）            | 新设备冷启动与超 30 天离线复活不丢数据；GC 遇并发写入自动安全中止 |
-| **M4** | `navigator.locks` 调度、移动端切后台中止、状态栏、设置页、信封改密流程                                     | 切前台 < 1s 对齐；打字不卡顿；iOS 切后台无挂死；`data.json` 零密钥 |
-| **M5** | WebDAV 适配器 / 只读导出工具 / v2 自动后台 GC（可选）                                                      | 同一套核心协议在第二个存储后端通过集成测试                        |
+| 阶段   | 交付                                                                                                                | 验收标准                                                               |
+| :----- | :------------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------- |
+| **M0** | 脚手架（`minAppVersion` 1.5.0）、多 Vault 隔离 StateStore、信封加密与 18B 信封/HKDF 分片、`normalizeSyncPath`、Vitest | 单测覆盖 18B 信封/12B nonce/AAD、改密、多 Vault 隔离、无 lookbehind    |
+| **M1** | S3/OSS 适配器（`createOnly` 适配）、空库/空桶防脑裂初始化、单对象/分片推送与拉取、单设备端到端                       | 0 篇起即可同步；大文件分片断点续传；无变更探针只 List heads            |
+| **M2** | 分层三方合并（L0–L3 无 lookbehind）、Modify > Delete、大小写碰撞、活跃编辑器保护、Outbox `fileSeed` 崩溃恢复         | 多设备并发 0 丢字；中文段落减少误冲突；分片崩溃重启 `blobId` 比特一致  |
+| **M3** | 因果快照（含 tie-breaker）、`SNAPSHOT_CATCHUP` 断层降级追赶、僵尸 Head 清理与手动安全 GC（扫全量 commit + Recheck）  | 新设备冷启动与超 30 天离线复活不丢数据；GC 遇并发写入自动安全中止      |
+| **M4** | Web Locks/租约锁调度、移动端切后台中止、状态栏、设置页、旧/新口令改密流程                                           | 切前台 < 1s 对齐；打字不卡顿；iOS 切后台无挂死；`data.json` 零敏感字段 |
+| **M5** | WebDAV 适配器 / 只读导出工具 / v2 自动后台 GC（可选）                                                               | 同一套核心协议在第二个存储后端通过集成测试                             |
 
 ## 13. 刻意不做（v1 Non-Goals）
 
@@ -512,11 +545,11 @@ S3 兼容适配器（v1 首选）：
 
 ## 14. 已确定的产品决策
 
-1. v1 首发只做 S3 兼容后端（阿里云 OSS 深度适配，同时兼容 R2 / AWS / COS / MinIO）；WebDAV 放到 M5。
+1. v1 首发只做 S3/OSS 兼容后端（阿里云 OSS 深度适配 `x-oss-forbid-overwrite`，同时兼容 R2 / AWS / COS / MinIO）；WebDAV 放到 M5。
 2. 支持从 0 篇笔记（空库）起步到 30,000+ 篇笔记的个人知识库同步。
-3. 默认开启端到端加密：采用**信封加密 + 原生 `PBKDF2-SHA256`（600k）+ 标准 `AES-256-GCM` 随机 nonce**；支持零迁移快速改密；允许显式关闭进入明文模式；密码丢失不可恢复。
-4. 明文超过 4 MiB 自动切分为**独立内容寻址 4 MiB 分片对象 + 加密 `ChunkManifest`**，彻底消除 `requestUrl` 内存峰值并支持断点续传。
-5. `deviceId`、云存储密钥与不可导出 `CryptoKey` 严禁落入 Vault 目录的 `data.json`；v1 默认忽略 `.obsidian/**`。
+3. 默认开启端到端加密：采用**信封加密 + 原生 `PBKDF2-SHA256`（600k）+ 统一 18B 明文头二进制信封（`AES-256-GCM` 12B nonce）**；改密要求输入旧/新口令，零历史数据迁移；允许显式关闭进入明文模式；密码丢失不可恢复。
+4. 明文超过 4 MiB 自动切分为**独立内容寻址 4 MiB 分片对象 + 加密 `ChunkManifest`**，分片 12B nonce 由 16B `fileSeed` 经 HKDF 确定性派生，消除 `requestUrl` 内存峰值并支持比特级幂等续传。
+5. 所有本地存储与锁均按 `app.appId` 隔离；`deviceId`、云存储密钥与不可导出子密钥严禁落入 Vault 目录的 `data.json`；v1 默认忽略 `.obsidian/**`。
 6. 加密模式不做跨设备内容去重，也不维护跨周期 `blobsMeta` 表；重命名/移动仍零正文流量。
-7. 并发删除与修改遵循 **Modify > Delete（编辑优先）**；中文长段落启用 L2 句/词级二次合并与语法安全护栏。
-8. v1 保持只增不删（Append-only），仅提供桌面端手动清理（Dry-run + `PreSweepRecheck` 防竞态）；自动后台 GC 留待 v2。
+7. 并发删除与修改遵循 **Modify > Delete（编辑优先）**；中文长段落启用无 lookbehind 的 L2 句/词级二次合并与语法安全护栏。
+8. v1 保持只增不删（Append-only），仅提供桌面端手动清理（Dry-run + 扫描全量现存 commit + `PreSweepRecheck` 防竞态）；自动后台 GC 留待 v2。
