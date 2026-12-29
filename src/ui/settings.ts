@@ -3,6 +3,7 @@ import {
   type ButtonComponent,
   Modal,
   Notice,
+  Platform,
   type Plugin,
   PluginSettingTab,
   Setting,
@@ -17,12 +18,20 @@ import {
   importConfigText,
 } from "./config-transfer";
 import {
+  type Credentials,
+  type Keychain,
+  resolveCredentials,
+  writeCredential,
+} from "./credentials";
+import { copyToClipboard, exportTextFile } from "./export-actions";
+import {
   classifyError,
   connectionError,
   message,
   ProgressNotice,
 } from "./messages";
 
+export type { Credentials } from "./credentials";
 export { message } from "./messages";
 
 declare const __WUGAN_V2__: boolean;
@@ -30,7 +39,6 @@ export type Settings = Omit<
   Config,
   "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
 > & { background: boolean; provider: Config["provider"] | "webdav" };
-export type Credentials = Pick<Config, "accessKeyId" | "secretAccessKey">;
 export function publicSettings(c: Partial<Settings>): Settings {
   return {
     provider:
@@ -126,19 +134,6 @@ export class Prompt extends Modal {
     this.contentEl.empty();
   }
 }
-function downloadText(text: string, filename: string) {
-  const url = URL.createObjectURL(
-    new Blob([text], { type: "application/json" })
-  );
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 class ExportConfigModal extends Modal {
   private password = "";
   private currentText: string;
@@ -201,19 +196,33 @@ class ExportConfigModal extends Modal {
           .setButtonText("复制")
           .setCta()
           .onClick(() => {
-            void navigator.clipboard.writeText(this.currentText).then(
-              () => new Notice("已复制到剪贴板"),
-              () => {
-                area.select();
-                new Notice("复制失败，请手动全选复制");
-              }
-            );
+            area.select();
+            void copyToClipboard(this.currentText).then((ok) => {
+              if (!ok) area.select();
+              new Notice(ok ? "已复制到剪贴板" : "复制失败，请手动全选复制");
+            });
           })
       )
       .addButton((b) =>
         b.setButtonText("下载 JSON 文件").onClick(() => {
-          downloadText(this.currentText, configFileName());
-          new Notice("配置已导出为 JSON 文件，请妥善保管");
+          void exportTextFile(
+            this.currentText,
+            configFileName(),
+            Platform.isMobile
+          ).then((result) => {
+            if (result === "downloaded")
+              new Notice("配置已导出为 JSON 文件，请妥善保管");
+            else if (result === "shared")
+              new Notice("已打开分享面板保存配置文件");
+            else if (result === "copied")
+              new Notice(
+                Platform.isMobile
+                  ? "当前环境不支持直接下载，已复制配置文本到剪贴板"
+                  : "下载失败，已复制配置文本到剪贴板"
+              );
+            else if (result === "manual")
+              new Notice("下载或复制不可用，请手动全选复制配置文本");
+          });
         })
       );
     area.focus();
@@ -324,10 +333,6 @@ const providerOptions: Record<string, string> = {
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
-type Keychain = {
-  getSecret(id: string): string | null;
-  setSecret(id: string, value: string): void;
-};
 function keychain(app: App): Keychain | undefined {
   const candidate: unknown = Reflect.get(app, "secretStorage");
   if (
@@ -363,6 +368,7 @@ export class SettingsTab extends PluginSettingTab {
     };
     this.refs = { ...this.fixedRefs };
     this.syncSecrets();
+    this.credentials = this.resolvedCredentials();
   }
   private testing = false;
   private syncSecrets() {
@@ -371,32 +377,22 @@ export class SettingsTab extends PluginSettingTab {
     for (const key of ["accessKeyId", "secretAccessKey"] as const) {
       const value = this.credentials[key];
       if (!value) continue;
-      try {
-        if (store.getSecret(this.refs[key]) !== value)
-          store.setSecret(this.refs[key], value);
-      } catch {}
+      writeCredential(store, this.refs[key], value);
     }
   }
   private resolvedCredentials(): Credentials {
-    const store = keychain(this.app);
-    if (!store) return { ...this.credentials };
-    const read = (key: "accessKeyId" | "secretAccessKey") => {
-      try {
-        return store.getSecret(this.refs[key]) ?? "";
-      } catch {
-        return "";
-      }
-    };
-    return {
-      accessKeyId: read("accessKeyId"),
-      secretAccessKey: read("secretAccessKey"),
-    };
+    return resolveCredentials(keychain(this.app), this.refs, this.credentials);
+  }
+  private updateCredential(key: keyof Credentials, value: string) {
+    this.credentials[key] = value;
+    writeCredential(keychain(this.app), this.refs[key], value);
   }
   private resetDraft() {
     this.draft = { ...this.actions.settings };
     this.credentials = { ...this.actions.credentials };
     this.refs = { ...this.fixedRefs };
     this.syncSecrets();
+    this.credentials = this.resolvedCredentials();
   }
   private async testConnection() {
     if (this.testing) return;
@@ -485,8 +481,7 @@ export class SettingsTab extends PluginSettingTab {
       this.credentials = bundle.credentials;
       this.refs = { ...this.fixedRefs };
       this.syncSecrets();
-      const tab = this as unknown as { update?: () => void };
-      if (typeof tab.update === "function") tab.update();
+      this.refresh();
       new Notice("已导入配置，请输入同步口令解锁并开始同步");
       window.setTimeout(() => this.openEnable(), 0);
     }).open();
@@ -711,7 +706,7 @@ export class SettingsTab extends PluginSettingTab {
         .addText((t) => {
           t.inputEl.type = "password";
           t.setValue(credentials[key]).onChange((v) => {
-            credentials[key] = v;
+            this.updateCredential(key, v);
           });
         });
     const host = new Setting(el)

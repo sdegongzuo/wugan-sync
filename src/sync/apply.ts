@@ -7,7 +7,7 @@ import type {
 } from "../core/schema";
 import { compareStamp } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
-import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
+import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
 import { caseCollision, mergeText } from "./conflict-resolver";
 import {
@@ -82,7 +82,7 @@ export async function applyCommit(
   }
   function queueRename(from: string, to: string, baseBlob: BlobRef) {
     pending.push({
-      opId: crypto.randomUUID(),
+      opId: randomUUID(),
       op: { kind: "rename", from, to, baseBlob },
       retries: 0,
       createdAtMs: Date.now(),

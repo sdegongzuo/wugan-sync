@@ -1,3 +1,4 @@
+import { randomUUID } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import type { SyncProgress } from "./cycle";
@@ -32,7 +33,7 @@ export async function withLock(
       }
     );
   }
-  const owner = crypto.randomUUID();
+  const owner = randomUUID();
   if (!(await state.lease(owner, 30000))) throw new Error("Vault busy");
   const timer = window.setInterval(() => {
     state.lease(owner, 30000, true).then(

@@ -1,6 +1,6 @@
 {
   "name": "wugan-sync",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "无感同步 - An Obsidian sync plugin.",
   "private": true,
   "scripts": {
@@ -24,6 +24,7 @@
   "dependencies": {
     "@noble/hashes": "^2.5.1",
     "fast-xml-parser": "^5.12.2",
+    "fflate": "^0.8.4",
     "node-diff3": "^4.0.0",
     "valibot": "^1.6.0"
   }

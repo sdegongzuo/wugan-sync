@@ -7,7 +7,7 @@ import {
   type Op,
 } from "../core/schema";
 import { happensBefore, mergeMax, type Seen } from "../core/vector";
-import { decode, sha256 } from "../crypto/bytes";
+import { decode, randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import type { RemoteObject } from "../remote/store";
 import { applyCommit } from "./apply";
@@ -245,7 +245,7 @@ export async function catchup(
     conflicts.push(...changes.conflicts);
     removeConflicts.push(...changes.removeConflicts);
   }
-  const deviceId = retired ? crypto.randomUUID() : e.deviceId;
+  const deviceId = retired ? randomUUID() : e.deviceId;
   await e.state.commit({
     files,
     removeFiles,

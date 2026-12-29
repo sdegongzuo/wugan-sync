@@ -8,6 +8,7 @@ import {
   gunzip,
   gzip,
   random,
+  randomUUID,
   sha256,
   utf8,
 } from "../crypto/bytes";
@@ -406,7 +407,7 @@ export class StateStore {
       const m = tx.objectStore("meta");
       const r = m.get("deviceId") as IDBRequest<string | undefined>;
       r.onsuccess = () => {
-        id = r.result ?? crypto.randomUUID();
+        id = r.result ?? randomUUID();
         if (!r.result) m.put(id, "deviceId");
       };
     });

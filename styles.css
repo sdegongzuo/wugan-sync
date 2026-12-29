@@ -32,6 +32,13 @@
 .wugan-log-line {
   margin: 2px 0;
 }
+.wugan-log-detail {
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .wugan-conflict-modal {
   width: min(760px, 92vw);
 }

@@ -1,6 +1,6 @@
 import { parse } from "valibot";
 import { VaultMeta } from "../core/schema";
-import { type Bytes, concat, decode, random, utf8 } from "./bytes";
+import { type Bytes, concat, decode, random, randomUUID, utf8 } from "./bytes";
 export type Keys = { contentKey: CryptoKey; metaKey: CryptoKey };
 const check = "wugan-key-check-v1";
 const defaultIterations = 600000;
@@ -95,7 +95,7 @@ async function protect(
 }
 export async function createVault(
   password: string,
-  vaultId: string = crypto.randomUUID()
+  vaultId: string = randomUUID()
 ) {
   const master = random(32);
   try {

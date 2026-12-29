@@ -152,7 +152,13 @@ export class StatusModal extends Modal {
         ]
           .filter(Boolean)
           .join(" · ");
-        if (detail) line.title = detail;
+        if (detail) {
+          line.title = detail;
+          root.createEl("p", {
+            text: detail,
+            cls: "wugan-log-detail",
+          });
+        }
       }
     }
   }
