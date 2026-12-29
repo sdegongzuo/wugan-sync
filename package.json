@@ -1,6 +1,6 @@
 {
   "name": "wugan-sync",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "无感同步 - An Obsidian sync plugin.",
   "private": true,
   "scripts": {
