@@ -8,7 +8,7 @@
     }
   },
   "files": {
-    "includes": ["**", "!**/main.js", "!**/node_modules"]
+    "includes": ["**", "!**/main.js", "!**/node_modules", "!**/dist"]
   },
   "formatter": {
     "enabled": true,
