@@ -11,7 +11,7 @@ import {
 } from "./bytes";
 
 type Context =
-  | { type: 1 | 3 | 4 | 5 }
+  | { type: 1 | 3 | 4 | 5 | 6 | 7 | 8 }
   | { type: 2; manifestNonce: Bytes; index: number; total: number };
 const magic = utf8("WGN1");
 export async function nonce(
@@ -89,10 +89,11 @@ export async function open(key: CryptoKey, id: string, c: Context, b: Bytes) {
     )
   );
 }
+export type MetadataType = 4 | 5 | 6 | 7 | 8;
 export async function encodeMetadata(
   key: CryptoKey,
   id: string,
-  type: 4 | 5,
+  type: MetadataType,
   value: unknown
 ) {
   return seal(
@@ -106,7 +107,7 @@ export async function encodeMetadata(
 export async function decodeMetadata(
   key: CryptoKey,
   id: string,
-  type: 4 | 5,
+  type: MetadataType,
   b: Bytes
 ): Promise<unknown> {
   return JSON.parse(decode(await gunzip(await open(key, id, { type }, b))));

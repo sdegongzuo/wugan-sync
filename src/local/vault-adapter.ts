@@ -1,6 +1,7 @@
 import type { App, Plugin, TAbstractFile, TFile } from "obsidian";
 import { normalizeSyncPath } from "../core/path";
 import type { Op } from "../core/schema";
+import type { createScopePolicy } from "../core/scope";
 import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { renameSteps } from "../sync/conflict-resolver";
 import type { Disk } from "../sync/engine";
@@ -24,13 +25,21 @@ export class VaultAdapter implements Disk {
   readonly guard = new EditorGuard();
   onIsolation?: (from: string, to: string) => void;
   onIsolationPaths?: (pairs: { from: string; to: string }[]) => void;
+  private scope?: ReturnType<typeof createScopePolicy>;
   constructor(private app: App) {}
+  setScope(scope: ReturnType<typeof createScopePolicy>) {
+    this.scope = scope;
+  }
   ignored(path: string) {
+    if (this.scope) return this.scope.ignored(path);
     const root = path.split("/")[0].toLowerCase();
     return (
       [".trash", this.app.vault.configDir.toLowerCase()].includes(root) ||
       path.endsWith(".__wugan_case_tmp__")
     );
+  }
+  exceedsLimit(size: number, path = "") {
+    return this.scope ? this.scope.exceedsLimit(size, path) : false;
   }
   watch(
     plugin: Plugin,

@@ -2,6 +2,7 @@ import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
 import { type ConflictEntry, VaultMeta } from "../core/schema";
+import { createScopePolicy } from "../core/scope";
 import { decode, sha256, utf8 } from "../crypto/bytes";
 import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
@@ -16,9 +17,19 @@ import {
 } from "../sync/conflicts";
 import { inspectTarget } from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
+import {
+  type DeviceInfo,
+  ensureOwnProfile,
+  formatDeviceLabel,
+  listDevices,
+  loadDeviceLabeler,
+  retireDevice,
+  updateOwnName,
+} from "../sync/devices";
 import { SyncEngine } from "../sync/engine";
 import { manualGC } from "../sync/gc-manager";
 import {
+  deletedHistory,
   type HistoryVersion,
   pathHistory,
   readVersion,
@@ -34,7 +45,9 @@ import {
   snapshots,
 } from "../sync/snapshot-manager";
 import { connect, type VaultSession } from "../sync/vault";
+import { ConfirmModal } from "./confirm-modal";
 import { ConflictModal } from "./conflict-modal";
+import { DeviceModal } from "./device-modal";
 import { HistoryModal } from "./history-modal";
 import {
   ActivityLog,
@@ -46,12 +59,14 @@ import {
   NoticeDeduper,
   ProgressNotice,
 } from "./messages";
+import { RecycleModal } from "./recycle-modal";
 import {
   type Actions,
   type Credentials,
   Prompt,
   publicSettings,
   type Settings,
+  scopeSettings,
 } from "./settings";
 import { StatusModal, type StatusSnapshot } from "./status-modal";
 
@@ -132,6 +147,41 @@ export class Controller implements Actions {
   private lastSync?: { atMs: number; pushed: number; pulled: number };
   private log = new ActivityLog(30);
   private deduper = new NoticeDeduper(60_000);
+  private devices = new Map<string, DeviceInfo>();
+  private preparedEngine?: SyncEngine;
+  private platformName() {
+    if (Platform.isWin) return "windows";
+    if (Platform.isMacOS) return "macos";
+    if (Platform.isLinux) return "linux";
+    if (Platform.isIosApp) return "ios";
+    if (Platform.isAndroidApp) return "android";
+    return Platform.isMobile ? "mobile" : "desktop";
+  }
+  private applyDiskScope(settings = this.settings) {
+    this.disk.setScope(
+      createScopePolicy({
+        ...scopeSettings(settings),
+        mobile: Platform.isMobile,
+        configDir: this.plugin.app.vault.configDir,
+      })
+    );
+  }
+  private deviceLabel(deviceId: string) {
+    return formatDeviceLabel(
+      this.devices.get(deviceId),
+      deviceId,
+      this.engine?.deviceId
+    );
+  }
+  private async refreshDevices() {
+    const engine = this.engine;
+    if (!engine) return;
+    try {
+      const list = await listDevices(engine);
+      if (this.engine === engine)
+        this.devices = new Map(list.map((item) => [item.deviceId, item]));
+    } catch {}
+  }
   constructor(
     private plugin: Plugin,
     private appId: string,
@@ -159,6 +209,7 @@ export class Controller implements Actions {
   async init() {
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
     this.settings = publicSettings(stored ?? {});
+    this.applyDiskScope();
     this.credentials = (await this.state.getCredentials()) ?? this.credentials;
     this.renderStatus();
     this.disk.watch(this.plugin, (p, structural, old) => {
@@ -175,8 +226,11 @@ export class Controller implements Actions {
     this.plugin.app.workspace.onLayoutReady(() => {
       this.ready = true;
       if (this.disposed) return;
-      if (this.scheduler) this.scheduler.start();
-      else void this.restore().catch((e) => this.failed(e));
+      if (this.scheduler) {
+        this.scheduler.start();
+        const engine = this.engine;
+        if (engine) void this.prepareSession(engine);
+      } else void this.restore().catch((e) => this.failed(e));
     });
   }
   private store(settings = this.settings, credentials = this.credentials) {
@@ -210,6 +264,7 @@ export class Controller implements Actions {
     );
     if (this.disposed) return;
     this.engine = engine;
+    this.applyDiskScope();
     this.locked = false;
     const cycle = new Cycle(engine, this.disk);
     this.cycle = cycle;
@@ -264,7 +319,32 @@ export class Controller implements Actions {
       this.settings.background,
       Platform.isMobile
     );
-    if (this.ready) this.scheduler.start();
+    if (this.ready) {
+      this.scheduler.start();
+      void this.prepareSession(engine);
+    }
+  }
+  private async prepareSession(engine: SyncEngine) {
+    if (this.preparedEngine === engine || this.engine !== engine) return;
+    this.preparedEngine = engine;
+    try {
+      await ensureOwnProfile(engine, this.platformName());
+    } catch {}
+    await this.refreshDevices();
+    if (this.engine !== engine || !this.scheduler) return;
+    try {
+      const restored = await this.scheduler.task((signal) =>
+        engine.reconcileScope(signal)
+      );
+      if (restored > 0) {
+        this.log.add({
+          level: "info",
+          summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
+        });
+        this.renderStatus();
+      }
+    } catch {}
+    await this.refreshDevices();
   }
   private failed(e: unknown, manual = false) {
     const c = classifyError(e);
@@ -429,6 +509,7 @@ export class Controller implements Actions {
       lastSync: this.lastSync,
       conflicts: this.state.getConflicts(),
       deviceId: this.engine?.deviceId,
+      label: (deviceId: string) => this.deviceLabel(deviceId),
       issue,
       log: this.log.list(),
     };
@@ -506,9 +587,11 @@ export class Controller implements Actions {
       openFile: (target) => {
         void this.plugin.app.workspace.openLinkText(target, "", false);
       },
+      label: (deviceId) => this.deviceLabel(deviceId),
     }).open();
   }
   openStatus() {
+    void this.refreshDevices();
     new StatusModal(this.plugin.app, this.statusSnapshot(), {
       sync: () => this.sync(),
       openSettings: () => this.openSettings(),
@@ -520,6 +603,7 @@ export class Controller implements Actions {
         void this.plugin.app.workspace.openLinkText(target, "", false);
       },
       resolveConflict: (entryId) => this.openConflict(entryId),
+      openDevices: () => this.openDevices(),
     }).open();
   }
   private async pause() {
@@ -585,6 +669,7 @@ export class Controller implements Actions {
         throw new Error("仓库标识不一致");
       this.settings = publicSettings(settings);
       this.credentials = { ...credentials };
+      this.applyDiskScope();
       await this.plugin.saveData(this.settings);
       await this.state.setCredentials(credentials);
       await this.state.commit({ vaultId: session.vaultId });
@@ -774,8 +859,60 @@ export class Controller implements Actions {
   clean = () =>
     this.manualTask("正在扫描远端对象…", async (e, signal) => {
       const plan = await manualGC(e, { desktop: this.desktop, signal });
-      return `可评估清理 ${plan.blobs.length} 个对象（${plan.bytes} 字节）及 ${plan.devices.length} 台过期设备的记录；当前版本仅支持 Dry-run 预览，不会删除任何远端数据`;
+      const work =
+        plan.blobs.length +
+        plan.devices.length +
+        plan.commits.length +
+        plan.headUpdates.length;
+      if (!work) return "没有可清理的陈旧对象或过期设备记录";
+      const lines = [
+        `陈旧孤立对象 ${plan.blobs.length} 个（${plan.bytes} 字节）`,
+        `过期或遗失设备 ${plan.devices.length} 台（对应 Head ${plan.heads.length} 个、提交 ${plan.commits.length} 条）`,
+        `可裁剪过旧提交的活跃设备 ${plan.headUpdates.length} 台`,
+      ];
+      new ConfirmModal(
+        this.plugin.app,
+        "确认执行远端清理",
+        `${lines.join("；")}。执行前会再次复核远端 Head 未变化；清理期间其他设备写入会自动避让并补传对象，过期设备重连会自动轮换身份。`,
+        "确认执行清理",
+        () => this.cleanExecute()
+      ).open();
+      return `Dry-run 完成：${lines.join("；")}`;
     });
+  cleanExecute = () =>
+    this.manualTask("正在执行远端清理…", async (e, signal) => {
+      const plan = await manualGC(e, {
+        desktop: this.desktop,
+        execute: true,
+        signal,
+      });
+      return `清理完成：删除 ${plan.blobs.length} 个陈旧对象、${plan.devices.length} 台过期设备记录，GC epoch 更新为 ${plan.epoch}`;
+    });
+  applyScope = async (input: Settings) => {
+    const next = publicSettings({
+      ...this.settings,
+      ...scopeSettings(input),
+    });
+    this.settings = next;
+    await this.plugin.saveData(this.settings);
+    this.applyDiskScope();
+    this.renderStatus();
+    const engine = this.engine;
+    const scheduler = this.scheduler;
+    if (engine && scheduler) {
+      const restored = await scheduler.task((signal) =>
+        engine.reconcileScope(signal)
+      );
+      if (restored > 0) {
+        this.log.add({
+          level: "info",
+          summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
+        });
+        this.renderStatus();
+      }
+    }
+    new Notice("同步范围设置已保存");
+  };
   private async runAction(
     fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>
   ) {
@@ -828,10 +965,22 @@ export class Controller implements Actions {
     const progress = new ProgressNotice("正在加载云端历史…");
     void (async () => {
       let versions: HistoryVersion[] = [];
+      let label: ((deviceId: string) => string) | undefined;
       try {
-        versions = await scheduler.task((signal) =>
-          pathHistory(engine, target, signal)
-        );
+        const loaded = await scheduler.task(async (signal) => {
+          const [versions, labels] = await Promise.all([
+            pathHistory(engine, target, signal),
+            loadDeviceLabeler(engine, signal).catch(() => undefined),
+          ]);
+          return { versions, labels };
+        });
+        versions = loaded.versions;
+        if (loaded.labels) {
+          this.devices = new Map(
+            loaded.labels.devices.map((item) => [item.deviceId, item])
+          );
+          label = loaded.labels.label;
+        }
       } catch (err) {
         if (controller.signal.aborted) progress.close();
         else this.manualFail(progress, err);
@@ -842,6 +991,11 @@ export class Controller implements Actions {
       progress.close();
       new HistoryModal(this.plugin.app, target, versions, {
         preview: (version) => this.previewHistory(version),
+        current: async () => {
+          const actual = await this.disk.read(target);
+          return actual ? actual.data : null;
+        },
+        label,
         restore: (version, mode) =>
           this.runAction(async (current, signal) => {
             const restored = await restoreVersion(
@@ -860,6 +1014,125 @@ export class Controller implements Actions {
           }),
       }).open();
     })();
+  };
+  openRecycle = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    const scheduler = this.scheduler;
+    if (!scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    const controller = new AbortController();
+    this.manual = controller;
+    const progress = new ProgressNotice("正在加载设备信息…");
+    void scheduler
+      .task((signal) => loadDeviceLabeler(engine, signal))
+      .then(({ devices, label }) => {
+        this.devices = new Map(devices.map((item) => [item.deviceId, item]));
+        progress.close();
+        new RecycleModal(this.plugin.app, {
+          query: (query) => {
+            const current = this.engine;
+            if (!current) throw new Error("请先解锁");
+            const s = this.scheduler;
+            if (!s) throw new Error("同步尚未就绪");
+            return s.task((signal) => deletedHistory(current, query, signal));
+          },
+          preview: (record) => this.previewHistory(record),
+          restore: (record, mode) =>
+            this.runAction(async (current, signal) => {
+              const restored = await restoreVersion(
+                current,
+                record.path,
+                record,
+                mode,
+                signal
+              );
+              this.renderStatus();
+              new Notice(
+                mode === "copy"
+                  ? `已恢复为副本：${restored}`
+                  : `已恢复：${restored}`
+              );
+            }),
+          exists: async (path) =>
+            !!this.plugin.app.vault.getAbstractFileByPath(path),
+          label,
+        }).open();
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) progress.close();
+        else this.manualFail(progress, err);
+      })
+      .finally(() => {
+        if (this.manual === controller) this.manual = undefined;
+      });
+  };
+  openDevices = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    const scheduler = this.scheduler;
+    if (!scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    const controller = new AbortController();
+    this.manual = controller;
+    const progress = new ProgressNotice("正在加载同步设备…");
+    const remember = (devices: DeviceInfo[]) => {
+      this.devices = new Map(devices.map((item) => [item.deviceId, item]));
+      return devices;
+    };
+    void scheduler
+      .task((signal) => listDevices(engine, signal))
+      .then((devices) => {
+        remember(devices);
+        progress.close();
+        new DeviceModal(this.plugin.app, devices, {
+          selfId: engine.deviceId,
+          list: async () => {
+            const current = this.engine;
+            if (!current) throw new Error("请先解锁");
+            const s = this.scheduler;
+            if (!s) throw new Error("同步尚未就绪");
+            return remember(
+              await s.task((signal) => listDevices(current, signal))
+            );
+          },
+          renameSelf: (name) =>
+            this.runAction(async (current, signal) => {
+              await updateOwnName(current, name, signal);
+              remember(await listDevices(current, signal));
+            }),
+          retire: (deviceId) =>
+            this.runAction(async (current, signal) => {
+              await retireDevice(current, deviceId, signal);
+              remember(await listDevices(current, signal));
+            }),
+        }).open();
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) progress.close();
+        else this.manualFail(progress, err);
+      })
+      .finally(() => {
+        if (this.manual === controller) this.manual = undefined;
+      });
   };
   private async previewHistory(version: HistoryVersion) {
     const engine = this.engine;

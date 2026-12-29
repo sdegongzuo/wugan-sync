@@ -9,6 +9,11 @@ import {
   Setting,
   type SettingDefinitionItem,
 } from "obsidian";
+import {
+  normalizeIgnoreList,
+  normalizeIgnorePrefix,
+  normalizeIgnoreSuffix,
+} from "../core/scope";
 import type { Config } from "../remote/sign";
 import {
   type ConfigBundle,
@@ -37,7 +42,57 @@ export { message } from "./messages";
 export type Settings = Omit<
   Config,
   "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
-> & { background: boolean; provider: Config["provider"] | "webdav" };
+> & {
+  background: boolean;
+  provider: Config["provider"] | "webdav";
+  ignorePrefixes?: string[];
+  ignoreSuffixes?: string[];
+  maxFileSizeMb?: number;
+  mobileMaxTextKb?: number;
+  mobileMaxAttachmentMb?: number;
+  syncObsidianConfig?: boolean;
+};
+const scopeDefaults = {
+  maxFileSizeMb: 100,
+  mobileMaxTextKb: 512,
+  mobileMaxAttachmentMb: 5,
+};
+function clamped(value: unknown, min: number, max: number, fallback: number) {
+  const n = typeof value === "number" ? value : Number.NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+export function scopeSettings(c: Partial<Settings>) {
+  return {
+    ignorePrefixes: normalizeIgnoreList(
+      c.ignorePrefixes,
+      normalizeIgnorePrefix
+    ),
+    ignoreSuffixes: normalizeIgnoreList(
+      c.ignoreSuffixes,
+      normalizeIgnoreSuffix
+    ),
+    maxFileSizeMb: clamped(
+      c.maxFileSizeMb,
+      1,
+      4096,
+      scopeDefaults.maxFileSizeMb
+    ),
+    mobileMaxTextKb: clamped(
+      c.mobileMaxTextKb,
+      16,
+      10240,
+      scopeDefaults.mobileMaxTextKb
+    ),
+    mobileMaxAttachmentMb: clamped(
+      c.mobileMaxAttachmentMb,
+      1,
+      2048,
+      scopeDefaults.mobileMaxAttachmentMb
+    ),
+    syncObsidianConfig: c.syncObsidianConfig === true,
+  };
+}
 export function publicSettings(c: Partial<Settings>): Settings {
   return {
     provider:
@@ -50,6 +105,7 @@ export function publicSettings(c: Partial<Settings>): Settings {
     root: c.root ?? "",
     background: c.background !== false,
     virtualHost: c.virtualHost === true,
+    ...scopeSettings(c),
   };
 }
 export type PromptField =
@@ -353,8 +409,19 @@ export interface Actions {
   lock: () => Promise<void>;
   changePassword: () => void;
   clean: () => void;
+  applyScope: (settings: Settings) => Promise<void>;
   desktop: boolean;
   statusSummary: () => string;
+}
+function scopePrefs(settings: Settings): Partial<Settings> {
+  return {
+    ignorePrefixes: settings.ignorePrefixes,
+    ignoreSuffixes: settings.ignoreSuffixes,
+    maxFileSizeMb: settings.maxFileSizeMb,
+    mobileMaxTextKb: settings.mobileMaxTextKb,
+    mobileMaxAttachmentMb: settings.mobileMaxAttachmentMb,
+    syncObsidianConfig: settings.syncObsidianConfig,
+  };
 }
 const providerOptions: Record<string, string> = {
   s3: "S3 / MinIO",
@@ -458,6 +525,16 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "root") return this.draft.root;
     if (key === "virtualHost") return this.draft.virtualHost;
     if (key === "background") return this.draft.background;
+    if (key === "ignorePrefixes")
+      return (this.draft.ignorePrefixes ?? []).join("\n");
+    if (key === "ignoreSuffixes")
+      return (this.draft.ignoreSuffixes ?? []).join("\n");
+    if (key === "maxFileSizeMb") return this.draft.maxFileSizeMb ?? 100;
+    if (key === "mobileMaxTextKb") return this.draft.mobileMaxTextKb ?? 512;
+    if (key === "mobileMaxAttachmentMb")
+      return this.draft.mobileMaxAttachmentMb ?? 5;
+    if (key === "syncObsidianConfig")
+      return this.draft.syncObsidianConfig === true;
     return undefined;
   }
   setControlValue(key: string, value: unknown): void {
@@ -479,6 +556,52 @@ export class SettingsTab extends PluginSettingTab {
     }
     if (key === "background") {
       this.draft.background = value === true;
+      return;
+    }
+    if (key === "syncObsidianConfig") {
+      this.draft.syncObsidianConfig = value === true;
+      return;
+    }
+    if (key === "ignorePrefixes") {
+      this.draft.ignorePrefixes = normalizeIgnoreList(
+        String(value ?? "").split(/\r?\n/),
+        normalizeIgnorePrefix
+      );
+      return;
+    }
+    if (key === "ignoreSuffixes") {
+      this.draft.ignoreSuffixes = normalizeIgnoreList(
+        String(value ?? "").split(/\r?\n/),
+        normalizeIgnoreSuffix
+      );
+      return;
+    }
+    const numeric = typeof value === "number" ? value : Number(value);
+    if (key === "maxFileSizeMb") {
+      this.draft.maxFileSizeMb = clamped(
+        numeric,
+        1,
+        4096,
+        scopeDefaults.maxFileSizeMb
+      );
+      return;
+    }
+    if (key === "mobileMaxTextKb") {
+      this.draft.mobileMaxTextKb = clamped(
+        numeric,
+        16,
+        10240,
+        scopeDefaults.mobileMaxTextKb
+      );
+      return;
+    }
+    if (key === "mobileMaxAttachmentMb") {
+      this.draft.mobileMaxAttachmentMb = clamped(
+        numeric,
+        1,
+        2048,
+        scopeDefaults.mobileMaxAttachmentMb
+      );
       return;
     }
     const text = typeof value === "string" ? value.trim() : "";
@@ -509,7 +632,10 @@ export class SettingsTab extends PluginSettingTab {
   }
   private importConfig() {
     new ImportConfigModal(this.app, (bundle) => {
-      this.draft = bundle.settings;
+      this.draft = {
+        ...bundle.settings,
+        ...scopePrefs(this.actions.settings),
+      };
       this.credentials = bundle.credentials;
       this.refs = { ...this.fixedRefs };
       this.syncSecrets();
@@ -522,6 +648,17 @@ export class SettingsTab extends PluginSettingTab {
     await this.actions.lock();
     this.resetDraft();
     this.refresh();
+  }
+  private saveScope() {
+    this.actions
+      .applyScope({ ...this.draft })
+      .then(() => {
+        this.resetDraft();
+        this.refresh();
+      })
+      .catch((err: unknown) => {
+        new Notice(message(err));
+      });
   }
   getSettingDefinitions(): SettingDefinitionItem[] {
     const items: SettingDefinitionItem[] = [
@@ -581,6 +718,65 @@ export class SettingsTab extends PluginSettingTab {
         control: { type: "toggle", key: "background" },
       },
       {
+        name: "同步范围 · 忽略目录前缀（每行一个）",
+        desc: "按目录前缀忽略本机与远端路径，例如 archive 或 附件/旧资料；留空表示不额外忽略。",
+        control: {
+          type: "textarea",
+          key: "ignorePrefixes",
+          placeholder: "archive\n附件/旧资料",
+          rows: 3,
+        },
+      },
+      {
+        name: "同步范围 · 忽略后缀（每行一个）",
+        desc: "按文件名后缀忽略路径，例如 .log 或 .bak；不区分大小写。",
+        control: {
+          type: "textarea",
+          key: "ignoreSuffixes",
+          placeholder: ".log\n.bak",
+          rows: 3,
+        },
+      },
+      {
+        name: "同步范围 · 本机单文件体积上限（MB）",
+        desc: "超过上限的文件不会上传，也不会因本地缺失而误删云端版本。",
+        control: { type: "number", key: "maxFileSizeMb", min: 1, max: 4096 },
+      },
+      {
+        name: "同步范围 · 移动端文本文件上限（KB）",
+        desc: "仅移动端生效：文本类文件超过上限时跳过入站写盘。",
+        control: {
+          type: "number",
+          key: "mobileMaxTextKb",
+          min: 16,
+          max: 10240,
+        },
+      },
+      {
+        name: "同步范围 · 移动端附件上限（MB）",
+        desc: "仅移动端生效：非文本附件超过上限时跳过入站写盘。",
+        control: {
+          type: "number",
+          key: "mobileMaxAttachmentMb",
+          min: 1,
+          max: 2048,
+        },
+      },
+      {
+        name: "同步范围 · 白名单同步 .obsidian 配置",
+        desc: "默认关闭。开启后仅同步 app/appearance/hotkeys/community-plugins/core-plugins.json、snippets/** 与 themes/**；始终排除 workspace*.json 与 plugins/wugan-sync/**。",
+        control: { type: "toggle", key: "syncObsidianConfig" },
+      },
+      {
+        name: "同步范围 · 应用",
+        desc: "保存后立即生效，并把云端已存在且重新放行的文件补回本机。",
+        render: (setting) => {
+          setting.addButton((b) =>
+            b.setButtonText("保存范围设置").onClick(() => this.saveScope())
+          );
+        },
+      },
+      {
         name: "连接检查",
         desc: "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。服务地址需为 https://（仅本机自测允许 localhost http），且后端需支持条件创建保护（If-None-Match / x-oss-forbid-overwrite）。",
         render: (setting) => {
@@ -633,11 +829,11 @@ export class SettingsTab extends PluginSettingTab {
     });
     if (this.actions.desktop)
       items.push({
-        name: "手动清理（仅预览）",
-        desc: "Dry-run 统计可清理的陈旧对象与过期设备记录；当前版本仅提供预览，不会删除任何远端对象。",
+        name: "手动安全清理",
+        desc: "先 Dry-run 统计可清理的陈旧对象与过期设备记录，确认后执行删除；执行前会复核远端 Head 未变化，清理期间写入会自动避让。",
         render: (setting) => {
           setting.addButton((b) =>
-            b.setButtonText("预览").onClick(this.actions.clean)
+            b.setButtonText("预览并清理").onClick(this.actions.clean)
           );
         },
       });
@@ -715,6 +911,86 @@ export class SettingsTab extends PluginSettingTab {
         config.background = v;
       })
     );
+    const scope = scopeSettings(config);
+    new Setting(el)
+      .setName("同步范围 · 忽略目录前缀（每行一个）")
+      .addTextArea((t) => {
+        t.inputEl.placeholder = "例如 archive 或 附件/旧资料";
+        t.inputEl.rows = 3;
+        t.setValue(scope.ignorePrefixes.join("\n")).onChange((v) => {
+          config.ignorePrefixes = normalizeIgnoreList(
+            v.split(/\r?\n/),
+            normalizeIgnorePrefix
+          );
+        });
+      });
+    new Setting(el)
+      .setName("同步范围 · 忽略后缀（每行一个）")
+      .addTextArea((t) => {
+        t.inputEl.placeholder = "例如 .log 或 .bak（不区分大小写）";
+        t.inputEl.rows = 3;
+        t.setValue(scope.ignoreSuffixes.join("\n")).onChange((v) => {
+          config.ignoreSuffixes = normalizeIgnoreList(
+            v.split(/\r?\n/),
+            normalizeIgnoreSuffix
+          );
+        });
+      });
+    const numberFields = [
+      [
+        "maxFileSizeMb",
+        "同步范围 · 本机单文件体积上限（MB）",
+        "超过上限的文件不会上传，也不会误删云端版本",
+        1,
+        4096,
+        scopeDefaults.maxFileSizeMb,
+      ],
+      [
+        "mobileMaxTextKb",
+        "同步范围 · 移动端文本文件上限（KB）",
+        "仅移动端生效",
+        16,
+        10240,
+        scopeDefaults.mobileMaxTextKb,
+      ],
+      [
+        "mobileMaxAttachmentMb",
+        "同步范围 · 移动端附件上限（MB）",
+        "仅移动端生效",
+        1,
+        2048,
+        scopeDefaults.mobileMaxAttachmentMb,
+      ],
+    ] as const;
+    for (const [key, name, desc, min, max, fallback] of numberFields) {
+      new Setting(el)
+        .setName(name)
+        .setDesc(desc)
+        .addText((t) => {
+          t.inputEl.type = "number";
+          t.inputEl.min = String(min);
+          t.inputEl.max = String(max);
+          t.setValue(String(scope[key])).onChange((v) => {
+            config[key] = clamped(Number(v), min, max, fallback);
+          });
+        });
+    }
+    new Setting(el)
+      .setName("同步范围 · 白名单同步 .obsidian 配置")
+      .setDesc(
+        "默认关闭。开启后仅同步 app/appearance/hotkeys/community-plugins/core-plugins.json、snippets/** 与 themes/**；始终排除 workspace*.json 与 plugins/wugan-sync/**。"
+      )
+      .addToggle((t) =>
+        t.setValue(!!config.syncObsidianConfig).onChange((v) => {
+          config.syncObsidianConfig = v;
+        })
+      );
+    new Setting(el)
+      .setName("同步范围 · 应用")
+      .setDesc("保存后立即生效，并把云端已存在且重新放行的文件补回本机。")
+      .addButton((b) =>
+        b.setButtonText("保存范围设置").onClick(() => this.saveScope())
+      );
     new Setting(el)
       .setName("连接检查")
       .setDesc(
@@ -763,10 +1039,10 @@ export class SettingsTab extends PluginSettingTab {
       );
     if (a.desktop)
       new Setting(el)
-        .setName("手动清理（仅预览）")
+        .setName("手动安全清理")
         .setDesc(
-          "Dry-run 统计可清理的陈旧对象与过期设备记录；当前版本仅提供预览，不会删除任何远端对象。"
+          "先 Dry-run 统计可清理的陈旧对象与过期设备记录，确认后执行删除；执行前会复核远端 Head 未变化，清理期间写入会自动避让。"
         )
-        .addButton((b) => b.setButtonText("预览").onClick(a.clean));
+        .addButton((b) => b.setButtonText("预览并清理").onClick(a.clean));
   }
 }

@@ -1,6 +1,5 @@
 import type { ConflictEntry } from "../core/schema";
-import { sha256 } from "../crypto/bytes";
-import type { VaultAdapter } from "../local/vault-adapter";
+import { type Bytes, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
 import { resumePendingResolution } from "./conflicts";
 import type { SyncEngine } from "./engine";
@@ -21,6 +20,12 @@ export interface SyncProgress {
   total?: number;
 }
 
+export type CycleDisk = {
+  list(): { path: string; size: number; mtimeMs: number }[];
+  read(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
+  ignored?(path: string): boolean;
+  exceedsLimit?(size: number, path?: string): boolean;
+};
 export class Cycle {
   private dirty = new Set<string>();
   private renames = new Map<string, string>();
@@ -33,7 +38,7 @@ export class Cycle {
   }
   constructor(
     private e: SyncEngine,
-    private disk: Pick<VaultAdapter, "list" | "read">
+    private disk: CycleDisk
   ) {}
   notify(path: string, old?: string) {
     this.dirty.add(path);
@@ -186,8 +191,11 @@ export class Cycle {
             continue;
           dirty.add(path);
         }
-        for (const path of e.state.files.keys())
-          if (!listed.has(path)) dirty.add(path);
+        for (const [path, base] of e.state.files) {
+          if (listed.has(path) || disk.ignored?.(path)) continue;
+          if (disk.exceedsLimit?.(base.blob.plainSize, path)) continue;
+          dirty.add(path);
+        }
         this.initial = false;
       }
       if (report.commits > 0) {
@@ -217,9 +225,18 @@ export class Cycle {
           : e.state.files.get(path)?.blob.plainSha256;
       for (const [from, to] of renames) {
         checkAbort(signal);
-        if (held.has(from) || held.has(to)) continue;
+        if (
+          held.has(from) ||
+          held.has(to) ||
+          disk.ignored?.(from) ||
+          disk.ignored?.(to)
+        )
+          continue;
         const hash = priorHash(from);
         if (hash === undefined || exists(to)) continue;
+        const fromRow = e.state.files.get(from);
+        if (fromRow && disk.exceedsLimit?.(fromRow.blob.plainSize, to))
+          continue;
         const current = await disk.read(to);
         if (current && (await sha256(current.data)) === hash) {
           changes.push({ kind: "rename", from, to });
@@ -229,15 +246,18 @@ export class Cycle {
       }
       for (const path of dirty) {
         checkAbort(signal);
-        if (held.has(path)) continue;
+        if (held.has(path) || disk.ignored?.(path)) continue;
         const hash = priorHash(path);
         const has = exists(path);
         const actual = await disk.read(path);
         if (!actual) {
+          const base = e.state.files.get(path);
+          if (base && disk.exceedsLimit?.(base.blob.plainSize, path)) continue;
           if (has) {
             changes.push({ kind: "delete", path });
             overlay.set(path, null);
           }
+        } else if (disk.exceedsLimit?.(actual.data.length, path)) {
         } else {
           const next = await sha256(actual.data);
           if (!has || next !== hash) {

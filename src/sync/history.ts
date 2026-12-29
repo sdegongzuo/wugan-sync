@@ -20,12 +20,23 @@ export type HistoryVersion = {
   from?: string;
   to?: string;
 };
+export type DeletedRecord = HistoryVersion & { restorable: boolean };
 export type HistoryQuery = { offset?: number; limit?: number };
+export type DeletedQuery = HistoryQuery & {
+  path?: string;
+  fromMs?: number;
+  toMs?: number;
+};
 type IndexedCommit = {
   deviceId: string;
   seq: number;
   createdAtMs: number;
   ops: Op[];
+};
+type TimelineEvent = HistoryVersion & {
+  identity: number;
+  order: number;
+  restorable: boolean;
 };
 const commitPattern =
   /^wugan\/commits\/([a-zA-Z0-9_-]+)\/(\d{12})\.json\.gz\.enc$/;
@@ -39,13 +50,7 @@ function stamp(ms: number) {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
-export async function pathHistory(
-  engine: SyncEngine,
-  input: string,
-  signal?: AbortSignal,
-  query: HistoryQuery = {}
-): Promise<HistoryVersion[]> {
-  const target = normalizeSyncPath(input).path;
+async function loadIndexedCommits(engine: SyncEngine, signal?: AbortSignal) {
   const list = await engine.remote.list(commitsRoot, { signal });
   const items: { deviceId: string; seq: number; key: string; etag: string }[] =
     [];
@@ -59,11 +64,6 @@ export async function pathHistory(
       etag: obj.etag,
     });
   }
-  items.sort(
-    (a, b) =>
-      b.seq - a.seq ||
-      (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0)
-  );
   let cache = indexCaches.get(engine);
   if (!cache) {
     cache = new Map();
@@ -106,54 +106,161 @@ export async function pathHistory(
     );
     for (const c of loaded) decoded.push(c);
   }
-  const out: HistoryVersion[] = [];
-  for (const c of decoded) {
-    for (const op of c.ops) {
+  return decoded.sort(
+    (a, b) =>
+      a.createdAtMs - b.createdAtMs ||
+      (a.deviceId === b.deviceId ? 0 : a.deviceId < b.deviceId ? -1 : 1) ||
+      a.seq - b.seq
+  );
+}
+function buildTimeline(commits: IndexedCommit[]) {
+  const owner = new Map<string, number>();
+  const lastOwner = new Map<string, number>();
+  const lastBlob = new Map<number, BlobRef>();
+  const events = new Map<number, TimelineEvent[]>();
+  let nextIdentity = 1;
+  let order = 0;
+  const push = (identity: number, event: Omit<TimelineEvent, "order">) => {
+    const list = events.get(identity) ?? [];
+    list.push({ ...event, order: order++ });
+    events.set(identity, list);
+  };
+  for (const commit of commits) {
+    for (const op of commit.ops) {
       if (op.kind === "put") {
-        if (op.path !== target) continue;
-        out.push({
+        let identity = owner.get(op.path);
+        if (identity === undefined) {
+          identity = nextIdentity++;
+          lastBlob.set(identity, op.blob);
+        } else lastBlob.set(identity, op.blob);
+        owner.set(op.path, identity);
+        lastOwner.set(op.path, identity);
+        push(identity, {
+          identity,
           path: op.path,
-          deviceId: c.deviceId,
-          seq: c.seq,
-          createdAtMs: c.createdAtMs,
+          deviceId: commit.deviceId,
+          seq: commit.seq,
+          createdAtMs: commit.createdAtMs,
           kind: "put",
           blob: op.blob,
           mtimeMs: op.mtimeMs,
+          restorable: true,
         });
       } else if (op.kind === "rename") {
-        if (op.from !== target && op.to !== target) continue;
-        out.push({
-          path: target,
-          deviceId: c.deviceId,
-          seq: c.seq,
-          createdAtMs: c.createdAtMs,
+        let identity = owner.get(op.from) ?? lastOwner.get(op.from);
+        if (identity === undefined) {
+          identity = nextIdentity++;
+          if (op.baseBlob) lastBlob.set(identity, op.baseBlob);
+        } else if (op.baseBlob && !lastBlob.has(identity))
+          lastBlob.set(identity, op.baseBlob);
+        owner.delete(op.from);
+        owner.set(op.to, identity);
+        lastOwner.set(op.to, identity);
+        if (!lastOwner.has(op.from)) lastOwner.set(op.from, identity);
+        const base = op.baseBlob ?? lastBlob.get(identity);
+        if (base) lastBlob.set(identity, base);
+        push(identity, {
+          identity,
+          path: op.to,
+          deviceId: commit.deviceId,
+          seq: commit.seq,
+          createdAtMs: commit.createdAtMs,
           kind: "rename",
-          blob: op.baseBlob,
+          blob: base,
           from: op.from,
           to: op.to,
+          restorable: !!base,
         });
       } else {
-        if (op.path !== target) continue;
-        out.push({
+        let identity = owner.get(op.path) ?? lastOwner.get(op.path);
+        if (identity === undefined) identity = nextIdentity++;
+        const base = op.baseBlob ?? lastBlob.get(identity);
+        if (base) lastBlob.set(identity, base);
+        owner.delete(op.path);
+        lastOwner.set(op.path, identity);
+        push(identity, {
+          identity,
           path: op.path,
-          deviceId: c.deviceId,
-          seq: c.seq,
-          createdAtMs: c.createdAtMs,
+          deviceId: commit.deviceId,
+          seq: commit.seq,
+          createdAtMs: commit.createdAtMs,
           kind: "delete",
-          blob: op.baseBlob,
+          blob: base,
+          restorable: !!base,
         });
       }
     }
   }
-  out.sort(
-    (a, b) =>
-      b.createdAtMs - a.createdAtMs ||
-      (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0) ||
-      b.seq - a.seq
+  return { events, lastOwner };
+}
+function toVersion(event: TimelineEvent): HistoryVersion {
+  const version: HistoryVersion = {
+    path: event.path,
+    deviceId: event.deviceId,
+    seq: event.seq,
+    createdAtMs: event.createdAtMs,
+    kind: event.kind,
+  };
+  if (event.blob) version.blob = event.blob;
+  if (event.mtimeMs !== undefined) version.mtimeMs = event.mtimeMs;
+  if (event.from !== undefined) version.from = event.from;
+  if (event.to !== undefined) version.to = event.to;
+  return version;
+}
+function sortNewestFirst(a: TimelineEvent, b: TimelineEvent) {
+  return (
+    b.createdAtMs - a.createdAtMs ||
+    (a.deviceId === b.deviceId ? 0 : a.deviceId < b.deviceId ? -1 : 1) ||
+    b.seq - a.seq ||
+    b.order - a.order
   );
+}
+export async function pathHistory(
+  engine: SyncEngine,
+  input: string,
+  signal?: AbortSignal,
+  query: HistoryQuery = {}
+): Promise<HistoryVersion[]> {
+  const target = normalizeSyncPath(input).path;
+  const commits = await loadIndexedCommits(engine, signal);
+  const timeline = buildTimeline(commits);
+  const identity = timeline.lastOwner.get(target);
+  if (identity === undefined) return [];
+  const out = [...(timeline.events.get(identity) ?? [])].sort(sortNewestFirst);
   const offset = query.offset ?? 0;
-  if (query.limit === undefined) return out.slice(offset);
-  return out.slice(offset, offset + query.limit);
+  const versions = out.map(toVersion);
+  if (query.limit === undefined) return versions.slice(offset);
+  return versions.slice(offset, offset + query.limit);
+}
+export async function deletedHistory(
+  engine: SyncEngine,
+  query: DeletedQuery = {},
+  signal?: AbortSignal
+): Promise<DeletedRecord[]> {
+  const commits = await loadIndexedCommits(engine, signal);
+  const timeline = buildTimeline(commits);
+  const needle = query.path?.trim().toLowerCase() ?? "";
+  const all: TimelineEvent[] = [];
+  for (const list of timeline.events.values())
+    for (const event of list) if (event.kind === "delete") all.push(event);
+  all.sort(sortNewestFirst);
+  const filtered = all.filter((event) => {
+    if (needle && !event.path.toLowerCase().includes(needle)) return false;
+    if (query.fromMs !== undefined && event.createdAtMs < query.fromMs)
+      return false;
+    if (query.toMs !== undefined && event.createdAtMs > query.toMs)
+      return false;
+    return true;
+  });
+  const offset = query.offset ?? 0;
+  const sliced =
+    query.limit === undefined
+      ? filtered.slice(offset)
+      : filtered.slice(offset, offset + query.limit);
+  return sliced.map((event) => ({
+    ...toVersion(event),
+    restorable: event.restorable,
+  }));
 }
 export function readVersion(
   engine: SyncEngine,

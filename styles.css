@@ -160,3 +160,38 @@
   font-size: var(--font-ui-smaller);
   resize: vertical;
 }
+
+.wugan-recycle-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+  margin-bottom: 8px;
+}
+.wugan-recycle-filters label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+.wugan-recycle-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 12px;
+}
+.wugan-recycle-detail {
+  min-width: 0;
+}
+.wugan-recycle-detail button {
+  margin-right: 6px;
+  margin-bottom: 8px;
+}
+.wugan-device-list {
+  margin-top: 12px;
+}
+@media (max-width: 600px) {
+  .wugan-recycle-body {
+    grid-template-columns: 1fr;
+  }
+}

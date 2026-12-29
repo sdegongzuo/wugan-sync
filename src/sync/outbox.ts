@@ -10,9 +10,11 @@ import {
 import { createFileDraft, packFile } from "../crypto/blob";
 import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
-import { checkAbort, RemoteError } from "../remote/store";
+import { checkAbort, delay, RemoteError } from "../remote/store";
+import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import {
+  blobId,
   blobKey,
   commitKey,
   headBytes,
@@ -92,9 +94,11 @@ async function publishChunk(
   signal?: AbortSignal,
   allowPendingResolution = false
 ) {
-  const { state, deviceId, disk } = engine;
+  const { state, disk } = engine;
   if (!allowPendingResolution && (await state.getResolution()))
     throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
+  await engine.rotateIfRetired(signal);
+  const deviceId = engine.deviceId;
   if ((await state.outbox()).length)
     throw new Error("Recover outbox before pushing");
   const targets = changes.flatMap((change) =>
@@ -102,6 +106,12 @@ async function publishChunk(
   );
   if (targets.some((p) => disk.ignored?.(p) === true))
     throw new Error("Excluded path");
+  let gcEpoch = 0;
+  try {
+    gcEpoch = (await readGcState(engine, signal)).state.epoch;
+  } catch {
+    checkAbort(signal);
+  }
   const seen = (await state.getSeen()) ?? {};
   const seq = (seen[deviceId] ?? 0) + 1;
   const createdAtMs = Date.now();
@@ -117,6 +127,8 @@ async function publishChunk(
       checkAbort(signal);
       const source = change.data ?? (await disk.read?.(path))?.data;
       if (!source) throw new Error("Missing source");
+      if (disk.exceedsLimit?.(source.length, path) === true)
+        throw new Error("File exceeds local size limit");
       const draft = await createFileDraft(source);
       sources.push(source);
       blobs.push({
@@ -148,6 +160,7 @@ async function publishChunk(
     createdAtMs,
     blobs,
     ...(ops.length ? { ops } : {}),
+    gcEpoch,
   };
   checkAbort(signal);
   await state.commit({ outbox: [row] });
@@ -269,6 +282,93 @@ export async function resume(
     await advance(engine, row, { sources, mtimeMs }, signal);
   }
 }
+async function waitSweep(engine: SyncEngine, signal?: AbortSignal) {
+  for (;;) {
+    checkAbort(signal);
+    const state = (await readGcState(engine, signal)).state;
+    const sweep = state.sweep;
+    if (!sweep || sweep.expiresAtMs <= Date.now()) return state;
+    await delay(200, signal);
+  }
+}
+async function repackMissing(
+  engine: SyncEngine,
+  row: OutboxEntry,
+  c: Commit,
+  signal?: AbortSignal
+) {
+  const { disk, session, remote } = engine;
+  if (row.blobs.length && !disk.read)
+    throw new Error("Recovery requires local file access");
+  let index = 0;
+  const sources: Bytes[] = [];
+  for (const draft of row.blobs) {
+    const edit = await disk.read?.(draft.path);
+    if (!edit || (await sha256(edit.data)) !== draft.plainSha256)
+      throw new Error("Frozen commit source changed during GC barrier");
+    sources.push(edit.data);
+  }
+  for (const draft of row.blobs) {
+    const source = sources[index++];
+    let step = 0;
+    const blob = await packFile(
+      session.keys,
+      session.vaultId,
+      source,
+      draft,
+      async (obj) => {
+        const i = step++;
+        if (i < draft.targetBlobIds.length) {
+          if (obj.blobId !== draft.targetBlobIds[i])
+            throw new Error("Non-deterministic object");
+        } else draft.targetBlobIds.push(obj.blobId);
+        checkAbort(signal);
+        const existing = await remote.head(blobKey(obj.blobId), signal);
+        if (existing) return;
+        await remote.put(blobKey(obj.blobId), obj.bytes.buffer, binary, {
+          signal,
+          chunk: obj.bytes[4] === 2,
+        });
+      }
+    );
+    const op = c.ops.find(
+      (item) => item.kind === "put" && item.path === draft.path
+    );
+    if (
+      op?.kind !== "put" ||
+      JSON.stringify(op.blob) !== JSON.stringify(parse(BlobRef, blob))
+    )
+      throw new Error("Non-deterministic object");
+  }
+}
+async function settleGcBarrier(
+  engine: SyncEngine,
+  row: OutboxEntry,
+  c: Commit,
+  signal?: AbortSignal
+) {
+  const gc = await waitSweep(engine, signal);
+  const previous = row.gcEpoch ?? 0;
+  let missing = false;
+  for (const op of c.ops) {
+    if (op.kind !== "put") continue;
+    const id = blobId(op.blob);
+    if (!id) continue;
+    checkAbort(signal);
+    if (!(await engine.remote.head(blobKey(id), signal))) {
+      missing = true;
+      break;
+    }
+  }
+  const epochChanged = gc.epoch > previous;
+  if (!missing && !epochChanged) return;
+  if (missing || epochChanged) {
+    if (row.blobs.length) await repackMissing(engine, row, c, signal);
+    else if (missing) throw new Error("Missing frozen object");
+    row.gcEpoch = gc.epoch;
+    await engine.state.commit({ outbox: [row] });
+  }
+}
 async function advance(
   engine: SyncEngine,
   row: OutboxEntry,
@@ -375,6 +475,7 @@ async function advance(
     }
     await persist("CommitUploaded");
   }
+  await settleGcBarrier(engine, row, c, signal);
   checkAbort(signal);
   const key = headKey(deviceId);
   let etag = "";

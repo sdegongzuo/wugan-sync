@@ -7,6 +7,7 @@ import { FakeRemoteStore } from "../src/remote/fake-store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import {
   availableRestorePath,
+  deletedHistory,
   pathHistory,
   readVersion,
   restoreVersion,
@@ -192,3 +193,66 @@ test("history pagination and commit index cache", async () => {
   expect(after).toBe(before);
   a.state.close();
 });
+
+test("deletedHistory filters by path and time and keeps rename-chain content", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session);
+  await a.engine.push("a.md", utf8("alpha"), 1);
+  await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  await a.engine.change({ kind: "rename", from: "b.md", to: "c.md" });
+  await a.engine.push("other.md", utf8("other"), 1);
+  await a.engine.change({ kind: "delete", path: "c.md" });
+  await a.engine.change({ kind: "delete", path: "other.md" });
+  const all = await deletedHistory(a.engine);
+  expect(all.map((v) => v.path).sort()).toEqual(["c.md", "other.md"]);
+  const byPath = await deletedHistory(a.engine, { path: "C.MD" });
+  expect(byPath).toHaveLength(1);
+  const record = byPath[0];
+  expect(record.kind).toBe("delete");
+  expect(record.restorable).toBe(true);
+  if (!record.blob) throw new Error("missing delete blob");
+  expect(decode(await readVersion(a.engine, record.blob))).toBe("alpha");
+  const other = all.find((v) => v.path === "other.md");
+  if (!other) throw new Error("missing other delete");
+  const latest = Math.max(record.createdAtMs, other.createdAtMs);
+  const earliest = Math.min(record.createdAtMs, other.createdAtMs);
+  expect(await deletedHistory(a.engine, { fromMs: latest + 1 })).toEqual([]);
+  expect(await deletedHistory(a.engine, { toMs: earliest - 1 })).toEqual([]);
+  expect(
+    await deletedHistory(a.engine, {
+      path: "C.MD",
+      fromMs: record.createdAtMs,
+      toMs: record.createdAtMs,
+    })
+  ).toHaveLength(1);
+  const restored = await restoreVersion(a.engine, record.path, record, "copy");
+  expect(a.files.get(restored)).toBe("alpha");
+  a.state.close();
+}, 15000);
+
+test("path reuse creates a fresh identity while rename chains stay traceable", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session);
+  await a.engine.push("a.md", utf8("v1"), 1);
+  await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  await a.engine.change({ kind: "rename", from: "b.md", to: "c.md" });
+  await a.engine.push("a.md", utf8("v2"), 2);
+  const reused = await pathHistory(a.engine, "a.md");
+  expect(reused).toHaveLength(1);
+  expect(reused[0].kind).toBe("put");
+  if (!reused[0].blob) throw new Error("missing reused blob");
+  expect(decode(await readVersion(a.engine, reused[0].blob))).toBe("v2");
+  const chain = await pathHistory(a.engine, "c.md");
+  expect(chain).toHaveLength(3);
+  expect(chain.map((v) => v.kind).sort()).toEqual(
+    ["put", "rename", "rename"].sort()
+  );
+  const oldest = chain[chain.length - 1];
+  if (!oldest.blob) throw new Error("missing old blob");
+  expect(decode(await readVersion(a.engine, oldest.blob))).toBe("v1");
+  a.state.close();
+}, 15000);

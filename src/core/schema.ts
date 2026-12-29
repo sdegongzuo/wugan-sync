@@ -172,6 +172,7 @@ export const OutboxEntry = v.pipe(
     blobs: v.array(draft),
     ops: v.optional(v.pipe(v.array(Op), v.maxLength(256))),
     createdAtMs: int(),
+    gcEpoch: v.optional(int(0)),
   }),
   v.check((e) => {
     if (e.state === "Preparing") return true;
@@ -186,6 +187,37 @@ export const OutboxEntry = v.pipe(
   })
 );
 export type OutboxEntry = v.InferOutput<typeof OutboxEntry>;
+export const DeviceProfile = v.strictObject({
+  formatVersion,
+  vaultId: id,
+  deviceId: id,
+  name: v.optional(v.pipe(v.string(), v.maxLength(64))),
+  platform: v.optional(v.pipe(v.string(), v.maxLength(32))),
+  updatedAtMs: int(),
+});
+export type DeviceProfile = v.InferOutput<typeof DeviceProfile>;
+export const DeviceRetirement = v.strictObject({
+  formatVersion,
+  vaultId: id,
+  deviceId: id,
+  retiredAtMs: int(),
+  retiredBy: id,
+});
+export type DeviceRetirement = v.InferOutput<typeof DeviceRetirement>;
+export const GcState = v.strictObject({
+  formatVersion,
+  vaultId: id,
+  epoch: int(),
+  sweep: v.optional(
+    v.strictObject({
+      token: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+      owner: id,
+      startedAtMs: int(),
+      expiresAtMs: int(),
+    })
+  ),
+});
+export type GcState = v.InferOutput<typeof GcState>;
 export const ConflictVersion = v.strictObject({
   blob: v.optional(BlobRef),
   inlineBase64: v.optional(v.string()),

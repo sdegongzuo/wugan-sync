@@ -1,5 +1,6 @@
 import { type App, Modal, Setting } from "obsidian";
 import type { ConflictEntry } from "../core/schema";
+import { formatDeviceLabel } from "../sync/devices";
 import {
   type ActivityEntry,
   type ClassifiedError,
@@ -16,6 +17,7 @@ export interface StatusSnapshot {
   lastSync?: { atMs: number; pushed: number; pulled: number };
   conflicts: ConflictEntry[];
   deviceId?: string;
+  label?: (deviceId: string) => string;
   issue?: ClassifiedError;
   log: ActivityEntry[];
 }
@@ -27,6 +29,7 @@ export interface StatusActions {
   unlock: () => void;
   openFile: (path: string) => void;
   resolveConflict: (entryId: string) => void;
+  openDevices?: () => void;
 }
 
 const actionLabel: Record<NonNullable<ClassifiedError["action"]>, string> = {
@@ -84,6 +87,12 @@ export class StatusModal extends Modal {
           if (s.locked) a.unlock();
           else a.lock();
         })
+      )
+      .addButton((b) =>
+        b.setButtonText("管理设备").onClick(() => {
+          this.close();
+          a.openDevices?.();
+        })
       );
 
     if (s.issue) {
@@ -108,7 +117,8 @@ export class StatusModal extends Modal {
         const who =
           item.other.deviceId === s.deviceId
             ? "本机旧版"
-            : `设备 ${item.other.deviceId.slice(0, 8)}`;
+            : (s.label?.(item.other.deviceId) ??
+              formatDeviceLabel(undefined, item.other.deviceId, s.deviceId));
         const modeTag =
           item.mode === "local-held" ? "保留本地待合并" : "已保留较新版";
         new Setting(root)

@@ -55,11 +55,27 @@ export default class WuganSyncPlugin extends Plugin {
       name: "查看当前笔记云端历史版本",
       callback: controller.history,
     });
-    if (controller.desktop)
+    this.addCommand({
+      id: "view-deleted",
+      name: "查看云端已删除文件",
+      callback: controller.openRecycle,
+    });
+    this.addCommand({
+      id: "manage-devices",
+      name: "管理同步设备",
+      callback: controller.openDevices,
+    });
+    if (controller.desktop) {
       this.addCommand({
         id: "gc-preview",
         name: "手动清理 Dry-run",
         callback: controller.clean,
       });
+      this.addCommand({
+        id: "gc-execute",
+        name: "手动清理执行（删除远端过期对象）",
+        callback: controller.cleanExecute,
+      });
+    }
   }
 }

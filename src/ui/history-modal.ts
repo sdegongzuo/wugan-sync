@@ -1,5 +1,7 @@
 import { type App, Modal, Notice } from "obsidian";
 import { decode } from "../crypto/bytes";
+import { diffLines } from "../sync/conflict-resolver";
+import { formatDeviceLabel } from "../sync/devices";
 import type { HistoryVersion } from "../sync/history";
 import { message } from "./settings";
 
@@ -9,9 +11,12 @@ export type HistoryActions = {
     version: HistoryVersion,
     mode: "overwrite" | "copy"
   ) => Promise<void>;
+  current?: () => Promise<Uint8Array<ArrayBuffer> | null>;
+  label?: (deviceId: string) => string;
 };
 const maxRows = 200;
 const maxPreview = 50000;
+const maxDiffLines = 800;
 const kindLabel: Record<HistoryVersion["kind"], string> = {
   put: "保存",
   rename: "重命名",
@@ -22,15 +27,19 @@ function formatTime(ms: number) {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
-function describe(v: HistoryVersion) {
-  const kind =
-    v.kind === "rename" && v.from && v.to
-      ? `重命名 ${v.from} → ${v.to}`
-      : kindLabel[v.kind];
-  const size = v.blob ? ` · ${v.blob.plainSize} 字节` : "";
-  return `${formatTime(v.createdAtMs)} · ${kind} · 设备 ${v.deviceId.slice(0, 8)} · #${v.seq}${size}`;
+function blobTextKey(v: HistoryVersion) {
+  if (!v.blob) return "";
+  return v.blob.kind === "single" ? v.blob.blobId : v.blob.manifestBlobId;
+}
+function tryText(bytes: Uint8Array<ArrayBuffer>) {
+  try {
+    return decode(bytes);
+  } catch {
+    return undefined;
+  }
 }
 export class HistoryModal extends Modal {
+  private texts = new Map<string, Promise<string | undefined>>();
   constructor(
     app: App,
     private path: string,
@@ -39,12 +48,35 @@ export class HistoryModal extends Modal {
   ) {
     super(app);
   }
+  private describe(v: HistoryVersion) {
+    const kind =
+      v.kind === "rename" && v.from && v.to
+        ? `重命名 ${v.from} → ${v.to}`
+        : kindLabel[v.kind];
+    const size = v.blob ? ` · ${v.blob.plainSize} 字节` : "";
+    const who = this.actions.label
+      ? this.actions.label(v.deviceId)
+      : formatDeviceLabel(undefined, v.deviceId);
+    return `${formatTime(v.createdAtMs)} · ${kind} · ${who} · #${v.seq}${size}`;
+  }
+  private versionText(v: HistoryVersion) {
+    if (!v.blob) return Promise.resolve(undefined);
+    const key = blobTextKey(v);
+    const hit = this.texts.get(key);
+    if (hit) return hit;
+    const loading = this.actions
+      .preview(v)
+      .then((bytes) => tryText(bytes))
+      .catch(() => undefined);
+    this.texts.set(key, loading);
+    return loading;
+  }
   onOpen() {
     this.setTitle(`云端历史版本 · ${this.path}`);
     const root = this.contentEl;
     root.createEl("p", {
       text: this.versions.length
-        ? `共 ${this.versions.length} 条记录，按时间倒序${this.versions.length > maxRows ? `（仅显示最近 ${maxRows} 条）` : ""}。点击一条可解密预览并恢复。`
+        ? `共 ${this.versions.length} 条记录，按时间倒序${this.versions.length > maxRows ? `（仅显示最近 ${maxRows} 条）` : ""}。点击一条可解密预览、对比并恢复。`
         : "未找到该路径的云端历史版本。",
     });
     if (!this.versions.length) return;
@@ -52,15 +84,62 @@ export class HistoryModal extends Modal {
     const detail = root.createDiv();
     let selected: HistoryVersion | undefined;
     let armOverwrite = false;
-    let buttons:
+    let restoreButtons:
       | { copy: HTMLButtonElement; overwrite: HTMLButtonElement }
       | undefined;
-    const renderDetail = async (v: HistoryVersion) => {
+    const renderDiff = (
+      panel: HTMLElement,
+      older: string,
+      newer: string,
+      hint: string
+    ) => {
+      panel.empty();
+      if (hint) panel.createEl("p", { text: hint });
+      const lines = diffLines(older, newer);
+      const shown = lines.slice(0, maxDiffLines);
+      for (const line of shown) {
+        const row = panel.createDiv({
+          cls: `wugan-diff-line wugan-diff-${line.kind}`,
+        });
+        row.createSpan({
+          text: line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ",
+          cls: "wugan-diff-gutter",
+        });
+        const content = row.createSpan({ cls: "wugan-diff-text" });
+        if (line.segments?.length) {
+          for (const seg of line.segments) {
+            content.createSpan({
+              text: seg.text,
+              cls:
+                seg.kind === "same" ? undefined : `wugan-diff-seg-${seg.kind}`,
+            });
+          }
+        } else {
+          content.setText(line.text || " ");
+        }
+      }
+      if (lines.length > maxDiffLines) {
+        panel.createDiv({
+          text: `… 其余 ${lines.length - maxDiffLines} 行已省略`,
+          cls: "wugan-diff-truncated",
+        });
+      }
+    };
+    const renderDetail = async (v: HistoryVersion, index: number) => {
       selected = v;
       armOverwrite = false;
       detail.empty();
-      detail.createEl("p", { text: describe(v) });
-      const pre = detail.createEl("pre", {
+      detail.createEl("p", { text: this.describe(v) });
+      const tabs = detail.createDiv({ cls: "wugan-conflict-tabs" });
+      const previewTab = tabs.createEl("button", {
+        text: "全文预览",
+        cls: "mod-cta",
+      });
+      const diffCurrentTab = tabs.createEl("button", {
+        text: "与当前版对比",
+      });
+      const diffPrevTab = tabs.createEl("button", { text: "与上一版对比" });
+      const panel = detail.createDiv({
         text: "解密预览中…",
         cls: "wugan-history-preview",
       });
@@ -70,11 +149,19 @@ export class HistoryModal extends Modal {
         text: "恢复为当前文件",
         cls: "wugan-history-overwrite",
       });
-      buttons = { copy, overwrite };
+      restoreButtons = { copy, overwrite };
+      const setActive = (active: HTMLButtonElement) => {
+        previewTab.classList.remove("mod-cta");
+        diffCurrentTab.classList.remove("mod-cta");
+        diffPrevTab.classList.remove("mod-cta");
+        active.classList.add("mod-cta");
+      };
       if (!v.blob) {
-        pre.textContent = "该记录没有可恢复的正文。";
+        panel.textContent = "该记录没有可恢复的正文。";
         copy.disabled = true;
         overwrite.disabled = true;
+        diffCurrentTab.disabled = true;
+        diffPrevTab.disabled = true;
         return;
       }
       copy.onclick = () => void restore(v, "copy");
@@ -87,53 +174,130 @@ export class HistoryModal extends Modal {
         void restore(v, "overwrite");
       };
       const token = v;
-      try {
-        const bytes = await this.actions.preview(v);
+      const showPreview = async () => {
         if (selected !== token) return;
-        let text: string;
+        setActive(previewTab);
+        panel.className = "wugan-history-preview";
+        panel.textContent = "解密预览中…";
         try {
-          text = decode(bytes);
-        } catch {
-          text = `[二进制内容，${bytes.length} 字节]`;
+          const bytes = await this.actions.preview(v);
+          if (selected !== token) return;
+          const text = tryText(bytes);
+          if (text === undefined) {
+            panel.textContent = `[二进制内容，${bytes.length} 字节]`;
+          } else {
+            panel.textContent =
+              text.length > maxPreview
+                ? `${text.slice(0, maxPreview)}\n…（已截断，共 ${text.length} 字符）`
+                : text;
+          }
+        } catch (err) {
+          if (selected !== token) return;
+          panel.textContent = `预览失败：${message(err)}`;
         }
-        pre.textContent =
-          text.length > maxPreview
-            ? `${text.slice(0, maxPreview)}\n…（已截断，共 ${text.length} 字符）`
-            : text;
-      } catch (err) {
+      };
+      const showDiff = async (
+        kind: "current" | "previous",
+        tab: HTMLButtonElement
+      ) => {
         if (selected !== token) return;
-        pre.textContent = `预览失败：${message(err)}`;
-      }
+        setActive(tab);
+        panel.className = "wugan-diff-panel";
+        panel.textContent = "正在加载对比内容…";
+        const selectedText = await this.versionText(v);
+        if (selected !== token) return;
+        if (selectedText === undefined) {
+          panel.className = "wugan-history-preview";
+          panel.textContent =
+            "该版本为二进制或无法解码为文本，不支持逐行对比。";
+          return;
+        }
+        try {
+          if (kind === "previous") {
+            const previous = this.versions[index + 1];
+            if (!previous) throw new Error("没有更早的版本可供对比");
+            const previousText = await this.versionText(previous);
+            if (selected !== token) return;
+            if (previousText === undefined)
+              throw new Error("上一版本为二进制或无法解码为文本");
+            renderDiff(
+              panel,
+              previousText,
+              selectedText,
+              `对比：上一版（#${previous.seq}，${formatTime(previous.createdAtMs)}）→ 当前选中版本`
+            );
+            return;
+          }
+          if (this.actions.current) {
+            const currentBytes = await this.actions.current();
+            if (selected !== token) return;
+            if (currentBytes) {
+              const currentText = tryText(currentBytes);
+              if (currentText === undefined)
+                throw new Error("当前文件为二进制或无法解码为文本");
+              renderDiff(
+                panel,
+                selectedText,
+                currentText,
+                "对比：当前选中版本 → 磁盘当前文件"
+              );
+              return;
+            }
+          }
+          const latest = this.versions[0];
+          if (!latest || latest === v)
+            throw new Error("当前文件不存在，且没有更新的版本可供对比");
+          const latestText = await this.versionText(latest);
+          if (selected !== token) return;
+          if (latestText === undefined)
+            throw new Error("最新版本为二进制或无法解码为文本");
+          renderDiff(
+            panel,
+            selectedText,
+            latestText,
+            `当前文件不存在，改为与最新版本（#${latest.seq}，${formatTime(latest.createdAtMs)}）对比`
+          );
+        } catch (err) {
+          panel.className = "wugan-history-preview";
+          panel.textContent = `对比失败：${message(err)}`;
+        }
+      };
+      previewTab.onclick = () => void showPreview();
+      diffCurrentTab.onclick = () => void showDiff("current", diffCurrentTab);
+      diffPrevTab.onclick = () => void showDiff("previous", diffPrevTab);
+      await showPreview();
     };
     const restore = async (v: HistoryVersion, mode: "overwrite" | "copy") => {
-      if (!buttons) return;
-      buttons.copy.disabled = true;
-      buttons.overwrite.disabled = true;
+      if (!restoreButtons) return;
+      restoreButtons.copy.disabled = true;
+      restoreButtons.overwrite.disabled = true;
       try {
         await this.actions.restore(v, mode);
         this.close();
       } catch (err) {
         new Notice(message(err));
-        if (selected === v && buttons) {
-          buttons.copy.disabled = false;
-          buttons.overwrite.disabled = false;
+        if (selected === v && restoreButtons) {
+          restoreButtons.copy.disabled = false;
+          restoreButtons.overwrite.disabled = false;
           if (mode === "overwrite") {
             armOverwrite = false;
-            buttons.overwrite.textContent = "恢复为当前文件";
+            restoreButtons.overwrite.textContent = "恢复为当前文件";
           }
         }
       }
     };
-    for (const v of this.versions.slice(0, maxRows)) {
+    const shown = this.versions.slice(0, maxRows);
+    for (let index = 0; index < shown.length; index++) {
+      const v = shown[index];
       const item = list.createEl("button", {
-        text: describe(v),
+        text: this.describe(v),
         cls: "wugan-history-item",
       });
       item.onclick = () => {
         for (const child of Array.from(list.children))
           child.classList.remove("mod-cta");
         item.classList.add("mod-cta");
-        void renderDetail(v);
+        void renderDetail(v, index);
       };
     }
   }

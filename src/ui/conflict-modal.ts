@@ -2,12 +2,14 @@ import { type App, Modal, Notice } from "obsidian";
 import type { ConflictEntry, ConflictVersion } from "../core/schema";
 import { diffLines } from "../sync/conflict-resolver";
 import type { LoadedConflict, ResolveAction } from "../sync/conflicts";
+import { formatDeviceLabel } from "../sync/devices";
 import { message } from "./messages";
 
 export interface ConflictModalActions {
   load: (entry: ConflictEntry) => Promise<LoadedConflict>;
   resolve: (entry: ConflictEntry, action: ResolveAction) => Promise<void>;
   openFile: (path: string) => void;
+  label?: (deviceId: string) => string;
 }
 
 const maxDiffLines = 800;
@@ -25,12 +27,14 @@ function formatBytes(n: number) {
 function describeVersion(
   label: string,
   version: ConflictVersion,
-  selfDeviceId: string
+  selfDeviceId: string,
+  deviceLabel?: (deviceId: string) => string
 ) {
   const who =
     version.deviceId === selfDeviceId
       ? "本机"
-      : `设备 ${version.deviceId.slice(0, 8)}`;
+      : (deviceLabel?.(version.deviceId) ??
+        formatDeviceLabel(undefined, version.deviceId, selfDeviceId));
   return `${label} · ${who} · ${formatDateTime(version.createdAtMs)} · ${formatBytes(version.plainSize)}`;
 }
 
@@ -58,7 +62,8 @@ export class ConflictModal extends Modal {
       text: describeVersion(
         "当前文件 (+)",
         this.entry.current,
-        this.selfDeviceId
+        this.selfDeviceId,
+        this.actions.label
       ),
       cls: "wugan-conflict-badge wugan-conflict-badge-add",
     });
@@ -66,7 +71,8 @@ export class ConflictModal extends Modal {
       text: describeVersion(
         "另一版本 (-)",
         this.entry.other,
-        this.selfDeviceId
+        this.selfDeviceId,
+        this.actions.label
       ),
       cls: "wugan-conflict-badge wugan-conflict-badge-del",
     });

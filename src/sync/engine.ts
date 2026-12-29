@@ -1,12 +1,15 @@
 import { normalizeSyncPath } from "../core/path";
 import type { Commit, ConflictEntry, Op, OutboxEntry } from "../core/schema";
+import { unpackFile } from "../crypto/blob";
 import { type Bytes, sha256 } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
+import { readDeviceRetirement } from "./devices";
 import { foldCommits, orderCommits } from "./fold";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
+  blobKey,
   commitKey,
   commits,
   headKey,
@@ -14,12 +17,13 @@ import {
   readCommit,
   required,
 } from "./protocol";
-import { catchup, readHeads } from "./snapshot-manager";
+import { catchup, createSnapshot, readHeads } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
   ignored?(path: string): boolean;
+  exceedsLimit?(size: number, path?: string): boolean;
 }
 export class SyncEngine {
   private busy = false;
@@ -162,6 +166,79 @@ export class SyncEngine {
     if (changes.length)
       await publishMany(this, changes, signal, resolutionRecovery);
     await state.commit({ salvage: null });
+  }
+  async rotateIfRetired(signal?: AbortSignal) {
+    let retirement: Awaited<ReturnType<typeof readDeviceRetirement>>;
+    try {
+      retirement = await readDeviceRetirement(this, this.deviceId, signal);
+    } catch {
+      checkAbort(signal);
+      return false;
+    }
+    if (!retirement) return false;
+    const listHeads = await this.remote.list(heads, { signal });
+    const oldOutbox = await this.state.outbox();
+    const seen = (await this.state.getSeen()) ?? {};
+    const affected = this.affectedPaths(oldOutbox);
+    try {
+      await createSnapshot(this, signal, 0);
+    } catch {
+      checkAbort(signal);
+    }
+    await catchup(
+      this,
+      listHeads,
+      seen,
+      true,
+      true,
+      signal,
+      oldOutbox.length
+        ? { affected, oldSeqs: oldOutbox.map((row) => row.seq) }
+        : undefined
+    );
+    if (await this.state.getSalvage()) await this.completeSalvage(signal);
+    return true;
+  }
+  reconcileScope(signal?: AbortSignal) {
+    return this.exclusive(async () => {
+      const { disk, state, remote, session } = this;
+      if (!disk.read || !disk.ignored || !disk.exceedsLimit) return 0;
+      const held = new Set(
+        [...state.conflicts.values()]
+          .filter((entry) => entry.mode === "local-held")
+          .map((entry) => entry.path)
+      );
+      let restored = 0;
+      for (const row of [...state.files.values()]) {
+        checkAbort(signal);
+        if (
+          held.has(row.path) ||
+          disk.ignored(row.path) ||
+          disk.exceedsLimit(row.blob.plainSize, row.path)
+        )
+          continue;
+        if (await disk.read(row.path)) continue;
+        const bytes = await unpackFile(
+          session.keys,
+          session.vaultId,
+          row.blob,
+          (hash) => required(remote, blobKey(hash), signal)
+        );
+        checkAbort(signal);
+        await disk.apply(
+          {
+            kind: "put",
+            path: row.path,
+            blob: row.blob,
+            mtimeMs: row.mtimeMs,
+          },
+          bytes,
+          null
+        );
+        restored++;
+      }
+      return restored;
+    });
   }
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {

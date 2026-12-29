@@ -47,6 +47,11 @@ export async function applyCommit(
   signal?: AbortSignal
 ) {
   const { disk, state, remote, session } = engine;
+  const scopeIgnored = (path: string) => disk.ignored?.(path) === true;
+  const scopeExceeds = (size: number, path: string) =>
+    disk.exceedsLimit?.(size, path) === true;
+  const readDisk = (path: string) =>
+    scopeIgnored(path) ? Promise.resolve(null) : disk.read?.(path);
   const accepted: Op[] = [];
   const pending: Pending[] = [];
   const mergedPaths = new Set<string>();
@@ -91,11 +96,46 @@ export async function applyCommit(
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   for (const op of c.ops) {
     const touched = paths(op);
-    if (touched.some((p) => p.toLowerCase().split("/")[0] === ".obsidian"))
+    if (
+      !disk.ignored &&
+      touched.some((p) => p.toLowerCase().split("/")[0] === ".obsidian")
+    )
       throw new Error("Protected local path");
     const path = touched[0];
     const prior = state.files.get(path);
-    const actual = await disk.read?.(path);
+    if (op.kind === "put") {
+      if (scopeIgnored(path) || scopeExceeds(op.blob.plainSize, path)) {
+        accepted.push(op);
+        continue;
+      }
+    } else if (op.kind === "delete") {
+      if (scopeIgnored(path)) {
+        accepted.push(op);
+        continue;
+      }
+    } else {
+      const base = op.baseBlob;
+      if (
+        scopeIgnored(op.to) ||
+        (!!base && scopeExceeds(base.plainSize, op.to))
+      ) {
+        if (!scopeIgnored(op.from)) {
+          const source = await disk.read?.(op.from);
+          if (source) {
+            const digest = await sha256(source.data);
+            if (!prior || digest === prior.blob.plainSha256)
+              await disk.apply(
+                { kind: "delete", path: op.from, baseBlob: prior?.blob },
+                undefined,
+                digest
+              );
+          }
+        }
+        accepted.push(op);
+        continue;
+      }
+    }
+    const actual = await readDisk(path);
     const digest = actual
       ? await sha256(actual.data)
       : disk.read
@@ -119,7 +159,7 @@ export async function applyCommit(
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
       const targetRow = state.files.get(op.to);
-      const targetActual = await disk.read?.(op.to);
+      const targetActual = await readDisk(op.to);
       if (targetActual) {
         const targetHash = await sha256(targetActual.data);
         const keep =
