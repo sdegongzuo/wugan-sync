@@ -111,9 +111,14 @@ export async function loadVersionBytes(
   path: string,
   version: ConflictVersion,
   preferDisk: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  diskSnapshot?: { data: Bytes } | null
 ): Promise<Bytes> {
   if (preferDisk) {
+    if (diskSnapshot !== undefined) {
+      if (diskSnapshot) return diskSnapshot.data;
+      throw new Error("无法读取冲突版本内容");
+    }
     const live = await engine.disk.read?.(path);
     if (live) return live.data;
   }
@@ -145,14 +150,16 @@ function tryDecodeText(path: string, bytes: Bytes) {
 export async function loadConflict(
   engine: SyncEngine,
   entry: ConflictEntry,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  diskSnapshot?: { data: Bytes } | null
 ): Promise<LoadedConflict> {
   const currentBytes = await loadVersionBytes(
     engine,
     entry.path,
     entry.current,
     entry.mode === "local-held",
-    signal
+    signal,
+    diskSnapshot
   );
   const otherBytes = await loadVersionBytes(
     engine,
@@ -416,7 +423,11 @@ export async function resolveConflict(
   }
   const entry = engine.state.conflicts.get(entryId);
   if (!entry) throw new Error("冲突记录已不存在");
-  const loaded = await loadConflict(engine, entry, signal);
+  checkAbort(signal);
+  const baseline = engine.disk.read ? await engine.disk.read(entry.path) : null;
+  const baselineSha = baseline ? await sha256(baseline.data) : null;
+  checkAbort(signal);
+  const loaded = await loadConflict(engine, entry, signal, baseline);
   checkAbort(signal);
   let nextBytes: Bytes;
   let copyPath: string | undefined;
@@ -448,14 +459,19 @@ export async function resolveConflict(
   } else {
     nextBytes = utf8(action.text);
   }
-  const now = Date.now();
   const live = await engine.disk.read?.(entry.path);
+  const liveSha = live ? await sha256(live.data) : null;
+  if (liveSha !== baselineSha)
+    throw new Error(
+      "读取冲突版本期间文件已被修改，已保留当前内容，请重新确认解决方式"
+    );
+  const now = Date.now();
   const resolution: PendingResolution = {
     entryId,
     phase: "prepared",
     path: entry.path,
     nextBytes,
-    diskSha256: live ? await sha256(live.data) : null,
+    diskSha256: baselineSha,
     mainSha256: await sha256(nextBytes),
     now,
     ...(copyPath && copyBytes

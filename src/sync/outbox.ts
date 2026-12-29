@@ -192,7 +192,7 @@ async function verify(
 export async function resume(
   engine: SyncEngine,
   signal?: AbortSignal,
-  allowPendingResolution = false
+  resolutionRecovery = false
 ): Promise<void> {
   const { state, session, deviceId, disk } = engine;
   for (const item of await state.outbox()) {
@@ -239,6 +239,12 @@ export async function resume(
       if (stale) {
         if (exists) throw new Error("Unexpected remote commit");
         checkAbort(signal);
+        if (resolutionRecovery) {
+          if (row.commitBytes)
+            throw new Error("Frozen commit source changed during resolution");
+          await state.commit({ removeOutbox: [row.seq] });
+          continue;
+        }
         await state.commit({ removeOutbox: [row.seq] });
         const changes: Change[] = [];
         for (const draft of row.blobs) {
@@ -255,7 +261,7 @@ export async function resume(
           changes.push(op);
         }
         if (changes.length)
-          await publishMany(engine, changes, signal, allowPendingResolution);
+          await publishMany(engine, changes, signal, resolutionRecovery);
         continue;
       }
       sources = found;

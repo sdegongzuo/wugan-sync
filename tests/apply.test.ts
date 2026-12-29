@@ -532,6 +532,103 @@ test("pending resolution blocks snapshots and pushes and Cycle resumes it first"
   stateA.close();
   b.state.close();
 });
+test("failed local-held resolution never publishes a later edit during recovery", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["x.md", "base"]]));
+  const b = await device(remote, session);
+  await a.engine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  b.files.set("x.md", "local-new");
+  a.files.set("x.md", "remote-new");
+  await a.engine.push("x.md", utf8("remote-new"), 2);
+  await b.engine.pull();
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(b.state.getConflicts()[0].mode).toBe("local-held");
+  const [entry] = b.state.getConflicts();
+  remote.before = (call) => {
+    if (call.method === "put") throw new Error("offline");
+  };
+  await expect(
+    resolveConflict(b.engine, entry.id, { kind: "concat" })
+  ).rejects.toThrow("offline");
+  expect(await b.state.getResolution()).toBeDefined();
+  expect((await b.state.outbox()).length).toBeGreaterThan(0);
+  b.files.set("x.md", `${b.files.get("x.md")}\nnew edit`);
+  remote.before = undefined;
+  const headsBefore = await remote.list("wugan/heads/");
+  await expect(
+    resolveConflict(b.engine, entry.id, { kind: "concat" })
+  ).rejects.toThrow("再次修改");
+  expect(b.files.get("x.md")).toBe("local-new\n\nremote-new\nnew edit");
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(await b.state.getResolution()).toBeUndefined();
+  expect(await b.state.outbox()).toEqual([]);
+  expect(await remote.list(`wugan/commits/${b.engine.deviceId}/`)).toEqual([]);
+  expect(await remote.get(`wugan/heads/${b.engine.deviceId}.json`)).toBeNull();
+  expect(await remote.list("wugan/heads/")).toEqual(headsBefore);
+  const c = await device(remote, session);
+  await c.engine.pull();
+  expect(c.files.get("x.md")).toBe("remote-new");
+  a.state.close();
+  b.state.close();
+  c.state.close();
+});
+test("conflict resolution rejects local edits made while the other version downloads", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["x.bin", "\0base"]]));
+  const b = await device(remote, session);
+  await a.engine.push("x.bin", utf8("\0base"), 1);
+  await b.engine.pull();
+  b.files.set("x.bin", "\0local");
+  a.files.set("x.bin", "\0remote");
+  await a.engine.push("x.bin", utf8("\0remote"), 2);
+  await b.engine.pull();
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(b.state.getConflicts()[0].mode).toBe("local-held");
+  const [entry] = b.state.getConflicts();
+  const originalGet = remote.get.bind(remote);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reached!: () => void;
+  const reachedGate = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  const spy = vi
+    .spyOn(remote, "get")
+    .mockImplementation(async (key, options) => {
+      if (key.startsWith("wugan/blobs/")) {
+        reached();
+        await gate;
+      }
+      return originalGet(key, options);
+    });
+  try {
+    const pending = resolveConflict(b.engine, entry.id, {
+      kind: "take-other",
+    });
+    await reachedGate;
+    b.files.set("x.bin", "\0new edit");
+    release();
+    await expect(pending).rejects.toThrow("重新确认");
+  } finally {
+    release();
+    spy.mockRestore();
+  }
+  expect(b.files.get("x.bin")).toBe("\0new edit");
+  expect(b.files.get("x.bin")).not.toBe("\0remote");
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(await b.state.getResolution()).toBeUndefined();
+  expect(await remote.list(`wugan/commits/${b.engine.deviceId}/`)).toEqual([]);
+  expect(await remote.get(`wugan/heads/${b.engine.deviceId}.json`)).toBeNull();
+  a.state.close();
+  b.state.close();
+});
 test("incoming case collision loser is stored and renamed remotely", async () => {
   const remote = new FakeRemoteStore();
   const { keys, meta } = await createVault("pw");

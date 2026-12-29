@@ -92,11 +92,11 @@ export class SyncEngine {
       return publishMany(this, changes, signal);
     });
   }
-  recover(signal?: AbortSignal, allowPendingResolution = false) {
+  recover(signal?: AbortSignal, resolutionRecovery = false) {
     return this.exclusive(async () => {
-      if (!allowPendingResolution) await this.requireNoResolution();
+      if (!resolutionRecovery) await this.requireNoResolution();
       if (await this.state.getSalvage()) {
-        await this.completeSalvage(signal, allowPendingResolution);
+        await this.completeSalvage(signal, resolutionRecovery);
         return;
       }
       const seen = (await this.state.getSeen()) ?? {};
@@ -104,7 +104,7 @@ export class SyncEngine {
         const list = await this.remote.list(heads, { signal });
         if (!list.some((o) => o.key === headKey(this.deviceId))) return;
       }
-      await resume(this, signal, allowPendingResolution);
+      await resume(this, signal, resolutionRecovery);
     });
   }
   private affectedPaths(old: OutboxEntry[]) {
@@ -121,7 +121,7 @@ export class SyncEngine {
   }
   private async completeSalvage(
     signal?: AbortSignal,
-    allowPendingResolution = false
+    resolutionRecovery = false
   ) {
     const { state, disk } = this;
     const salvage = await state.getSalvage();
@@ -134,7 +134,7 @@ export class SyncEngine {
       });
     }
     if ((await state.outbox()).length)
-      await resume(this, signal, allowPendingResolution);
+      await resume(this, signal, resolutionRecovery);
     const held = new Set(
       [...state.conflicts.values()]
         .filter((entry) => entry.mode === "local-held")
@@ -160,7 +160,7 @@ export class SyncEngine {
     }
     checkAbort(signal);
     if (changes.length)
-      await publishMany(this, changes, signal, allowPendingResolution);
+      await publishMany(this, changes, signal, resolutionRecovery);
     await state.commit({ salvage: null });
   }
   pull(signal?: AbortSignal): Promise<PullReport> {
