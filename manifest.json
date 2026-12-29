@@ -1,0 +1,10 @@
+{
+  "id": "wugan-sync",
+  "name": "无感同步",
+  "version": "0.1.0",
+  "minAppVersion": "1.0.0",
+  "description": "Seamlessly sync your vault with cloud storage.",
+  "author": "Your Name",
+  "authorUrl": "https://github.com/your-username",
+  "isDesktopOnly": false
+}
