@@ -1,6 +1,6 @@
 # 无感同步
 
-一个全新的 Obsidian 同步插件（开发中），不依赖 Remotely Save 的代码。
+一个全新的 Obsidian 同步插件（开发中）。
 
 ## 开发
 
