@@ -24,6 +24,10 @@ pnpm check      # Biome 检查
 
 然后在 Obsidian 的第三方插件设置中启用「无感同步」。
 
+## 设计文档
+
+- [S3 无感同步精简实战方案](docs/s3_seamless_sync_design.md)
+
 ## 待办
 
 - 填写 `manifest.json` 和 `LICENSE` 中的作者信息
