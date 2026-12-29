@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { startLocalWebDavServer } from "../scripts/e2e/servers.mjs";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
@@ -61,43 +62,50 @@ test("DAV normalizes unquoted ETags on conditional GET", async () => {
     status: 412,
   });
 });
-const port = Number(
+const externalPort = Number(
   (import.meta as ImportMeta & { env: Record<string, string> }).env
     .VITE_TEST_DAV_PORT
 );
-const endpoint = `http://127.0.0.1:${port}/`;
-test.runIf(port)(
-  "WebDAV encrypted two-device sync",
-  async () => {
-    const remote = new WebDavStore(
-      { ...config, endpoint, root: `测试/${crypto.randomUUID()}` },
-      async (req) => {
-        const r = await fetch(req.url, {
-          method: req.method,
-          headers: req.headers,
-          body: req.body,
-          redirect: "error",
-        });
-        return {
-          status: r.status,
-          headers: Object.fromEntries(
-            Array.from(["etag", "last-modified", "content-length"], (k) => [
-              k,
-              r.headers.get(k) ?? "",
-            ])
-          ),
-          arrayBuffer: await r.arrayBuffer(),
-        };
-      }
-    );
+test("WebDAV encrypted two-device sync", async () => {
+  const server = externalPort
+    ? null
+    : await startLocalWebDavServer({
+        username: config.accessKeyId,
+        password: config.secretAccessKey,
+      });
+  const endpoint = server
+    ? server.endpoint
+    : `http://127.0.0.1:${externalPort}/`;
+  const remote = new WebDavStore(
+    { ...config, endpoint, root: `测试/${crypto.randomUUID()}` },
+    async (req) => {
+      const r = await fetch(req.url, {
+        method: req.method,
+        headers: req.headers,
+        body: req.body,
+        redirect: "error",
+      });
+      return {
+        status: r.status,
+        headers: Object.fromEntries(
+          Array.from(["etag", "last-modified", "content-length"], (k) => [
+            k,
+            r.headers.get(k) ?? "",
+          ])
+        ),
+        arrayBuffer: await r.arrayBuffer(),
+      };
+    }
+  );
+  const a = await StateStore.open("dava"),
+    b = await StateStore.open("davb");
+  try {
     const session = await connect(remote, "pw");
     await expect(
       remote.put("wugan/vault.json", new ArrayBuffer(0), "application/json", {
         createOnly: true,
       })
     ).rejects.toMatchObject({ status: 412 });
-    const a = await StateStore.open("dava"),
-      b = await StateStore.open("davb");
     const x = await SyncEngine.open(remote, a, session, { async apply() {} });
     const files = new Map<string, Bytes>();
     const y = await SyncEngine.open(remote, b, await connect(remote, "pw"), {
@@ -125,8 +133,9 @@ test.runIf(port)(
     ).rejects.toMatchObject({ status: 412 });
     await remote.delete(probe.key, undefined, probe.etag);
     expect(await remote.head(probe.key)).toBeNull();
+  } finally {
     a.close();
     b.close();
-  },
-  30000
-);
+    await server?.close();
+  }
+}, 30000);

@@ -55,14 +55,14 @@ export function withTimeout<T>(
     const finish = (next: () => void) => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
       next();
     };
     function abort() {
       finish(() => reject(new DOMException("Aborted", "AbortError")));
     }
-    const timer = window.setTimeout(
+    const timer = globalThis.setTimeout(
       () => finish(() => reject(new RemoteError(408, "Timeout"))),
       ms
     );
@@ -77,10 +77,10 @@ export function delay(ms: number, signal?: AbortSignal) {
   checkAbort(signal);
   return new Promise<void>((resolve, reject) => {
     function abort() {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
       reject(new DOMException("Aborted", "AbortError"));
     }
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       signal?.removeEventListener("abort", abort);
       resolve();
     }, ms);

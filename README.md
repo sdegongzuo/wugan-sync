@@ -51,9 +51,12 @@ Requires Node.js 22+ and pnpm.
 pnpm install
 pnpm dev        # watch build
 pnpm build      # production build, outputs main.js
-pnpm typecheck  # TypeScript check
-pnpm test       # run tests
-pnpm check      # Biome check
+pnpm typecheck        # TypeScript check
+pnpm test             # run unit tests + local HTTP S3/WebDAV E2E tests
+pnpm test:e2e:http    # run local HTTP protocol + export CLI E2E only
+pnpm test:e2e:obsidian # run isolated dual-vault real Obsidian desktop E2E
+pnpm test:e2e         # run both E2E suites
+pnpm check            # Biome check
 ```
 
 ## 中文简介
@@ -64,6 +67,7 @@ pnpm check      # Biome check
 
 - [Wugan Sync architecture design (v1)](docs/design.md)
 - [阿里云 OSS 配置引导](docs/aliyun-oss.md)
+- [本地端到端（E2E）实测指南](docs/e2e.md)
 
 ## License
 

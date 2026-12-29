@@ -5,6 +5,9 @@
   "private": true,
   "scripts": {
     "test": "vitest run",
+    "test:e2e:http": "vitest run tests/e2e-http.test.ts tests/webdav.test.ts",
+    "test:e2e:obsidian": "node scripts/e2e/obsidian-e2e.mjs",
+    "test:e2e": "pnpm test:e2e:http && pnpm test:e2e:obsidian",
     "dev": "node esbuild.config.mjs --watch",
     "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
     "build:export": "esbuild tools/export-cli.mjs --platform=node --format=esm --bundle --target=node22 --outfile=dist/export.mjs",
