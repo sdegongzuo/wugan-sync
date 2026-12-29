@@ -102,7 +102,7 @@ pnpm build       # 生产构建输出 main.js
 - [x] **M3.1 因果快照与 `SNAPSHOT_CATCHUP`（`src/sync/snapshot-manager.ts`）**
   - 实现每 200 commit 或 24 小时后台生成全量快照，按因果 `seen` 覆盖度 + 确定性 tie-breaker `(createdAtMs DESC, deviceId ASC, contentHash ASC)` 选择有效快照。
   - 实现 `localSeen[d] < remoteHead[d].minRetainedSeq - 1` 触发的 `SNAPSHOT_CATCHUP` 状态机（`SelectSnapshot -> ReconcileVault -> CommitCatchupState -> ResumeIncremental`）。
-- [ ] **M3.2 僵尸 Head 清理与手动安全 GC（`src/sync/gc-manager.ts`）**
+- [x] **M3.2 僵尸 Head 清理与手动安全 GC（`src/sync/gc-manager.ts`）**
   - 实现无锁安全 GC 状态机（`SnapshotHeadsT0 -> BuildReachableSet` 遍历**全部现存 commit** 并展开 `ChunkManifest` `-> ScanCandidates >37天 -> PreSweepRecheck` 发现任意 head 变更立即中止 `-> ExecuteSweep`），默认仅支持 Dry-run 与桌面端手动触发。
   - 实现超 90 天且已被最新 3 个有效快照覆盖的僵尸设备 Head 清理及超期复活兜底。
   - 验收：仿真超 30 天离线设备复活、僵尸设备重连、GC 期间并发写入触发 `PreSweepRecheck` 安全中止。
