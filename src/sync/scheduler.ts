@@ -1,0 +1,151 @@
+import type { StateStore } from "../local/state-store";
+import { checkAbort } from "../remote/store";
+
+type Run = (signal: AbortSignal) => Promise<void>;
+export async function withLock(
+  appId: string,
+  state: StateStore,
+  controller: AbortController,
+  run: Run
+) {
+  const { signal } = controller;
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (locks?.request) {
+    return locks.request(
+      `wugan-sync:${appId}`,
+      { ifAvailable: true },
+      async (lock) => {
+        if (!lock) throw new Error("Vault busy");
+        checkAbort(signal);
+        await run(signal);
+      }
+    );
+  }
+  const owner = crypto.randomUUID();
+  if (!(await state.lease(owner, 30000))) throw new Error("Vault busy");
+  const timer = setInterval(() => {
+    state.lease(owner, 30000, true).then(
+      (ok) => {
+        if (!ok) controller.abort();
+      },
+      () => controller.abort()
+    );
+  }, 10000);
+  try {
+    checkAbort(signal);
+    await run(signal);
+  } finally {
+    clearInterval(timer);
+    await state.lease(owner, 0);
+  }
+}
+export class Scheduler {
+  private controller?: AbortController;
+  private timer?: ReturnType<typeof setTimeout>;
+  private due = Infinity;
+  private first?: number;
+  private structural = false;
+  private pending = false;
+  private stopped = false;
+  private hidden = false;
+  private last = -Infinity;
+  private backoff = 0;
+  private cleanup: (() => void)[] = [];
+  private running?: Promise<void>;
+  constructor(
+    private appId: string,
+    private state: StateStore,
+    private run: Run,
+    private failure: (e: unknown) => void,
+    private background = true
+  ) {}
+  start() {
+    const listen = (target: EventTarget, event: string, fn: () => void) => {
+      target.addEventListener(event, fn);
+      this.cleanup.push(() => target.removeEventListener(event, fn));
+    };
+    listen(document, "visibilitychange", () => this.visible(!document.hidden));
+    listen(window, "pagehide", () => this.visible(false));
+    listen(window, "pageshow", () => this.visible(true));
+    listen(window, "focus", () => {
+      if (!document.hidden) this.visible(true);
+    });
+    listen(window, "online", () => this.schedule(1000));
+    this.visible(!document.hidden);
+  }
+  visible(show: boolean) {
+    this.hidden = !show;
+    if (!show) {
+      this.controller?.abort();
+      this.clear();
+    } else if (this.pending || Date.now() - this.last >= 3000) this.schedule(0);
+    else this.idle();
+  }
+  private clear() {
+    clearTimeout(this.timer);
+    this.due = Infinity;
+  }
+  edit(structural: boolean) {
+    if (this.stopped) return;
+    this.pending = true;
+    this.backoff = 0;
+    this.first ??= Date.now();
+    this.structural ||= structural;
+    if (!this.structural) this.clear();
+    this.schedule(
+      structural
+        ? 500
+        : Math.max(0, Math.min(1200, this.first + 15000 - Date.now()))
+    );
+  }
+  private schedule(ms: number) {
+    if (this.hidden || this.stopped) return;
+    const deadline = Date.now() + ms;
+    if (this.due <= deadline) return;
+    this.clear();
+    this.due = deadline;
+    this.timer = setTimeout(() => {
+      this.clear();
+      void this.now();
+    }, ms);
+  }
+  private idle() {
+    if (this.background) this.schedule([60000, 180000, 600000][this.backoff]);
+  }
+  now() {
+    if (this.hidden || this.stopped) return Promise.resolve();
+    if (this.running) {
+      this.pending = true;
+      return this.running;
+    }
+    this.clear();
+    this.pending = false;
+    this.first = undefined;
+    this.structural = false;
+    this.last = Date.now();
+    const controller = new AbortController();
+    this.controller = controller;
+    this.running = withLock(this.appId, this.state, controller, this.run)
+      .catch((error) => {
+        if (!controller.signal.aborted) this.failure(error);
+      })
+      .finally(() => {
+        this.running = undefined;
+        this.controller = undefined;
+        if (this.pending) this.schedule(0);
+        else {
+          this.idle();
+          this.backoff = Math.min(2, this.backoff + 1);
+        }
+      });
+    return this.running;
+  }
+  stop() {
+    this.stopped = true;
+    this.clear();
+    this.controller?.abort();
+    for (const remove of this.cleanup) remove();
+    this.cleanup = [];
+    return this.running ?? Promise.resolve();
+  }
+}

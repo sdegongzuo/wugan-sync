@@ -127,6 +127,26 @@ export class StateStore {
     this.volatileKeys = undefined;
     this.db.close();
   }
+  async lease(owner: string, ttlMs: number, renew = false) {
+    let acquired = false;
+    await write(this.db, ["meta"], (tx) => {
+      const meta = tx.objectStore("meta");
+      const r = meta.get("syncLease");
+      r.onsuccess = () => {
+        const current = r.result;
+        if (renew && current?.owner !== owner) return;
+        if (current && current.owner !== owner && current.until > Date.now())
+          return;
+        if (ttlMs === 0) {
+          if (current?.owner === owner) meta.delete("syncLease");
+          return;
+        }
+        meta.put({ owner, until: Date.now() + ttlMs }, "syncLease");
+        acquired = true;
+      };
+    });
+    return acquired;
+  }
   private meta<T>(key: string): Promise<T | undefined> {
     return request(this.db.transaction("meta").objectStore("meta").get(key));
   }

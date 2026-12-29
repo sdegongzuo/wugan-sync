@@ -109,7 +109,7 @@ pnpm build       # 生产构建输出 main.js
 
 ### M4：调度器、UI 与完整交付
 
-- [ ] **M4.1 单机互斥调度与移动端生命周期（`src/sync/scheduler.ts`）**
+- [x] **M4.1 单机互斥调度与移动端生命周期（`src/sync/scheduler.ts`）**
   - 实现 `navigator.locks?.request("wugan-sync:" + app.appId, ...)` + 不支持时的 IndexedDB/`localStorage` TTL 租约锁降级；实现 `modify` 1.2s（最长 15s）与结构变更 500ms 防抖。
   - 实现前台墙钟差探针（3s 冷却）、移动端 `visibilitychange(hidden)`/`pagehide` 触发 `AbortController` 温和中止、`online` 延迟 1s 重放与后台指数退避（60s → 3m → 10m）。
 - [ ] **M4.2 设置页、状态栏与改密流程（`src/ui/` & `src/main.ts`）**
