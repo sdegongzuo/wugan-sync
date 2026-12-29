@@ -99,7 +99,7 @@ pnpm build       # 生产构建输出 main.js
 
 ### M3：因果快照、超窗口降级追赶与手动安全 GC
 
-- [ ] **M3.1 因果快照与 `SNAPSHOT_CATCHUP`（`src/sync/snapshot-manager.ts`）**
+- [x] **M3.1 因果快照与 `SNAPSHOT_CATCHUP`（`src/sync/snapshot-manager.ts`）**
   - 实现每 200 commit 或 24 小时后台生成全量快照，按因果 `seen` 覆盖度 + 确定性 tie-breaker `(createdAtMs DESC, deviceId ASC, contentHash ASC)` 选择有效快照。
   - 实现 `localSeen[d] < remoteHead[d].minRetainedSeq - 1` 触发的 `SNAPSHOT_CATCHUP` 状态机（`SelectSnapshot -> ReconcileVault -> CommitCatchupState -> ResumeIncremental`）。
 - [ ] **M3.2 僵尸 Head 清理与手动安全 GC（`src/sync/gc-manager.ts`）**

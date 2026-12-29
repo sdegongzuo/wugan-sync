@@ -1,7 +1,6 @@
-import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
-import { type Commit, DeviceHead, type Op } from "../core/schema";
-import { type Bytes, decode } from "../crypto/bytes";
+import type { Commit, Op } from "../core/schema";
+import type { Bytes } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
 import { applyCommit } from "./apply";
@@ -25,7 +24,7 @@ export class SyncEngine {
     readonly remote: RemoteStore,
     readonly state: StateStore,
     readonly session: VaultSession,
-    readonly deviceId: string,
+    public deviceId: string,
     readonly disk: Disk
   ) {}
   static async open(
@@ -67,17 +66,33 @@ export class SyncEngine {
     return this.exclusive(async () => {
       const { remote, state, session } = this;
       await resume(this, signal);
-      const seen = (await state.getSeen()) ?? {};
-      const etags = (await state.getHeadEtags()) ?? {};
+      let seen = (await state.getSeen()) ?? {};
+      let etags = (await state.getHeadEtags()) ?? {};
       const queue: Commit[] = [];
       let changed = false;
-      for (const obj of await remote.list(heads, { signal })) {
+      const listHeads = await remote.list(heads, { signal });
+      const retired =
+        !!seen[this.deviceId] &&
+        !listHeads.some((o) => o.key === headKey(this.deviceId));
+      const fresh = !Object.keys(seen).length && listHeads.length > 0;
+      const changedHeads = listHeads.filter(
+        (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
+      );
+      const fetched = await readHeads(this, changedHeads, signal);
+      const gap = fetched.some(
+        (h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1
+      );
+      if (retired || gap || fresh) {
+        await catchup(this, listHeads, seen, retired, retired || gap, signal);
+        seen = (await state.getSeen()) ?? {};
+        etags = (await state.getHeadEtags()) ?? {};
+      }
+      for (const obj of listHeads) {
         const id = obj.key.slice(heads.length, -5);
         if (etags[id] === obj.etag) continue;
-        const h = parse(
-          DeviceHead,
-          JSON.parse(decode(await required(remote, obj.key, signal, obj.etag)))
-        );
+        const h =
+          fetched.find((x) => x.deviceId === id) ??
+          (await readHeads(this, [obj], signal))[0];
         if (obj.key !== headKey(h.deviceId))
           throw new Error("Invalid head identity");
         const current = seen[id] ?? 0;
@@ -123,3 +138,5 @@ export class SyncEngine {
     });
   }
 }
+
+import { catchup, readHeads } from "./snapshot-manager";

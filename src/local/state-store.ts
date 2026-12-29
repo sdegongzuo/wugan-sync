@@ -15,6 +15,8 @@ type FileRow = {
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type Batch = {
+  deviceId?: string;
+  snapshot?: { seen: Seen; createdAtMs: number };
   headEtags?: Record<string, string>;
   files?: Omit<FileRow, "foldPath">[];
   removeFiles?: string[];
@@ -131,6 +133,9 @@ export class StateStore {
   getSeen() {
     return this.meta<Seen>("seen");
   }
+  lastSnapshot() {
+    return this.meta<{ seen: Seen; createdAtMs: number }>("snapshot");
+  }
   getHeadEtags() {
     return this.meta<Record<string, string>>("headEtags");
   }
@@ -228,6 +233,8 @@ export class StateStore {
       for (const row of batch.outbox ?? []) outbox.put(parse(OutboxEntry, row));
       const m = tx.objectStore("meta");
       if (batch.seen) m.put(batch.seen, "seen");
+      if (batch.snapshot) m.put(batch.snapshot, "snapshot");
+      if (batch.deviceId) m.put(batch.deviceId, "deviceId");
       if (batch.headEtags) m.put(batch.headEtags, "headEtags");
       if (batch.vaultId) m.put(batch.vaultId, "vaultId");
     });
