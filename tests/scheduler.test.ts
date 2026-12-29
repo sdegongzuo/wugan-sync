@@ -2,6 +2,35 @@ import { expect, test, vi } from "vitest";
 import { StateStore } from "../src/local/state-store";
 import { Scheduler } from "../src/sync/scheduler";
 
+test("manual sync waits for one shared replay during a probe", async () => {
+  const state = await StateStore.open("manual");
+  vi.stubGlobal("navigator", {});
+  const releases: Array<() => void> = [];
+  const scheduler = new Scheduler(
+    "manual",
+    state,
+    () => new Promise<void>((resolve) => releases.push(resolve)),
+    (e) => {
+      throw e;
+    },
+    false
+  );
+  try {
+    const first = scheduler.now();
+    const second = scheduler.now();
+    const third = scheduler.now();
+    await vi.waitFor(() => expect(releases.length).toBe(1));
+    releases[0]();
+    await vi.waitFor(() => expect(releases.length).toBe(2));
+    releases[1]();
+    await Promise.all([first, second, third]);
+    expect(releases).toHaveLength(2);
+  } finally {
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+
 test("lease excludes other instances, expiry and stale release", async () => {
   const a = await StateStore.open("lease");
   const b = await StateStore.open("lease");

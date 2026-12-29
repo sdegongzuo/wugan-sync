@@ -8,6 +8,9 @@ export class Cycle {
   private dirty = new Set<string>();
   private renames = new Map<string, string>();
   private initial = true;
+  get pending() {
+    return this.dirty.size;
+  }
   constructor(
     private e: SyncEngine,
     private disk: Pick<VaultAdapter, "list" | "read">

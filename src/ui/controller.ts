@@ -108,7 +108,11 @@ export class Controller implements Actions {
           verified = true;
         }
         await cycle.run(signal);
-        this.status.setText("✓ 已同步");
+        this.status.title = "";
+        if (cycle.pending) {
+          this.status.setText(`☁ 待同步 ${cycle.pending}`);
+          this.scheduler?.edit(false);
+        } else this.status.setText("✓ 已同步");
       },
       (e) => this.failed(e),
       this.settings.background

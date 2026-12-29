@@ -52,6 +52,7 @@ export class Scheduler {
   private backoff = 0;
   private cleanup: (() => void)[] = [];
   private running?: Promise<void>;
+  private replay = false;
   constructor(
     private appId: string,
     private state: StateStore,
@@ -112,10 +113,10 @@ export class Scheduler {
   private idle() {
     if (this.background) this.schedule([60000, 180000, 600000][this.backoff]);
   }
-  now() {
+  now(): Promise<void> {
     if (this.hidden || this.stopped) return Promise.resolve();
     if (this.running) {
-      this.pending = true;
+      this.replay = true;
       return this.running;
     }
     this.clear();
@@ -132,8 +133,11 @@ export class Scheduler {
       .finally(() => {
         this.running = undefined;
         this.controller = undefined;
-        if (this.pending) this.schedule(0);
-        else {
+        if (this.replay) {
+          this.replay = false;
+          return this.now();
+        }
+        if (!this.pending) {
           this.idle();
           this.backoff = Math.min(2, this.backoff + 1);
         }
