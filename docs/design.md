@@ -49,17 +49,17 @@
 
 ## 4. 技术选型（最新稳定方案）
 
-| 领域        | 选型                                                                       | 原因                                                |
-| :---------- | :------------------------------------------------------------------------- | :-------------------------------------------------- |
-| 语言        | TypeScript 7，`strict`                                                     | 最新原生编译器，类型安全、检查快                    |
-| 构建        | esbuild 0.28，CJS 单文件 `main.js`                                         | Obsidian 插件标准产物，构建快                       |
-| 规范/格式化 | Biome 2                                                                    | 一体化 lint + format，速度快                        |
-| 单元测试    | Vitest + fake-indexeddb                                                    | ESM/TS 原生、快、适合纯核心与 IndexedDB 测试        |
-| 本地状态    | 原生 IndexedDB + 内存 write-through 索引                                   | 不引入 localForage 旧层；支持单事务批量写与版本迁移 |
-| 加密        | Web Crypto：Argon2id（WASM Worker，默认）+ PBKDF2-SHA256 回退；AES-256-GCM | 现代密码学实践，移动端性能可控                      |
-| 压缩        | 原生 `CompressionStream("gzip")`                                           | 只压缩 commit/snapshot 等元数据，不压缩正文 blob    |
-| 网络        | Obsidian `requestUrl` 优先，`RemoteStore` 抽象                             | 避免 CORS，不依赖 Node 内置模块                     |
-| UI          | Obsidian 原生 DOM/Setting API                                              | 无额外框架、移动端一致                              |
+| 领域        | 选型                                                                                                 | 原因                                                |
+| :---------- | :--------------------------------------------------------------------------------------------------- | :-------------------------------------------------- |
+| 语言        | TypeScript 7，`strict`                                                                               | 最新原生编译器，类型安全、检查快                    |
+| 构建        | esbuild 0.28，CJS 单文件 `main.js`                                                                   | Obsidian 插件标准产物，构建快                       |
+| 规范/格式化 | Biome 2                                                                                              | 一体化 lint + format，速度快                        |
+| 单元测试    | Vitest + fake-indexeddb                                                                              | ESM/TS 原生、快、适合纯核心与 IndexedDB 测试        |
+| 本地状态    | 原生 IndexedDB + 内存 write-through 索引                                                             | 不引入 localForage 旧层；支持单事务批量写与版本迁移 |
+| 加密        | Web Crypto：AES-256-GCM 随机 nonce；Argon2id（WASM Worker，M0 基准测试后定默认）+ PBKDF2-SHA256 回退 | 使用标准原语，不自创密码组合；移动端可实测选择      |
+| 压缩        | 原生 `CompressionStream("gzip")`                                                                     | 只压缩 commit/snapshot 等元数据，不压缩正文 blob    |
+| 网络        | Obsidian `requestUrl` 优先，`RemoteStore` 抽象                                                       | 避免 CORS，不依赖 Node 内置模块                     |
+| UI          | Obsidian 原生 DOM/Setting API                                                                        | 无额外框架、移动端一致                              |
 
 目标运行环境：桌面 Electron + 移动端 WebView；不引入 Node.js 内置模块、不依赖 Electron 专属 API。
 
@@ -104,7 +104,7 @@ flowchart TD
     ├── heads/
     │   └── <deviceId>.json                     # 每台设备唯一可变的文件（单写者）
     ├── commits/
-    │   └── <deviceId>/<seq>.json.gz[.enc]      # 不可变提交批次
+    │   └── <deviceId>/<000000000123>.json.gz[.enc] # 不可变提交批次（seq 12 位补零）
     ├── blobs/
     │   └── <blobId>                            # 不可变内容块
     └── snapshots/
@@ -183,10 +183,14 @@ type Op =
 
 ### 6.4 Blob
 
-- `blobId` 由内容计算：明文模式为 `SHA-256(plaintext)`；加密模式为 `HMAC-SHA256(idKey, plaintext)`，避免泄露明文指纹。
-- 相同内容只存一份；重命名、复制、移动只产生新的 commit op，不产生新 blob。
-- blob 一旦写入不可变，因此并发上传同一内容不会互相覆盖。
-- 加密模式下使用确定性 nonce（SIV 风格：`HMAC-SHA256(nonceKey, plaintext || chunkIndex)` 截断 96-bit），保证同一明文得到同一密文与同一 `blobId`，既去重又保持不可变；不同文件/不同分块的 nonce 唯一。
+- 明文模式：`blobId = SHA-256(plaintext)`；加密模式：`blobId = SHA-256(完整存储对象字节)`，对象字节包含随机 nonce 与密文，因此不可变且不会因内容相同而覆盖不同密文。
+- 加密模式**不跨设备去重**（同一明文在不同设备会生成不同密文与不同 blobId），这是为了坚持标准随机 nonce、避免自创确定性加密。同一设备内可用本地 `blobsMeta` 复用已上传 blob；重命名/复制/移动只产生新的 commit op，仍然零正文流量。
+- blob 一旦写入不可变；同一设备重复上传同一 blobId 时内容一致，幂等。
+- 加密格式使用标准 **AES-256-GCM + 随机 nonce**：
+  - 每个 blob 有随机 16 字节 `blobNonce`（写入 blob 头）；
+  - 每个 4 MiB 分块使用独立随机 96-bit nonce，格式为 `nonce(12) || ciphertext || tag(16)`；
+  - AAD 绑定 `formatVersion + vaultId + blobNonce + chunkIndex + totalChunks`；
+  - 解密后校验 `blobId`、总长度与分块完整性。
 
 ---
 
@@ -237,16 +241,20 @@ sequenceDiagram
 - 同一设备必须按 seq 连续拉取；发现缺口说明对方日志被清理，进入快照恢复流程。
 - 应用远端 op 时，先查本地 pending 队列和本地 base 版本；没有冲突才直接写盘。
 - `seen` 只在本地文件成功落盘后推进，避免崩溃导致漏同步。
+- 拉取 commit 时用 List `commits/<deviceId>/` + `StartAfter` 一次拿到缺口区间的 key（12 位补零保证字典序等于 seq 顺序），再按需 GET；离线很久时避免逐个猜对象名。
 
 ### 7.3 冷启动、落后超窗口与快照
 
 - 任意设备每累计 200 个 commit 或每 24 小时，后台生成一次全量快照：`snapshots/<snapshotId>.json.gz[.enc]`，包含完整文件表、blob 引用和生成时的 `seen` 向量。
 - 新设备首次连接或发现某设备 `minRetainedSeq` 已超过本地 `seen`：
-  1. List `snapshots/`，选最新的有效快照；
+  1. List `snapshots/`，按因果覆盖选择有效快照；
   2. 下载快照，校验后建立本地文件表；
   3. 从快照的 `seen` 之后补拉各设备 commit。
 - 如果找不到快照且日志已过期：状态栏提示“需要一台已有完整数据的设备在线生成快照”，不猜、不破坏本地数据。
-- 快照不可变，多台设备同时写快照也不会互相覆盖；读取方按 `createdAtMs` 和格式版本选择有效快照。
+- 快照不可变，多台设备同时写快照也不会互相覆盖。`snapshotId` 包含 `lamport + deviceId + contentHash`；快照内容包含 `seen` 向量与 `lamport`。读取方不能只按 `createdAtMs`（设备时钟可能不准）选择，而是：
+  - 过滤格式版本/vaultId 匹配的快照；
+  - 选择 `seen` 因果上不被其他候选支配、且从该 `seen` 到当前 heads 之间所需 commit 仍完整保留的快照；
+  - 若所选快照无法补齐 commit，则尝试下一个候选；全部失败才提示需要在线设备生成快照。
 
 ### 7.4 冲突处理
 
@@ -257,6 +265,7 @@ sequenceDiagram
 - **Markdown 文本**：取三方内容 `baseBlobId`（本地缓存或从远端按 id 读取）、本地内容、远端内容，做三方合并。
   - 无硬冲突：生成合并后的 blob，写本地并提交一个新的合并 commit（`seen` 包含远端 seq）。
   - 有硬冲突：本地保留用户当前内容，远端内容静默保存为 `原文件名.conflict-<deviceId>-<时间>.md`，状态栏轻提示；**绝不往活跃编辑器正文插入 `<<<<<<<`**。
+- **合并实现**：直接使用成熟 diff3 库（最新版 `node-diff3`，封装在 `ConflictResolver` 内），不自写 diff/merge 算法；库异常或超时按硬冲突处理。若 `baseBlobId` 已被 GC 且本地缓存也没有，直接降级为冲突副本，绝不丢内容。
 - **二进制/大文件/无法合并的文本**：保留本地版本，远端版本保存为冲突副本，保证两端内容都在。
 - **删除 vs 修改**：并发的 delete 与 put 视为冲突，优先保留修改内容为冲突副本，不静默丢失。
 - **重命名 vs 修改**：重命名只改路径；若旧路径并发出现新修改，先按冲突副本保留修改，再应用重命名。
@@ -264,6 +273,38 @@ sequenceDiagram
   - 最近 2 秒内有键盘输入：延迟 2–3 秒，等停笔后再处理；
   - 合并通过 `vault.process()` 或编辑器事务写回，尽量保持光标/滚动位置；
   - 输入法组合期间绝不覆盖当前文档。
+
+### 7.5 提交批量与对象数量控制
+
+- 每次同步只生成一个 commit，最多 256 条 op 或 512KB；短时间多次编辑由调度器合并到同一 commit，超过上限才拆成连续 seq。
+- commit key 使用 12 位补零序号，读取方用一次 List + `StartAfter` 定位缺口，避免每个 commit 一次 List。
+- 离线很久产生大量 commit 时，M3 可增加不可变 segment 对象（把连续 seq 区间打包成一个对象）；head 增加可选 `segmentBaseSeq` 字段，按同一协议读取。v1 先用单 commit 对象，保持协议简单。
+
+### 7.6 崩溃恢复与幂等
+
+本地 IndexedDB 增加 `outbox`，在任何远端写入前先持久化本次待提交内容：
+
+```text
+Preparing -> BlobsUploaded -> CommitUploaded -> HeadUploaded -> Ack
+```
+
+- `Preparing`：收集 ops、上传所需 blob，生成确定字节的 commit 并写入 `outbox`（记录 seq、hash、字节/引用）。
+- 同一个 seq 永远只对应同一份 commit 字节与 hash；重试必须复用 outbox，不能为同一 seq 生成不同内容。
+- 崩溃在 commit 上传前：重启后按 outbox 重传同一 commit。
+- 崩溃在 commit 上传后、head 更新前：重启后检查/复用远端同一 commit，再补写 head；新编辑进入 seq+1，不覆盖 seq。
+- head 更新成功后，才在一个 IndexedDB 事务里清 outbox、清已确认 pending、推进本地 head/seen。
+- 启动时先扫描 outbox 恢复半提交；若远端同一 seq 内容 hash 与 outbox 不一致，停止同步并报告损坏，不自动覆盖。
+
+### 7.7 保留与 GC 规则
+
+- **Commit 保留**：每台设备至少保留最近 30 天且至少最近 1000 个 seq 的 commit；只有该设备自己可以删除自己过期的 commit，并同步更新 `minRetainedSeq`。
+- **Snapshot 保留**：至少保留最近 3 个有效快照或 30 天；快照引用的 blob 全部视为 pinned，不可删除。
+- **Blob GC**：只删除同时满足以下条件的 blob：
+  1. 不被任何保留中的 commit、snapshot、outbox 引用；
+  2. 对象年龄超过 30 天；
+  3. 不在本地 `blobCache` / 任何活跃设备当前 head 窗口需要的集合里。
+- GC 由后台在同步结束后执行，采用 mark-sweep（先 List/收集引用集合，再分批删除），异常立即停止，不做激进清理。
+- 若某设备离线超过保留窗口，回来时走快照恢复；若冲突合并需要的 base blob 已被 GC，降级为冲突副本，保证数据不丢。
 
 ---
 
@@ -276,6 +317,7 @@ sequenceDiagram
 | `meta`      | 固定 key | `schemaVersion`、`vaultId`、`deviceId`、`seen` 向量、`crypto` 参数          |
 | `files`     | `path`   | 当前已同步的文件表：`blobId`、`baseBlobId`、`size`、`mtimeMs`、`lastCommit` |
 | `pending`   | `opId`   | 待推送 op、重试次数、创建时间                                               |
+| `outbox`    | `seq`    | 已生成待提交的 commit 字节/hash、目标 head、当前状态，用于崩溃恢复          |
 | `blobCache` | `blobId` | 有界 LRU 的最近内容缓存，用于三方合并与冲突恢复                             |
 | `blobsMeta` | `blobId` | 已确认存在于远端的 blob 标记，减少重复 PUT                                  |
 
@@ -292,12 +334,15 @@ sequenceDiagram
 
 不使用 RClone/OpenSSL 格式，不兼容旧密文：
 
-1. 默认开启端到端加密。密码 + `vault.json` 中的随机 16 字节 salt，默认用 **Argon2id**（Worker 中 WASM 实现，参数建议 `m=64MiB, t=3, p=1`）派生 `masterKey`；无法加载 WASM 的设备回退 `PBKDF2-SHA256`（600,000 次）。
-2. `HKDF-SHA256(masterKey, info)` 派生出 `contentKey`、`metaKey`、`idKey`、`nonceKey` 四把子密钥。
-3. 每个对象使用 `AES-256-GCM`：
+1. 默认开启端到端加密。密码 + `vault.json` 中的随机 16 字节 salt 派生 `masterKey`：
+   - M0 在桌面与 iOS/Android 实测 **Argon2id**（Worker 中 WASM，参数从 `m=64MiB, t=3, p=1` 开始调优）与原生 **PBKDF2-SHA256**（600,000 次）的耗时/内存；
+   - 根据实测结果锁定默认 KDF；无法加载 WASM 或低端设备超时则回退 PBKDF2；
+   - `vault.json` 记录 KDF 与参数，后续可平滑升级。
+2. `HKDF-SHA256(masterKey, info)` 派生出 `contentKey`、`metaKey` 两把子密钥。
+3. 每个对象使用标准 `AES-256-GCM`：
    - commit/snapshot 使用随机 96-bit nonce；
-   - blob 使用 SIV 风格确定性 nonce（见 6.4），支持去重与不可变；
-   - AAD 绑定 `formatVersion + objectType + objectKey`，防止对象被调包/重放；
+   - blob 使用随机 blobNonce + 每块独立随机 nonce（见 6.4）；
+   - AAD 绑定 `formatVersion + vaultId + objectType + objectKey/blobNonce + chunkIndex + totalChunks`，防止对象被调包/重放；
    - 大于 4 MiB 的 blob 按 4 MiB 分块，每块独立 nonce/tag，带块序号，支持移动端分块加解密与进度。
 4. 加密范围：
    - blob：正文加密；
@@ -377,14 +422,14 @@ S3 兼容适配器（v1 首选）：
 
 ## 13. 实施路线图
 
-| 阶段   | 交付                                                                       | 验收标准                                                  |
-| :----- | :------------------------------------------------------------------------- | :-------------------------------------------------------- |
-| **M0** | 脚手架、本地 StateStore、CryptoProvider、schema/commit 编解码、Vitest 基础 | 单测覆盖编解码、加密向量、IndexedDB 迁移                  |
-| **M1** | S3 适配器、blob/commit/head 推送与拉取、单设备端到端                       | 保存一篇笔记能在另一台设备拉取到；无变更探针只 List heads |
-| **M2** | 冲突判定与三方合并、活跃编辑器保护、离线队列                               | 多设备并发仿真 0 丢字；断网写作联网自愈                   |
-| **M3** | 快照生成/恢复、日志窗口与 GC                                               | 新设备冷启动可从快照恢复；超窗口不丢数据                  |
-| **M4** | 生命周期调度、状态栏、设置页、加密密码流程                                 | 切前台 < 1s 对齐；打字不卡顿；状态提示准确                |
-| **M5** | WebDAV 适配器 / 只读导出工具（可选）                                       | 同一套核心协议在第二个存储后端通过集成测试                |
+| 阶段   | 交付                                                                                     | 验收标准                                                    |
+| :----- | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------- |
+| **M0** | 脚手架、本地 StateStore、CryptoProvider、schema/commit 编解码、Vitest 基础、KDF 基准测试 | 单测覆盖编解码、加密向量、IndexedDB 迁移；锁定默认 KDF/参数 |
+| **M1** | S3 适配器、blob/commit/head 推送与拉取、单设备端到端                                     | 保存一篇笔记能在另一台设备拉取到；无变更探针只 List heads   |
+| **M2** | 冲突判定与 diff3 三方合并、活跃编辑器保护、离线队列、outbox 崩溃恢复                     | 多设备并发仿真 0 丢字；断网写作联网自愈；崩溃重启可续传     |
+| **M3** | 因果快照生成/恢复、日志窗口与 GC 保留规则、可选 segment 打包                             | 新设备冷启动可从快照恢复；超窗口不丢数据；GC 不删 base      |
+| **M4** | 生命周期调度、状态栏、设置页、加密密码流程                                               | 切前台 < 1s 对齐；打字不卡顿；状态提示准确                  |
+| **M5** | WebDAV 适配器 / 只读导出工具（可选）                                                     | 同一套核心协议在第二个存储后端通过集成测试                  |
 
 ---
 
@@ -403,7 +448,9 @@ S3 兼容适配器（v1 首选）：
 ## 15. 已确定的产品决策
 
 1. v1 首发只做 S3 兼容后端（阿里云 OSS 深度适配，同时兼容 R2 / AWS / COS / MinIO）；WebDAV 放到 M5。
-2. 默认开启端到端加密；允许显式关闭进入明文模式；密码丢失不可恢复。
+2. 默认开启端到端加密，采用标准 AES-256-GCM 随机 nonce；允许显式关闭进入明文模式；密码丢失不可恢复。
 3. 单个 blob 超过 4 MiB 自动分块；支持大文件流式加解密，不设硬上限（受用户内存与存储限制）。
 4. 旧 Remotely Save 远端导入只作为后续独立只读工具，不进入核心同步协议。
 5. 新仓库不复制原项目任何文件；仅以本文档和后续独立实现为准。
+6. 加密模式不做跨设备内容去重；重命名/移动仍零正文流量。KDF 默认值由 M0 基准测试锁定。
+7. GC 必须遵守 7.7 的保留规则，宁可保留孤儿对象，也不删除可能需要的 base blob。
