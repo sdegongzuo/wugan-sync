@@ -89,7 +89,7 @@ pnpm build       # 生产构建输出 main.js
 - [x] **M2.1 Outbox 确定性崩溃恢复（`src/sync/outbox.ts`）**
   - 实现 `Preparing -> BlobsUploaded -> CommitUploaded -> HeadUploaded -> Ack` 状态机。
   - 在 `Preparing` 落盘 `fileSeedBase64`、`targetBlobIds` 与 `uploadedIndices`，崩溃重启复用 `fileSeedBase64` 经 HKDF 派生相同 nonce，保证分片与 manifest `blobId` 比特级幂等续传；远端同 `seq` hash 不一致时停机报错。
-- [ ] **M2.2 分层冲突合并与跨平台裁决（`src/sync/conflict-resolver.ts`）**
+- [x] **M2.2 分层冲突合并与跨平台裁决（`src/sync/conflict-resolver.ts`）**
   - 安装 `node-diff3`，实现 L0（快进）→ L1（行级）→ L2（无 lookbehind 捕获组 `split(/([。！？；.!?;，,\n])/)` + `Intl.Segmenter` 特性检测二次合并，附 Frontmatter/代码围栏/表格列数安全护栏）→ L3（硬冲突双保留 `.conflict-<deviceId>-<时间>.md`）。
   - 实现 **Modify > Delete** 裁决、`rename` vs `modify` 裁决、以及大小写不敏感 FS 的两步大小写重命名与并发大小写碰撞裁决。
 - [ ] **M2.3 活跃编辑器保护与 Vault 适配（`src/local/vault-adapter.ts`）**
