@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { RemoteError } from "../src/remote/store";
+import { RemoteError, withTimeout } from "../src/remote/store";
 
 test("one conditional writer, isolated bytes, ordered listing and matching ETag", async () => {
   const r = new FakeRemoteStore();
@@ -20,6 +20,29 @@ test("one conditional writer, isolated bytes, ordered listing and matching ETag"
     "ab",
     "ac",
   ]);
+});
+test("conditional put requires matching ETag", async () => {
+  const r = new FakeRemoteStore();
+  const body = new Uint8Array([1]).buffer;
+  const created = await r.put("k", body, "text/plain");
+  await expect(
+    r.put("k", body, "text/plain", { ifMatch: '"stale"' })
+  ).rejects.toMatchObject({ status: 412 });
+  await expect(
+    r.put("missing", body, "text/plain", { ifMatch: created.etag })
+  ).rejects.toMatchObject({ status: 412 });
+  const updated = await r.put("k", body, "text/plain", {
+    ifMatch: created.etag,
+  });
+  expect(updated.etag).not.toBe(created.etag);
+});
+test("withTimeout rejects hung requests and aborts", async () => {
+  await expect(
+    withTimeout(() => new Promise<void>(() => {}), 5)
+  ).rejects.toMatchObject({ status: 408 });
+  await expect(
+    withTimeout(() => new Promise<void>(() => {}), 1000, AbortSignal.abort())
+  ).rejects.toMatchObject({ name: "AbortError" });
 });
 test("retry throttle, lost response and cancel", async () => {
   const r = new FakeRemoteStore();

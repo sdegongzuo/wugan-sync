@@ -6,7 +6,11 @@ export type RemoteObject = {
 };
 export type Download = RemoteObject & { body: ArrayBuffer };
 export type Options = { signal?: AbortSignal };
-export type PutOptions = Options & { createOnly?: boolean; chunk?: boolean };
+export type PutOptions = Options & {
+  createOnly?: boolean;
+  ifMatch?: string;
+  chunk?: boolean;
+};
 export interface RemoteStore {
   list(
     prefix: string,
@@ -35,6 +39,39 @@ export class RemoteError extends Error {
 }
 export function checkAbort(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+}
+export const requestTimeoutMs = 30000;
+export function withTimeout<T>(
+  run: () => Promise<T>,
+  ms = requestTimeoutMs,
+  signal?: AbortSignal
+) {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    let settled = false;
+    const finish = (next: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      next();
+    };
+    function abort() {
+      finish(() => reject(new DOMException("Aborted", "AbortError")));
+    }
+    const timer = window.setTimeout(
+      () => finish(() => reject(new RemoteError(408, "Timeout"))),
+      ms
+    );
+    signal?.addEventListener("abort", abort, { once: true });
+    run().then(
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error))
+    );
+  });
 }
 export function delay(ms: number, signal?: AbortSignal) {
   checkAbort(signal);

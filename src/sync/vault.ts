@@ -28,23 +28,23 @@ export async function connect(
     throw new Error("Missing vault metadata in non-empty repository");
   }
   const { meta, keys } = await createVault(password);
-  const write = (createOnly: boolean) =>
+  const write = () =>
     remote.put(path, utf8(JSON.stringify(meta)).buffer, "application/json", {
       signal,
-      createOnly,
+      createOnly: true,
     });
   try {
-    await write(true);
+    await write();
   } catch (e) {
     if (!(e instanceof RemoteError)) throw e;
     if (
       e.status === 501 ||
       ["NotImplemented", "UnsupportedHeader", "NotSupported"].includes(e.code)
-    ) {
-      const winner = await read();
-      if (winner) return use(winner);
-      await write(false);
-    } else if (e.status !== 409 && e.status !== 412) throw e;
+    )
+      throw new Error(
+        "当前存储服务不支持原子创建保护，存在初始化脑裂风险，请更换支持条件写的 S3/OSS/R2/WebDAV 后端"
+      );
+    if (e.status !== 409 && e.status !== 412) throw e;
   }
   await delay(500, signal);
   const actual = await read();

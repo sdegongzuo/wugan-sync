@@ -98,6 +98,39 @@ test.each([1, 2, 3, 4, 5])(
     state.close();
   }
 );
+test("lazy edits are read on demand and split into commits by byte budget", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("lazy-batch");
+  const files = new Map([
+    ["a.md", utf8("a")],
+    ["b.md", utf8("b")],
+  ]);
+  const reads: string[] = [];
+  const disk = {
+    async apply() {},
+    async read(path: string) {
+      reads.push(path);
+      const data = files.get(path);
+      return data ? { data, mtimeMs: 1 } : null;
+    },
+  };
+  const e = await SyncEngine.open(remote, state, session, disk);
+  const commits = await e.applyBatch([
+    { path: "a.md", size: 9 * 1024 * 1024, mtimeMs: 1 },
+    { path: "b.md", size: 9 * 1024 * 1024, mtimeMs: 1 },
+  ]);
+  expect(commits).toHaveLength(2);
+  expect(reads).toEqual(["a.md", "b.md"]);
+  expect(commits.map((c) => c.seq)).toEqual([1, 2]);
+  expect(
+    commits.map((c) => c.ops.map((op) => (op.kind === "put" ? op.path : "")))
+  ).toEqual([["a.md"], ["b.md"]]);
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  expect(state.files.has("a.md")).toBe(true);
+  expect(state.files.has("b.md")).toBe(true);
+  expect(await state.outbox()).toEqual([]);
+  state.close();
+});
 test("never replace a conflicting commit", async () => {
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("collision");

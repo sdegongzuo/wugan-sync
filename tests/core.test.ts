@@ -14,10 +14,40 @@ test("NFC and case folding", () =>
     path: "A/é.md",
     foldPath: "a/é.md",
   }));
-test.each(["", "/", "..", "a\\..\\b", "a/\x00", "a\n", "C:/x", "\ud800"])(
-  "reject unsafe path %j",
-  (p) => expect(() => normalizeSyncPath(p)).toThrow()
+test.each([
+  "",
+  "/",
+  "..",
+  "a\\..\\b",
+  "a/\x00",
+  "a\n",
+  "C:/x",
+  "\ud800",
+  "CON",
+  "con.md",
+  "a/NUL.txt",
+  "PRN",
+  "AUX",
+  "COM1",
+  "lpt9.tar.gz",
+  "a./b.md",
+  "a/b.",
+  "a/b ",
+  "a:b",
+  "a*b",
+  "a?b",
+  'a"b',
+  "a<b",
+  "a>b",
+  "a|b",
+])("reject unsafe path %j", (p) =>
+  expect(() => normalizeSyncPath(p)).toThrow()
 );
+test("allow names that only resemble reserved devices", () =>
+  expect(normalizeSyncPath("console.md/COM10.md")).toEqual({
+    path: "console.md/COM10.md",
+    foldPath: "console.md/com10.md",
+  }));
 test("partial order and empty vault", () => {
   expect(happensBefore({}, { a: 0 })).toBe(false);
   expect(happensBefore({}, { a: 1 })).toBe(true);

@@ -36,7 +36,6 @@ test("production bundle loads in a VM without Buffer", async () => {
       "https",
       "vm",
     ],
-    define: { __WUGAN_V2__: "false" },
     treeShaking: true,
     minify: true,
     logLevel: "silent",

@@ -13,6 +13,7 @@ import {
   type RemoteObject,
   type RemoteStore,
   retry,
+  withTimeout,
 } from "./store";
 import { isRecord, parseXml, xmlText } from "./xml";
 
@@ -85,7 +86,11 @@ export class S3Store implements RemoteStore {
         checkAbort(signal);
         let response: Response;
         try {
-          response = await this.send({ ...signed, method, body, throw: false });
+          response = await withTimeout(
+            () => this.send({ ...signed, method, body, throw: false }),
+            undefined,
+            signal
+          );
         } catch (e) {
           if (
             e instanceof Error &&
@@ -205,6 +210,7 @@ export class S3Store implements RemoteStore {
         headers["x-oss-forbid-overwrite"] = "true";
       else headers["if-none-match"] = "*";
     }
+    if (options.ifMatch) headers["if-match"] = options.ifMatch;
     return (options.chunk ? this.chunks : this.small).run(async () => {
       const r = await this.request("PUT", key, {
         signal: options.signal,

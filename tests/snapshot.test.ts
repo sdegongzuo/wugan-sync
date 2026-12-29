@@ -1,11 +1,43 @@
-import { expect, test } from "vitest";
-import { decode, utf8 } from "../src/crypto/bytes";
+import { expect, test, vi } from "vitest";
+import type { Op } from "../src/core/schema";
+import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { resolveConflict } from "../src/sync/conflicts";
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, headBytes, headKey } from "../src/sync/protocol";
-import { createSnapshot, selectSnapshot } from "../src/sync/snapshot-manager";
+import {
+  createSnapshot,
+  selectSnapshot,
+  snapshotBlockReason,
+  snapshotIfDue,
+} from "../src/sync/snapshot-manager";
+import { connect } from "../src/sync/vault";
+import { restoreFiles } from "../tools/export";
+
+function textDisk(files: Map<string, string>) {
+  const disk = {
+    files,
+    async read(path: string) {
+      const text = files.get(path);
+      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
+    },
+    async apply(op: Op, data?: Bytes) {
+      if (op.kind === "put") {
+        if (!data) throw new Error("missing content");
+        files.set(op.path, decode(data));
+      } else if (op.kind === "delete") files.delete(op.path);
+      else {
+        const text = files.get(op.from);
+        if (text === undefined) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, text);
+      }
+    },
+  };
+  return disk;
+}
 
 test("causal coverage beats newer wall time", () => {
   const a = {
@@ -58,4 +90,134 @@ test("retention gap catches up from snapshot then resumes incremental", async ()
   a.close();
   b.close();
   fresh.close();
+});
+test("local-held conflict blocks automatic and manual snapshots until resolved", async () => {
+  const remote = new FakeRemoteStore();
+  const session = await connect(remote, "pw");
+  const filesA = new Map([["data.bin", "v1"]]);
+  const filesB = new Map<string, string>();
+  const diskA = textDisk(filesA);
+  const diskB = textDisk(filesB);
+  const stateA = await StateStore.open("gate-a");
+  const stateB = await StateStore.open("gate-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  await a.push("data.bin", utf8("v1"), 1);
+  await b.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("data.bin", "v2");
+    await a.push("data.bin", utf8("v2"), 1);
+    now = 2000;
+    filesB.set("data.bin", "local-offline-edit");
+    await b.pull();
+    expect(filesB.get("data.bin")).toBe("local-offline-edit");
+    expect(stateB.getConflicts()).toHaveLength(1);
+    expect(stateB.getConflicts()[0].mode).toBe("local-held");
+    expect(await snapshotBlockReason(b)).toBe("存在未解决冲突");
+    await expect(createSnapshot(b)).rejects.toThrow("存在未解决冲突");
+    await snapshotIfDue(b);
+    await snapshotIfDue(b, undefined, 1);
+    expect(await remote.list("wugan/snapshots/")).toEqual([]);
+    now = 3000;
+    await resolveConflict(b, stateB.getConflicts()[0].id, {
+      kind: "take-other",
+    });
+    expect(stateB.getConflicts()).toEqual([]);
+    expect(filesB.get("data.bin")).toBe("v2");
+    expect(await snapshotBlockReason(b, 1)).toBe("存在待同步变更");
+    await expect(createSnapshot(b, undefined, 1)).rejects.toThrow(
+      "存在待同步变更"
+    );
+    await snapshotIfDue(b, undefined, 1);
+    expect(await remote.list("wugan/snapshots/")).toEqual([]);
+    const name = await createSnapshot(b);
+    expect(name.startsWith("wugan/snapshots/")).toBe(true);
+    const commits = await remote.list("wugan/commits/");
+    for (const obj of commits) await remote.delete(obj.key);
+    await remote.put(
+      headKey(a.deviceId),
+      headBytes(a.deviceId, 2, 3),
+      "application/json"
+    );
+    await remote.put(
+      headKey(b.deviceId),
+      headBytes(b.deviceId, 1, 2),
+      "application/json"
+    );
+    const filesC = new Map<string, string>();
+    const diskC = textDisk(filesC);
+    const stateC = await StateStore.open("gate-c");
+    const c = await SyncEngine.open(remote, stateC, session, diskC);
+    await c.pull();
+    expect(filesC.get("data.bin")).toBe("v2");
+    expect(stateC.getConflicts()).toEqual([]);
+    const exported = await restoreFiles(remote, "pw");
+    const bytes = exported.get("data.bin")?.data;
+    const expected = await sha256(utf8("v2"));
+    for (const value of [
+      utf8(filesA.get("data.bin") ?? ""),
+      utf8(filesB.get("data.bin") ?? ""),
+      utf8(filesC.get("data.bin") ?? ""),
+      bytes ?? new Uint8Array(),
+    ])
+      expect(await sha256(value)).toBe(expected);
+    stateC.close();
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
+  stateB.close();
+});
+test("catchup loads snapshots newest-first and stops after the first valid one", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const stateA = await StateStore.open("lazy-snap-a");
+  const a = await SyncEngine.open(remote, stateA, session, {
+    async apply() {},
+  });
+  let older: string;
+  let newer: string;
+  const clock = vi.spyOn(Date, "now");
+  try {
+    clock.mockReturnValue(1000);
+    await a.push("a.md", utf8("one"), 1);
+    older = await createSnapshot(a);
+    clock.mockReturnValue(2000);
+    await a.push("b.md", utf8("two"), 2);
+    newer = await createSnapshot(a);
+  } finally {
+    clock.mockRestore();
+  }
+  await remote.delete(commitKey(a.deviceId, 1));
+  await remote.put(
+    headKey(a.deviceId),
+    headBytes(a.deviceId, 2, 2),
+    "application/json"
+  );
+  const filesC = new Map<string, string>();
+  const stateC = await StateStore.open("lazy-snap-c");
+  const c = await SyncEngine.open(remote, stateC, session, textDisk(filesC));
+  remote.calls.length = 0;
+  await c.pull();
+  const snapshotGets = remote.calls
+    .filter(
+      (call) => call.method === "get" && call.key.startsWith("wugan/snapshots/")
+    )
+    .map((call) => call.key);
+  expect(snapshotGets).toEqual([newer]);
+  expect(snapshotGets).not.toContain(older);
+  expect(
+    remote.calls.filter(
+      (call) =>
+        call.method === "list" && call.key === `wugan/commits/${a.deviceId}/`
+    )
+  ).toHaveLength(1);
+  expect(filesC.get("a.md")).toBe("one");
+  expect(filesC.get("b.md")).toBe("two");
+  await expect(remote.get(older)).resolves.not.toBeNull();
+  stateA.close();
+  stateC.close();
 });

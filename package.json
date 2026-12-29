@@ -7,7 +7,6 @@
     "test": "vitest run",
     "dev": "node esbuild.config.mjs --watch",
     "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
-    "build:v2": "tsc --noEmit && node esbuild.config.mjs production --v2",
     "build:export": "esbuild tools/export-cli.mjs --platform=node --format=esm --bundle --target=node22 --outfile=dist/export.mjs",
     "typecheck": "tsc --noEmit --skipLibCheck",
     "check": "biome check .",

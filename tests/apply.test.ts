@@ -189,6 +189,80 @@ test("case collision loser rename is pushed back and converges", async () => {
   b.state.close();
   c.state.close();
 });
+test("rename-target conflict is persisted before disk changes and survives crash", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["A.md", "a"]]));
+  const b = await device(remote, session);
+  await a.engine.push("A.md", utf8("a"), 1);
+  await b.engine.pull();
+  a.files.set("B.md", "b");
+  b.files.delete("A.md");
+  b.files.set("B.md", "a");
+  await b.engine.change({ kind: "rename", from: "A.md", to: "B.md" });
+  const original = a.disk.apply;
+  let crashed = false;
+  a.disk.apply = async (op, content, expected) => {
+    if (!crashed && op.kind === "delete" && op.path === "B.md") {
+      crashed = true;
+      throw new Error("crash");
+    }
+    return original(op, content, expected);
+  };
+  await expect(a.engine.pull()).rejects.toThrow("crash");
+  const inbox = a.state.getConflicts();
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0].kind).toBe("rename-target");
+  expect(inbox[0].other.inlineBase64).toBeTruthy();
+  expect(a.files.get("B.md")).toBe("b");
+  expect(a.files.get("A.md")).toBe("a");
+  await a.engine.pull();
+  expect(a.files.get("B.md")).toBe("a");
+  expect(a.files.has("A.md")).toBe(false);
+  expect(a.state.getConflicts()).toHaveLength(1);
+  a.state.close();
+  b.state.close();
+});
+test("conflict stays in inbox until resolution push succeeds", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["x.bin", "base"]]));
+  const b = await device(remote, session);
+  await a.engine.push("x.bin", utf8("base"), 1);
+  await b.engine.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    a.files.set("x.bin", "left");
+    await a.engine.push("x.bin", utf8("left"), 1);
+    now = 2000;
+    b.files.set("x.bin", "right");
+    await b.engine.push("x.bin", utf8("right"), 2);
+    now = 3000;
+    await a.engine.pull();
+    expect(a.state.getConflicts()).toHaveLength(1);
+    const [entry] = a.state.getConflicts();
+    remote.before = (call) => {
+      if (call.method === "put") throw new Error("offline");
+    };
+    await expect(
+      resolveConflict(a.engine, entry.id, { kind: "take-other" })
+    ).rejects.toThrow("offline");
+    expect(a.state.getConflicts()).toHaveLength(1);
+    remote.before = undefined;
+    await resolveConflict(a.engine, entry.id, { kind: "take-other" });
+    expect(a.state.getConflicts()).toEqual([]);
+    await b.engine.pull();
+    expect(a.files.get("x.bin")).toBe("left");
+    expect(b.files.get("x.bin")).toBe("left");
+  } finally {
+    clock.mockRestore();
+  }
+  a.state.close();
+  b.state.close();
+});
 test("incoming case collision loser is stored and renamed remotely", async () => {
   const remote = new FakeRemoteStore();
   const { keys, meta } = await createVault("pw");

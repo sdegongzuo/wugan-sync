@@ -259,7 +259,7 @@ test("IndexedDB credentials are encrypted with non-extractable key and migrate l
   expect(upgraded.secretAccessKey).toBeUndefined();
 });
 
-test("IndexedDB credentials fall back cleanly when CryptoKey cannot be cloned", async () => {
+test("IndexedDB credentials stay in memory when CryptoKey cannot be cloned", async () => {
   const appId = "cred-clone-fallback";
   const s = await StateStore.open(appId);
   const spy = vi
@@ -272,12 +272,15 @@ test("IndexedDB credentials fall back cleanly when CryptoKey cannot be cloned", 
   } finally {
     spy.mockRestore();
   }
-  s.close();
-  const reopened = await StateStore.open(appId);
-  expect(await reopened.getCredentials()).toEqual({
+  expect(await s.getCredentials()).toEqual({
     accessKeyId: "ak-fb",
     secretAccessKey: "sk-fb",
   });
+  s.close();
+  expect(await rawMeta(appId, "credentials")).toBeUndefined();
+  expect(await rawMeta(appId, "credKey")).toBeUndefined();
+  const reopened = await StateStore.open(appId);
+  expect(await reopened.getCredentials()).toBeUndefined();
   reopened.close();
 });
 

@@ -2,12 +2,12 @@ import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
 import { type ConflictEntry, VaultMeta } from "../core/schema";
-import { decode, utf8 } from "../crypto/bytes";
+import { decode, sha256, utf8 } from "../crypto/bytes";
 import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
-import type { RemoteStore } from "../remote/store";
+import { RemoteError, type RemoteStore } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
 import {
   loadConflict,
@@ -17,18 +17,20 @@ import {
 import { inspectTarget } from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
-import { backgroundGC, manualGC } from "../sync/gc-manager";
+import { manualGC } from "../sync/gc-manager";
 import {
   type HistoryVersion,
   pathHistory,
   readVersion,
   restoreVersion,
 } from "../sync/history";
+import type { Change } from "../sync/outbox";
 import { required } from "../sync/protocol";
 import { type RunHooks, Scheduler, withLock } from "../sync/scheduler";
 import {
   createSnapshot,
   loadSnapshot,
+  snapshotBlockReason,
   snapshots,
 } from "../sync/snapshot-manager";
 import { connect, type VaultSession } from "../sync/vault";
@@ -54,7 +56,6 @@ import {
 import { StatusModal, type StatusSnapshot } from "./status-modal";
 
 const path = "wugan/vault.json";
-declare const __WUGAN_V2__: boolean;
 
 const providerNames: Record<Settings["provider"], string> = {
   s3: "S3 / MinIO",
@@ -91,8 +92,6 @@ function progressLabel(progress: SyncProgress) {
         : "正在同步…";
     case "snapshot":
       return "正在生成快照…";
-    case "gc":
-      return "正在清理…";
     default:
       return "正在检查远端…";
   }
@@ -115,22 +114,6 @@ async function metadata(remote: RemoteStore, signal?: AbortSignal) {
 
 export class Controller implements Actions {
   desktop = Platform.isDesktop;
-  autoGCEnabled = false;
-  setAutoGC =
-    __WUGAN_V2__ && this.desktop
-      ? async (enabled: boolean) => {
-          const engine = this.engine;
-          if (!engine) throw new Error("请先解锁");
-          await this.exclusive(async () => {
-            await this.state.setAutoGC(
-              enabled
-                ? { vaultId: engine.session.vaultId, checkedAt: 0 }
-                : undefined
-            );
-            this.autoGCEnabled = enabled;
-          });
-        }
-      : undefined;
   settings: Settings = publicSettings({});
   credentials: Credentials = { accessKeyId: "", secretAccessKey: "" };
   private scheduler?: Scheduler;
@@ -161,9 +144,13 @@ export class Controller implements Actions {
       this.status.addEventListener("click", () => this.onStatusClick());
     }
     this.disk = new VaultAdapter(plugin.app);
+    this.disk.onIsolation = (from, to) => {
+      const summary = `本地与远端存在文件/文件夹同名冲突，已隔离「${from}」为「${to}」`;
+      this.log.add({ level: "warn", summary, paths: [from, to] });
+      new Notice(summary, 8000);
+    };
   }
   async init() {
-    if (this.setAutoGC) this.autoGCEnabled = !!(await this.state.autoGC());
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
     this.settings = publicSettings(stored ?? {});
     this.credentials = (await this.state.getCredentials()) ?? this.credentials;
@@ -242,31 +229,6 @@ export class Controller implements Actions {
           this.renderStatus();
           progress(p);
         });
-        if (
-          __WUGAN_V2__ &&
-          this.desktop &&
-          this.settings.background &&
-          this.autoGCEnabled &&
-          !cycle.pending
-        ) {
-          try {
-            progress({ phase: "gc" });
-            this.syncingText = syncingLabel({ phase: "gc" });
-            this.renderStatus();
-            const cleaned = await backgroundGC(engine, this.desktop, signal);
-            if (cleaned)
-              this.log.add({
-                level: "info",
-                summary: `后台清理完成，已删除 ${cleaned.blobs.length} 个孤立对象`,
-              });
-          } catch (err) {
-            if (signal.aborted) throw err;
-            this.log.add({
-              level: "warn",
-              summary: `后台清理中止：${message(err)}`,
-            });
-          }
-        }
         this.syncingText = undefined;
         this.waiting = false;
         this.issue = undefined;
@@ -590,7 +552,8 @@ export class Controller implements Actions {
         };
       return {
         ok: true,
-        message: "连接成功：远端为空，首次解锁将创建新仓库",
+        message:
+          "连接成功：远端为空，首次解锁将创建新仓库（需后端支持条件创建 If-None-Match / x-oss-forbid-overwrite）",
       };
     } catch (err) {
       if (controller.signal.aborted)
@@ -689,16 +652,32 @@ export class Controller implements Actions {
         await this.pause();
         try {
           await this.exclusive(async (signal) => {
-            const previous = await metadata(engine.remote, signal);
+            const current = await engine.remote.get(path, { signal });
+            if (!current) throw new Error("缺少仓库元数据");
+            const previous = parse(
+              VaultMeta,
+              JSON.parse(decode(new Uint8Array(current.body)))
+            );
             if (previous.vaultId !== engine.session.vaultId)
               throw new Error("仓库标识不一致");
             const updated = await rekeyMasterKey(previous, old, next);
-            await engine.remote.put(
-              path,
-              utf8(JSON.stringify(updated)).buffer,
-              "application/json",
-              { signal }
-            );
+            try {
+              await engine.remote.put(
+                path,
+                utf8(JSON.stringify(updated)).buffer,
+                "application/json",
+                { signal, ifMatch: current.etag }
+              );
+            } catch (err) {
+              if (
+                err instanceof RemoteError &&
+                (err.status === 412 || err.status === 409)
+              )
+                throw new Error(
+                  "检测到其他设备刚修改了口令，请重新拉取并输入最新口令后重试"
+                );
+              throw err;
+            }
             const saved = await metadata(engine.remote, signal);
             if (
               saved.crypto?.wrappedMasterKey !==
@@ -728,138 +707,94 @@ export class Controller implements Actions {
       new Notice("请先解锁");
       return;
     }
+    const scheduler = this.scheduler;
+    if (!scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
+      return;
+    }
     if (this.manual) {
       new Notice("操作进行中");
       return;
     }
+    const controller = new AbortController();
+    this.manual = controller;
     const progress = new ProgressNotice(startText);
-    void (async () => {
-      let doneText: string | undefined;
-      try {
-        await this.pause();
-        try {
-          await this.exclusive(async (signal) => {
-            doneText = await fn(engine, signal);
-          });
-        } finally {
-          await this.restart(engine);
+    void scheduler
+      .task((signal) => fn(engine, signal))
+      .then(
+        (doneText) => {
+          if (doneText) {
+            progress.done(doneText);
+            this.log.add({ level: "info", summary: doneText });
+          } else progress.close();
+        },
+        (err) => {
+          if (controller.signal.aborted) progress.close();
+          else this.manualFail(progress, err);
         }
-      } catch (err) {
-        this.manualFail(progress, err);
-        return;
-      }
-      if (doneText) {
-        progress.done(doneText);
-        this.log.add({ level: "info", summary: doneText });
-      } else progress.close();
-    })();
+      )
+      .finally(() => {
+        if (this.manual === controller) this.manual = undefined;
+      });
   }
   verify = () =>
     this.manualTask("正在校验云端快照…", async (e, signal) => {
-      const name = await createSnapshot(e, signal);
+      const blocked = await snapshotBlockReason(e, this.cycle?.pending ?? 0);
+      if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
+      const changes: Change[] = [];
+      const seen = new Set<string>();
+      for (const file of this.disk.list()) {
+        seen.add(file.path);
+        const actual = await this.disk.read(file.path);
+        if (!actual) continue;
+        const digest = await sha256(actual.data);
+        const row = e.state.files.get(file.path);
+        if (!row || row.blob.plainSha256 !== digest)
+          changes.push({
+            path: file.path,
+            data: actual.data,
+            mtimeMs: actual.mtimeMs,
+          });
+      }
+      for (const path of e.state.files.keys())
+        if (!seen.has(path)) changes.push({ kind: "delete", path });
+      if (changes.length) await e.applyBatch(changes, signal);
+      const name = await createSnapshot(e, signal, this.cycle?.pending ?? 0);
       const list = await e.remote.list(snapshots, { signal });
       if (!list.some((o) => o.key === name)) throw new Error("快照未写入");
       for (const obj of list) await loadSnapshot(e, obj, signal);
       return `已校验 ${list.length} 个快照`;
     });
-  clean = () => {
-    const engine = this.engine;
-    if (!engine) {
-      new Notice("请先解锁");
-      return;
-    }
-    if (this.manual) {
-      new Notice("操作进行中");
-      return;
-    }
-    const progress = new ProgressNotice("正在扫描远端对象…");
-    void (async () => {
-      let plan: Awaited<ReturnType<typeof manualGC>> | undefined;
-      try {
-        await this.pause();
-        try {
-          await this.exclusive(async (signal) => {
-            plan = await manualGC(engine, { desktop: this.desktop, signal });
-          });
-        } finally {
-          await this.restart(engine);
-        }
-      } catch (err) {
-        this.manualFail(progress, err);
-        return;
-      }
-      if (!plan) return;
-      const planned = plan;
-      const summary = `可清理 ${planned.blobs.length} 个对象（${planned.bytes} 字节）及 ${planned.devices.length} 台过期设备的记录`;
-      if (!planned.blobs.length && !planned.devices.length) {
-        progress.done(summary);
-        this.log.add({ level: "info", summary });
-        return;
-      }
-      progress.close();
-      new Prompt(
-        this.plugin.app,
-        "手动清理",
-        [
-          {
-            label: "输入 DELETE 确认删除",
-            secret: false,
-            placeholder: "DELETE",
-          },
-        ],
-        async ([confirm]) => {
-          const current = this.engine;
-          if (
-            confirm !== "DELETE" ||
-            !current ||
-            current.session.vaultId !== engine.session.vaultId
-          )
-            throw new Error("未确认");
-          if (this.manual) throw new Error("操作进行中");
-          const running = new ProgressNotice("正在清理远端对象…");
-          await this.pause();
-          try {
-            await this.exclusive(async (signal) => {
-              await manualGC(current, {
-                desktop: this.desktop,
-                signal,
-                execute: true,
-                preview: JSON.stringify(planned),
-              });
-            });
-            running.done("清理完成");
-            this.log.add({
-              level: "info",
-              summary: "清理完成",
-              detail: summary,
-            });
-          } catch (err) {
-            this.manualFail(running, err);
-          } finally {
-            await this.restart(current);
-          }
-        },
-        summary
-      ).open();
-    })();
-  };
+  clean = () =>
+    this.manualTask("正在扫描远端对象…", async (e, signal) => {
+      const plan = await manualGC(e, { desktop: this.desktop, signal });
+      return `可评估清理 ${plan.blobs.length} 个对象（${plan.bytes} 字节）及 ${plan.devices.length} 台过期设备的记录；当前版本仅支持 Dry-run 预览，不会删除任何远端数据`;
+    });
   private async runAction(
     fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>
   ) {
     const engine = this.engine;
     if (!engine) throw new Error("请先解锁");
+    const scheduler = this.scheduler;
+    if (!scheduler) throw new Error("同步尚未就绪");
     if (this.manual) throw new Error("操作进行中");
-    await this.pause();
+    const controller = new AbortController();
+    this.manual = controller;
     try {
-      await this.exclusive((signal) => fn(engine, signal));
+      await scheduler.task((signal) => fn(engine, signal));
     } finally {
-      await this.restart(engine);
+      if (this.manual === controller) this.manual = undefined;
     }
   }
   history = () => {
     const engine = this.engine;
     if (!engine) {
       new Notice("请先解锁");
+      return;
+    }
+    const scheduler = this.scheduler;
+    if (!scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
       return;
     }
     const file = this.plugin.app.workspace.getActiveFile();
@@ -882,21 +817,21 @@ export class Controller implements Actions {
       new Notice("操作进行中");
       return;
     }
+    const controller = new AbortController();
+    this.manual = controller;
     const progress = new ProgressNotice("正在加载云端历史…");
     void (async () => {
       let versions: HistoryVersion[] = [];
       try {
-        await this.pause();
-        try {
-          await this.exclusive(async (signal) => {
-            versions = await pathHistory(engine, target, signal);
-          });
-        } finally {
-          await this.restart(engine);
-        }
+        versions = await scheduler.task((signal) =>
+          pathHistory(engine, target, signal)
+        );
       } catch (err) {
-        this.manualFail(progress, err);
+        if (controller.signal.aborted) progress.close();
+        else this.manualFail(progress, err);
         return;
+      } finally {
+        if (this.manual === controller) this.manual = undefined;
       }
       progress.close();
       new HistoryModal(this.plugin.app, target, versions, {

@@ -9,7 +9,7 @@ import {
 import { happensBefore, mergeMax, type Seen } from "../core/vector";
 import { decode, randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
-import type { RemoteObject } from "../remote/store";
+import { checkAbort, type RemoteObject } from "../remote/store";
 import { applyCommit } from "./apply";
 import type { SyncEngine } from "./engine";
 import { commitKey, commits, headKey, required } from "./protocol";
@@ -38,9 +38,20 @@ export type Snapshot = v.InferOutput<typeof schema> & { contentHash: string };
 function key(s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash">) {
   return `${snapshots}${s.createdAtMs}-${s.deviceId}-${s.contentHash}.json.gz.enc`;
 }
-export async function createSnapshot(e: SyncEngine, signal?: AbortSignal) {
+export async function snapshotBlockReason(e: SyncEngine, pending = 0) {
+  if ((await e.state.outbox()).length) return "存在待发布的本地变更";
+  if ((await e.state.pending()).length) return "存在待处理的本地结构变更";
+  if (e.state.conflicts.size) return "存在未解决冲突";
+  if (pending > 0) return "存在待同步变更";
+}
+export async function createSnapshot(
+  e: SyncEngine,
+  signal?: AbortSignal,
+  pending = 0
+) {
+  const blocked = await snapshotBlockReason(e, pending);
+  if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
   const { state, deviceId, session, remote } = e;
-  if ((await state.outbox()).length) throw new Error("Unpublished changes");
   const seen = (await state.getSeen()) ?? {};
   const createdAtMs = Date.now();
   const snapshot = v.parse(schema, {
@@ -58,11 +69,18 @@ export async function createSnapshot(e: SyncEngine, signal?: AbortSignal) {
     snapshot
   );
   const name = key({ ...snapshot, contentHash: await sha256(bytes) });
+  checkAbort(signal);
   await remote.put(name, bytes.buffer, "application/octet-stream", { signal });
+  checkAbort(signal);
   await state.commit({ snapshot: { seen, createdAtMs } });
   return name;
 }
-export async function snapshotIfDue(e: SyncEngine, signal?: AbortSignal) {
+export async function snapshotIfDue(
+  e: SyncEngine,
+  signal?: AbortSignal,
+  pending = 0
+) {
+  if (await snapshotBlockReason(e, pending)) return;
   const previous = await e.state.lastSnapshot();
   const seen = (await e.state.getSeen()) ?? {};
   const count = Object.entries(seen).reduce(
@@ -73,7 +91,7 @@ export async function snapshotIfDue(e: SyncEngine, signal?: AbortSignal) {
     count >= 200 ||
     (count > 0 && Date.now() - (previous?.createdAtMs ?? 0) >= 86400000)
   )
-    await createSnapshot(e, signal);
+    await createSnapshot(e, signal, pending);
 }
 export async function loadSnapshot(
   e: SyncEngine,
@@ -136,10 +154,9 @@ export async function readHeads(
     })
   );
 }
-export async function validSnapshots(
+async function commitSets(
   e: SyncEngine,
   heads: DeviceHead[],
-  all: Snapshot[],
   signal?: AbortSignal
 ) {
   const sets = new Map<string, Set<string>>();
@@ -150,21 +167,35 @@ export async function validSnapshots(
         (await e.remote.list(commits(h.deviceId), { signal })).map((o) => o.key)
       )
     );
-  return all.filter((s) =>
-    heads.every((h) => {
-      const d = h.deviceId;
-      const seq = s.seen[d] ?? 0;
-      if (
-        seq < h.minRetainedSeq - 1 ||
-        seq > h.latestSeq ||
-        h.latestSeq - seq > (sets.get(d)?.size ?? 0)
-      )
-        return false;
-      for (let n = seq + 1; n <= h.latestSeq; n++)
-        if (!sets.get(d)?.has(commitKey(d, n))) return false;
-      return true;
-    })
-  );
+  return sets;
+}
+function snapshotValid(
+  s: Snapshot,
+  heads: DeviceHead[],
+  sets: Map<string, Set<string>>
+) {
+  return heads.every((h) => {
+    const d = h.deviceId;
+    const seq = s.seen[d] ?? 0;
+    if (
+      seq < h.minRetainedSeq - 1 ||
+      seq > h.latestSeq ||
+      h.latestSeq - seq > (sets.get(d)?.size ?? 0)
+    )
+      return false;
+    for (let n = seq + 1; n <= h.latestSeq; n++)
+      if (!sets.get(d)?.has(commitKey(d, n))) return false;
+    return true;
+  });
+}
+export async function validSnapshots(
+  e: SyncEngine,
+  heads: DeviceHead[],
+  all: Snapshot[],
+  signal?: AbortSignal
+) {
+  const sets = await commitSets(e, heads, signal);
+  return all.filter((s) => snapshotValid(s, heads, sets));
 }
 export async function catchup(
   e: SyncEngine,
@@ -174,20 +205,27 @@ export async function catchup(
   requiredSnapshot: boolean,
   signal?: AbortSignal
 ) {
-  const all: Snapshot[] = [];
   const candidates = await e.remote.list(snapshots, { signal });
+  const stamp = (k: string) =>
+    Number(k.slice(snapshots.length).split("-")[0]) || 0;
+  candidates.sort(
+    (a, b) => stamp(b.key) - stamp(a.key) || (a.key < b.key ? 1 : -1)
+  );
+  const heads = await readHeads(e, list, signal);
+  const sets = await commitSets(e, heads, signal);
+  let best: Snapshot | undefined;
   for (const obj of candidates) {
+    checkAbort(signal);
     try {
-      all.push(await loadSnapshot(e, obj, signal));
+      const snapshot = await loadSnapshot(e, obj, signal);
+      if (snapshotValid(snapshot, heads, sets)) {
+        best = snapshot;
+        break;
+      }
     } catch (err) {
       if (signal?.aborted) throw err;
     }
   }
-  const best =
-    all.length &&
-    selectSnapshot(
-      await validSnapshots(e, await readHeads(e, list, signal), all, signal)
-    );
   if (!best) {
     if (requiredSnapshot || (!list.length && candidates.length))
       throw new Error("需要一台已有完整数据的设备在线生成快照");
@@ -246,6 +284,7 @@ export async function catchup(
     removeConflicts.push(...changes.removeConflicts);
   }
   const deviceId = retired ? randomUUID() : e.deviceId;
+  checkAbort(signal);
   await e.state.commit({
     files,
     removeFiles,

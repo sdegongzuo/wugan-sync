@@ -20,7 +20,7 @@ export async function packFile(
   draft: FileDraft,
   emit: (obj: StoredObject) => Promise<void>
 ): Promise<BlobRef> {
-  const data = source.slice();
+  const data = source;
   const plainSize = data.length;
   const { fileSeedBase64, plainSha256: expected } = draft;
   const seed = from64(fileSeedBase64);

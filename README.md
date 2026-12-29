@@ -7,7 +7,7 @@ Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.6.6 and later. 
 - End-to-end encrypted file and folder sync across desktop and mobile devices.
 - S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV back ends.
 - Deterministic chunked uploads for large files, crash-safe outbox recovery, and line-level conflict merging.
-- Causal snapshots for fast catch-up, desktop-only manual cleanup, and cloud history browsing for the current note.
+- Causal snapshots for fast catch-up, desktop-only cleanup dry-run preview, and cloud history browsing for the current note.
 - Credentials, device IDs, and non-extractable derived keys live in vault-isolated IndexedDB storage, never in `data.json`.
 
 ## Local installation
@@ -23,17 +23,15 @@ Build the plugin and copy `main.js`, `manifest.json`, and `styles.css` into `<va
 
 Changing the passphrase requires both the old and new passphrases. It does not revoke access from already-unlocked devices.
 
-Standard builds support manual cleanup on desktop only. The command-palette dry run previews candidates, and deletion runs only after entering `DELETE`. Daily sync never deletes remote objects automatically.
+On desktop, **Manual cleanup (preview only)** (手动清理（仅预览）) runs a read-only dry run that reports stale objects and expired device records without deleting anything. Automatic remote deletion is not part of the 1.0 release. Daily sync never deletes remote objects.
+
+All storage endpoints must use `https://` (plain `http://` is accepted only for `localhost`, `127.0.0.1`, and `[::1]` self-testing). The backend must support atomic conditional creation (`If-None-Match: *` for S3/R2/WebDAV, `x-oss-forbid-overwrite: true` for Aliyun OSS); otherwise initialization stops to avoid splitting the vault.
+
+Passphrase changes use a conditional write (`If-Match` on the current `vault.json` ETag) and fail with a prompt to re-enter the latest passphrase when another device changed it first. Note: object-level `If-Match` is not supported by every Aliyun OSS deployment; on such backends the conditional header may be ignored, so avoid changing the passphrase concurrently from multiple devices.
 
 ## Privacy and vault access
 
 Wugan Sync enumerates vault file paths (`vault.getFiles`) to detect local changes and synchronize files. This full enumeration is required for whole-vault sync. File contents are encrypted locally before upload and are sent only to the object storage or WebDAV endpoint you configure. The plugin does not collect telemetry and does not contact any other server.
-
-## Experimental v2 build
-
-`pnpm build:v2` outputs the plugin and manifest to `dist/v2/` using the same plugin ID and encryption format. Try it only in a separate test vault. Back up first, upgrade all devices, and confirm your back end supports conditional deletion. After unlocking on desktop, enable periodic checks in settings and enter `DELETE` under **v2 auto cleanup**. Authorization is stored only on the current device and vault, and is off by default.
-
-When a sync succeeds with no pending changes, a full scan runs at most once every 24 hours and may increase request costs. It only deletes orphaned objects older than 37 days that were confirmed by two scans at least 24 hours apart. Device records and commit history still require manual cleanup. The scan aborts on concurrent changes, and deleted objects cannot be rolled back.
 
 ## Standalone read-only export
 

@@ -281,11 +281,10 @@ export async function resolveConflict(
           },
         },
       ],
-      removeConflicts: [entry.id],
     });
-  } else {
-    await engine.state.commit({ removeConflicts: [entry.id] });
   }
+  if ((await engine.state.outbox()).length) await engine.recover(signal);
   await engine.push(entry.path, nextBytes, now, signal);
+  await engine.state.commit({ removeConflicts: [entry.id] });
   return { path: entry.path, copyPath };
 }

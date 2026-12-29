@@ -64,11 +64,13 @@ export class FakeRemoteStore implements RemoteStore {
     key: string,
     body: ArrayBuffer,
     _contentType: string,
-    { signal, createOnly }: PutOptions = {}
+    { signal, createOnly, ifMatch }: PutOptions = {}
   ) {
     const copy = body.slice(0);
     return this.execute({ method: "put", key }, signal, () => {
       if (createOnly && this.objects.has(key)) throw new RemoteError(412);
+      if (ifMatch !== undefined && this.objects.get(key)?.etag !== ifMatch)
+        throw new RemoteError(412);
       const meta = {
         key,
         size: copy.byteLength,

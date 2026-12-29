@@ -1,7 +1,7 @@
 import type { App, Plugin } from "obsidian";
 import { expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
-import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { EditorGuard, VaultAdapter } from "../src/local/vault-adapter";
@@ -122,6 +122,152 @@ test("editor guard normalizes active path and ignores non-editor input", async (
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }
+});
+function fakeVault(initial: Record<string, string>) {
+  type FakeFile = {
+    path: string;
+    stat: { mtime: number; size: number };
+    data: Bytes;
+  };
+  type FakeFolder = { path: string };
+  const files = new Map<string, FakeFile>();
+  const folders = new Set<string>();
+  const ensureParents = (p: string) => {
+    const parts = p.split("/");
+    parts.pop();
+    let dir = "";
+    for (const part of parts) {
+      dir = dir ? `${dir}/${part}` : part;
+      folders.add(dir);
+    }
+  };
+  for (const [path, text] of Object.entries(initial)) {
+    const data = utf8(text);
+    ensureParents(path);
+    files.set(path, { path, stat: { mtime: 1, size: data.length }, data });
+  }
+  const vault = {
+    configDir: ".obsidian",
+    getFiles: () => [...files.values()],
+    getAbstractFileByPath: (p: string): FakeFile | FakeFolder | null =>
+      files.get(p) ?? (folders.has(p) ? { path: p } : null),
+    rename: async (item: FakeFile | FakeFolder, to: string) => {
+      if ("stat" in item) {
+        files.delete(item.path);
+        ensureParents(to);
+        item.path = to;
+        files.set(to, item);
+        return;
+      }
+      const from = item.path;
+      folders.delete(from);
+      folders.add(to);
+      for (const file of [...files.values()]) {
+        if (file.path.startsWith(`${from}/`)) {
+          const next = to + file.path.slice(from.length);
+          files.delete(file.path);
+          ensureParents(next);
+          file.path = next;
+          files.set(next, file);
+        }
+      }
+    },
+    readBinary: async (file: FakeFile) => file.data.slice().buffer,
+    createFolder: async (p: string) => {
+      folders.add(p);
+    },
+    createBinary: async (
+      p: string,
+      buffer: ArrayBuffer,
+      options?: { mtime?: number }
+    ) => {
+      const data = new Uint8Array(buffer);
+      const file: FakeFile = {
+        path: p,
+        stat: { mtime: options?.mtime ?? 0, size: data.length },
+        data,
+      };
+      files.set(p, file);
+      return file;
+    },
+    modifyBinary: async (
+      file: FakeFile,
+      buffer: ArrayBuffer,
+      options?: { mtime?: number }
+    ) => {
+      file.data = new Uint8Array(buffer);
+      file.stat = { mtime: options?.mtime ?? 0, size: file.data.length };
+    },
+    process: async (
+      file: FakeFile,
+      fn: (text: string) => string,
+      options?: { mtime?: number }
+    ) => {
+      const next = utf8(fn(decode(file.data)));
+      file.data = next;
+      file.stat = { mtime: options?.mtime ?? 0, size: next.length };
+    },
+    on: () => ({}),
+  };
+  const app = {
+    vault,
+    workspace: { getActiveFile: () => null },
+    fileManager: {
+      trashFile: async (file: FakeFile) => {
+        files.delete(file.path);
+      },
+    },
+  } as unknown as App;
+  return { app, files, folders };
+}
+test("vault adapter isolates file/folder collisions before remote writes", async () => {
+  const local = fakeVault({
+    notes: "local file note",
+    "dir.md/inner.md": "inner",
+  });
+  const d = new VaultAdapter(local.app);
+  const isolated: [string, string][] = [];
+  d.onIsolation = (from, to) => isolated.push([from, to]);
+  const hash = "0".repeat(64);
+  const put = (path: string, text: string) =>
+    d.apply(
+      {
+        kind: "put",
+        path,
+        blob: {
+          kind: "single",
+          blobId: hash,
+          plainSha256: hash,
+          plainSize: utf8(text).length,
+          cipherSize: 37,
+        },
+        mtimeMs: 5,
+      },
+      utf8(text)
+    );
+  expect(await d.read("dir.md")).toBeNull();
+  await put("notes/a.md", "a");
+  expect(isolated).toEqual([["notes", "notes (冲突隔离)"]]);
+  expect(local.files.get("notes (冲突隔离)")?.data).toEqual(
+    utf8("local file note")
+  );
+  expect(decode(local.files.get("notes/a.md")?.data ?? new Uint8Array())).toBe(
+    "a"
+  );
+  await put("dir.md", "file at former folder");
+  expect(isolated).toEqual([
+    ["notes", "notes (冲突隔离)"],
+    ["dir.md", "dir.md (冲突隔离)"],
+  ]);
+  expect(
+    decode(
+      local.files.get("dir.md (冲突隔离)/inner.md")?.data ?? new Uint8Array()
+    )
+  ).toBe("inner");
+  expect(decode(local.files.get("dir.md")?.data ?? new Uint8Array())).toBe(
+    "file at former folder"
+  );
+  expect(local.folders.has("dir.md (冲突隔离)")).toBe(true);
 });
 test("three independent edits converge without dropping characters", async () => {
   const remote = new FakeRemoteStore();

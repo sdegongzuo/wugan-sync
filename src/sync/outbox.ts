@@ -22,9 +22,13 @@ import {
   updates,
 } from "./protocol";
 
-type Edit = { path: string; data: Bytes; mtimeMs: number };
+type Edit = { path: string; data?: Bytes; size?: number; mtimeMs: number };
 export type Change = Edit | Exclude<Op, { kind: "put" }>;
 const binary = "application/octet-stream";
+const maxBatchBytes = 16 * 1024 * 1024;
+function isEdit(change: Change): change is Edit {
+  return !("kind" in change);
+}
 async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
   const {
     state,
@@ -46,31 +50,38 @@ async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
   return { c, bytes };
 }
 function changePaths(change: Change) {
-  return "data" in change ? [change.path] : paths(change);
+  return isEdit(change) ? [change.path] : paths(change);
 }
 function chunkChanges(changes: Change[]) {
   const out: Change[][] = [];
   let current: Change[] = [];
   let size = 0;
+  let bytes = 0;
   let putPaths = new Set<string>();
   for (const change of changes) {
     const changePathsList = changePaths(change);
     const length = changePathsList.reduce((sum, p) => sum + p.length, 0);
     const estimate = length * 4 + 800;
+    const payload = isEdit(change)
+      ? (change.size ?? change.data?.length ?? 0)
+      : 0;
     const overlaps = changePathsList.some((p) => putPaths.has(p));
     if (
       current.length >= 256 ||
       (overlaps && current.length) ||
-      (current.length && size + estimate > 400 * 1024)
+      (current.length && size + estimate > 400 * 1024) ||
+      (current.length && bytes + payload > maxBatchBytes)
     ) {
       out.push(current);
       current = [];
       size = 0;
+      bytes = 0;
       putPaths = new Set();
     }
     current.push(change);
-    if ("data" in change) putPaths.add(change.path);
+    if (isEdit(change)) putPaths.add(change.path);
     size += estimate;
+    bytes += payload;
   }
   if (current.length) out.push(current);
   return out;
@@ -84,7 +95,7 @@ async function publishChunk(
   if ((await state.outbox()).length)
     throw new Error("Recover outbox before pushing");
   const targets = changes.flatMap((change) =>
-    "data" in change ? [change.path] : paths(change)
+    isEdit(change) ? [change.path] : paths(change)
   );
   if (targets.some((p) => disk.ignored?.(p) === true))
     throw new Error("Excluded path");
@@ -98,9 +109,11 @@ async function publishChunk(
   const current = (path: string) =>
     live.has(path) ? live.get(path) : (state.files.get(path) ?? null);
   for (const change of changes) {
-    if ("data" in change) {
+    if (isEdit(change)) {
       const { path, mtimeMs } = change;
-      const source = change.data.slice();
+      checkAbort(signal);
+      const source = change.data ?? (await disk.read?.(path))?.data;
+      if (!source) throw new Error("Missing source");
       const draft = await createFileDraft(source);
       sources.push(source);
       blobs.push({
@@ -133,6 +146,7 @@ async function publishChunk(
     blobs,
     ...(ops.length ? { ops } : {}),
   };
+  checkAbort(signal);
   await state.commit({ outbox: [row] });
   return advance(engine, row, { sources }, signal);
 }
@@ -216,6 +230,7 @@ export async function resume(
       }
       if (stale) {
         if (exists) throw new Error("Unexpected remote commit");
+        checkAbort(signal);
         await state.commit({ removeOutbox: [row.seq] });
         const changes: Change[] = [];
         for (const draft of row.blobs) {
@@ -253,6 +268,7 @@ async function advance(
   } = engine;
   const seq = row.seq;
   async function persist(stage: OutboxEntry["state"]) {
+    checkAbort(signal);
     row.state = stage;
     await state.commit({ outbox: [row] });
   }
@@ -326,6 +342,7 @@ async function advance(
   }
   if (!c || !bytes) throw new Error("Missing frozen commit");
   if (row.state === "BlobsUploaded") {
+    checkAbort(signal);
     try {
       await remote.put(commitKey(deviceId, seq), bytes.buffer, binary, {
         signal,
@@ -343,6 +360,7 @@ async function advance(
     }
     await persist("CommitUploaded");
   }
+  checkAbort(signal);
   const key = headKey(deviceId);
   const existing = await remote.get(key, { signal });
   const head =
@@ -364,6 +382,7 @@ async function advance(
   if (!etag) throw new Error("Missing published head");
   if (row.state === "CommitUploaded") await persist("HeadUploaded");
   if (row.state === "HeadUploaded") await persist("Ack");
+  checkAbort(signal);
   await state.commit({
     ...updates(state, c),
     seen: { ...(await state.getSeen()), [deviceId]: seq },

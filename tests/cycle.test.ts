@@ -62,6 +62,44 @@ test("initial scan, no-op cycle, offline retry, rename and deletion", async () =
   expect(await remote.list("wugan/commits/")).toHaveLength(4);
   state.close();
 });
+test("cold start skips hashing unchanged files by mtime and size", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const files = new Map([["x.md", "one"]]);
+  let reads: string[] = [];
+  const base = syncDisk(files);
+  const disk = {
+    files,
+    list: base.list,
+    async read(path: string) {
+      reads.push(path);
+      return base.read(path);
+    },
+    apply: base.apply,
+  };
+  const state = await StateStore.open("cycle-fast-path");
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  const signal = new AbortController().signal;
+  await new Cycle(engine, disk).run(signal);
+  expect(reads).toContain("x.md");
+  expect(await remote.list("wugan/commits/")).toHaveLength(1);
+  reads = [];
+  await new Cycle(engine, disk).run(signal);
+  expect(reads).toEqual([]);
+  expect(await remote.list("wugan/commits/")).toHaveLength(1);
+  reads = [];
+  const notified = new Cycle(engine, disk);
+  notified.notify("x.md");
+  await notified.run(signal);
+  expect(reads).toContain("x.md");
+  expect(await remote.list("wugan/commits/")).toHaveLength(1);
+  files.set("x.md", "one!");
+  await new Cycle(engine, disk).run(signal);
+  expect(reads).toContain("x.md");
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  state.close();
+});
 test("initial scan deletes files removed while closed", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();

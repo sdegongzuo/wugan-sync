@@ -53,6 +53,41 @@ test("conditional S3 write and signed payload retry", async () => {
     "Payload"
   );
 });
+test("sign enforces https except loopback", async () => {
+  const payload = await sha256(utf8(""));
+  for (const endpoint of ["http://s3.amazonaws.com", "http://192.168.1.5"])
+    await expect(
+      sign({ ...config, endpoint }, "GET", "x", {}, {}, payload)
+    ).rejects.toThrow("Invalid storage configuration");
+  for (const endpoint of [
+    "http://localhost:9000",
+    "http://127.0.0.1:9000",
+    "http://[::1]:9000",
+  ]) {
+    const request = await sign(
+      { ...config, endpoint },
+      "GET",
+      "x",
+      {},
+      {},
+      payload
+    );
+    expect(request.url.startsWith(endpoint)).toBe(true);
+  }
+});
+test("S3 put maps ifMatch to If-Match header", async () => {
+  const calls: RequestUrlParam[] = [];
+  const r = new S3Store(config, async (req) => {
+    calls.push(req);
+    return response(412);
+  });
+  await expect(
+    r.put("wugan/vault.json", utf8("a").buffer, "application/json", {
+      ifMatch: '"e1"',
+    })
+  ).rejects.toMatchObject({ status: 412 });
+  expect(calls[0].headers?.["if-match"]).toBe('"e1"');
+});
 test("sign lowercases extra header names", async () => {
   const payload = await sha256(utf8(""));
   const now = new Date("2013-05-24T00:00:00Z");

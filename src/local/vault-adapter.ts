@@ -1,4 +1,4 @@
-import type { App, Plugin, TFile } from "obsidian";
+import type { App, Plugin, TAbstractFile, TFile } from "obsidian";
 import { normalizeSyncPath } from "../core/path";
 import type { Op } from "../core/schema";
 import { type Bytes, decode, sha256 } from "../crypto/bytes";
@@ -22,6 +22,7 @@ export class EditorGuard {
 }
 export class VaultAdapter implements Disk {
   readonly guard = new EditorGuard();
+  onIsolation?: (from: string, to: string) => void;
   constructor(private app: App) {}
   ignored(path: string) {
     const root = path.split("/")[0].toLowerCase();
@@ -109,8 +110,40 @@ export class VaultAdapter implements Disk {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
       throw new Error("Protected local path");
     const f = this.app.vault.getAbstractFileByPath(path);
-    if (f && !("stat" in f)) throw new Error("Folder collision");
+    if (f && !("stat" in f)) return null;
     return f as TFile | null;
+  }
+  private isolationName(path: string, isFolder: boolean) {
+    const slash = path.lastIndexOf("/");
+    const dot = path.lastIndexOf(".");
+    const pos = !isFolder && dot > slash + 1 ? dot : path.length;
+    const stem = path.slice(0, pos);
+    const ext = path.slice(pos);
+    for (let n = 1; n < 1000; n++) {
+      const candidate = `${stem} (冲突隔离${n === 1 ? "" : ` ${n}`})${ext}`;
+      if (!this.app.vault.getAbstractFileByPath(candidate)) return candidate;
+    }
+    throw new Error("无法隔离冲突项");
+  }
+  private async isolateLocal(from: string, item: TAbstractFile) {
+    const to = this.isolationName(from, !("stat" in item));
+    await this.app.vault.rename(item, to);
+    this.onIsolation?.(from, to);
+  }
+  private async prepareTarget(target: string) {
+    const { vault } = this.app;
+    const parts = target.split("/");
+    parts.pop();
+    let dir = "";
+    for (const part of parts) {
+      dir = dir ? `${dir}/${part}` : part;
+      const existing = vault.getAbstractFileByPath(dir);
+      if (existing && "stat" in existing)
+        await this.isolateLocal(dir, existing);
+    }
+    const atTarget = vault.getAbstractFileByPath(target);
+    if (atTarget && !("stat" in atTarget))
+      await this.isolateLocal(target, atTarget);
   }
   async read(path: string) {
     const file = this.file(path);
@@ -141,7 +174,10 @@ export class VaultAdapter implements Disk {
     };
     guard();
     if (this.ignored(target)) throw new Error("Protected local path");
-    if (op.kind !== "delete") await this.folders(target);
+    if (op.kind !== "delete") {
+      await this.prepareTarget(target);
+      await this.folders(target);
+    }
     const current = await this.read(path);
     const file = this.file(path);
     const digest = current ? await sha256(current.data) : null;

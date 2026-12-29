@@ -29,6 +29,12 @@ export function connectionError(err: unknown) {
   const raw = message(err);
   const status = statusOf(err);
   const code = codeOf(err);
+  if (
+    raw.includes("不支持原子创建保护") ||
+    status === 501 ||
+    ["NotImplemented", "UnsupportedHeader", "NotSupported"].includes(code)
+  )
+    return "当前存储服务不支持原子创建保护（If-None-Match / x-oss-forbid-overwrite），存在初始化脑裂风险，请更换支持条件写的 S3/OSS/R2/WebDAV 后端";
   if (raw === "Invalid storage configuration")
     return "配置不完整或格式不正确：检查服务地址（需 https://、不含桶名和路径）、区域、存储桶与 Access Key";
   if (code === "InvalidAccessKeyId") return "AccessKey ID 无效或已被禁用";
@@ -121,6 +127,22 @@ export function classifyError(err: unknown): ClassifiedError {
       code: "vault-mismatch",
       userMessage: "远端仓库与本库不匹配，已暂停同步以防误覆盖",
       action: "open-settings",
+      notifyInBackground: true,
+    };
+  if (raw.includes("不支持原子创建保护"))
+    return {
+      kind: "fatal",
+      code: "no-conditional-create",
+      userMessage: connectionError(err),
+      action: "open-settings",
+      notifyInBackground: true,
+    };
+  if (raw.includes("检测到其他设备刚修改了口令"))
+    return {
+      kind: "fatal",
+      code: "password-conflict",
+      userMessage: raw,
+      action: "unlock",
       notifyInBackground: true,
     };
   if (raw.includes("需要一台已有完整数据的设备在线生成快照"))

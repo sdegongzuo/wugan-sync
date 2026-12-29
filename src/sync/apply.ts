@@ -157,7 +157,7 @@ export async function applyCommit(
             plainSha256: base?.plainSha256 ?? digest ?? targetHash,
             plainSize: base?.plainSize ?? actual?.data.length ?? 0,
           };
-          recordConflict({
+          const entry: ConflictEntry = {
             id: conflictId(op.to, otherVer.deviceId, "rename-target"),
             path: op.to,
             kind: "rename-target",
@@ -166,7 +166,10 @@ export async function applyCommit(
             current: currentVer,
             other: otherVer,
             detectedAtMs: Date.now(),
-          });
+          };
+          recordConflict(entry);
+          checkAbort(signal);
+          await state.commit({ conflicts: [entry] });
         }
         await disk.apply(
           { kind: "delete", path: op.to, baseBlob: targetRow?.blob },

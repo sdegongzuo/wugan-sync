@@ -11,6 +11,7 @@ import {
   type RemoteObject,
   type RemoteStore,
   retry,
+  withTimeout,
 } from "./store";
 import { isRecord, parseXml, xmlText } from "./xml";
 
@@ -88,17 +89,22 @@ export class WebDavStore implements RemoteStore {
     body?: ArrayBuffer
   ) {
     return retry(async () => {
-      const r = await this.send({
-        url: this.base + encode(path),
-        method,
-        headers: {
-          authorization: this.auth,
-          "cache-control": "no-cache",
-          ...headers,
-        },
-        body,
-        throw: false,
-      });
+      const r = await withTimeout(
+        () =>
+          this.send({
+            url: this.base + encode(path),
+            method,
+            headers: {
+              authorization: this.auth,
+              "cache-control": "no-cache",
+              ...headers,
+            },
+            body,
+            throw: false,
+          }),
+        undefined,
+        signal
+      );
       checkAbort(signal);
       if (r.status === 404) return null;
       if (method === "MKCOL" && r.status === 405) return r;
@@ -242,7 +248,7 @@ export class WebDavStore implements RemoteStore {
     key: string,
     body: ArrayBuffer,
     contentType: string,
-    { signal, createOnly }: PutOptions = {}
+    { signal, createOnly, ifMatch }: PutOptions = {}
   ) {
     if (body.byteLength > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
@@ -255,6 +261,7 @@ export class WebDavStore implements RemoteStore {
         {
           "content-type": contentType,
           ...(createOnly ? { "if-none-match": "*" } : {}),
+          ...(ifMatch ? { "if-match": ifMatch } : {}),
         },
         body
       );

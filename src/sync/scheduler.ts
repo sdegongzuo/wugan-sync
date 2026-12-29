@@ -66,6 +66,7 @@ export class Scheduler {
   private backoff = 0;
   private cleanup: (() => void)[] = [];
   private running?: Promise<void>;
+  private taskQueue: Promise<void> = Promise.resolve();
   private replay = false;
   private replayHooks?: RunHooks;
   constructor(
@@ -186,6 +187,60 @@ export class Scheduler {
   private idle() {
     if (!this.background || this.hidden || this.stopped) return;
     this.schedule(this.focused ? 10000 : [60000, 180000, 600000][this.backoff]);
+  }
+  task<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.stopped) return Promise.reject(new Error("同步已停止"));
+    const execute = async (): Promise<T> => {
+      while (this.running) await this.running.catch(() => undefined);
+      if (this.stopped) throw new Error("同步已停止");
+      this.clear();
+      const controller = new AbortController();
+      this.controller = controller;
+      let value!: T;
+      let failure: unknown;
+      let failed = false;
+      const run = withLock(
+        this.appId,
+        this.state,
+        controller,
+        async (signal) => {
+          value = await fn(signal);
+        }
+      ).then(
+        () => undefined,
+        (error: unknown) => {
+          failed = true;
+          failure = error;
+        }
+      );
+      this.running = run;
+      try {
+        await run;
+      } finally {
+        if (this.running === run) {
+          this.running = undefined;
+          this.controller = undefined;
+        }
+      }
+      if (failed) throw failure;
+      return value;
+    };
+    const queued = this.taskQueue.then(execute, execute);
+    this.taskQueue = queued.then(
+      () => undefined,
+      () => undefined
+    );
+    return queued.finally(() => {
+      if (this.stopped) return;
+      if (this.pending) this.schedule(400);
+      else this.idle();
+      if (this.replay) {
+        this.replay = false;
+        const next = this.replayHooks;
+        this.replayHooks = undefined;
+        void this.now(next);
+      }
+    });
   }
   now(hooks?: RunHooks): Promise<void> {
     if (this.stopped) return Promise.resolve();

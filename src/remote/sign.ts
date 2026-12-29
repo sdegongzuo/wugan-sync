@@ -49,18 +49,21 @@ export async function sign(
   const oss = config.provider === "oss";
   const hostStyle = oss || config.virtualHost;
   const url = new URL(endpoint);
+  const localHttp =
+    url.hostname === "localhost" ||
+    url.hostname === "127.0.0.1" ||
+    url.hostname === "[::1]";
   if (
     url.username ||
     url.password ||
     url.search ||
     url.hash ||
     url.pathname !== "/" ||
-    !/^https?:$/.test(url.protocol) ||
+    !(url.protocol === "https:" || (url.protocol === "http:" && localHttp)) ||
     !/^([a-z0-9][a-z0-9.-]*)$/.test(bucket) ||
     !region ||
     !accessKeyId ||
-    !secretAccessKey ||
-    (oss && url.protocol !== "https:")
+    !secretAccessKey
   )
     throw new Error("Invalid storage configuration");
   if (hostStyle) url.hostname = `${bucket}.${url.hostname}`;

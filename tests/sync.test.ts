@@ -20,17 +20,17 @@ test("simultaneous empty initialization converges and wrong password never overw
   await expect(connect(remote, "wrong")).rejects.toThrow("口令");
   expect(await remote.list("wugan/")).toHaveLength(1);
 }, 10000);
-test("provider rejects conditional create, read back after write", async () => {
+test("provider without conditional create refuses initialization", async () => {
   const r = new FakeRemoteStore();
-  let first = true;
   r.before = (call) => {
-    if (first && call.method === "put") {
-      first = false;
-      throw new RemoteError(501);
-    }
+    if (call.method === "put" && call.key === "wugan/vault.json")
+      throw new RemoteError(501, "NotImplemented");
   };
-  const a = await connect(r, "pw");
-  expect((await connect(r, "pw")).vaultId).toBe(a.vaultId);
+  await expect(connect(r, "pw")).rejects.toThrow("不支持原子创建保护");
+  expect(
+    r.calls.filter((c) => c.method === "put" && c.key === "wugan/vault.json")
+  ).toHaveLength(1);
+  expect(await r.head("wugan/vault.json")).toBeNull();
 });
 test("two vaults exchange encrypted notes and chunks, no-change probe only lists", async () => {
   const r = new FakeRemoteStore();

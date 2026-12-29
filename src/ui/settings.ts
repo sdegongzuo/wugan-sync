@@ -34,7 +34,6 @@ import {
 export type { Credentials } from "./credentials";
 export { message } from "./messages";
 
-declare const __WUGAN_V2__: boolean;
 export type Settings = Omit<
   Config,
   "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
@@ -136,75 +135,85 @@ export class Prompt extends Modal {
 }
 class ExportConfigModal extends Modal {
   private password = "";
-  private currentText: string;
+  private currentText = "";
   constructor(
     app: App,
     private plainText: string
   ) {
     super(app);
-    this.currentText = plainText;
   }
   onOpen() {
-    this.setTitle("导出配置");
+    this.setTitle("导出配置（加密）");
     this.contentEl.createEl("p", {
-      text: "复制以下文本到另一台设备的「导入配置」，或下载为 JSON 文件。可在下方设置加密口令后再导出；不包含同步口令与本地密钥，请妥善保管。",
+      text: "导出内容包含云存储 Access Key 等敏感凭据，默认需设置加密口令后生成。复制或下载到另一台设备的「导入配置」时需输入同一口令；不包含同步口令与本地密钥。",
     });
     const area = this.contentEl.createEl("textarea", {
       cls: "wugan-config-text",
+      attr: { placeholder: "设置加密口令后点击「加密并生成」" },
     });
-    area.value = this.currentText;
     area.readOnly = true;
-    area.rows = 12;
-    const encryptRow = new Setting(this.contentEl)
-      .setName("加密口令（可选）")
-      .setDesc(
-        "设置后点击「加密」，导出内容将用 AES-GCM 加密，导入时需输入同一口令。"
-      )
+    area.rows = 10;
+    let copyButton: ButtonComponent | undefined;
+    let downloadButton: ButtonComponent | undefined;
+    const syncButtons = () => {
+      copyButton?.setDisabled(!this.currentText);
+      downloadButton?.setDisabled(!this.currentText);
+    };
+    new Setting(this.contentEl)
+      .setName("设置加密口令")
+      .setDesc("使用 PBKDF2-SHA256 + AES-GCM 加密导出内容，请妥善记住该口令。")
       .addText((t) => {
         t.inputEl.type = "password";
-        t.inputEl.placeholder = "留空则导出明文";
+        t.inputEl.placeholder = "请输入加密口令";
         t.onChange((v) => {
           this.password = v;
         });
-      });
-    encryptRow.addButton((b) =>
-      b.setButtonText("加密").onClick(() => {
-        if (!this.password) {
-          new Notice("请输入加密口令");
-          return;
-        }
-        const password = this.password;
-        b.setDisabled(true);
-        void encryptConfig(this.plainText, password)
-          .then((encrypted) => {
-            this.currentText = encrypted;
-            area.value = encrypted;
-            area.select();
-            new Notice("已加密，复制或下载后导入时需输入该口令");
-          })
-          .catch((err: unknown) => {
-            new Notice(message(err));
-          })
-          .finally(() => {
-            b.setDisabled(false);
-          });
       })
-    );
-    new Setting(this.contentEl)
       .addButton((b) =>
         b
-          .setButtonText("复制")
+          .setButtonText("加密并生成")
           .setCta()
           .onClick(() => {
+            if (!this.password) {
+              new Notice("请输入加密口令");
+              return;
+            }
+            const password = this.password;
+            b.setDisabled(true);
+            void encryptConfig(this.plainText, password)
+              .then((encrypted) => {
+                this.currentText = encrypted;
+                area.value = encrypted;
+                syncButtons();
+                new Notice("已加密，复制或下载后导入时需输入该口令");
+              })
+              .catch((err: unknown) => {
+                new Notice(message(err));
+              })
+              .finally(() => {
+                b.setDisabled(false);
+              });
+          })
+      );
+    new Setting(this.contentEl)
+      .addButton((b) => {
+        copyButton = b;
+        b.setButtonText("复制")
+          .setCta()
+          .onClick(() => {
+            if (!this.currentText) return;
             area.select();
             void copyToClipboard(this.currentText).then((ok) => {
               if (!ok) area.select();
               new Notice(ok ? "已复制到剪贴板" : "复制失败，请手动全选复制");
             });
-          })
-      )
-      .addButton((b) =>
+          });
+        b.setDisabled(true);
+      })
+      .addButton((b) => {
+        downloadButton = b;
         b.setButtonText("下载 JSON 文件").onClick(() => {
+          if (!this.currentText) return;
           void exportText(
             this.currentText,
             configFileName(),
@@ -223,10 +232,32 @@ class ExportConfigModal extends Modal {
             else if (result === "manual")
               new Notice("下载或复制不可用，请手动全选复制配置文本");
           });
-        })
-      );
+        });
+        b.setDisabled(true);
+      });
+    area.value = "";
+    const details = this.contentEl.createEl("details");
+    details.createEl("summary", { text: "高级：导出明文配置（不推荐）" });
+    details.createEl("p", {
+      text: "风险提示：明文配置会直接暴露 Access Key ID 与 Secret Access Key，任何看到或截获文本的人都可访问你的存储桶。仅在完全可控的离线环境使用。",
+    });
+    let armed = false;
+    new Setting(details).addButton((b) =>
+      b.setButtonText("导出明文配置").onClick(() => {
+        if (!armed) {
+          armed = true;
+          b.setButtonText("再次点击确认导出明文（含密钥）");
+          new Notice("再次点击以确认导出明文配置");
+          return;
+        }
+        this.currentText = this.plainText;
+        area.value = this.plainText;
+        syncButtons();
+        area.select();
+        new Notice("已生成明文配置，请注意妥善保管");
+      })
+    );
     area.focus();
-    area.select();
   }
   onClose() {
     this.contentEl.empty();
@@ -323,8 +354,6 @@ export interface Actions {
   changePassword: () => void;
   clean: () => void;
   desktop: boolean;
-  autoGCEnabled: boolean;
-  setAutoGC?: (enabled: boolean) => Promise<void>;
   statusSummary: () => string;
 }
 const providerOptions: Record<string, string> = {
@@ -494,37 +523,6 @@ export class SettingsTab extends PluginSettingTab {
     this.resetDraft();
     this.refresh();
   }
-  private toggleAutoGC() {
-    const a = this.actions;
-    const configure = a.setAutoGC;
-    if (!configure) return;
-    if (a.autoGCEnabled) {
-      void configure(false)
-        .then(() => {
-          this.refresh();
-        })
-        .catch((err: unknown) => {
-          new Notice(message(err));
-        });
-      return;
-    }
-    new Prompt(
-      this.app,
-      "确认启用自动清理",
-      [
-        {
-          label: "输入 DELETE 授权自动删除",
-          secret: false,
-          placeholder: "DELETE",
-        },
-      ],
-      async ([confirm]) => {
-        if (confirm !== "DELETE") throw new Error("未确认");
-        await configure(true);
-        this.refresh();
-      }
-    ).open();
-  }
   getSettingDefinitions(): SettingDefinitionItem[] {
     const items: SettingDefinitionItem[] = [
       {
@@ -584,7 +582,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "连接检查",
-        desc: "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。",
+        desc: "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。服务地址需为 https://（仅本机自测允许 localhost http），且后端需支持条件创建保护（If-None-Match / x-oss-forbid-overwrite）。",
         render: (setting) => {
           setting.addButton((b) =>
             b.setButtonText("测试连接").onClick(() => {
@@ -622,7 +620,7 @@ export class SettingsTab extends PluginSettingTab {
     ];
     items.push({
       name: "配置迁移",
-      desc: "默认导出为可复制的文本（也可下载 JSON 文件），可选设置加密口令加密导出；内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
+      desc: "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
       render: (setting) => {
         setting
           .addButton((b) =>
@@ -635,23 +633,11 @@ export class SettingsTab extends PluginSettingTab {
     });
     if (this.actions.desktop)
       items.push({
-        name: "手动清理",
-        desc: "先预览，确认后才会删除远端对象。",
+        name: "手动清理（仅预览）",
+        desc: "Dry-run 统计可清理的陈旧对象与过期设备记录；当前版本仅提供预览，不会删除任何远端对象。",
         render: (setting) => {
           setting.addButton((b) =>
             b.setButtonText("预览").onClick(this.actions.clean)
-          );
-        },
-      });
-    if (__WUGAN_V2__ && this.actions.setAutoGC)
-      items.push({
-        name: "v2 自动清理（仅本设备）",
-        desc: "需开启定时检查。连续两次相隔至少 24 小时的扫描确认后，自动永久删除超过 37 天的孤立对象。请先备份并升级所有设备。",
-        render: (setting) => {
-          setting.addButton((b) =>
-            b
-              .setButtonText(this.actions.autoGCEnabled ? "关闭" : "启用")
-              .onClick(() => this.toggleAutoGC())
           );
         },
       });
@@ -732,7 +718,7 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(el)
       .setName("连接检查")
       .setDesc(
-        "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。"
+        "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。服务地址需为 https://（仅本机自测允许 localhost http），且后端需支持条件创建保护。"
       )
       .addButton((b) =>
         b.setButtonText("测试连接").onClick(() => {
@@ -763,7 +749,7 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(el)
       .setName("配置迁移")
       .setDesc(
-        "默认导出为可复制的文本（也可下载 JSON 文件），可选设置加密口令加密导出；内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
+        "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
       )
       .addButton((b) =>
         b.setButtonText("导出配置").onClick(() => {
@@ -777,19 +763,10 @@ export class SettingsTab extends PluginSettingTab {
       );
     if (a.desktop)
       new Setting(el)
-        .setName("手动清理")
-        .setDesc("先预览，确认后才会删除远端对象。")
-        .addButton((b) => b.setButtonText("预览").onClick(a.clean));
-    if (__WUGAN_V2__ && a.setAutoGC)
-      new Setting(el)
-        .setName("v2 自动清理（仅本设备）")
+        .setName("手动清理（仅预览）")
         .setDesc(
-          "需开启定时检查。连续两次相隔至少 24 小时的扫描确认后，自动永久删除超过 37 天的孤立对象。请先备份并升级所有设备。"
+          "Dry-run 统计可清理的陈旧对象与过期设备记录；当前版本仅提供预览，不会删除任何远端对象。"
         )
-        .addButton((b) =>
-          b.setButtonText(a.autoGCEnabled ? "关闭" : "启用").onClick(() => {
-            this.toggleAutoGC();
-          })
-        );
+        .addButton((b) => b.setButtonText("预览").onClick(a.clean));
   }
 }

@@ -165,6 +165,7 @@ export class StateStore {
   private readonly rows = new Map<string, FileRow>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
   private volatileKeys?: Keys;
+  private volatileCredentials?: Credentials;
   private constructor(
     private db: IDBDatabase,
     private limit: number,
@@ -225,6 +226,7 @@ export class StateStore {
   }
   close() {
     this.volatileKeys = undefined;
+    this.volatileCredentials = undefined;
     this.db.close();
   }
   async lease(owner: string, ttlMs: number, renew = false) {
@@ -250,18 +252,6 @@ export class StateStore {
   private meta<T>(key: string): Promise<T | undefined> {
     return request(this.db.transaction("meta").objectStore("meta").get(key));
   }
-  autoGC() {
-    return this.meta<{ vaultId: string; checkedAt: number; digest?: string }>(
-      "autoGC"
-    );
-  }
-  setAutoGC(value?: { vaultId: string; checkedAt: number; digest?: string }) {
-    return write(this.db, ["meta"], (tx) => {
-      const meta = tx.objectStore("meta");
-      if (value) meta.put(value, "autoGC");
-      else meta.delete("autoGC");
-    });
-  }
   getSeen() {
     return this.meta<Seen>("seen");
   }
@@ -281,7 +271,9 @@ export class StateStore {
       m.delete("credKey");
     });
   }
-  private async writeIdbCredentials(c: Credentials) {
+  private async writeIdbCredentials(
+    c: Credentials
+  ): Promise<"persistent" | "memory"> {
     const pair: Credentials = {
       accessKeyId: c.accessKeyId,
       secretAccessKey: c.secretAccessKey,
@@ -309,13 +301,13 @@ export class StateStore {
         if (!isAesKey(existing)) m.put(key, "credKey");
         m.put(box, "credentials");
       });
+      this.volatileCredentials = undefined;
+      return "persistent";
     } catch (e) {
       if ((e as { name?: unknown } | null)?.name !== "DataCloneError") throw e;
-      await write(this.db, ["meta"], (tx) => {
-        const m = tx.objectStore("meta");
-        m.delete("credKey");
-        m.put(pair, "credentials");
-      });
+      await this.clearIdbCredentials();
+      this.volatileCredentials = pair;
+      return "memory";
     }
   }
   private async readIdbCredentials(): Promise<{
@@ -352,6 +344,7 @@ export class StateStore {
     return plain ? { credentials: plain, legacy: true } : { legacy: false };
   }
   async getCredentials(): Promise<Credentials | undefined> {
+    if (this.volatileCredentials) return { ...this.volatileCredentials };
     if (this.secrets) {
       const id = await secretId(this.appId);
       try {
@@ -377,6 +370,7 @@ export class StateStore {
   }
   async setCredentials(c: Credentials | null) {
     if (!c) {
+      this.volatileCredentials = undefined;
       if (this.secrets) {
         try {
           this.secrets.setSecret(await secretId(this.appId), "");
@@ -395,6 +389,7 @@ export class StateStore {
           await secretId(this.appId),
           JSON.stringify(pair)
         );
+        this.volatileCredentials = undefined;
         await this.clearIdbCredentials();
         return;
       } catch {}

@@ -15,7 +15,7 @@ export interface CycleSummary {
 }
 
 export interface SyncProgress {
-  phase: "probe" | "pull" | "push" | "snapshot" | "gc";
+  phase: "probe" | "pull" | "push" | "snapshot";
   done?: number;
   total?: number;
 }
@@ -72,7 +72,6 @@ export class Cycle {
     const startedAt = Date.now();
     const { e, disk } = this;
     onProgress?.({ phase: "probe" });
-    await e.recover(signal);
     onProgress?.({ phase: "pull" });
     const report = await e.pull(signal);
     for (const path of report.merged) this.carriedMerged.add(path);
@@ -120,9 +119,22 @@ export class Cycle {
     this.renames = new Map();
     try {
       await this.flushPending(signal);
+      const force = new Set(dirty);
       if (this.initial) {
-        for (const file of disk.list()) dirty.add(file.path);
-        for (const path of e.state.files.keys()) dirty.add(path);
+        const listed = new Map(disk.list().map((file) => [file.path, file]));
+        for (const [path, file] of listed) {
+          const base = e.state.files.get(path);
+          if (
+            !force.has(path) &&
+            base &&
+            base.mtimeMs === file.mtimeMs &&
+            base.blob.plainSize === file.size
+          )
+            continue;
+          dirty.add(path);
+        }
+        for (const path of e.state.files.keys())
+          if (!listed.has(path)) dirty.add(path);
         this.initial = false;
       }
       if (report.commits > 0) {
@@ -175,7 +187,11 @@ export class Cycle {
         } else {
           const next = await sha256(actual.data);
           if (!has || next !== hash) {
-            changes.push({ path, data: actual.data, mtimeMs: actual.mtimeMs });
+            changes.push({
+              path,
+              size: actual.data.length,
+              mtimeMs: actual.mtimeMs,
+            });
             overlay.set(path, { plainSha256: next, mtimeMs: actual.mtimeMs });
           }
         }
@@ -188,7 +204,7 @@ export class Cycle {
         total: changes.length,
       });
       onProgress?.({ phase: "snapshot" });
-      await snapshotIfDue(e, signal);
+      await snapshotIfDue(e, signal, this.pending);
       const summary: CycleSummary = {
         pushed: changes.length,
         pulled: report.commits,
