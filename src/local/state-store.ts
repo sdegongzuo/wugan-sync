@@ -443,6 +443,46 @@ export class StateStore {
     }
     await this.writeIdbCredentials(pair);
   }
+  private async clearLocalState(keepMeta: Set<string>) {
+    await write(this.db, stores, (tx) => {
+      for (const name of [
+        "files",
+        "pending",
+        "outbox",
+        "textBaseCache",
+      ] as const)
+        tx.objectStore(name).clear();
+      const meta = tx.objectStore("meta");
+      const cursor = meta.openCursor();
+      cursor.onsuccess = () => {
+        const current = cursor.result;
+        if (!current) return;
+        if (!keepMeta.has(String(current.key))) current.delete();
+        current.continue();
+      };
+    });
+    this.rows.clear();
+    this.conflictRows.clear();
+  }
+  async resetSyncIndex() {
+    await this.clearLocalState(
+      new Set([
+        "schemaVersion",
+        "snapshotGuard",
+        "vaultId",
+        "keys",
+        "credentials",
+        "credKey",
+        "isolations",
+        "syncLease",
+      ])
+    );
+  }
+  async unbindRemote() {
+    await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]));
+    this.volatileKeys = undefined;
+    this.volatileCredentials = undefined;
+  }
   async deviceId() {
     let id: string = "";
     await write(this.db, ["meta"], (tx) => {

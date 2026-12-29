@@ -698,6 +698,73 @@ export class Controller implements Actions {
     this.issue = undefined;
     this.renderStatus();
   }
+  clearIsolationBlock = async () => {
+    try {
+      await this.disk.clearIsolationBlock();
+      this.log.add({ level: "info", summary: "已确认并解除隔离保护阻断" });
+      this.issue = undefined;
+      this.renderStatus();
+      new Notice("已解除隔离保护阻断，本地笔记和云端数据未改动");
+    } catch (err) {
+      new Notice(`解除隔离阻断失败：${actionError(err)}`);
+    }
+  };
+  resetLocalIndex = async () => {
+    try {
+      if (this.manual) throw new Error("操作进行中，请稍后再试");
+      const vaultId = await this.state.getVaultId();
+      const keys = await this.state.getKeys();
+      if (!vaultId || !keys) throw new Error("请先解锁同步仓库");
+      const remote = this.store();
+      await this.pause();
+      this.locked = true;
+      this.renderStatus();
+      await this.exclusive(async () => {
+        await this.state.resetSyncIndex();
+      });
+      await this.disk.load();
+      this.devices.clear();
+      this.lastSync = undefined;
+      this.lastProfileAt = 0;
+      this.issue = undefined;
+      await this.start(remote, { vaultId, keys });
+      this.log.add({
+        level: "warn",
+        summary: "已重置本机同步索引并重新对齐远端",
+      });
+      new Notice("本机同步索引已重置，本地笔记未改动；正在重新对齐远端");
+    } catch (err) {
+      this.locked = !this.engine;
+      this.renderStatus();
+      new Notice(`重置本机同步索引失败：${actionError(err)}`);
+    }
+  };
+  unbindRemote = async () => {
+    try {
+      if (this.manual) throw new Error("操作进行中，请稍后再试");
+      await this.pause();
+      this.locked = true;
+      this.renderStatus();
+      await this.exclusive(async () => {
+        await this.state.unbindRemote();
+        await this.state.setCredentials(null);
+      });
+      this.credentials = { accessKeyId: "", secretAccessKey: "" };
+      this.settings = publicSettings({});
+      this.applyDiskScope();
+      await this.plugin.saveData(this.settings);
+      await this.disk.load();
+      this.devices.clear();
+      this.lastSync = undefined;
+      this.lastProfileAt = 0;
+      this.issue = undefined;
+      this.renderStatus();
+      new Notice("已解绑当前远端仓库；本地笔记与云端数据均未删除");
+    } catch (err) {
+      this.renderStatus();
+      new Notice(`解绑远端仓库失败：${actionError(err)}`);
+    }
+  };
   async dispose() {
     this.disposed = true;
     this.manual?.abort();

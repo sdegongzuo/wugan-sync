@@ -410,6 +410,9 @@ export interface Actions {
   changePassword: () => void;
   clean: () => void;
   applyScope: (settings: Settings) => Promise<void>;
+  clearIsolationBlock: () => Promise<void>;
+  resetLocalIndex: () => Promise<void>;
+  unbindRemote: () => Promise<void>;
   desktop: boolean;
   statusSummary: () => string;
 }
@@ -813,6 +816,13 @@ export class SettingsTab extends PluginSettingTab {
             );
         },
       },
+      {
+        name: "高级：本地恢复",
+        desc: "仅清理本机同步元数据，绝不删除本地笔记或云端数据。",
+        render: (setting) => {
+          this.renderAdvanced(setting.settingEl);
+        },
+      },
     ];
     items.push({
       name: "配置迁移",
@@ -1044,5 +1054,42 @@ export class SettingsTab extends PluginSettingTab {
           "先 Dry-run 统计可清理的陈旧对象与过期设备记录，确认后执行删除；执行前会复核远端 Head 未变化，清理期间写入会自动避让。"
         )
         .addButton((b) => b.setButtonText("预览并清理").onClick(a.clean));
+    this.renderAdvanced(el);
+  }
+  private renderAdvanced(el: HTMLElement) {
+    const details = el.createEl("details", { cls: "wugan-advanced-recovery" });
+    details.createEl("summary", {
+      text: "高级：本地恢复（仅清理本机同步状态）",
+    });
+    details.createEl("p", {
+      text: "以下操作都不会删除本地笔记或云端对象。请仅在换桶、误删隔离文件或旧状态不可信时使用。",
+    });
+    const button = (
+      text: string,
+      confirmText: string,
+      run: () => Promise<void>
+    ) => {
+      details
+        .createEl("button", { text, cls: "mod-warning" })
+        .addEventListener("click", () => {
+          if (!window.confirm(confirmText)) return;
+          void run();
+        });
+    };
+    button(
+      "确认并解除隔离保护阻断",
+      "确认解除隔离保护阻断？只会移除指向已不存在隔离文件的本地保护记录并重新允许出站，不会修改本地笔记或云端数据。",
+      this.actions.clearIsolationBlock
+    );
+    button(
+      "重置本机同步索引（保留当前远端并重新对齐）",
+      "确认重置本机同步索引？将清空待同步队列、冲突与本地基线并重新对齐当前远端；本地笔记与云端数据不会删除，未同步的本地差异会按正常合并规则重新处理，可能需要人工解决冲突。",
+      this.actions.resetLocalIndex
+    );
+    button(
+      "解绑当前远端仓库（切换新桶/新前缀）",
+      "确认解绑当前远端仓库？将清除本机保存的仓库标识、加密子密钥和已存云存储凭据并停止同步；本地笔记与云端数据不会删除。之后需重新填写新远端并由同步口令解锁。",
+      this.actions.unbindRemote
+    );
   }
 }

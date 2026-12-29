@@ -144,6 +144,15 @@ export class VaultAdapter implements Disk {
   assertOutboundAllowed() {
     this.assertIsolationSafe();
   }
+  async clearIsolationBlock() {
+    const kept = new Map<string, string>();
+    for (const [to, from] of this.isolations)
+      if (await this.isolationTargetExists(to)) kept.set(to, from);
+    this.isolations = kept;
+    await this.persistIsolations();
+    this.isolationPersistFailed = false;
+    this.isolationIntegrityFailed = false;
+  }
   private persistIsolations() {
     if (!this.store) return Promise.resolve();
     const snapshot = Object.fromEntries(this.isolations);
