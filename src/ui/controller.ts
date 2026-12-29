@@ -1026,6 +1026,7 @@ export class Controller implements Actions {
   }
   verify = () =>
     this.manualTask("正在校验云端快照…", async (e, signal) => {
+      await this.disk.refreshHidden();
       const blocked = await snapshotBlockReason(e, this.cycle?.pending ?? 0);
       if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
       const changes: Change[] = [];
@@ -1067,6 +1068,7 @@ export class Controller implements Actions {
           path in skipped
         )
           continue;
+        if (await this.disk.exists(path)) continue;
         changes.push({ kind: "delete", path });
       }
       if (changes.length) await e.applyBatch(changes, signal);
