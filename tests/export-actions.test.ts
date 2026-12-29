@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { copyToClipboard, exportTextFile } from "../src/ui/export-actions";
+import { copyToClipboard, exportText } from "../src/ui/export-actions";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -41,18 +41,14 @@ test("mobile export falls back to clipboard when sharing is unavailable", async 
       },
     },
   });
-  await expect(exportTextFile("{}", "config.json", true)).resolves.toBe(
-    "copied"
-  );
+  await expect(exportText("{}", "config.json", true)).resolves.toBe("copied");
   expect(copied).toBe("{}");
 });
 
 test("mobile export reports manual fallback when sharing and copy fail", async () => {
   vi.stubGlobal("navigator", {});
   vi.stubGlobal("document", undefined);
-  await expect(exportTextFile("{}", "config.json", true)).resolves.toBe(
-    "manual"
-  );
+  await expect(exportText("{}", "config.json", true)).resolves.toBe("manual");
 });
 
 test("mobile export uses share sheet when files can be shared", async () => {
@@ -63,9 +59,7 @@ test("mobile export uses share sheet when files can be shared", async () => {
       shared = data;
     },
   });
-  await expect(exportTextFile("{}", "config.json", true)).resolves.toBe(
-    "shared"
-  );
+  await expect(exportText("{}", "config.json", true)).resolves.toBe("shared");
   expect(shared).toBeTruthy();
 });
 
@@ -79,8 +73,6 @@ test("desktop export reports copied when browser download fails", async () => {
     },
   });
   vi.stubGlobal("document", undefined);
-  await expect(exportTextFile("{}", "config.json", false)).resolves.toBe(
-    "copied"
-  );
+  await expect(exportText("{}", "config.json", false)).resolves.toBe("copied");
   expect(copied).toBe("{}");
 });

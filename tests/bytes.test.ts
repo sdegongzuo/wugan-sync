@@ -43,3 +43,15 @@ test("gzip and gunzip still use streams when available", async () => {
   const packed = await gzip(utf8(text));
   expect(decode(await gunzip(packed))).toBe(text);
 });
+
+test("native and fflate gzip outputs decompress across environments", async () => {
+  const text = "跨设备压缩互通".repeat(100);
+  vi.stubGlobal("CompressionStream", undefined);
+  vi.stubGlobal("DecompressionStream", undefined);
+  const fallbackPacked = await gzip(utf8(text));
+  vi.unstubAllGlobals();
+  const nativePacked = await gzip(utf8(text));
+  expect(decode(await gunzip(fallbackPacked))).toBe(text);
+  vi.stubGlobal("DecompressionStream", undefined);
+  expect(decode(await gunzip(nativePacked))).toBe(text);
+});

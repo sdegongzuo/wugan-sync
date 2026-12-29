@@ -52,7 +52,10 @@ async function shareFile(
     return undefined;
   }
 }
-export async function exportTextFile(
+async function copyResult(text: string): Promise<ExportResult> {
+  return (await copyToClipboard(text)) ? "copied" : "manual";
+}
+export async function exportText(
   text: string,
   filename: string,
   mobile: boolean
@@ -60,7 +63,7 @@ export async function exportTextFile(
   if (mobile) {
     const shared = await shareFile(text, filename);
     if (shared) return shared;
-    return (await copyToClipboard(text)) ? "copied" : "manual";
+    return copyResult(text);
   }
   try {
     const url = URL.createObjectURL(
@@ -76,6 +79,6 @@ export async function exportTextFile(
     globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return "downloaded";
   } catch {
-    return (await copyToClipboard(text)) ? "copied" : "manual";
+    return copyResult(text);
   }
 }

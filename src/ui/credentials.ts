@@ -6,10 +6,9 @@ export type Keychain = {
   getSecret(id: string): string | null;
   setSecret(id: string, value: string): void;
 };
-export type CredentialRefs = Credentials;
 export function resolveCredentials(
   store: Keychain | undefined,
-  refs: CredentialRefs,
+  refs: Credentials,
   fallback: Credentials
 ): Credentials {
   const read = (key: keyof Credentials) => {

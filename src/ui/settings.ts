@@ -23,7 +23,7 @@ import {
   resolveCredentials,
   writeCredential,
 } from "./credentials";
-import { copyToClipboard, exportTextFile } from "./export-actions";
+import { copyToClipboard, exportText } from "./export-actions";
 import {
   classifyError,
   connectionError,
@@ -205,7 +205,7 @@ class ExportConfigModal extends Modal {
       )
       .addButton((b) =>
         b.setButtonText("下载 JSON 文件").onClick(() => {
-          void exportTextFile(
+          void exportText(
             this.currentText,
             configFileName(),
             Platform.isMobile
@@ -333,6 +333,10 @@ const providerOptions: Record<string, string> = {
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
+const credentialKeys = ["accessKeyId", "secretAccessKey"] as const;
+function isCredentialKey(key: string): key is keyof Credentials {
+  return key === "accessKeyId" || key === "secretAccessKey";
+}
 function keychain(app: App): Keychain | undefined {
   const candidate: unknown = Reflect.get(app, "secretStorage");
   if (
@@ -374,7 +378,7 @@ export class SettingsTab extends PluginSettingTab {
   private syncSecrets() {
     const store = keychain(this.app);
     if (!store) return;
-    for (const key of ["accessKeyId", "secretAccessKey"] as const) {
+    for (const key of credentialKeys) {
       const value = this.credentials[key];
       if (!value) continue;
       writeCredential(store, this.refs[key], value);
@@ -417,8 +421,7 @@ export class SettingsTab extends PluginSettingTab {
     else this.renderLegacy();
   }
   getControlValue(key: string): unknown {
-    if (key === "accessKeyId" || key === "secretAccessKey")
-      return this.refs[key];
+    if (isCredentialKey(key)) return this.refs[key];
     if (key === "provider") return this.draft.provider;
     if (key === "endpoint") return this.draft.endpoint;
     if (key === "region") return this.draft.region;
@@ -429,7 +432,7 @@ export class SettingsTab extends PluginSettingTab {
     return undefined;
   }
   setControlValue(key: string, value: unknown): void {
-    if (key === "accessKeyId" || key === "secretAccessKey") {
+    if (isCredentialKey(key)) {
       this.refs[key] = typeof value === "string" ? value : "";
       return;
     }
@@ -655,10 +658,10 @@ export class SettingsTab extends PluginSettingTab {
     return items;
   }
   display() {
+    this.resetDraft();
     this.renderLegacy();
   }
   private renderLegacy() {
-    this.resetDraft();
     const el = this.containerEl;
     el.empty();
     const a = this.actions;
