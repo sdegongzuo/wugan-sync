@@ -30,6 +30,15 @@ test("guard frontmatter tables fences and overlapping edits", () => {
   ])
     expect(mergeText(a, o, b)).toBeUndefined();
 });
+test("code fences with bitwise or are not mistaken for tables", () => {
+  expect(
+    mergeText(
+      "```\na || b || e\nc || d\n```",
+      "```\na || b\nc || d\n```",
+      "```\na || b\nc || d || f\n```"
+    )
+  ).toBe("```\na || b || e\nc || d || f\n```");
+});
 test("case collision converges and modify wins", () => {
   const a = { path: "a.md", deviceId: "a", createdAtMs: 0 };
   const b = { path: "A.md", deviceId: "b", createdAtMs: 0 };

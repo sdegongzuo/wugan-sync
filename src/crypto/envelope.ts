@@ -40,7 +40,15 @@ function params(id: string, c: Context, iv: Bytes) {
   const prefix = concat(magic, utf8(id), Uint8Array.of(c.type));
   let additionalData: Bytes;
   if (c.type === 2) {
-    if (c.manifestNonce.length !== 12 || c.index >= c.total || c.total < 2)
+    if (
+      c.manifestNonce.length !== 12 ||
+      !Number.isInteger(c.index) ||
+      !Number.isInteger(c.total) ||
+      c.index < 0 ||
+      c.index >= c.total ||
+      c.total < 2 ||
+      c.total > 0xffffffff
+    )
       throw new Error("Invalid chunk context");
     additionalData = concat(
       prefix,

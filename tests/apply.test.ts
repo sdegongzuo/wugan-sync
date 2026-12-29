@@ -1,0 +1,219 @@
+import { expect, test, vi } from "vitest";
+import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { createVault, type Keys } from "../src/crypto/keys";
+import { StateStore } from "../src/local/state-store";
+import { FakeRemoteStore } from "../src/remote/fake-store";
+import { conflictPath } from "../src/sync/conflict-resolver";
+import { Cycle } from "../src/sync/cycle";
+import { type Disk, SyncEngine } from "../src/sync/engine";
+import { commitKey, readCommit } from "../src/sync/protocol";
+
+type Session = { keys: Keys; vaultId: string };
+function diskOf(files: Map<string, string>): Disk & {
+  files: Map<string, string>;
+  list: () => { path: string; size: number; mtimeMs: number }[];
+  read: NonNullable<Disk["read"]>;
+} {
+  return {
+    files,
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(path) {
+      const text = files.get(path);
+      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
+    },
+    async apply(op, content) {
+      if (op.kind === "put") {
+        if (!content) throw new Error("missing content");
+        files.set(op.path, decode(content));
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const text = files.get(op.from);
+        if (text === undefined) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, text);
+      }
+    },
+  };
+}
+async function device(
+  remote: FakeRemoteStore,
+  session: Session,
+  files = new Map<string, string>()
+) {
+  const state = await StateStore.open(crypto.randomUUID());
+  const disk = diskOf(files);
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  return { state, disk, engine, files };
+}
+test("rename onto an existing target preserves both files", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["A.md", "a"]]));
+  const b = await device(remote, session);
+  await a.engine.push("A.md", utf8("a"), 1);
+  await b.engine.pull();
+  a.files.set("B.md", "b");
+  await a.engine.push("B.md", utf8("b"), 2);
+  b.files.delete("A.md");
+  b.files.set("B.md", "a");
+  await b.engine.change({ kind: "rename", from: "A.md", to: "B.md" });
+  await a.engine.pull();
+  expect(a.state.files.has("A.md")).toBe(false);
+  expect(a.files.get("B.md")).toBe("a");
+  const conflicts = [...a.files.keys()].filter((key) =>
+    key.startsWith("B.conflict-")
+  );
+  expect(conflicts).toHaveLength(1);
+  expect(a.files.get(conflicts[0])).toBe("b");
+  expect(a.state.files.get("B.md")?.blob.plainSha256).toBe(
+    await sha256(utf8("a"))
+  );
+  expect((await a.state.getSeen())?.[b.engine.deviceId]).toBe(1);
+  a.state.close();
+  b.state.close();
+});
+test("rename with a locally deleted source restores remote content", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["A.md", "a"]]));
+  const b = await device(remote, session);
+  await a.engine.push("A.md", utf8("a"), 1);
+  await b.engine.pull();
+  a.files.delete("A.md");
+  await a.engine.change({ kind: "delete", path: "A.md" });
+  expect(a.state.files.has("A.md")).toBe(false);
+  b.files.delete("A.md");
+  b.files.set("C.md", "a");
+  await b.engine.change({ kind: "rename", from: "A.md", to: "C.md" });
+  await a.engine.pull();
+  expect(a.files.get("C.md")).toBe("a");
+  expect(a.state.files.has("C.md")).toBe(true);
+  expect((await a.state.getSeen())?.[b.engine.deviceId]).toBe(1);
+  a.state.close();
+  b.state.close();
+});
+test("same-second conflict copies get unique suffixes", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["x.md", "base"]]));
+  const b = await device(remote, session);
+  await a.engine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  b.files.set("x.md", "local");
+  const stamp = 1_700_000_000_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(stamp);
+  try {
+    await a.engine.push("x.md", utf8("remote1"), 2);
+    await a.engine.push("x.md", utf8("remote2"), 3);
+  } finally {
+    clock.mockRestore();
+  }
+  await b.engine.pull();
+  const base = conflictPath("x.md", {
+    deviceId: a.engine.deviceId,
+    createdAtMs: stamp,
+  });
+  expect(b.files.get("x.md")).toBe("local");
+  expect(b.files.get(base)).toBe("remote1");
+  expect(b.files.get(base.replace(".md", "-1.md"))).toBe("remote2");
+  b.state.close();
+  a.state.close();
+});
+test("case collision loser rename is pushed back and converges", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["Note.md", "A"]]));
+  const b = await device(remote, session, new Map([["note.md", "B"]]));
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    await a.engine.push("Note.md", utf8("A"), 1);
+    now = 2000;
+    await b.engine.push("note.md", utf8("B"), 2);
+    now = 3000;
+    const cycle = new Cycle(b.engine, b.disk);
+    await cycle.run(new AbortController().signal);
+  } finally {
+    clock.mockRestore();
+  }
+  const conflict = [...b.files.keys()].find((key) =>
+    key.includes(".case-conflict-")
+  );
+  if (!conflict) throw new Error("Missing case conflict copy");
+  expect(b.files.get("Note.md")).toBe("A");
+  expect(b.files.get(conflict)).toBe("B");
+  expect(b.state.files.has("note.md")).toBe(false);
+  expect(b.state.files.has(conflict)).toBe(true);
+  expect(await b.state.pending()).toEqual([]);
+  const obj = await remote.get(commitKey(b.engine.deviceId, 2));
+  if (!obj) throw new Error("Missing rename commit");
+  const commit = await readCommit(
+    session,
+    new Uint8Array(obj.body),
+    b.engine.deviceId,
+    2
+  );
+  expect(commit.ops).toMatchObject([
+    { kind: "rename", from: "note.md", to: conflict },
+  ]);
+  const c = await device(remote, session);
+  const cCycle = new Cycle(c.engine, c.disk);
+  await cCycle.run(new AbortController().signal);
+  expect(c.files.get("Note.md")).toBe("A");
+  expect(c.files.get(conflict)).toBe("B");
+  expect(c.files.size).toBe(2);
+  expect(await c.state.pending()).toEqual([]);
+  a.state.close();
+  b.state.close();
+  c.state.close();
+});
+test("incoming case collision loser is stored and renamed remotely", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const b = await device(remote, session, new Map([["note.md", "B"]]));
+  const a = await device(remote, session, new Map([["Note.md", "A"]]));
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    await b.engine.push("note.md", utf8("B"), 1);
+    now = 2000;
+    await a.engine.push("Note.md", utf8("A"), 1);
+    now = 3000;
+    await new Cycle(b.engine, b.disk).run(new AbortController().signal);
+  } finally {
+    clock.mockRestore();
+  }
+  const conflict = [...b.files.keys()].find((key) =>
+    key.includes(".case-conflict-")
+  );
+  if (!conflict) throw new Error("Missing case conflict copy");
+  expect(b.files.get("note.md")).toBe("B");
+  expect(b.files.get(conflict)).toBe("A");
+  expect(b.state.files.has("Note.md")).toBe(false);
+  expect(b.state.files.has(conflict)).toBe(true);
+  expect(await b.state.pending()).toEqual([]);
+  const obj = await remote.get(commitKey(b.engine.deviceId, 2));
+  if (!obj) throw new Error("Missing rename commit");
+  const commit = await readCommit(
+    session,
+    new Uint8Array(obj.body),
+    b.engine.deviceId,
+    2
+  );
+  expect(commit.ops).toMatchObject([
+    { kind: "rename", from: "Note.md", to: conflict },
+  ]);
+  a.state.close();
+  b.state.close();
+});

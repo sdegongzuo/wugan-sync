@@ -1,0 +1,124 @@
+import { expect, test } from "vitest";
+import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { createVault, type Keys } from "../src/crypto/keys";
+import { StateStore } from "../src/local/state-store";
+import { FakeRemoteStore } from "../src/remote/fake-store";
+import { type Disk, SyncEngine } from "../src/sync/engine";
+import {
+  availableRestorePath,
+  pathHistory,
+  readVersion,
+  restoreVersion,
+} from "../src/sync/history";
+
+type Session = { keys: Keys; vaultId: string };
+function diskOf(files: Map<string, string>): Disk & {
+  read: NonNullable<Disk["read"]>;
+} {
+  return {
+    async read(path) {
+      const text = files.get(path);
+      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
+    },
+    async apply(op, content, expected) {
+      if (op.kind === "put") {
+        if (!content) throw new Error("missing content");
+        if (expected !== undefined) {
+          const current = files.get(op.path);
+          const actual =
+            current === undefined ? null : await sha256(utf8(current));
+          if (actual !== expected) throw new Error("Local file changed");
+        }
+        files.set(op.path, decode(content));
+      } else if (op.kind === "delete") files.delete(op.path);
+      else {
+        const text = files.get(op.from);
+        if (text === undefined) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, text);
+      }
+    },
+  };
+}
+async function device(
+  remote: FakeRemoteStore,
+  session: Session,
+  files = new Map<string, string>()
+) {
+  const state = await StateStore.open(`history-${crypto.randomUUID()}`);
+  const disk = diskOf(files);
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  return { state, engine, files };
+}
+test("history scans all devices newest first and restores as copy and overwrite", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["note.md", "v1"]]));
+  const b = await device(remote, session);
+  await a.engine.push("note.md", utf8("v1"), 1);
+  a.files.set("note.md", "v2");
+  await a.engine.push("note.md", utf8("v2"), 2);
+  await b.engine.pull();
+  b.files.set("note.md", "v3");
+  await b.engine.push("note.md", utf8("v3"), 3);
+  await a.engine.pull();
+  const versions = await pathHistory(a.engine, "note.md");
+  expect(versions).toHaveLength(3);
+  expect(
+    versions
+      .filter((v) => v.deviceId === a.engine.deviceId)
+      .map((v) => v.seq)
+      .sort()
+  ).toEqual([1, 2]);
+  expect(
+    versions.some((v) => v.deviceId === b.engine.deviceId && v.seq === 1)
+  ).toBe(true);
+  expect(versions.map((v) => v.createdAtMs)).toEqual(
+    [...versions]
+      .sort((x, y) => y.createdAtMs - x.createdAtMs)
+      .map((v) => v.createdAtMs)
+  );
+  const oldest = versions.find(
+    (v) => v.seq === 1 && v.deviceId === a.engine.deviceId
+  );
+  if (!oldest?.blob) throw new Error("missing oldest blob");
+  expect(decode(await readVersion(a.engine, oldest.blob))).toBe("v1");
+  const copyPath = await restoreVersion(a.engine, "note.md", oldest, "copy");
+  expect(copyPath).toContain("-恢复-");
+  expect(a.files.get(copyPath)).toBe("v1");
+  expect(a.files.get("note.md")).toBe("v3");
+  expect(a.state.files.has(copyPath)).toBe(true);
+  expect(await availableRestorePath(a.engine, "note.md", 0)).not.toBe(copyPath);
+  const target = await restoreVersion(a.engine, "note.md", oldest, "overwrite");
+  expect(target).toBe("note.md");
+  expect(a.files.get("note.md")).toBe("v1");
+  await b.engine.pull();
+  expect(b.files.get("note.md")).toBe("v1");
+  expect(b.files.get(copyPath)).toBe("v1");
+  a.state.close();
+  b.state.close();
+}, 15000);
+test("history records rename and delete with restorable base content", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session);
+  await a.engine.push("a.md", utf8("alpha"), 1);
+  await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  await a.engine.change({ kind: "delete", path: "b.md" });
+  const fromA = await pathHistory(a.engine, "a.md");
+  expect(fromA.map((v) => v.kind)).toEqual(
+    expect.arrayContaining(["put", "rename"])
+  );
+  const fromB = await pathHistory(a.engine, "b.md");
+  expect(fromB.map((v) => v.kind)).toEqual(
+    expect.arrayContaining(["rename", "delete"])
+  );
+  const rename = fromB.find((v) => v.kind === "rename");
+  if (!rename?.blob) throw new Error("missing rename blob");
+  expect(decode(await readVersion(a.engine, rename.blob))).toBe("alpha");
+  const restored = await restoreVersion(a.engine, "b.md", rename, "copy");
+  expect(a.files.get(restored)).toBe("alpha");
+  a.state.close();
+}, 15000);

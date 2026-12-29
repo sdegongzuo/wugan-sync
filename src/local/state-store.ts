@@ -226,7 +226,7 @@ export class StateStore {
       this.volatileKeys = undefined;
       return "persistent";
     } catch (e) {
-      if (!(e instanceof Error) || e.name !== "DataCloneError") throw e;
+      if ((e as { name?: unknown } | null)?.name !== "DataCloneError") throw e;
       await this.lock();
       this.volatileKeys = pair;
       return "memory";
@@ -302,17 +302,14 @@ export class StateStore {
     });
   }
   async readText(blobId: string) {
-    let bytes: Bytes | undefined;
-    await this.touch((cache, used) => {
-      const r = cache.get(blobId);
-      r.onsuccess = () => {
-        const row: Cached | undefined = r.result;
-        if (row) {
-          bytes = row.bytes;
-          cache.put({ ...row, used });
-        }
-      };
-    });
-    return bytes ? decode(await gunzip(bytes)) : undefined;
+    const row = await request<Cached | undefined>(
+      this.db
+        .transaction("textBaseCache")
+        .objectStore("textBaseCache")
+        .get(blobId)
+    );
+    if (!row) return;
+    await this.touch((cache, used) => cache.put({ ...row, used }));
+    return decode(await gunzip(row.bytes));
   }
 }

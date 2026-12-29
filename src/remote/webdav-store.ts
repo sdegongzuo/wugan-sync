@@ -16,6 +16,8 @@ import {
 
 const encode = (path: string) =>
   validPath(path).split("/").map(encodeURIComponent).join("/");
+const quote = (etag: string | null) =>
+  etag && !etag.includes('"') ? `"${etag}"` : etag;
 function info(
   key: string,
   etag: string | null,
@@ -35,7 +37,7 @@ function info(
     throw new Error("WebDAV 缺少有效的 ETag、长度或修改时间");
   return {
     key,
-    etag: etag.includes('"') ? etag : `"${etag}"`,
+    etag: quote(etag) ?? etag,
     size,
     modifiedAtMs,
   };
@@ -215,7 +217,7 @@ export class WebDavStore implements RemoteStore {
     );
     if (!r) return null;
     const h = new Headers(r.headers);
-    if (etag && etag !== h.get("etag")) throw new RemoteError(412);
+    if (etag && etag !== quote(h.get("etag"))) throw new RemoteError(412);
     return {
       ...info(
         key,

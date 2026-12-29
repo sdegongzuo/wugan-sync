@@ -4,7 +4,7 @@ import type { Bytes } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
 import { applyCommit } from "./apply";
-import { publish, resume } from "./outbox";
+import { type Change, publish, publishMany, resume } from "./outbox";
 import {
   commitKey,
   commits,
@@ -60,6 +60,9 @@ export class SyncEngine {
   }
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
     return this.exclusive(() => publish(this, op, signal));
+  }
+  applyBatch(changes: Change[], signal?: AbortSignal) {
+    return this.exclusive(() => publishMany(this, changes, signal));
   }
   recover(signal?: AbortSignal) {
     return this.exclusive(() => resume(this, signal));

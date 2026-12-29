@@ -39,7 +39,7 @@ export const VaultMeta = v.strictObject({
     v.strictObject({
       algorithm: v.literal("AES-256-GCM"),
       kdf: v.literal("pbkdf2-sha256"),
-      params: v.strictObject({ iterations: v.literal(600000) }),
+      params: v.strictObject({ iterations: int(1, 0x7fffffff) }),
       salt: base64(16),
       wrappedMasterKey: base64(60),
       keyCheck: base64(46),
@@ -146,12 +146,13 @@ const draft = v.pipe(
     fileSeedBase64: base64(16),
     targetBlobIds: v.array(hash),
     uploadedIndices: v.array(int()),
+    mtimeMs: v.optional(int()),
+    baseBlob,
   }),
   v.check(
     (b) =>
-      (b.kind === "single"
-        ? b.targetBlobIds.length === 1
-        : b.targetBlobIds.length >= 3) &&
+      (b.kind !== "single" || b.targetBlobIds.length <= 1) &&
+      new Set(b.targetBlobIds).size === b.targetBlobIds.length &&
       new Set(b.uploadedIndices).size === b.uploadedIndices.length &&
       b.uploadedIndices.every((i) => i < b.targetBlobIds.length)
   )
@@ -169,8 +170,19 @@ export const OutboxEntry = v.pipe(
     commitBytesSha256: v.optional(hash),
     commitBytes: v.optional(v.instance(Uint8Array)),
     blobs: v.array(draft),
+    ops: v.optional(v.pipe(v.array(Op), v.maxLength(256))),
     createdAtMs: int(),
   }),
-  v.check((e) => e.state === "Preparing" || !!e.commitBytesSha256)
+  v.check((e) => {
+    if (e.state === "Preparing") return true;
+    if (!e.commitBytesSha256) return false;
+    return e.blobs.every((b) => {
+      const complete =
+        b.kind === "single"
+          ? b.targetBlobIds.length === 1
+          : b.targetBlobIds.length >= 3;
+      return complete && b.uploadedIndices.length === b.targetBlobIds.length;
+    });
+  })
 );
 export type OutboxEntry = v.InferOutput<typeof OutboxEntry>;

@@ -1,4 +1,4 @@
-import type { App } from "obsidian";
+import type { App, Plugin } from "obsidian";
 import { expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
@@ -56,6 +56,69 @@ test("vault.process refuses intervening edits", async () => {
     )
   ).rejects.toThrow("changed");
   expect(text).toBe("typed");
+});
+test("editor guard normalizes active path and ignores non-editor input", async () => {
+  vi.useFakeTimers();
+  try {
+    const active = { path: "e\u0301.md" };
+    const file = { path: "é.md", stat: { mtime: 1 } };
+    const app = {
+      workspace: { getActiveFile: () => active },
+      vault: {
+        configDir: ".obsidian",
+        getAbstractFileByPath: () => file,
+        readBinary: async () => utf8("old").buffer,
+        on: () => ({}),
+      },
+    } as unknown as App;
+    const d = new VaultAdapter(app);
+    const handlers = new Map<string, (e: Event) => void>();
+    const plugin = {
+      registerDomEvent: (_: unknown, event: string, fn: (e: Event) => void) =>
+        handlers.set(event, fn),
+      registerEvent: () => {},
+    } as unknown as Plugin;
+    vi.stubGlobal("document", {});
+    d.watch(plugin, () => {});
+    const input = handlers.get("input");
+    const start = handlers.get("compositionstart");
+    const end = handlers.get("compositionend");
+    if (!input || !start || !end) throw new Error("Missing handlers");
+    const target = (editor: boolean) =>
+      ({
+        target: {
+          closest: (s: string) => (editor && s === ".cm-editor" ? {} : null),
+        },
+      }) as unknown as Event;
+    vi.setSystemTime(10_000);
+    input(target(false));
+    vi.setSystemTime(20_000);
+    expect(() => d.guard.check(true)).not.toThrow();
+    input(target(true));
+    expect(() => d.guard.check(true)).toThrow("Editor busy");
+    vi.setSystemTime(25_000);
+    expect(() => d.guard.check(true)).not.toThrow();
+    start(target(false));
+    expect(() => d.guard.check(false)).not.toThrow();
+    start(target(true));
+    expect(() => d.guard.check(false)).toThrow("Editor busy");
+    end(target(true));
+    expect(() => d.guard.check(false)).not.toThrow();
+    d.guard.input();
+    const blob = {
+      kind: "single" as const,
+      blobId: "0".repeat(64),
+      plainSha256: "0".repeat(64),
+      plainSize: 3,
+      cipherSize: 37,
+    };
+    await expect(
+      d.apply({ kind: "put", blob, path: "é.md", mtimeMs: 2 }, utf8("new"))
+    ).rejects.toThrow("Editor busy");
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
 });
 test("three independent edits converge without dropping characters", async () => {
   const remote = new FakeRemoteStore();

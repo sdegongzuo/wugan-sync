@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { StateStore } from "../src/local/state-store";
-import { Scheduler } from "../src/sync/scheduler";
+import { Scheduler, withLock } from "../src/sync/scheduler";
 
 test("manual sync waits for one shared replay during a probe", async () => {
   const state = await StateStore.open("manual");
@@ -89,6 +89,23 @@ test("debounce, focus cooldown, hidden cancellation and teardown", async () => {
     expect(vi.getTimerCount()).toBe(0);
   } finally {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+test("lease release failure does not mask the run error", async () => {
+  const state = await StateStore.open("lease-error");
+  vi.stubGlobal("navigator", {});
+  vi.spyOn(state, "lease")
+    .mockResolvedValueOnce(true)
+    .mockRejectedValueOnce(new Error("closed"));
+  try {
+    await expect(
+      withLock("lease-error", state, new AbortController(), async () => {
+        throw new Error("boom");
+      })
+    ).rejects.toThrow("boom");
+  } finally {
     vi.unstubAllGlobals();
     state.close();
   }

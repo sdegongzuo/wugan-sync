@@ -1,5 +1,6 @@
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
+import { normalizeSyncPath } from "../core/path";
 import { VaultMeta } from "../core/schema";
 import { decode, utf8 } from "../crypto/bytes";
 import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
@@ -11,6 +12,12 @@ import { WebDavStore } from "../remote/webdav-store";
 import { Cycle } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
 import { backgroundGC, manualGC } from "../sync/gc-manager";
+import {
+  type HistoryVersion,
+  pathHistory,
+  readVersion,
+  restoreVersion,
+} from "../sync/history";
 import { required } from "../sync/protocol";
 import { Scheduler, withLock } from "../sync/scheduler";
 import {
@@ -19,6 +26,7 @@ import {
   snapshots,
 } from "../sync/snapshot-manager";
 import { connect, type VaultSession } from "../sync/vault";
+import { HistoryModal } from "./history-modal";
 import {
   type Actions,
   type Credentials,
@@ -64,6 +72,7 @@ export class Controller implements Actions {
   private manual?: AbortController;
   private disposed = false;
   private ready = false;
+  private locked = true;
   constructor(
     private plugin: Plugin,
     private appId: string,
@@ -120,6 +129,7 @@ export class Controller implements Actions {
     );
     if (this.disposed) return;
     this.engine = engine;
+    this.locked = false;
     const cycle = new Cycle(engine, this.disk);
     this.cycle = cycle;
     let verified = false;
@@ -218,6 +228,7 @@ export class Controller implements Actions {
     if (unlocked) await this.start(remote, unlocked);
   }
   async lock() {
+    this.locked = true;
     this.manual?.abort();
     await this.pause();
     await this.state.lock();
@@ -228,6 +239,10 @@ export class Controller implements Actions {
     this.manual?.abort();
     await this.pause();
     this.state.close();
+  }
+  private async restart(engine: SyncEngine) {
+    if (this.disposed || this.locked || this.engine) return;
+    await this.start(engine.remote, engine.session);
   }
   sync() {
     if (!this.scheduler) {
@@ -271,7 +286,7 @@ export class Controller implements Actions {
             new Notice("同步口令已修改");
           });
         } finally {
-          if (!this.disposed) await this.start(engine.remote, engine.session);
+          await this.restart(engine);
         }
       }
     ).open();
@@ -297,21 +312,45 @@ export class Controller implements Actions {
         "手动清理",
         ["输入 DELETE 确认删除"],
         async ([confirm]) => {
-          if (confirm !== "DELETE" || e !== this.engine)
+          const current = this.engine;
+          if (
+            confirm !== "DELETE" ||
+            !current ||
+            current.session.vaultId !== e.session.vaultId
+          )
             throw new Error("未确认");
-          await this.exclusive(async (signal) => {
-            await manualGC(e, {
-              desktop: this.desktop,
-              signal,
-              execute: true,
-              preview: JSON.stringify(plan),
+          if (this.manual) throw new Error("操作进行中");
+          await this.pause();
+          try {
+            await this.exclusive(async (signal) => {
+              await manualGC(current, {
+                desktop: this.desktop,
+                signal,
+                execute: true,
+                preview: JSON.stringify(plan),
+              });
             });
-          });
-          new Notice("清理完成");
+            new Notice("清理完成");
+          } finally {
+            await this.restart(current);
+          }
         },
         summary
       ).open();
     });
+  private async runAction(
+    fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>
+  ) {
+    const engine = this.engine;
+    if (!engine) throw new Error("请先解锁");
+    if (this.manual) throw new Error("操作进行中");
+    await this.pause();
+    try {
+      await this.exclusive((signal) => fn(engine, signal));
+    } finally {
+      await this.restart(engine);
+    }
+  }
   private action(
     fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>
   ) {
@@ -320,8 +359,74 @@ export class Controller implements Actions {
       new Notice("请先解锁");
       return;
     }
-    void this.exclusive((signal) => fn(engine, signal)).catch(
-      (err) => new Notice(message(err))
-    );
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    void this.runAction(fn).catch((err) => new Notice(message(err)));
+  }
+  history = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    const file = this.plugin.app.workspace.getActiveFile();
+    if (!file) {
+      new Notice("请先打开一篇笔记");
+      return;
+    }
+    let path: string;
+    try {
+      path = normalizeSyncPath(file.path).path;
+    } catch (err) {
+      new Notice(message(err));
+      return;
+    }
+    if (this.disk.ignored(path)) {
+      new Notice("当前文件不在同步范围");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    void (async () => {
+      let versions: HistoryVersion[] = [];
+      await this.pause();
+      try {
+        await this.exclusive(async (signal) => {
+          versions = await pathHistory(engine, path, signal);
+        });
+      } catch (err) {
+        new Notice(message(err));
+        return;
+      } finally {
+        await this.restart(engine);
+      }
+      new HistoryModal(this.plugin.app, path, versions, {
+        preview: (version) => this.previewHistory(version),
+        restore: (version, mode) =>
+          this.runAction(async (current, signal) => {
+            const target = await restoreVersion(
+              current,
+              path,
+              version,
+              mode,
+              signal
+            );
+            this.status.setText("✓ 已同步");
+            new Notice(
+              mode === "copy" ? `已恢复为副本：${target}` : `已恢复：${target}`
+            );
+          }),
+      }).open();
+    })();
+  };
+  private async previewHistory(version: HistoryVersion) {
+    const engine = this.engine;
+    if (!engine) throw new Error("请先解锁");
+    if (!version.blob) throw new Error("该记录没有可恢复的正文");
+    return readVersion(engine, version.blob);
   }
 }

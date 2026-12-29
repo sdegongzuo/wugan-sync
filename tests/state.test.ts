@@ -101,6 +101,38 @@ test("compressed Markdown LRU promotes hits", async () => {
   expect(await a.readText("x")).toBeUndefined();
   a.close();
 });
+test("cache miss performs no IndexedDB writes", async () => {
+  const a = await StateStore.open("cache-miss");
+  const spy = vi.spyOn(IDBObjectStore.prototype, "put");
+  try {
+    expect(await a.readText("missing")).toBeUndefined();
+    expect(spy).not.toHaveBeenCalled();
+  } finally {
+    spy.mockRestore();
+    a.close();
+  }
+});
+test("memory key fallback accepts DOMException-like DataCloneError", async () => {
+  const s = await StateStore.open("keys-non-error");
+  const generate = () =>
+    crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+  const keys = { contentKey: await generate(), metaKey: await generate() };
+  const spy = vi
+    .spyOn(IDBObjectStore.prototype, "put")
+    .mockImplementationOnce(() => {
+      throw { name: "DataCloneError" };
+    });
+  try {
+    expect(await s.setKeys(keys)).toBe("memory");
+  } finally {
+    spy.mockRestore();
+  }
+  expect((await s.getKeys())?.metaKey).toBe(keys.metaKey);
+  s.close();
+});
 function inspect(version?: number): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const r = indexedDB.open("wugan-sync-upgrade", version);

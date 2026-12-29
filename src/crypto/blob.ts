@@ -122,7 +122,8 @@ export async function unpackFile(
     );
     if (
       manifest.plainSha256 !== ref.plainSha256 ||
-      manifest.plainSize !== ref.plainSize
+      manifest.plainSize !== ref.plainSize ||
+      manifest.chunks.length !== ref.chunkCount
     )
       throw new Error("Manifest mismatch");
     const manifestNonce = bytes.slice(6, 18);

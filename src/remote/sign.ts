@@ -77,11 +77,10 @@ export async function sign(
   const time = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const day = time.slice(0, 8);
   const prefix = oss ? "x-oss" : "x-amz";
-  const headers: Fields = {
-    ...extra,
-    [`${prefix}-date`]: time,
-    [`${prefix}-content-sha256`]: payload,
-  };
+  const headers: Fields = {};
+  for (const [k, v] of Object.entries(extra)) headers[k.toLowerCase()] = v;
+  headers[`${prefix}-date`] = time;
+  headers[`${prefix}-content-sha256`] = payload;
   const fields: Fields = { ...headers, host: url.host };
   const names = Object.keys(fields).sort();
   const signed = names

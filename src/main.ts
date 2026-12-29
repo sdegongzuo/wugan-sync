@@ -25,6 +25,11 @@ export default class WuganSyncPlugin extends Plugin {
       name: "全量校验快照",
       callback: controller.verify,
     });
+    this.addCommand({
+      id: "view-history",
+      name: "查看当前笔记云端历史版本",
+      callback: controller.history,
+    });
     if (controller.desktop)
       this.addCommand({
         id: "gc-preview",

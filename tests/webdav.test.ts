@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
-import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
+import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { WebDavStore } from "../src/remote/webdav-store";
 import { SyncEngine } from "../src/sync/engine";
@@ -45,6 +45,21 @@ test("DAV listing uses direct children and filters startAfter", async () => {
   expect(
     (await remote.list("wugan/", { startAfter: "wugan/a" })).map((x) => x.key)
   ).toEqual(["wugan/b", "wugan/c"]);
+});
+test("DAV normalizes unquoted ETags on conditional GET", async () => {
+  const remote = new WebDavStore(config, async () => ({
+    status: 200,
+    headers: {
+      etag: "abc",
+      "last-modified": "Tue, 29 Dec 2026 05:00:00 GMT",
+    },
+    arrayBuffer: utf8("hi").buffer,
+  }));
+  const r = await remote.get("a", { etag: '"abc"' });
+  expect(decode(new Uint8Array(r?.body ?? new ArrayBuffer(0)))).toBe("hi");
+  await expect(remote.get("a", { etag: '"other"' })).rejects.toMatchObject({
+    status: 412,
+  });
 });
 const port = Number(
   (import.meta as ImportMeta & { env: Record<string, string> }).env

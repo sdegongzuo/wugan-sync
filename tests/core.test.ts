@@ -62,3 +62,32 @@ test("wire boundaries", () => {
     is(OutboxEntry, { seq: 1, state: "Ack", createdAtMs: 0, blobs: [] })
   ).toBe(false);
 });
+test("outbox preparing allows partial targets while committed states require complete", () => {
+  const hash = "a".repeat(64);
+  const seed = btoa(String.fromCharCode(...new Uint8Array(16)));
+  const draft = {
+    path: "a.md",
+    plainSha256: hash,
+    kind: "single" as const,
+    fileSeedBase64: seed,
+    targetBlobIds: [] as string[],
+    uploadedIndices: [] as number[],
+  };
+  const base = { seq: 1, createdAtMs: 0, blobs: [draft] };
+  expect(is(OutboxEntry, { ...base, state: "Preparing" })).toBe(true);
+  expect(
+    is(OutboxEntry, {
+      ...base,
+      state: "BlobsUploaded",
+      commitBytesSha256: hash,
+    })
+  ).toBe(false);
+  expect(
+    is(OutboxEntry, {
+      ...base,
+      state: "BlobsUploaded",
+      commitBytesSha256: hash,
+      blobs: [{ ...draft, targetBlobIds: [hash], uploadedIndices: [0] }],
+    })
+  ).toBe(true);
+});

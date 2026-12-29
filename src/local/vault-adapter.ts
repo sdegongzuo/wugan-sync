@@ -36,18 +36,33 @@ export class VaultAdapter implements Disk {
     notify: (path: string, structural: boolean, old?: string) => void
   ) {
     const { vault } = this.app;
+    const inEditor = (event: Event) =>
+      !!(
+        event.target as { closest?: (selector: string) => unknown } | null
+      )?.closest?.(".cm-editor");
     for (const event of ["input", "keydown"] as const)
-      plugin.registerDomEvent(document, event, () => this.guard.input(), true);
+      plugin.registerDomEvent(
+        document,
+        event,
+        (e) => {
+          if (inEditor(e)) this.guard.input();
+        },
+        true
+      );
     plugin.registerDomEvent(
       document,
       "compositionstart",
-      () => this.guard.composition(true),
+      (e) => {
+        if (inEditor(e)) this.guard.composition(true);
+      },
       true
     );
     plugin.registerDomEvent(
       document,
       "compositionend",
-      () => this.guard.composition(false),
+      (e) => {
+        if (inEditor(e)) this.guard.composition(false);
+      },
       true
     );
     const send = (p: string, structural: boolean, old?: string) => {
@@ -121,10 +136,10 @@ export class VaultAdapter implements Disk {
     const { vault, workspace } = this.app;
     const path = op.kind === "rename" ? op.from : op.path;
     const target = op.kind === "rename" ? op.to : path;
-    const guard = () =>
-      this.guard.check(
-        [path, target].includes(workspace.getActiveFile()?.path ?? "")
-      );
+    const guard = () => {
+      const active = (workspace.getActiveFile()?.path ?? "").normalize("NFC");
+      this.guard.check([path, target].includes(active));
+    };
     guard();
     if (this.ignored(target)) throw new Error("Protected local path");
     if (op.kind !== "delete") await this.folders(target);

@@ -36,7 +36,7 @@ export async function withLock(
     await run(signal);
   } finally {
     clearInterval(timer);
-    await state.lease(owner, 0);
+    await state.lease(owner, 0).catch(() => undefined);
   }
 }
 export class Scheduler {

@@ -1,6 +1,6 @@
 import * as v from "valibot";
 import { normalizeSyncPath } from "../core/path";
-import { BlobRef, DeviceHead } from "../core/schema";
+import { BlobRef, DeviceHead, type Op } from "../core/schema";
 import { happensBefore, mergeMax, type Seen } from "../core/vector";
 import { decode, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
@@ -191,6 +191,12 @@ export async function catchup(
   const target = new Map(best.files.map((f) => [f.path, f]));
   const files = [];
   const removeFiles: string[] = [];
+  const pending: {
+    opId: string;
+    op: Op;
+    retries: number;
+    createdAtMs: number;
+  }[] = [];
   for (const path of new Set([...target.keys(), ...e.state.files.keys()])) {
     const current = e.state.files.get(path);
     const next = target.get(path);
@@ -228,11 +234,13 @@ export async function catchup(
     );
     if (next && changes.files.length) files.push(next);
     removeFiles.push(...changes.removeFiles);
+    pending.push(...changes.pending);
   }
   const deviceId = retired ? crypto.randomUUID() : e.deviceId;
   await e.state.commit({
     files,
     removeFiles,
+    ...(pending.length ? { pending } : {}),
     seen: mergeMax(seen, best.seen),
     headEtags: {},
     deviceId,

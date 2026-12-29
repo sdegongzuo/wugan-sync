@@ -1,5 +1,6 @@
+import { is } from "valibot";
 import { expect, test } from "vitest";
-import { CHUNK_SIZE } from "../src/core/schema";
+import { CHUNK_SIZE, VaultMeta } from "../src/core/schema";
 import { packFile, unpackFile } from "../src/crypto/blob";
 import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
 import {
@@ -57,6 +58,14 @@ test("chunk AAD", async () => {
   }
   await expect(open(key, "x", c, bytes)).rejects.toThrow();
   await expect(open(key, "v", c, bytes.slice(0, -1))).rejects.toThrow();
+  for (const bad of [
+    { index: -1, total: 2 },
+    { index: 0.5, total: 2 },
+    { index: 0, total: 1.5 },
+  ])
+    await expect(
+      seal(key, "v", { ...c, ...bad }, utf8("abc"), await nonce(seed, "v", 0))
+    ).rejects.toThrow("chunk");
 });
 test("rekey preserves existing compressed metadata", async () => {
   const { meta, keys } = await createVault("old", "v");
@@ -69,6 +78,17 @@ test("rekey preserves existing compressed metadata", async () => {
   expect(await decodeMetadata(next.metaKey, "v", 4, b)).toEqual({
     text: "你好",
   });
+}, 15000);
+test("unlock honors stored kdf iterations", async () => {
+  const { meta } = await createVault("pw", "v");
+  expect(is(VaultMeta, meta)).toBe(true);
+  if (!meta.crypto) throw new Error("Expected encrypted vault");
+  const changed = {
+    ...meta,
+    crypto: { ...meta.crypto, params: { iterations: 1 } },
+  };
+  expect(is(VaultMeta, changed)).toBe(true);
+  await expect(unlock(changed, "pw")).rejects.toThrow("口令");
 }, 15000);
 test.each([0, CHUNK_SIZE, CHUNK_SIZE + 1])("retry %i", async (size) => {
   const data = new Uint8Array(size);

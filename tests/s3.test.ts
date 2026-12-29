@@ -53,6 +53,32 @@ test("conditional S3 write and signed payload retry", async () => {
     "Payload"
   );
 });
+test("sign lowercases extra header names", async () => {
+  const payload = await sha256(utf8(""));
+  const now = new Date("2013-05-24T00:00:00Z");
+  const upper = await sign(
+    config,
+    "GET",
+    "test.txt",
+    {},
+    { "If-None-Match": "*", "Content-Type": "text/plain" },
+    payload,
+    now
+  );
+  const lower = await sign(
+    config,
+    "GET",
+    "test.txt",
+    {},
+    { "if-none-match": "*", "content-type": "text/plain" },
+    payload,
+    now
+  );
+  expect(upper.headers).toEqual(lower.headers);
+  expect(upper.headers["if-none-match"]).toBe("*");
+  expect(upper.headers["Content-Type"]).toBeUndefined();
+  expect(upper.headers.authorization).toBe(lower.headers.authorization);
+});
 test("OSS host, overwrite protection and batch error in HTTP 200", async () => {
   const calls: RequestUrlParam[] = [];
   const r = new S3Store(

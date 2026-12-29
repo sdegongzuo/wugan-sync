@@ -3,11 +3,12 @@ import { VaultMeta } from "../core/schema";
 import { type Bytes, concat, decode, random, utf8 } from "./bytes";
 export type Keys = { contentKey: CryptoKey; metaKey: CryptoKey };
 const check = "wugan-key-check-v1";
+const defaultIterations = 600000;
 export const base64 = (data: Bytes) => btoa(String.fromCharCode(...data));
 export const from64 = (s: string) =>
   Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const aes = { name: "AES-GCM", length: 256 };
-async function kek(password: string, salt: Bytes) {
+async function kek(password: string, salt: Bytes, iterations: number) {
   if (!password) throw new Error("请输入口令");
   const input = await crypto.subtle.importKey(
     "raw",
@@ -17,7 +18,7 @@ async function kek(password: string, salt: Bytes) {
     ["deriveKey"]
   );
   return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations: 600000, hash: "SHA-256" },
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
     input,
     aes,
     false,
@@ -78,14 +79,14 @@ async function protect(
   keys: Keys
 ): Promise<VaultMeta> {
   const salt = random(16);
-  const key = await kek(password, salt);
+  const key = await kek(password, salt, defaultIterations);
   return parse(VaultMeta, {
     formatVersion: 1,
     vaultId,
     crypto: {
       algorithm: "AES-256-GCM",
       kdf: "pbkdf2-sha256",
-      params: { iterations: 600000 },
+      params: { iterations: defaultIterations },
       salt: base64(salt),
       wrappedMasterKey: await wrap(key, vaultId, master),
       keyCheck: await wrap(keys.metaKey, vaultId, utf8(check)),
@@ -111,7 +112,7 @@ async function withMaster<T>(
 ) {
   const { vaultId, crypto: c } = parse(VaultMeta, input);
   if (!c) throw new Error("未加密的仓库");
-  const key = await kek(password, from64(c.salt));
+  const key = await kek(password, from64(c.salt), c.params.iterations);
   const master = await unwrap(key, vaultId, c.wrappedMasterKey).catch(() => {
     throw new Error("口令错误或主密钥损坏");
   });

@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
+import { packFile } from "../src/crypto/blob";
 import { utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
@@ -59,7 +60,7 @@ test.each([1, 2, 3, 4, 5])(
     };
     await expect(e.push("x", data, 1)).rejects.toThrow("crash");
     const [row] = await state.outbox();
-    expect(row.blobs[0].targetBlobIds).toHaveLength(3);
+    expect(row.blobs[0].targetBlobIds.length).toBeLessThanOrEqual(3);
     state.close();
     remote.after = undefined;
     remote.calls.length = 0;
@@ -68,11 +69,27 @@ test.each([1, 2, 3, 4, 5])(
     await restarted.recover();
     expect(await state.outbox()).toEqual([]);
     expect((await state.getSeen())?.[e.deviceId]).toBe(1);
+    const expected: string[] = [];
+    await packFile(
+      keys,
+      session.vaultId,
+      data,
+      {
+        fileSeedBase64: row.blobs[0].fileSeedBase64,
+        plainSha256: row.blobs[0].plainSha256,
+      },
+      async ({ blobId }) => {
+        expected.push(blobId);
+      }
+    );
+    expect(expected.slice(0, row.blobs[0].targetBlobIds.length)).toEqual(
+      row.blobs[0].targetBlobIds
+    );
     expect(
       (await remote.list("wugan/blobs/"))
         .map((o) => o.key.split("/").pop())
         .sort()
-    ).toEqual([...row.blobs[0].targetBlobIds].sort());
+    ).toEqual(expected.sort());
     expect(
       remote.calls.filter(
         (c) => c.method === "put" && c.key.includes("/blobs/")
@@ -110,8 +127,62 @@ test("a changed preparing file receives a fresh seed", async () => {
   remote.before = undefined;
   await e.recover();
   expect(state.files.get("x")?.mtimeMs).toBe(2);
-  expect(
-    await remote.head(`wugan/blobs/${old.blobs[0].targetBlobIds[0]}`)
-  ).toBeNull();
+  const stale = await packFile(
+    keys,
+    session.vaultId,
+    utf8("old"),
+    {
+      fileSeedBase64: old.blobs[0].fileSeedBase64,
+      plainSha256: old.blobs[0].plainSha256,
+    },
+    async () => {}
+  );
+  if (stale.kind !== "single") throw new Error("Expected single");
+  expect(await remote.head(`wugan/blobs/${stale.blobId}`)).toBeNull();
+  const current = state.files.get("x")?.blob;
+  if (current?.kind !== "single") throw new Error("Expected single");
+  expect(current.blobId).not.toBe(stale.blobId);
+  expect(await remote.head(`wugan/blobs/${current.blobId}`)).not.toBeNull();
   state.close();
+});
+test("batched outbox recovers multiple files after crash", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("batch-crash");
+  const first = utf8("a");
+  const second = utf8("b");
+  const files = new Map([
+    ["a.md", first],
+    ["b.md", second],
+  ]);
+  const disk = {
+    async apply() {},
+    async read(path: string) {
+      const data = files.get(path);
+      return data ? { data, mtimeMs: 1 } : null;
+    },
+  };
+  const e = await SyncEngine.open(remote, state, session, disk);
+  let puts = 0;
+  remote.after = (c) => {
+    if (c.method === "put" && c.key.includes("/blobs/") && ++puts === 2)
+      throw new Error("crash");
+  };
+  await expect(
+    e.applyBatch([
+      { path: "a.md", data: first, mtimeMs: 1 },
+      { path: "b.md", data: second, mtimeMs: 1 },
+    ])
+  ).rejects.toThrow("crash");
+  const [row] = await state.outbox();
+  expect(row.blobs).toHaveLength(2);
+  state.close();
+  remote.after = undefined;
+  const reopened = await StateStore.open("batch-crash");
+  const restarted = await SyncEngine.open(remote, reopened, session, disk);
+  await restarted.recover();
+  expect(await reopened.outbox()).toEqual([]);
+  expect(reopened.files.has("a.md")).toBe(true);
+  expect(reopened.files.has("b.md")).toBe(true);
+  expect(await remote.list("wugan/blobs/")).toHaveLength(2);
+  reopened.close();
 });
