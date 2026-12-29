@@ -1,49 +1,50 @@
 import type { BlobRef, Commit, Op } from "../core/schema";
+import { versionCovered } from "../core/vector";
 
 export interface FoldFile {
   blob: BlobRef;
   mtimeMs: number;
-  lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-}
-interface ShadowFile {
-  blob: BlobRef;
-  mtimeMs: number;
+  lastCommit: { deviceId: string; seq: number };
 }
 interface Effect {
   path: string;
   kind: "put" | "delete";
   blob?: BlobRef;
   mtimeMs?: number;
-  baseBlob?: BlobRef;
+  emitBase?: BlobRef;
+  descendantBase?: BlobRef;
   commit: Commit;
   order: number;
   opIndex: number;
-  token: string;
-  renameFrom?: string;
 }
-interface TokenInfo {
+interface Token {
   op: Op;
   commit: Commit;
   order: number;
-  opIndex: number;
-  passthrough: boolean;
-  rename: boolean;
+  effects: Effect[];
+}
+function sameBlob(a?: BlobRef, b?: BlobRef) {
+  return a === b || (!!a && !!b && a.plainSha256 === b.plainSha256);
 }
 function coveredByCommit(c: Commit, row: FoldFile | undefined) {
-  if (!row || row.lastCommit.seq <= 0) return false;
-  if (row.lastCommit.deviceId === c.deviceId)
-    return row.lastCommit.seq <= c.seq;
-  return (c.seen[row.lastCommit.deviceId] ?? 0) >= row.lastCommit.seq;
-}
-function covers(later: Effect, earlier: Effect) {
-  if (later.order < earlier.order) return false;
-  if (later.order === earlier.order && later.opIndex <= earlier.opIndex)
-    return false;
-  if (later.commit.deviceId === earlier.commit.deviceId)
-    return later.commit.seq >= earlier.commit.seq;
   return (
-    (later.commit.seen[earlier.commit.deviceId] ?? 0) >= earlier.commit.seq
+    !!row && versionCovered(c, row.lastCommit.deviceId, row.lastCommit.seq)
   );
+}
+function effectAfter(later: Effect, earlier: Effect) {
+  if (later.order === earlier.order) return later.opIndex > earlier.opIndex;
+  return versionCovered(
+    later.commit,
+    earlier.commit.deviceId,
+    earlier.commit.seq
+  );
+}
+function commonBase(effects: Effect[]) {
+  if (!effects.length) return undefined;
+  const first = effects[0].descendantBase;
+  return effects.every((e) => sameBlob(e.descendantBase, first))
+    ? first
+    : undefined;
 }
 export function orderCommits(queue: Commit[], seen: Record<string, number>) {
   const pending = [...queue];
@@ -66,153 +67,215 @@ export function foldCommits(
   queue: Commit[],
   files: ReadonlyMap<string, FoldFile>
 ) {
-  const shadow = new Map<string, ShadowFile>();
-  for (const [path, row] of files)
-    shadow.set(path, { blob: row.blob, mtimeMs: row.mtimeMs });
-  const effects = new Map<string, Effect[]>();
-  const tokens = new Map<string, TokenInfo>();
-  const addEffect = (effect: Effect) => {
-    const current = effects.get(effect.path) ?? [];
-    const kept = current.filter((prev) => !covers(effect, prev));
-    if (kept.some((prev) => covers(prev, effect))) return;
-    kept.push(effect);
-    effects.set(effect.path, kept);
-  };
-  for (let order = 0; order < queue.length; order++) {
-    const c = queue[order];
-    for (let opIndex = 0; opIndex < c.ops.length; opIndex++) {
-      const op = c.ops[opIndex];
-      const token = `${order}:${opIndex}`;
-      const base = { commit: c, order, opIndex, token };
-      const info: TokenInfo = {
-        op,
-        commit: c,
-        order,
-        opIndex,
-        passthrough: false,
-        rename: op.kind === "rename",
+  const histories = new Map<string, Effect[]>();
+  const tokensByOrder: Token[][] = queue.map(() => []);
+  function causalEffects(path: string, order: number, opIndex: number) {
+    return (histories.get(path) ?? []).filter((prev) =>
+      prev.order === order
+        ? prev.opIndex < opIndex
+        : versionCovered(queue[order], prev.commit.deviceId, prev.commit.seq)
+    );
+  }
+  function causalTips(path: string, order: number, opIndex: number) {
+    const causal = causalEffects(path, order, opIndex);
+    return causal.filter(
+      (a) => !causal.some((b) => b !== a && effectAfter(b, a))
+    );
+  }
+  function causalContent(path: string, order: number, opIndex: number) {
+    const tips = causalTips(path, order, opIndex).sort(
+      (a, b) => b.order - a.order || b.opIndex - a.opIndex
+    );
+    if (tips.length) {
+      const latest = tips[0];
+      return {
+        blob: latest.kind === "put" ? latest.blob : undefined,
+        mtimeMs: latest.mtimeMs,
       };
-      tokens.set(token, info);
+    }
+    const row = files.get(path);
+    const commit = queue[order];
+    return row && coveredByCommit(commit, row)
+      ? { blob: row.blob, mtimeMs: row.mtimeMs }
+      : {};
+  }
+  function addEffect(
+    token: Token,
+    effect: Omit<Effect, "emitBase" | "descendantBase">,
+    ownBase: BlobRef | undefined,
+    creationFallback: boolean
+  ) {
+    const ancestors = causalEffects(effect.path, effect.order, effect.opIndex);
+    const emitBase = ancestors.length ? commonBase(ancestors) : ownBase;
+    const descendantBase =
+      emitBase ??
+      (creationFallback && effect.kind === "put" ? effect.blob : undefined);
+    const created: Effect = {
+      ...effect,
+      emitBase,
+      descendantBase,
+    };
+    const history = histories.get(effect.path) ?? [];
+    history.push(created);
+    histories.set(effect.path, history);
+    token.effects.push(created);
+    return created;
+  }
+  for (let order = 0; order < queue.length; order++) {
+    const commit = queue[order];
+    for (let opIndex = 0; opIndex < commit.ops.length; opIndex++) {
+      const op = commit.ops[opIndex];
+      const token: Token = { op, commit, order, effects: [] };
+      tokensByOrder[order].push(token);
       if (op.kind === "put") {
-        addEffect({
-          ...base,
-          path: op.path,
-          kind: "put",
-          blob: op.blob,
-          mtimeMs: op.mtimeMs,
-          baseBlob: op.baseBlob,
-        });
-        shadow.set(op.path, { blob: op.blob, mtimeMs: op.mtimeMs });
+        addEffect(
+          token,
+          {
+            path: op.path,
+            kind: "put",
+            blob: op.blob,
+            mtimeMs: op.mtimeMs,
+            commit,
+            order,
+            opIndex,
+          },
+          op.baseBlob,
+          !op.baseBlob
+        );
       } else if (op.kind === "delete") {
-        addEffect({
-          ...base,
-          path: op.path,
-          kind: "delete",
-          baseBlob: op.baseBlob ?? shadow.get(op.path)?.blob,
-        });
-        shadow.delete(op.path);
+        const fallback = !op.baseBlob
+          ? causalContent(op.path, order, opIndex).blob
+          : undefined;
+        addEffect(
+          token,
+          { path: op.path, kind: "delete", commit, order, opIndex },
+          op.baseBlob ?? fallback,
+          false
+        );
       } else {
-        const source = shadow.get(op.from);
-        const blob = op.baseBlob ?? source?.blob;
-        addEffect({
-          ...base,
-          path: op.from,
-          kind: "delete",
-          baseBlob: op.baseBlob ?? source?.blob,
-        });
-        shadow.delete(op.from);
-        if (!blob) {
-          info.passthrough = true;
-          continue;
-        }
-        const mtimeMs = source?.mtimeMs ?? c.createdAtMs;
-        addEffect({
-          ...base,
-          path: op.to,
-          kind: "put",
-          blob,
-          mtimeMs,
-          baseBlob: op.baseBlob ?? source?.blob,
-          renameFrom: op.from,
-        });
-        shadow.set(op.to, { blob, mtimeMs });
+        const source = causalContent(op.from, order, opIndex);
+        const sourceBlob = op.baseBlob ?? source.blob;
+        addEffect(
+          token,
+          { path: op.from, kind: "delete", commit, order, opIndex },
+          sourceBlob,
+          false
+        );
+        if (!sourceBlob) continue;
+        const mtimeMs =
+          sameBlob(source.blob, sourceBlob) && source.mtimeMs !== undefined
+            ? source.mtimeMs
+            : commit.createdAtMs;
+        addEffect(
+          token,
+          {
+            path: op.to,
+            kind: "put",
+            blob: sourceBlob,
+            mtimeMs,
+            commit,
+            order,
+            opIndex,
+          },
+          undefined,
+          false
+        );
       }
     }
   }
-  const surviving = new Map<string, Effect[]>();
-  for (const list of effects.values())
-    for (const effect of list) {
-      const arr = surviving.get(effect.token) ?? [];
-      arr.push(effect);
-      surviving.set(effect.token, arr);
-    }
+  function survived(effect: Effect) {
+    const history = histories.get(effect.path) ?? [];
+    return !history.some(
+      (other) => other !== effect && effectAfter(other, effect)
+    );
+  }
+  function effectiveBase(effect: Effect) {
+    const row = files.get(effect.path);
+    return row && coveredByCommit(effect.commit, row)
+      ? row.blob
+      : effect.emitBase;
+  }
+  function deleteFor(effect: Effect): Op | undefined {
+    if (!survived(effect) || !files.has(effect.path)) return undefined;
+    const baseBlob = effectiveBase(effect);
+    return {
+      kind: "delete",
+      path: effect.path,
+      ...(baseBlob ? { baseBlob } : {}),
+    };
+  }
+  function putFor(effect: Effect): Op {
+    const baseBlob = effectiveBase(effect);
+    return {
+      kind: "put",
+      path: effect.path,
+      blob: effect.blob as BlobRef,
+      mtimeMs: effect.mtimeMs ?? effect.commit.createdAtMs,
+      ...(baseBlob ? { baseBlob } : {}),
+    };
+  }
+  function survivingEffectsOn(path: string) {
+    return (histories.get(path) ?? []).filter(survived);
+  }
   const folded = new Map<Commit, Op[]>();
   for (let order = 0; order < queue.length; order++) {
-    const c = queue[order];
+    const commit = queue[order];
     const ops: Op[] = [];
-    for (let opIndex = 0; opIndex < c.ops.length; opIndex++) {
-      const token = `${order}:${opIndex}`;
-      const info = tokens.get(token);
-      if (!info) continue;
-      if (info.passthrough) {
-        ops.push(info.op);
+    for (const token of tokensByOrder[order]) {
+      const op = token.op;
+      if (op.kind === "put" || op.kind === "delete") {
+        const effect = token.effects[0];
+        if (!effect) continue;
+        if (op.kind === "delete") {
+          const emitted = deleteFor(effect);
+          if (emitted) ops.push(emitted);
+        } else if (survived(effect)) {
+          ops.push(putFor(effect));
+        }
         continue;
       }
-      const list = surviving.get(token) ?? [];
-      const op = info.op;
-      const baseFor = (path: string, fallback?: BlobRef) => {
-        const row = files.get(path);
-        return row && coveredByCommit(c, row) ? row.blob : fallback;
-      };
-      if (op.kind === "put") {
-        if (list.some((e) => e.kind === "put" && e.path === op.path)) {
-          const baseBlob = baseFor(op.path, op.baseBlob);
-          ops.push({ ...op, ...(baseBlob ? { baseBlob } : {}) });
-        }
-      } else if (op.kind === "delete") {
-        const effect = list.find(
-          (e) => e.kind === "delete" && e.path === op.path
-        );
-        if (effect) {
-          const baseBlob = baseFor(op.path, effect.baseBlob);
+      const deleteEffect = token.effects.find((e) => e.path === op.from);
+      const putEffect = token.effects.find(
+        (e) => e.path === op.to && e.kind === "put"
+      );
+      const deleteSurvives = !!deleteEffect && survived(deleteEffect);
+      const putSurvives = !!putEffect && survived(putEffect);
+      if (!deleteEffect && !putEffect) continue;
+      if (deleteSurvives && putSurvives && deleteEffect && putEffect) {
+        const fromRow = files.get(op.from);
+        const sourceUnchanged =
+          !!fromRow &&
+          coveredByCommit(commit, fromRow) &&
+          sameBlob(fromRow.blob, putEffect.blob);
+        const pureMove =
+          sourceUnchanged &&
+          survivingEffectsOn(op.from).length === 1 &&
+          survivingEffectsOn(op.to).length === 1;
+        if (pureMove) {
+          const toRow = files.get(op.to);
+          if (toRow && coveredByCommit(commit, toRow))
+            ops.push({ kind: "delete", path: op.to, baseBlob: toRow.blob });
+          const baseBlob = effectiveBase(deleteEffect);
           ops.push({
-            kind: "delete",
-            path: op.path,
+            kind: "rename",
+            from: op.from,
+            to: op.to,
             ...(baseBlob ? { baseBlob } : {}),
           });
-        }
-      } else {
-        const delEffect = list.find(
-          (e) => e.kind === "delete" && e.path === op.from
-        );
-        const setEffect = list.find(
-          (e) => e.kind === "put" && e.path === op.to
-        );
-        if (delEffect && setEffect && files.has(op.from)) {
-          ops.push(op);
           continue;
         }
-        if (delEffect) {
-          const baseBlob = baseFor(op.from, delEffect.baseBlob);
-          ops.push({
-            kind: "delete",
-            path: op.from,
-            ...(baseBlob ? { baseBlob } : {}),
-          });
-        }
-        if (setEffect?.blob) {
-          const baseBlob = baseFor(op.to, setEffect.baseBlob);
-          ops.push({
-            kind: "put",
-            path: op.to,
-            blob: setEffect.blob,
-            mtimeMs: setEffect.mtimeMs ?? c.createdAtMs,
-            ...(baseBlob ? { baseBlob } : {}),
-          });
-        }
+        const del = deleteFor(deleteEffect);
+        if (del) ops.push(del);
+        ops.push(putFor(putEffect));
+        continue;
       }
+      if (deleteSurvives && deleteEffect) {
+        const del = deleteFor(deleteEffect);
+        if (del) ops.push(del);
+      }
+      if (putSurvives && putEffect) ops.push(putFor(putEffect));
     }
-    folded.set(c, ops);
+    folded.set(commit, ops);
   }
   return folded;
 }

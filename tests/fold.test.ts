@@ -4,7 +4,7 @@ import { decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault, type Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { supersededConflicts } from "../src/sync/conflicts";
+import { loadConflict, supersededConflicts } from "../src/sync/conflicts";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { foldCommits, orderCommits } from "../src/sync/fold";
 import { blobKey } from "../src/sync/protocol";
@@ -224,6 +224,153 @@ test("stale local-held conflict is replaced when a newer commit covers its remot
   c.state.close();
 });
 
+test("put then delete on an untracked path cancels without touching disk or downloading", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["temp.md", "temp"]]));
+  await a.engine.push("temp.md", utf8("temp"), 1);
+  a.files.delete("temp.md");
+  await a.engine.change({ kind: "delete", path: "temp.md" });
+  const applied: string[] = [];
+  const b = await device(
+    remote,
+    session,
+    new Map([["temp.md", "temp"]]),
+    applied
+  );
+  remote.calls.length = 0;
+  const report = await b.engine.pull();
+  expect(report.commits).toBe(2);
+  expect(report.conflicts).toEqual([]);
+  expect(applied).toEqual([]);
+  expect(b.files.get("temp.md")).toBe("temp");
+  expect([...b.state.files.keys()]).toEqual([]);
+  const blobGets = remote.calls.filter(
+    (call) => call.method === "get" && call.key.startsWith("wugan/blobs/")
+  );
+  expect(blobGets).toEqual([]);
+  a.state.close();
+  b.state.close();
+});
+test("put followed by rename carries the modified content to the target", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["a.md", "v1"]]));
+  await a.engine.push("a.md", utf8("v1"), 1);
+  const b = await device(remote, session);
+  await b.engine.pull();
+  a.files.set("a.md", "v2");
+  await a.engine.push("a.md", utf8("v2"), 2);
+  a.files.delete("a.md");
+  a.files.set("b.md", "v2");
+  await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  remote.calls.length = 0;
+  const applied: string[] = [];
+  const c = await device(remote, session, new Map(), applied);
+  const report = await c.engine.pull();
+  expect(report.commits).toBe(3);
+  expect(report.conflicts).toEqual([]);
+  expect(c.state.getConflicts()).toEqual([]);
+  expect([...c.files.entries()]).toEqual([["b.md", "v2"]]);
+  expect([...c.state.files.keys()]).toEqual(["b.md"]);
+  expect(c.state.files.get("b.md")?.blob.plainSha256).toBe(
+    await sha256(utf8("v2"))
+  );
+  expect(applied.some((entry) => entry.startsWith("rename:"))).toBe(false);
+  const finalBlob = c.state.files.get("b.md")?.blob;
+  if (finalBlob?.kind !== "single") throw new Error("Missing final blob");
+  const blobGets = remote.calls
+    .filter(
+      (call) => call.method === "get" && call.key.startsWith("wugan/blobs/")
+    )
+    .map((call) => call.key);
+  expect(blobGets).toEqual([blobKey(finalBlob.blobId)]);
+  a.state.close();
+  b.state.close();
+  c.state.close();
+});
+test("rename target creation does not use the source blob as merge base", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["a.md", "remote-a"]]));
+  await a.engine.push("a.md", utf8("remote-a"), 1);
+  a.files.delete("a.md");
+  a.files.set("b.md", "remote-a");
+  await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  const b = await device(remote, session, new Map([["b.md", "local-b"]]));
+  const report = await b.engine.pull();
+  expect(report.conflicts).toHaveLength(1);
+  const inbox = b.state.getConflicts();
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0].kind).toBe("edit");
+  expect(b.files.get("b.md")).toBe("local-b");
+  const loaded = await loadConflict(b.engine, inbox[0]);
+  expect(loaded.otherText).toBe("remote-a");
+  a.state.close();
+  b.state.close();
+});
+test("concurrent local row merges remote put chain against the chain head base without intermediate downloads", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const base = "one\ntwo\nthree\n";
+  const a = await device(remote, session, new Map([["x.md", base]]));
+  await a.engine.push("x.md", utf8(base), 1);
+  const b = await device(remote, session);
+  await b.engine.pull();
+  expect(b.files.get("x.md")).toBe(base);
+  b.files.set("x.md", `${base}local\n`);
+  await b.engine.push("x.md", utf8(`${base}local\n`), 2);
+  const mid = "ONE\ntwo\nthree\n";
+  await a.engine.push("x.md", utf8(mid), 3);
+  const final = "ONE\nTWO\nthree\n";
+  await a.engine.push("x.md", utf8(final), 4);
+  remote.calls.length = 0;
+  const report = await b.engine.pull();
+  expect(report.conflicts).toEqual([]);
+  expect(report.merged).toEqual(["x.md"]);
+  expect(b.state.getConflicts()).toEqual([]);
+  expect(b.files.get("x.md")).toBe("ONE\nTWO\nthree\nlocal\n");
+  const finalBlob = b.state.files.get("x.md")?.blob;
+  if (finalBlob?.kind !== "single") throw new Error("Missing final blob");
+  const blobGets = remote.calls
+    .filter(
+      (call) => call.method === "get" && call.key.startsWith("wugan/blobs/")
+    )
+    .map((call) => call.key);
+  expect(blobGets).toEqual([blobKey(finalBlob.blobId)]);
+  a.state.close();
+  b.state.close();
+});
+test("delete target then rename overwrites baseline target without false conflict", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["a.md", "a-content"]]));
+  await a.engine.push("a.md", utf8("a-content"), 1);
+  a.files.set("b.md", "b-content");
+  await a.engine.push("b.md", utf8("b-content"), 2);
+  const b = await device(remote, session);
+  await b.engine.pull();
+  expect(b.files.get("a.md")).toBe("a-content");
+  expect(b.files.get("b.md")).toBe("b-content");
+  a.files.delete("b.md");
+  await a.engine.change({ kind: "delete", path: "b.md" });
+  a.files.delete("a.md");
+  a.files.set("b.md", "a-content");
+  await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  const report = await b.engine.pull();
+  expect(report.conflicts).toEqual([]);
+  expect(report.merged).toEqual([]);
+  expect(b.state.getConflicts()).toEqual([]);
+  expect([...b.files.entries()]).toEqual([["b.md", "a-content"]]);
+  expect([...b.state.files.keys()]).toEqual(["b.md"]);
+  a.state.close();
+  b.state.close();
+});
 const version = (
   deviceId: string,
   plainSha256: string,
@@ -325,6 +472,67 @@ test("foldCommits keeps concurrent branches and drops effects covered by later c
   expect(merged.get(c1)).toEqual([]);
   expect(merged.get(c2)).toEqual([]);
   expect(merged.get(c3)).toEqual(c3.ops);
+});
+test("foldCommits carries the chain head base through overwritten puts", () => {
+  const c1 = commit("a", 1, {}, [
+    { kind: "put", path: "x.md", blob: blob("v1"), mtimeMs: 1 },
+  ]);
+  const c2 = commit("a", 2, { a: 1 }, [
+    {
+      kind: "put",
+      path: "x.md",
+      blob: blob("v2"),
+      mtimeMs: 2,
+      baseBlob: blob("v1"),
+    },
+  ]);
+  const c3 = commit("a", 3, { a: 2 }, [
+    {
+      kind: "put",
+      path: "x.md",
+      blob: blob("v3"),
+      mtimeMs: 3,
+      baseBlob: blob("v2"),
+    },
+  ]);
+  const folded = foldCommits([c1, c2, c3], new Map());
+  expect(folded.get(c1)).toEqual([]);
+  expect(folded.get(c2)).toEqual([]);
+  expect(folded.get(c3)).toEqual([
+    {
+      kind: "put",
+      path: "x.md",
+      blob: blob("v3"),
+      mtimeMs: 3,
+      baseBlob: blob("v1"),
+    },
+  ]);
+});
+test("foldCommits keeps concurrent rename branches independent", () => {
+  const a1 = commit("a", 1, {}, [
+    { kind: "put", path: "x.md", blob: blob("a1"), mtimeMs: 1 },
+  ]);
+  const b1 = commit("b", 1, {}, [
+    { kind: "put", path: "x.md", blob: blob("b1"), mtimeMs: 1 },
+  ]);
+  const a2 = commit("a", 2, { a: 1 }, [
+    { kind: "rename", from: "x.md", to: "y.md", baseBlob: blob("a1") },
+  ]);
+  const folded = foldCommits([a1, b1, a2], new Map());
+  expect(folded.get(a1)).toEqual([]);
+  expect(folded.get(b1)).toEqual(b1.ops);
+  expect(folded.get(a2)).toEqual([
+    { kind: "put", path: "y.md", blob: blob("a1"), mtimeMs: 1 },
+  ]);
+});
+test("foldCommits does not pass through an unknown rename over later coverage", () => {
+  const c1 = commit("a", 1, {}, [{ kind: "rename", from: "x.md", to: "y.md" }]);
+  const c2 = commit("a", 2, { a: 1 }, [
+    { kind: "put", path: "y.md", blob: blob("y1"), mtimeMs: 2 },
+  ]);
+  const folded = foldCommits([c1, c2], new Map());
+  expect(folded.get(c1)).toEqual([]);
+  expect(folded.get(c2)).toEqual(c2.ops);
 });
 test("orderCommits sorts by causality and rejects missing dependencies", () => {
   const a = commit("a", 1, {}, []);

@@ -5,6 +5,7 @@ import type {
   ConflictEntry,
   ConflictVersion,
 } from "../core/schema";
+import { versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
@@ -50,9 +51,25 @@ export function conflictId(
   return `${path}\u0000${kind}\u0000${otherDeviceId}`;
 }
 export function versionCoveredBy(version: ConflictVersion, c: Commit) {
-  if (version.seq === undefined) return false;
-  if (version.deviceId === c.deviceId) return version.seq <= c.seq;
-  return (c.seen[version.deviceId] ?? 0) >= version.seq;
+  return versionCovered(c, version.deviceId, version.seq);
+}
+function convergedSuperseded(
+  entry: ConflictEntry,
+  c: Commit,
+  diskDigest?: string | null
+) {
+  const currentCovered = versionCoveredBy(entry.current, c);
+  const otherCovered = versionCoveredBy(entry.other, c);
+  if (currentCovered && otherCovered) return true;
+  if (!diskDigest) return false;
+  return (
+    (entry.current.seq === undefined &&
+      diskDigest === entry.current.plainSha256 &&
+      otherCovered) ||
+    (entry.other.seq === undefined &&
+      diskDigest === entry.other.plainSha256 &&
+      currentCovered)
+  );
 }
 export function supersededConflicts(
   conflicts: Iterable<ConflictEntry>,
@@ -64,35 +81,14 @@ export function supersededConflicts(
   for (const entry of conflicts) {
     if (entry.path !== path) continue;
     if (
-      entry.mode === "converged" &&
-      versionCoveredBy(entry.current, c) &&
-      versionCoveredBy(entry.other, c)
-    ) {
+      entry.mode === "converged"
+        ? convergedSuperseded(entry, c, diskDigest)
+        : versionCoveredBy(entry.other, c) ||
+          (diskDigest !== undefined &&
+            diskDigest !== null &&
+            diskDigest === entry.other.plainSha256)
+    )
       remove.push(entry.id);
-      continue;
-    }
-    if (
-      entry.mode === "converged" &&
-      diskDigest &&
-      ((entry.current.seq === undefined &&
-        diskDigest === entry.current.plainSha256 &&
-        versionCoveredBy(entry.other, c)) ||
-        (entry.other.seq === undefined &&
-          diskDigest === entry.other.plainSha256 &&
-          versionCoveredBy(entry.current, c)))
-    ) {
-      remove.push(entry.id);
-      continue;
-    }
-    if (
-      entry.mode === "local-held" &&
-      (versionCoveredBy(entry.other, c) ||
-        (diskDigest !== undefined &&
-          diskDigest !== null &&
-          diskDigest === entry.other.plainSha256))
-    ) {
-      remove.push(entry.id);
-    }
   }
   return remove;
 }

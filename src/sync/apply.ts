@@ -286,6 +286,7 @@ export async function applyCommit(
           }
         }
         if (merged === undefined) {
+          clearSuperseded(path, digest);
           await cacheMd(engine, path, op.blob, incoming);
           const remoteVer: ConflictVersion = {
             blob: op.blob,
@@ -296,7 +297,6 @@ export async function applyCommit(
             plainSize: op.blob.plainSize,
           };
           if (!localCommitted) {
-            clearSuperseded(path, digest);
             recordConflict({
               id: conflictId(path, c.deviceId, "edit"),
               path,
@@ -324,7 +324,6 @@ export async function applyCommit(
             plainSize: prior.blob.plainSize,
           };
           if (compareStamp(localStamp, c) < 0) {
-            clearSuperseded(path, digest);
             recordConflict({
               id: conflictId(path, localVer.deviceId, "edit"),
               path,
@@ -336,7 +335,6 @@ export async function applyCommit(
               detectedAtMs: Date.now(),
             });
           } else {
-            clearSuperseded(path, digest);
             recordConflict({
               id: conflictId(path, remoteVer.deviceId, "edit"),
               path,

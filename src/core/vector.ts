@@ -19,6 +19,15 @@ export function happensBefore(a: Seen, b: Seen) {
 export function isConcurrent(a: Seen, b: Seen) {
   return ahead(a, b) && ahead(b, a);
 }
+export function versionCovered(
+  c: { deviceId: string; seq: number; seen: Seen },
+  deviceId: string,
+  versionSeq: number | undefined
+) {
+  if (versionSeq === undefined || versionSeq <= 0) return false;
+  if (deviceId === c.deviceId) return versionSeq <= c.seq;
+  return seq(c.seen, deviceId) >= versionSeq;
+}
 type Stamp = { createdAtMs: number; deviceId: string };
 export function compareStamp(a: Stamp, b: Stamp) {
   return (
