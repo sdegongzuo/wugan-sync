@@ -1,0 +1,115 @@
+import type { RequestUrlParam } from "obsidian";
+import { expect, test } from "vitest";
+import { sha256, utf8 } from "../src/crypto/bytes";
+import { Lane } from "../src/remote/lane";
+import { S3Store } from "../src/remote/s3-store";
+import { sign } from "../src/remote/sign";
+
+const config = {
+  bucket: "examplebucket",
+  provider: "s3" as const,
+  endpoint: "https://s3.amazonaws.com",
+  region: "us-east-1",
+  accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+  secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+};
+const response = (status = 200, text = "") => ({
+  status,
+  headers: { ETag: '"abc"' },
+  arrayBuffer: utf8(text).buffer,
+});
+test("AWS GET range signing example", async () => {
+  const req = await sign(
+    { ...config, virtualHost: true },
+    "GET",
+    "test.txt",
+    {},
+    { range: "bytes=0-9" },
+    await sha256(utf8("")),
+    new Date("2013-05-24T00:00:00Z")
+  );
+  expect(req.headers.authorization).toContain(
+    "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+  );
+});
+test("conditional S3 write and signed payload retry", async () => {
+  const calls: RequestUrlParam[] = [];
+  const r = new S3Store(config, async (req) => {
+    calls.push(req);
+    return response(calls.length === 1 ? 400 : 200);
+  });
+  await r.put("wugan/vault.json", utf8("a").buffer, "application/json", {
+    createOnly: true,
+  });
+  expect(calls[0].headers).toMatchObject({
+    "if-none-match": "*",
+    "cache-control": "no-cache",
+    "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+  });
+  expect(calls[1].headers?.["x-amz-content-sha256"]).toBe(
+    await sha256(utf8("a"))
+  );
+  await expect(r.put("x", new ArrayBuffer(4194339), "binary")).rejects.toThrow(
+    "Payload"
+  );
+});
+test("OSS host, overwrite protection and batch error in HTTP 200", async () => {
+  const calls: RequestUrlParam[] = [];
+  const r = new S3Store(
+    {
+      ...config,
+      provider: "oss",
+      endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+      region: "cn-hangzhou",
+    },
+    async (req) => {
+      calls.push(req);
+      return response(
+        200,
+        "<DeleteResult><Error><Code>Denied</Code></Error></DeleteResult>"
+      );
+    }
+  );
+  await r.put("wugan/vault.json", new ArrayBuffer(1), "application/json", {
+    createOnly: true,
+  });
+  expect(calls[0].url).toBe(
+    "https://examplebucket.oss-cn-hangzhou.aliyuncs.com/wugan/vault.json"
+  );
+  expect(calls[0].headers?.["x-oss-forbid-overwrite"]).toBe("true");
+  expect(calls[0].headers?.authorization).toContain("OSS4-HMAC-SHA256");
+  await expect(r.deleteMany(["a&b"])).rejects.toThrow("incomplete");
+  expect(calls[1].headers?.["content-md5"]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
+});
+test("listing follows continuation token under a root", async () => {
+  const urls: string[] = [];
+  const r = new S3Store({ ...config, root: "my data" }, async (req) => {
+    urls.push(req.url);
+    return response(
+      200,
+      `<ListBucketResult><Contents><Key>my data/a/${urls.length}</Key><ETag>&quot;tag&quot;</ETag><Size>5</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents><IsTruncated>${urls.length === 1}</IsTruncated><NextContinuationToken>A+/</NextContinuationToken></ListBucketResult>`
+    );
+  });
+  expect((await r.list("a/", { startAfter: "a/0" })).map((o) => o.key)).toEqual(
+    ["a/1", "a/2"]
+  );
+  expect(urls[0]).toContain("start-after=my%20data%2Fa%2F0");
+  expect(urls[1]).toContain("continuation-token=A%2B%2F");
+});
+test("queued cancellation releases capacity", async () => {
+  const lane = new Lane(1);
+  const controller = new AbortController();
+  let release = () => {};
+  const first = lane.run(
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      })
+  );
+  const second = lane.run(async () => 2, controller.signal);
+  controller.abort();
+  await expect(second).rejects.toMatchObject({ name: "AbortError" });
+  release();
+  await first;
+  expect(await lane.run(async () => 3)).toBe(3);
+});

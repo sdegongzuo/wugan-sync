@@ -76,7 +76,7 @@ pnpm build       # 生产构建输出 main.js
 - [x] **M1.1 `RemoteStore` 接口与内存假远端（`src/remote/`）**
   - 定义 `RemoteStore`（`list` 含 `startAfter`、`head`、`get` 含 `etag`、`put` 含 `createOnly`、`delete`，均支持 `AbortSignal`）。
   - 实现 `FakeRemoteStore`（支持模拟 `createOnly` 并发竞争、ETag、分片中断、429/503 重试与故障注入）。
-- [ ] **M1.2 S3 / OSS 兼容适配器（`src/remote/s3-store.ts`）**
+- [x] **M1.2 S3 / OSS 兼容适配器（`src/remote/s3-store.ts`）**
   - 基于 Obsidian `requestUrl` 实现 SigV4 签名（HTTPS 支持 `UNSIGNED-PAYLOAD` 自动回退）、Virtual-Hosted Style（阿里云 OSS）、`createOnly` 按 provider 映射（S3/R2 `If-None-Match: *`，OSS `x-oss-forbid-overwrite: true`）、`Cache-Control: no-cache`（heads/snapshots/vault.json）、`DeleteObjects` 带 `Content-MD5`。
   - 指数退避 + 抖动重试；上传并发双车道（小文件 16，大文件分片桌面 4 / 移动 2）。
 - [ ] **M1.3 空库初始化与基础推送/拉取闭环（`src/sync/`）**
