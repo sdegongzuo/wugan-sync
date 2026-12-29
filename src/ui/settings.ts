@@ -9,6 +9,7 @@ import {
   type SettingDefinitionItem,
 } from "obsidian";
 import type { Config } from "../remote/sign";
+import { configFileName, exportConfig, importConfig } from "./config-transfer";
 import { classifyError, message, ProgressNotice } from "./messages";
 
 export { message } from "./messages";
@@ -212,6 +213,45 @@ export class SettingsTab extends PluginSettingTab {
       }
     }).open();
   }
+  private exportConfig() {
+    const text = exportConfig(this.draft, { ...this.credentials });
+    const url = URL.createObjectURL(
+      new Blob([text], { type: "application/json" })
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = configFileName();
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    new Notice("配置已导出，文件含明文云存储密钥，请妥善保管");
+  }
+  private importConfig() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      void file
+        .text()
+        .then((text) => {
+          const parsed = importConfig(text);
+          this.draft = parsed.settings;
+          this.credentials = parsed.credentials;
+          const tab = this as unknown as { update?: () => void };
+          if (typeof tab.update === "function") tab.update();
+          new Notice("已导入配置，请输入同步口令解锁并开始同步");
+          this.openEnable();
+        })
+        .catch((err: unknown) => {
+          new Notice(message(err));
+        });
+    });
+    input.click();
+  }
   private async lockNow() {
     await this.actions.lock();
     this.resetDraft();
@@ -346,6 +386,19 @@ export class SettingsTab extends PluginSettingTab {
         },
       },
     ];
+    items.push({
+      name: "配置迁移",
+      desc: "导出文件含明文云存储密钥与 Access Key，不包含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
+      render: (setting) => {
+        setting
+          .addButton((b) =>
+            b.setButtonText("导出配置").onClick(() => this.exportConfig())
+          )
+          .addButton((b) =>
+            b.setButtonText("导入配置").onClick(() => this.importConfig())
+          );
+      },
+    });
     if (this.actions.desktop)
       items.push({
         name: "手动清理",
@@ -461,6 +514,21 @@ export class SettingsTab extends PluginSettingTab {
       .addButton((b) =>
         b.setButtonText("锁定").onClick(() => {
           void this.lockNow();
+        })
+      );
+    new Setting(el)
+      .setName("配置迁移")
+      .setDesc(
+        "导出文件含明文云存储密钥与 Access Key，不包含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
+      )
+      .addButton((b) =>
+        b.setButtonText("导出配置").onClick(() => {
+          this.exportConfig();
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText("导入配置").onClick(() => {
+          this.importConfig();
         })
       );
     if (a.desktop)
