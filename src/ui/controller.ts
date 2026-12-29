@@ -261,7 +261,8 @@ export class Controller implements Actions {
       remote,
       this.state,
       session,
-      this.disk
+      this.disk,
+      Platform.isMobile
     );
     if (this.disposed) return;
     this.engine = engine;

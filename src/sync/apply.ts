@@ -1,3 +1,4 @@
+import { runBatch } from "../core/concurrency";
 import type {
   BlobRef,
   Commit,
@@ -85,8 +86,12 @@ export async function applyCommit(
   const conflicts = new Map<string, ConflictEntry>();
   const removeConflicts = new Set<string>();
   const load = (blob: BlobRef) =>
-    unpackFile(session.keys, session.vaultId, blob, (hash) =>
-      required(remote, blobKey(hash), signal)
+    unpackFile(
+      session.keys,
+      session.vaultId,
+      blob,
+      (hash) => required(remote, blobKey(hash), signal),
+      engine.chunkWidth
     );
   function recordConflict(entry: ConflictEntry) {
     removeConflicts.delete(entry.id);
@@ -121,7 +126,33 @@ export async function applyCommit(
     });
   }
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
-  for (const op of c.ops) {
+  const prefetched = new Map<Op, Bytes>();
+  for (const [index, op] of c.ops.entries()) {
+    if (index % 16 === 0 && disk.size) {
+      prefetched.clear();
+      let remaining = engine.chunkWidth * 1024 * 1024;
+      const batch: Extract<Op, { kind: "put" }>[] = [];
+      for (const candidate of c.ops.slice(index, index + 16)) {
+        if (
+          candidate.kind !== "put" ||
+          candidate.blob.kind !== "single" ||
+          candidate.blob.plainSize > remaining ||
+          candidate.path.startsWith(".") ||
+          scopeIgnored(candidate.path) ||
+          scopeExceeds(candidate.blob.plainSize, candidate.path) ||
+          (await disk.size(candidate.path)) !== null
+        )
+          continue;
+        remaining -= candidate.blob.plainSize;
+        batch.push(candidate);
+      }
+      checkAbort(signal);
+      await runBatch(
+        batch.map(async (item) => {
+          prefetched.set(item, await load(item.blob));
+        })
+      );
+    }
     const touched = paths(op);
     if (
       !disk.ignored &&
@@ -407,7 +438,7 @@ export async function applyCommit(
         acceptApplied(op);
         continue;
       }
-      const incoming = await load(op.blob);
+      const incoming = prefetched.get(op) ?? (await load(op.blob));
       checkAbort(signal);
       const collision =
         !prior &&

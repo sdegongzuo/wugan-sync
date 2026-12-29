@@ -45,18 +45,27 @@ export class SyncEngine {
     readonly state: StateStore,
     readonly session: VaultSession,
     public deviceId: string,
-    readonly disk: Disk
+    readonly disk: Disk,
+    readonly chunkWidth: 2 | 4
   ) {}
   static async open(
     remote: RemoteStore,
     state: StateStore,
     session: VaultSession,
-    disk: Disk
+    disk: Disk,
+    mobile = false
   ) {
     const id = await state.getVaultId();
     if (id && id !== session.vaultId) throw new Error("Vault mismatch");
     if (!id) await state.commit({ vaultId: session.vaultId });
-    return new SyncEngine(remote, state, session, await state.deviceId(), disk);
+    return new SyncEngine(
+      remote,
+      state,
+      session,
+      await state.deviceId(),
+      disk,
+      mobile ? 2 : 4
+    );
   }
   private async exclusive<T>(run: () => Promise<T>) {
     if (this.busy) throw new Error("Sync already running");
@@ -281,7 +290,8 @@ export class SyncEngine {
           session.keys,
           session.vaultId,
           row.blob,
-          (hash) => required(remote, blobKey(hash), signal)
+          (hash) => required(remote, blobKey(hash), signal),
+          this.chunkWidth
         );
         checkAbort(signal);
         const checked = await readSafe(row.path, row.blob.plainSize);

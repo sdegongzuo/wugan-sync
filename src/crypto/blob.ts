@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { runBatch } from "../core/concurrency";
 import { BlobRef, CHUNK_SIZE, ChunkManifest } from "../core/schema";
 import { type Bytes, decode, random, sha256, utf8 } from "./bytes";
 import { nonce, open, seal } from "./envelope";
@@ -18,7 +19,8 @@ export async function packFile(
   id: string,
   source: Bytes,
   draft: FileDraft,
-  emit: (obj: StoredObject) => Promise<void>
+  emit: (obj: StoredObject) => Promise<void>,
+  width: 2 | 4 = 4
 ): Promise<BlobRef> {
   const data = source;
   const plainSize = data.length;
@@ -51,21 +53,37 @@ export async function packFile(
   const manifestNonce = await nonce(seed, id, "manifest");
   const total = Math.ceil(plainSize / CHUNK_SIZE);
   const chunks: ChunkManifest["chunks"] = [];
-  for (let index = 0; index < total; index++) {
-    const part = data.subarray(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE);
-    const bytes = await seal(
-      keys.contentKey,
-      id,
-      { type: 2, manifestNonce, index, total },
-      part,
-      await nonce(seed, id, index)
+  for (let start = 0; start < total; start += width) {
+    const batch = await runBatch(
+      Array.from(
+        { length: Math.min(width, total - start) },
+        async (_, offset) => {
+          const index = start + offset;
+          const part = data.subarray(
+            index * CHUNK_SIZE,
+            (index + 1) * CHUNK_SIZE
+          );
+          const bytes = await seal(
+            keys.contentKey,
+            id,
+            { type: 2, manifestNonce, index, total },
+            part,
+            await nonce(seed, id, index)
+          );
+          return {
+            index,
+            bytes,
+            blobId: await sha256(bytes),
+            plainSize: part.length,
+          };
+        }
+      )
     );
-    chunks.push({
-      index,
-      blobId: await store(bytes),
-      plainSize: part.length,
-      cipherSize: bytes.length,
-    });
+    await runBatch(
+      batch.map(async ({ blobId, bytes }) => emit({ blobId, bytes }))
+    );
+    for (const { index, blobId, plainSize, bytes } of batch)
+      chunks.push({ index, blobId, plainSize, cipherSize: bytes.length });
   }
   const manifest: ChunkManifest = {
     formatVersion: 1,
@@ -94,7 +112,8 @@ export async function unpackFile(
   keys: Keys,
   id: string,
   input: BlobRef,
-  read: (hash: string) => Promise<Bytes>
+  read: (hash: string) => Promise<Bytes>,
+  width: 2 | 4 = 4
 ) {
   const ref = parse(BlobRef, input);
   async function checked(hash: string, size?: number) {
@@ -128,14 +147,18 @@ export async function unpackFile(
       throw new Error("Manifest mismatch");
     const manifestNonce = bytes.slice(6, 18);
     data = new Uint8Array(ref.plainSize);
-    for (const c of manifest.chunks) {
-      const part = await open(
-        keys.contentKey,
-        id,
-        { type: 2, manifestNonce, index: c.index, total: ref.chunkCount },
-        await checked(c.blobId, c.cipherSize)
+    for (let start = 0; start < manifest.chunks.length; start += width) {
+      await runBatch(
+        manifest.chunks.slice(start, start + width).map(async (c) => {
+          const part = await open(
+            keys.contentKey,
+            id,
+            { type: 2, manifestNonce, index: c.index, total: ref.chunkCount },
+            await checked(c.blobId, c.cipherSize)
+          );
+          data.set(part, c.index * CHUNK_SIZE);
+        })
       );
-      data.set(part, c.index * CHUNK_SIZE);
     }
   }
   if (data.length !== ref.plainSize || (await sha256(data)) !== ref.plainSha256)

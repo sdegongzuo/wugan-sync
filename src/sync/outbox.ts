@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { runBatch } from "../core/concurrency";
 import {
   BlobRef,
   CHUNK_SIZE,
@@ -461,7 +462,8 @@ async function repackMissing(
           signal,
           chunk: obj.bytes[4] === 2,
         });
-      }
+      },
+      engine.chunkWidth
     );
     const op = c.ops.find(
       (item) => item.kind === "put" && item.path === draft.path
@@ -529,32 +531,60 @@ async function advance(
   }
   if (row.state === "Preparing") {
     const refs: BlobRef[] = [];
-    for (let b = 0; b < row.blobs.length; b++) {
+    let checkpoint = Promise.resolve();
+    const upload = async (b: number) => {
       const draft = row.blobs[b];
       const source = input.sources?.[b];
       if (!source) throw new Error("Missing source");
       let index = 0;
-      const blob = await packFile(keys, vaultId, source, draft, async (obj) => {
-        const i = index++;
-        if (i < draft.targetBlobIds.length) {
-          if (obj.blobId !== draft.targetBlobIds[i])
-            throw new Error("Non-deterministic object");
-        } else draft.targetBlobIds.push(obj.blobId);
-        if (draft.uploadedIndices.includes(i)) return;
-        checkAbort(signal);
-        await remote.put(blobKey(obj.blobId), obj.bytes.buffer, binary, {
-          signal,
-          chunk: obj.bytes[4] === 2,
-        });
-        draft.uploadedIndices.push(i);
-        await persist("Preparing");
-      });
-      refs.push(blob);
+      const blob = await packFile(
+        keys,
+        vaultId,
+        source,
+        draft,
+        async (obj) => {
+          const i = index++;
+          if (i < draft.targetBlobIds.length) {
+            if (obj.blobId !== draft.targetBlobIds[i])
+              throw new Error("Non-deterministic object");
+          } else draft.targetBlobIds.push(obj.blobId);
+          if (draft.uploadedIndices.includes(i)) return;
+          checkAbort(signal);
+          await remote.put(blobKey(obj.blobId), obj.bytes.buffer, binary, {
+            signal,
+            chunk: obj.bytes[4] === 2,
+          });
+          checkpoint = checkpoint.then(async () => {
+            draft.uploadedIndices.push(i);
+            draft.uploadedIndices.sort((a, b) => a - b);
+            await persist("Preparing");
+          });
+          await checkpoint;
+        },
+        engine.chunkWidth
+      );
+      refs[b] = blob;
       if (draft.path.toLowerCase().endsWith(".md") && blob.kind === "single") {
         try {
           await state.cacheText(draft.path, blob.blobId, decode(source));
         } catch {}
       }
+    };
+    for (let start = 0; start < row.blobs.length; ) {
+      checkAbort(signal);
+      let end = start + 1;
+      if (row.blobs[start].kind === "single") {
+        while (
+          end < row.blobs.length &&
+          end - start < 16 &&
+          row.blobs[end].kind === "single"
+        )
+          end++;
+      }
+      await runBatch(
+        row.blobs.slice(start, end).map((_, i) => upload(start + i))
+      );
+      start = end;
     }
     if (c) {
       for (let b = 0; b < row.blobs.length; b++) {

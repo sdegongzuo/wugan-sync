@@ -102,8 +102,12 @@ async function loadBlob(
     const cached = await engine.state.readText(blob.blobId);
     if (cached !== undefined) return utf8(cached);
   }
-  return unpackFile(engine.session.keys, engine.session.vaultId, blob, (hash) =>
-    required(engine.remote, blobKey(hash), signal)
+  return unpackFile(
+    engine.session.keys,
+    engine.session.vaultId,
+    blob,
+    (hash) => required(engine.remote, blobKey(hash), signal),
+    engine.chunkWidth
   );
 }
 export async function loadVersionBytes(

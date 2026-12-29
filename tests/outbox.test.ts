@@ -11,6 +11,74 @@ import { commitKey, headKey, readCommit } from "../src/sync/protocol";
 
 const { keys, meta } = await createVault("pw");
 const session = { keys, vaultId: meta.vaultId };
+test.each([true, false])(
+  "parallel blob transfer stays bounded and ordered, mobile=%s",
+  async (mobile) => {
+    const remote = new FakeRemoteStore();
+    const state = await StateStore.open(`batch-send-${mobile}`);
+    const other = await StateStore.open(`batch-get-${mobile}`);
+    const sender = await SyncEngine.open(
+      remote,
+      state,
+      session,
+      { async apply() {} },
+      mobile
+    );
+    const applied: string[] = [];
+    const receiver = await SyncEngine.open(
+      remote,
+      other,
+      session,
+      {
+        async apply(op) {
+          if (op.kind === "put") applied.push(op.path);
+        },
+        size: () => null,
+      },
+      mobile
+    );
+    let active = 0,
+      peak = 0;
+    async function pause(key: string) {
+      if (!key.includes("/blobs/")) return;
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) =>
+        setTimeout(resolve, active === 1 ? 25 : 8)
+      );
+      active--;
+    }
+    const put = remote.put.bind(remote),
+      get = remote.get.bind(remote);
+    remote.put = async (...args) => {
+      await pause(args[0]);
+      return put(...args);
+    };
+    remote.get = async (...args) => {
+      await pause(args[0]);
+      return get(...args);
+    };
+    const files = Array.from({ length: 20 }, (_, i) => ({
+      path: `${i}.txt`,
+      mtimeMs: 1,
+      data: utf8(String(i)),
+    }));
+    await sender.applyBatch(files);
+    expect(peak).toBe(16);
+    peak = 0;
+    await receiver.pull();
+    expect(peak).toBe(16);
+    expect(applied).toEqual(files.map((f) => f.path));
+    peak = 0;
+    await sender.push("large", new Uint8Array(3 * CHUNK_SIZE + 1), 1);
+    expect(peak).toBe(mobile ? 2 : 4);
+    peak = 0;
+    await receiver.pull();
+    expect(peak).toBe(mobile ? 2 : 4);
+    expect(applied[applied.length - 1]).toBe("large");
+    state.close();
+    other.close();
+  }
+);
 test("long offline draft restores swept objects before publishing", async () => {
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("swept-draft");
@@ -95,7 +163,7 @@ test.each([1, 2, 3, 4, 5])(
       remote.calls.filter(
         (c) => c.method === "put" && c.key.includes("/blobs/")
       )
-    ).toHaveLength(Math.max(0, 4 - n));
+    ).toHaveLength(3 - row.blobs[0].uploadedIndices.length);
     state.close();
   }
 );

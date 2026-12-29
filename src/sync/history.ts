@@ -372,8 +372,12 @@ export function readVersion(
   blob: BlobRef,
   signal?: AbortSignal
 ): Promise<Bytes> {
-  return unpackFile(engine.session.keys, engine.session.vaultId, blob, (hash) =>
-    required(engine.remote, blobKey(hash), signal)
+  return unpackFile(
+    engine.session.keys,
+    engine.session.vaultId,
+    blob,
+    (hash) => required(engine.remote, blobKey(hash), signal),
+    engine.chunkWidth
   );
 }
 async function taken(engine: SyncEngine, name: string) {
