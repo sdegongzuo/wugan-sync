@@ -439,6 +439,73 @@ test("legacy blobs-uploaded outbox without commitSent keeps sequence identity", 
   expect(await remote.list("wugan/commits/")).toHaveLength(2);
   state.close();
 });
+test("legacy preparing outbox with frozen commit keeps sequence identity", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("legacy-preparing-frozen");
+  const files = new Map([
+    ["a.md", utf8("a")],
+    ["b.md", utf8("b")],
+  ]);
+  const excluded = new Set<string>();
+  const disk = {
+    async apply() {},
+    async read(path: string) {
+      if (excluded.has(path)) throw new Error("read excluded");
+      const data = files.get(path);
+      return data ? { data, mtimeMs: 1 } : null;
+    },
+    ignored: (path: string) => excluded.has(path),
+    exceedsLimit: () => false,
+    size: (path: string) => {
+      const data = files.get(path);
+      return data ? data.length : null;
+    },
+  };
+  const e = await SyncEngine.open(remote, state, session, disk);
+  const original = remote.put.bind(remote);
+  let delayed: (() => Promise<void>) | undefined;
+  let intercepted = false;
+  remote.put = async (key, body, contentType, options) => {
+    if (!intercepted && key === commitKey(e.deviceId, 1)) {
+      intercepted = true;
+      const captured = body.slice(0);
+      delayed = async () => {
+        try {
+          await original(key, captured, contentType, options);
+        } catch {}
+      };
+      throw new RemoteError(408);
+    }
+    return original(key, body, contentType, options);
+  };
+  await expect(e.push("a.md", utf8("a"), 1)).rejects.toMatchObject({
+    status: 408,
+  });
+  const [row] = await state.outbox();
+  const { commitSent: _sent, ...legacyRow } = row;
+  await state.commit({
+    outbox: [{ ...legacyRow, state: "Preparing" as const }],
+  });
+  const [legacy] = await state.outbox();
+  expect(legacy.state).toBe("Preparing");
+  expect(legacy.commitSent).toBeUndefined();
+  expect(legacy.commitBytes).toBeDefined();
+  excluded.add("a.md");
+  await expect(e.recover()).rejects.toThrow("Frozen commit source changed");
+  expect(await state.outbox()).toHaveLength(1);
+  expect(await remote.list("wugan/commits/")).toHaveLength(0);
+  excluded.delete("a.md");
+  await e.recover();
+  expect(await state.outbox()).toEqual([]);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(1);
+  await delayed?.();
+  files.set("b.md", utf8("b2"));
+  await e.push("b.md", utf8("b2"), 2);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(2);
+  expect(await state.outbox()).toEqual([]);
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  state.close();
+});
 test("sent frozen excluded outbox resumes original commit and refuses resolution recovery", async () => {
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("excluded-frozen");

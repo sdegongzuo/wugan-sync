@@ -281,7 +281,7 @@ test("publish waits for an active sweep before writing head", async () => {
         token: "active",
         owner: "other-device",
         startedAtMs: now,
-        expiresAtMs: now + 50,
+        expiresAtMs: now + 500,
       },
     })
   );

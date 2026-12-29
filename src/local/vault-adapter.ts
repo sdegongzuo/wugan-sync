@@ -85,6 +85,14 @@ export class VaultAdapter implements Disk {
     private app: App,
     private store?: IsolationStore
   ) {}
+  private isolationTargetExists(key: string) {
+    const { vault } = this.app;
+    if (vault.getAbstractFileByPath(key)) return true;
+    return vault.getFiles().some((f) => {
+      const path = normalizeSyncPath(f.path).path;
+      return path === key || path.startsWith(`${key}/`);
+    });
+  }
   async load() {
     if (!this.store) return;
     const saved = await this.store.getIsolations();
@@ -96,6 +104,12 @@ export class VaultAdapter implements Disk {
     for (const [to, from] of next) flattened.set(to, resolveIn(next, from));
     this.isolations = flattened;
     this.isolationPersistFailed = false;
+    for (const key of flattened.keys()) {
+      if (!this.isolationTargetExists(key)) {
+        this.isolationPersistFailed = true;
+        break;
+      }
+    }
   }
   private persistIsolations() {
     if (!this.store) return Promise.resolve();

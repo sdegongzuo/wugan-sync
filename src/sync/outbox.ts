@@ -48,7 +48,7 @@ async function assertActive(engine: SyncEngine, signal?: AbortSignal) {
 }
 function commitMayExist(row: OutboxEntry) {
   if (row.commitSent !== undefined) return row.commitSent !== false;
-  return row.state !== "Preparing";
+  return row.state !== "Preparing" || !!row.commitBytes;
 }
 async function rowExcluded(engine: SyncEngine, row: OutboxEntry) {
   const { disk } = engine;
