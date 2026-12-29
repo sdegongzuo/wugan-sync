@@ -8,6 +8,7 @@ import type {
 import { versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
+import type { PendingResolution } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { shortConflictPath } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
@@ -195,38 +196,119 @@ async function availableCopyPath(
   }
   throw new Error("无法生成冲突副本文件名");
 }
+function blobRef(data: Bytes, digest: string): BlobRef {
+  return {
+    kind: "single",
+    blobId: digest,
+    plainSha256: digest,
+    plainSize: data.length,
+    cipherSize: data.length,
+  };
+}
+async function ensureDiskBytes(
+  engine: SyncEngine,
+  path: string,
+  bytes: Bytes,
+  mtimeMs: number
+) {
+  const target = await sha256(bytes);
+  const actual = await engine.disk.read?.(path);
+  const actualSha = actual ? await sha256(actual.data) : null;
+  if (actualSha === target) return;
+  await engine.disk.apply(
+    { kind: "put", path, blob: blobRef(bytes, target), mtimeMs },
+    bytes,
+    actualSha
+  );
+}
+async function resumeResolution(
+  engine: SyncEngine,
+  initial: PendingResolution,
+  signal?: AbortSignal
+): Promise<{ path: string; copyPath?: string }> {
+  const { state } = engine;
+  if ((await state.outbox()).length) await engine.recover(signal);
+  const entry = state.conflicts.get(initial.entryId);
+  if (!entry) {
+    await state.commit({ resolution: null });
+    return { path: initial.path, copyPath: initial.copyPath };
+  }
+  let res = initial;
+  const persist = async (patch: Partial<typeof res>) => {
+    res = { ...res, ...patch };
+    checkAbort(signal);
+    await state.commit({ resolution: res });
+  };
+  if (res.copyPath && res.copyBytes) {
+    await ensureDiskBytes(engine, res.copyPath, res.copyBytes, res.now);
+    if (res.phase === "prepared" || res.phase === "copying") {
+      if (res.phase === "prepared") {
+        const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
+        await persist({ phase: "copying", copySeq: seen + 1 });
+      }
+      const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
+      if (!res.copySeq || seen < res.copySeq) {
+        await engine.push(res.copyPath, res.copyBytes, res.now, signal);
+      }
+      await persist({ phase: "copy-pushed" });
+    }
+  } else if (res.phase === "copying") {
+    await persist({ phase: "copy-pushed" });
+  }
+  await ensureDiskBytes(engine, res.path, res.nextBytes, res.now);
+  if (res.phase !== "pushing") {
+    if (entry.mode === "local-held" && entry.other.blob && entry.other.seq) {
+      await state.commit({
+        files: [
+          {
+            path: entry.path,
+            blob: entry.other.blob,
+            mtimeMs: entry.other.createdAtMs,
+            lastCommit: {
+              deviceId: entry.other.deviceId,
+              seq: entry.other.seq,
+              createdAtMs: entry.other.createdAtMs,
+            },
+          },
+        ],
+      });
+    }
+    const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
+    await persist({ phase: "pushing", mainSeq: seen + 1 });
+  }
+  const seen = (await state.getSeen())?.[engine.deviceId] ?? 0;
+  if (!res.mainSeq || seen < res.mainSeq) {
+    await engine.push(res.path, res.nextBytes, res.now, signal);
+  }
+  await state.commit({ removeConflicts: [entry.id], resolution: null });
+  return { path: res.path, copyPath: res.copyPath };
+}
 export async function resolveConflict(
   engine: SyncEngine,
   entryId: string,
   action: ResolveAction,
   signal?: AbortSignal
 ): Promise<{ path: string; copyPath?: string }> {
+  const pending = await engine.state.getResolution();
+  if (pending) {
+    if (pending.entryId !== entryId)
+      throw new Error("有未完成的冲突解决操作，请先重试原冲突");
+    return resumeResolution(engine, pending, signal);
+  }
   const entry = engine.state.conflicts.get(entryId);
   if (!entry) throw new Error("冲突记录已不存在");
   const loaded = await loadConflict(engine, entry, signal);
   checkAbort(signal);
   let nextBytes: Bytes;
   let copyPath: string | undefined;
+  let copyBytes: Bytes | undefined;
   if (action.kind === "save-copy") {
     copyPath = await availableCopyPath(
       engine,
       entry.path,
       entry.other.createdAtMs
     );
-    const now = Date.now();
-    const copyRef: BlobRef = entry.other.blob ?? {
-      kind: "single",
-      blobId: entry.other.plainSha256,
-      plainSha256: entry.other.plainSha256,
-      plainSize: loaded.otherBytes.length,
-      cipherSize: loaded.otherBytes.length,
-    };
-    await engine.disk.apply(
-      { kind: "put", path: copyPath, blob: copyRef, mtimeMs: now },
-      loaded.otherBytes,
-      null
-    );
-    await engine.push(copyPath, loaded.otherBytes, now, signal);
+    copyBytes = loaded.otherBytes;
     nextBytes = loaded.currentBytes;
   } else if (action.kind === "keep-current") {
     nextBytes = loaded.currentBytes;
@@ -247,44 +329,16 @@ export async function resolveConflict(
   } else {
     nextBytes = utf8(action.text);
   }
-  checkAbort(signal);
-  const nextSha = await sha256(nextBytes);
-  const currentDisk = await engine.disk.read?.(entry.path);
-  const currentDiskSha = currentDisk ? await sha256(currentDisk.data) : null;
   const now = Date.now();
-  if (currentDiskSha !== nextSha) {
-    const putRef: BlobRef = {
-      kind: "single",
-      blobId: nextSha,
-      plainSha256: nextSha,
-      plainSize: nextBytes.length,
-      cipherSize: nextBytes.length,
-    };
-    await engine.disk.apply(
-      { kind: "put", path: entry.path, blob: putRef, mtimeMs: now },
-      nextBytes,
-      currentDiskSha
-    );
-  }
-  // 1. Rebase local-held baseline to remote tip so the resolution commit cleanly supersedes remote.
-  if (entry.mode === "local-held" && entry.other.blob && entry.other.seq) {
-    await engine.state.commit({
-      files: [
-        {
-          path: entry.path,
-          blob: entry.other.blob,
-          mtimeMs: entry.other.createdAtMs,
-          lastCommit: {
-            deviceId: entry.other.deviceId,
-            seq: entry.other.seq,
-            createdAtMs: entry.other.createdAtMs,
-          },
-        },
-      ],
-    });
-  }
-  if ((await engine.state.outbox()).length) await engine.recover(signal);
-  await engine.push(entry.path, nextBytes, now, signal);
-  await engine.state.commit({ removeConflicts: [entry.id] });
-  return { path: entry.path, copyPath };
+  const resolution = {
+    entryId,
+    phase: "prepared" as const,
+    path: entry.path,
+    nextBytes,
+    now,
+    ...(copyPath && copyBytes ? { copyPath, copyBytes } : {}),
+  };
+  checkAbort(signal);
+  await engine.state.commit({ resolution });
+  return resumeResolution(engine, resolution, signal);
 }

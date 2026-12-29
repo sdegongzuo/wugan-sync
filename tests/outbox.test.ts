@@ -1,12 +1,13 @@
 import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { packFile } from "../src/crypto/blob";
-import { utf8 } from "../src/crypto/bytes";
+import { decode, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { RemoteError } from "../src/remote/store";
 import { SyncEngine } from "../src/sync/engine";
-import { commitKey } from "../src/sync/protocol";
+import { commitKey, headKey } from "../src/sync/protocol";
 
 const { keys, meta } = await createVault("pw");
 const session = { keys, vaultId: meta.vaultId };
@@ -176,6 +177,48 @@ test("a changed preparing file receives a fresh seed", async () => {
   if (current?.kind !== "single") throw new Error("Expected single");
   expect(current.blobId).not.toBe(stale.blobId);
   expect(await remote.head(`wugan/blobs/${current.blobId}`)).not.toBeNull();
+  state.close();
+});
+test("late head request cannot overwrite a newer head", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("late-head");
+  const e = await SyncEngine.open(remote, state, session, {
+    async apply() {},
+  });
+  const original = remote.put.bind(remote);
+  let delayed: (() => Promise<void>) | undefined;
+  let intercepted = false;
+  remote.put = async (key, body, contentType, options) => {
+    if (!intercepted && key === headKey(e.deviceId)) {
+      intercepted = true;
+      const captured = body.slice(0);
+      delayed = async () => {
+        try {
+          await original(key, captured, contentType, options);
+        } catch {}
+      };
+      throw new RemoteError(408);
+    }
+    return original(key, body, contentType, options);
+  };
+  await expect(e.push("a", utf8("a"), 1)).rejects.toMatchObject({
+    status: 408,
+  });
+  expect(await state.outbox()).toHaveLength(1);
+  await e.recover();
+  await e.push("b", utf8("b"), 2);
+  const headText = async () => {
+    const obj = await remote.get(headKey(e.deviceId));
+    if (!obj) throw new Error("Missing head");
+    return JSON.parse(decode(new Uint8Array(obj.body))) as {
+      latestSeq: number;
+    };
+  };
+  expect((await headText()).latestSeq).toBe(2);
+  await delayed?.();
+  expect((await headText()).latestSeq).toBe(2);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(2);
+  expect(await state.outbox()).toEqual([]);
   state.close();
 });
 test("batched outbox recovers multiple files after crash", async () => {

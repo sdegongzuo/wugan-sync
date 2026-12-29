@@ -33,6 +33,7 @@ const schema = v.object({
   createdAtMs: num,
   seen: v.record(id, num),
   files: v.array(row),
+  guard: v.optional(v.literal("strict-v1")),
 });
 export type Snapshot = v.InferOutput<typeof schema> & { contentHash: string };
 function key(s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash">) {
@@ -61,6 +62,7 @@ export async function createSnapshot(
     createdAtMs,
     seen,
     files: [...state.files.values()],
+    guard: "strict-v1",
   });
   const bytes = await encodeMetadata(
     session.keys.metaKey,
@@ -119,7 +121,10 @@ export async function loadSnapshot(
   }
   return s;
 }
-export function newest(a: Snapshot, b: Snapshot) {
+export function newest(
+  a: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash">,
+  b: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash">
+) {
   return (
     b.createdAtMs - a.createdAtMs ||
     (a.deviceId === b.deviceId
@@ -170,10 +175,11 @@ async function commitSets(
   return sets;
 }
 function snapshotValid(
-  s: Snapshot,
+  s: Pick<Snapshot, "seen" | "guard">,
   heads: DeviceHead[],
   sets: Map<string, Set<string>>
 ) {
+  if (s.guard !== "strict-v1") return false;
   return heads.every((h) => {
     const d = h.deviceId;
     const seq = s.seen[d] ?? 0;
@@ -203,25 +209,36 @@ export async function catchup(
   seen: Seen,
   retired: boolean,
   requiredSnapshot: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  salvage?: { affected: string[]; oldSeqs: number[] }
 ) {
   const candidates = await e.remote.list(snapshots, { signal });
-  const stamp = (k: string) =>
-    Number(k.slice(snapshots.length).split("-")[0]) || 0;
-  candidates.sort(
-    (a, b) => stamp(b.key) - stamp(a.key) || (a.key < b.key ? 1 : -1)
-  );
   const heads = await readHeads(e, list, signal);
   const sets = await commitSets(e, heads, signal);
-  let best: Snapshot | undefined;
+  type Choice = Pick<
+    Snapshot,
+    "createdAtMs" | "deviceId" | "contentHash" | "seen" | "guard"
+  >;
+  let best: { choice: Choice; obj: RemoteObject } | undefined;
   for (const obj of candidates) {
     checkAbort(signal);
     try {
       const snapshot = await loadSnapshot(e, obj, signal);
-      if (snapshotValid(snapshot, heads, sets)) {
-        best = snapshot;
-        break;
-      }
+      if (!snapshotValid(snapshot, heads, sets)) continue;
+      const choice: Choice = {
+        createdAtMs: snapshot.createdAtMs,
+        deviceId: snapshot.deviceId,
+        contentHash: snapshot.contentHash,
+        seen: snapshot.seen,
+        guard: snapshot.guard,
+      };
+      if (
+        !best ||
+        happensBefore(best.choice.seen, choice.seen) ||
+        (!happensBefore(choice.seen, best.choice.seen) &&
+          newest(best.choice, choice) > 0)
+      )
+        best = { choice, obj };
     } catch (err) {
       if (signal?.aborted) throw err;
     }
@@ -231,7 +248,8 @@ export async function catchup(
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return;
   }
-  const target = new Map(best.files.map((f) => [f.path, f]));
+  const picked = await loadSnapshot(e, best.obj, signal);
+  const target = new Map(picked.files.map((f) => [f.path, f]));
   const files = [];
   const removeFiles: string[] = [];
   const conflicts: ConflictEntry[] = [];
@@ -247,7 +265,7 @@ export async function catchup(
     const next = target.get(path);
     if (
       current &&
-      (best.seen[current.lastCommit.deviceId] ?? 0) < current.lastCommit.seq
+      (picked.seen[current.lastCommit.deviceId] ?? 0) < current.lastCommit.seq
     )
       continue;
     if (current?.blob.plainSha256 === next?.blob.plainSha256) {
@@ -258,11 +276,11 @@ export async function catchup(
       e,
       {
         formatVersion: 1,
-        vaultId: best.vaultId,
-        deviceId: best.deviceId,
-        seq: best.seen[best.deviceId] ?? 0,
-        seen: best.seen,
-        createdAtMs: best.createdAtMs,
+        vaultId: picked.vaultId,
+        deviceId: picked.deviceId,
+        seq: picked.seen[picked.deviceId] ?? 0,
+        seen: picked.seen,
+        createdAtMs: picked.createdAtMs,
         ops: [
           next
             ? {
@@ -291,9 +309,10 @@ export async function catchup(
     ...(pending.length ? { pending } : {}),
     ...(conflicts.length ? { conflicts } : {}),
     ...(removeConflicts.length ? { removeConflicts } : {}),
-    seen: mergeMax(seen, best.seen),
+    seen: mergeMax(seen, picked.seen),
     headEtags: {},
     deviceId,
+    ...(retired && salvage ? { salvage } : {}),
   });
   e.deviceId = deviceId;
 }

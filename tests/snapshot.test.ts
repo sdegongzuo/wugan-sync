@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
+import { encodeMetadata } from "../src/crypto/envelope";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
@@ -170,7 +171,7 @@ test("local-held conflict blocks automatic and manual snapshots until resolved",
   stateA.close();
   stateB.close();
 });
-test("catchup loads snapshots newest-first and stops after the first valid one", async () => {
+test("catchup scans all snapshots and reloads the causally newest winner", async () => {
   const { keys, meta } = await createVault("pw");
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
@@ -207,8 +208,8 @@ test("catchup loads snapshots newest-first and stops after the first valid one",
       (call) => call.method === "get" && call.key.startsWith("wugan/snapshots/")
     )
     .map((call) => call.key);
-  expect(snapshotGets).toEqual([newer]);
-  expect(snapshotGets).not.toContain(older);
+  expect(new Set(snapshotGets)).toEqual(new Set([older, newer]));
+  expect(snapshotGets[snapshotGets.length - 1]).toBe(newer);
   expect(
     remote.calls.filter(
       (call) =>
@@ -218,6 +219,90 @@ test("catchup loads snapshots newest-first and stops after the first valid one",
   expect(filesC.get("a.md")).toBe("one");
   expect(filesC.get("b.md")).toBe("two");
   await expect(remote.get(older)).resolves.not.toBeNull();
+  stateA.close();
+  stateC.close();
+});
+test("causal snapshot selection ignores newer timestamp on stale snapshot", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const stateA = await StateStore.open("skew-a");
+  const a = await SyncEngine.open(remote, stateA, session, {
+    async apply() {},
+  });
+  const clock = vi.spyOn(Date, "now");
+  let stale: string;
+  let best: string;
+  try {
+    clock.mockReturnValue(5000);
+    await a.push("a.md", utf8("one"), 1);
+    stale = await createSnapshot(a);
+    clock.mockReturnValue(1000);
+    await a.push("b.md", utf8("two"), 2);
+    best = await createSnapshot(a);
+    expect(stale > best).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
+  const filesC = new Map<string, string>();
+  const stateC = await StateStore.open("skew-c");
+  const c = await SyncEngine.open(remote, stateC, session, textDisk(filesC));
+  remote.calls.length = 0;
+  await c.pull();
+  const snapshotGets = remote.calls
+    .filter(
+      (call) => call.method === "get" && call.key.startsWith("wugan/snapshots/")
+    )
+    .map((call) => call.key);
+  expect(new Set(snapshotGets)).toEqual(new Set([stale, best]));
+  expect(snapshotGets[snapshotGets.length - 1]).toBe(best);
+  expect(filesC.get("a.md")).toBe("one");
+  expect(filesC.get("b.md")).toBe("two");
+  stateA.close();
+  stateC.close();
+});
+test("legacy snapshot without strict guard is rejected after history sweep", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const stateA = await StateStore.open("legacy-a");
+  const a = await SyncEngine.open(remote, stateA, session, {
+    async apply() {},
+  });
+  await a.push("a.md", utf8("old"), 1);
+  const staleRow = [...stateA.files.values()][0];
+  await a.push("a.md", utf8("new"), 2);
+  const stale = {
+    formatVersion: 1 as const,
+    vaultId: session.vaultId,
+    deviceId: "legacy",
+    createdAtMs: 9_999_999_999_999,
+    seen: { [a.deviceId]: 2 },
+    files: [staleRow],
+  };
+  const bytes = await encodeMetadata(
+    session.keys.metaKey,
+    session.vaultId,
+    5,
+    stale
+  );
+  const hash = await sha256(bytes);
+  await remote.put(
+    `wugan/snapshots/${stale.createdAtMs}-legacy-${hash}.json.gz.enc`,
+    bytes.buffer,
+    "application/octet-stream"
+  );
+  await remote.delete(commitKey(a.deviceId, 1));
+  await remote.delete(commitKey(a.deviceId, 2));
+  await remote.put(
+    headKey(a.deviceId),
+    headBytes(a.deviceId, 2, 3),
+    "application/json"
+  );
+  const stateC = await StateStore.open("legacy-c");
+  const c = await SyncEngine.open(remote, stateC, session, textDisk(new Map()));
+  await expect(c.pull()).rejects.toThrow("完整数据的设备");
+  expect(await stateC.getSeen()).toBeUndefined();
   stateA.close();
   stateC.close();
 });

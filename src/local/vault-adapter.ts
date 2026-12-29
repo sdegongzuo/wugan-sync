@@ -23,6 +23,7 @@ export class EditorGuard {
 export class VaultAdapter implements Disk {
   readonly guard = new EditorGuard();
   onIsolation?: (from: string, to: string) => void;
+  onIsolationPaths?: (pairs: { from: string; to: string }[]) => void;
   constructor(private app: App) {}
   ignored(path: string) {
     const root = path.split("/")[0].toLowerCase();
@@ -126,8 +127,20 @@ export class VaultAdapter implements Disk {
     throw new Error("无法隔离冲突项");
   }
   private async isolateLocal(from: string, item: TAbstractFile) {
-    const to = this.isolationName(from, !("stat" in item));
+    const folder = !("stat" in item);
+    const children = folder
+      ? this.app.vault
+          .getFiles()
+          .map((f) => normalizeSyncPath(f.path).path)
+          .filter((p) => p.startsWith(`${from}/`))
+      : [];
+    const to = this.isolationName(from, folder);
     await this.app.vault.rename(item, to);
+    this.onIsolationPaths?.(
+      folder
+        ? children.map((p) => ({ from: p, to: to + p.slice(from.length) }))
+        : [{ from, to }]
+    );
     this.onIsolation?.(from, to);
   }
   private async prepareTarget(target: string) {

@@ -362,22 +362,39 @@ async function advance(
   }
   checkAbort(signal);
   const key = headKey(deviceId);
-  const existing = await remote.get(key, { signal });
-  const head =
-    existing &&
-    parse(DeviceHead, JSON.parse(decode(new Uint8Array(existing.body))));
-  if (head && (head.deviceId !== deviceId || head.latestSeq > seq))
-    throw new Error("Remote head ahead of outbox");
-  let etag = existing?.etag;
-  if (!head || head.latestSeq < seq) {
-    etag = (
-      await remote.put(
-        key,
-        headBytes(deviceId, seq, head?.minRetainedSeq),
-        "application/json",
-        { signal }
-      )
-    ).etag;
+  let etag = "";
+  for (let attempt = 0; ; attempt++) {
+    if (attempt >= 8) throw new Error("Remote head update conflict");
+    const existing = await remote.get(key, { signal });
+    const head =
+      existing &&
+      parse(DeviceHead, JSON.parse(decode(new Uint8Array(existing.body))));
+    if (head && head.deviceId !== deviceId)
+      throw new Error("Remote head ahead of outbox");
+    if (head && head.latestSeq > seq)
+      throw new Error("Remote head ahead of outbox");
+    if (head && head.latestSeq === seq) {
+      etag = existing.etag;
+      break;
+    }
+    try {
+      etag = (
+        await remote.put(
+          key,
+          headBytes(deviceId, seq, head?.minRetainedSeq),
+          "application/json",
+          {
+            signal,
+            ...(existing ? { ifMatch: existing.etag } : { createOnly: true }),
+          }
+        )
+      ).etag;
+      break;
+    } catch (err) {
+      if (err instanceof RemoteError && [409, 412].includes(err.status))
+        continue;
+      throw err;
+    }
   }
   if (!etag) throw new Error("Missing published head");
   if (row.state === "CommitUploaded") await persist("HeadUploaded");

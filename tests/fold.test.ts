@@ -266,6 +266,9 @@ test("put followed by rename carries the modified content to the target", async 
   a.files.delete("a.md");
   a.files.set("b.md", "v2");
   await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+  await b.engine.pull();
+  expect([...b.files.entries()]).toEqual([["b.md", "v2"]]);
+  expect(b.state.files.has("a.md")).toBe(false);
   remote.calls.length = 0;
   const applied: string[] = [];
   const c = await device(remote, session, new Map(), applied);

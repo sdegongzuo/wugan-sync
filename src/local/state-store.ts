@@ -29,6 +29,18 @@ type FileRow = {
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
+export type SalvageState = { affected: string[]; oldSeqs: number[] };
+export type PendingResolution = {
+  entryId: string;
+  phase: "prepared" | "copying" | "copy-pushed" | "pushing";
+  path: string;
+  nextBytes: Bytes;
+  copyPath?: string;
+  copyBytes?: Bytes;
+  now: number;
+  copySeq?: number;
+  mainSeq?: number;
+};
 type Batch = {
   deviceId?: string;
   snapshot?: { seen: Seen; createdAtMs: number };
@@ -43,6 +55,8 @@ type Batch = {
   removeConflicts?: string[];
   seen?: Seen;
   vaultId?: string;
+  salvage?: SalvageState | null;
+  resolution?: PendingResolution | null;
 };
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
@@ -263,6 +277,12 @@ export class StateStore {
   }
   getVaultId() {
     return this.meta<string>("vaultId");
+  }
+  getSalvage() {
+    return this.meta<SalvageState>("salvage");
+  }
+  getResolution() {
+    return this.meta<PendingResolution>("resolution");
   }
   private clearIdbCredentials() {
     return write(this.db, ["meta"], (tx) => {
@@ -492,6 +512,10 @@ export class StateStore {
       if (batch.deviceId) m.put(batch.deviceId, "deviceId");
       if (batch.headEtags) m.put(batch.headEtags, "headEtags");
       if (batch.vaultId) m.put(batch.vaultId, "vaultId");
+      if (batch.salvage === null) m.delete("salvage");
+      else if (batch.salvage) m.put(batch.salvage, "salvage");
+      if (batch.resolution === null) m.delete("resolution");
+      else if (batch.resolution) m.put(batch.resolution, "resolution");
       if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
     });
     for (const path of remove) this.rows.delete(path);

@@ -263,6 +263,62 @@ test("conflict stays in inbox until resolution push succeeds", async () => {
   a.state.close();
   b.state.close();
 });
+test("persisted concat resolution resumes after reopen without duplicated append", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["x.md", "base"]]);
+  const diskA = diskOf(filesA);
+  const stateA = await StateStore.open("conflict-retry-a");
+  const aEngine = await SyncEngine.open(remote, stateA, session, diskA);
+  const a = { state: stateA, disk: diskA, engine: aEngine, files: filesA };
+  const b = await device(remote, session);
+  await a.engine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    a.files.set("x.md", "left");
+    await a.engine.push("x.md", utf8("left"), 1);
+    now = 2000;
+    b.files.set("x.md", "right");
+    await b.engine.push("x.md", utf8("right"), 2);
+    now = 3000;
+    await a.engine.pull();
+    expect(a.state.getConflicts()).toHaveLength(1);
+    const [entry] = a.state.getConflicts();
+    remote.before = (call) => {
+      if (call.method === "put") throw new Error("offline");
+    };
+    await expect(
+      resolveConflict(a.engine, entry.id, { kind: "concat" })
+    ).rejects.toThrow("offline");
+    expect(a.files.get("x.md")).toBe("right\n\nleft");
+    expect(await a.state.getResolution()).toMatchObject({
+      entryId: entry.id,
+      path: "x.md",
+      phase: "pushing",
+    });
+    expect(await a.state.outbox()).toHaveLength(1);
+    a.state.close();
+    const reopened = await StateStore.open("conflict-retry-a");
+    const engine = await SyncEngine.open(remote, reopened, session, a.disk);
+    remote.before = undefined;
+    const result = await resolveConflict(engine, entry.id, { kind: "concat" });
+    expect(result).toEqual({ path: "x.md", copyPath: undefined });
+    expect(a.files.get("x.md")).toBe("right\n\nleft");
+    expect(reopened.getConflicts()).toEqual([]);
+    expect(await reopened.getResolution()).toBeUndefined();
+    expect(await reopened.outbox()).toEqual([]);
+    await b.engine.pull();
+    expect(b.files.get("x.md")).toBe("right\n\nleft");
+    expect(b.state.getConflicts()).toEqual([]);
+    reopened.close();
+  } finally {
+    clock.mockRestore();
+  }
+  b.state.close();
+});
 test("incoming case collision loser is stored and renamed remotely", async () => {
   const remote = new FakeRemoteStore();
   const { keys, meta } = await createVault("pw");

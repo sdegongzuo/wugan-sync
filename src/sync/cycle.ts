@@ -26,6 +26,7 @@ export class Cycle {
   private initial = true;
   private carriedMerged = new Set<string>();
   private carriedConflicts = new Map<string, ConflictEntry>();
+  private sweepCursor = "";
   get pending() {
     return this.dirty.size;
   }
@@ -63,6 +64,55 @@ export class Cycle {
         continue;
       }
       await e.state.commit({ removePending: [row.opId] });
+    }
+  }
+  private async sweepUnchanged(
+    signal: AbortSignal,
+    dirty: Set<string>,
+    force: Set<string>,
+    held: Set<string>
+  ) {
+    const candidates = this.disk
+      .list()
+      .filter((file) => {
+        if (dirty.has(file.path) || force.has(file.path) || held.has(file.path))
+          return false;
+        const base = this.e.state.files.get(file.path);
+        return (
+          !!base &&
+          base.mtimeMs === file.mtimeMs &&
+          base.blob.plainSize === file.size
+        );
+      })
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    if (!candidates.length) {
+      this.sweepCursor = "";
+      return;
+    }
+    let start = 0;
+    if (this.sweepCursor) {
+      const index = candidates.findIndex((c) => c.path > this.sweepCursor);
+      start = Math.max(index, 0);
+    }
+    const maxFiles = 128;
+    const maxBytes = 8 * 1024 * 1024;
+    let count = 0;
+    let bytes = 0;
+    for (let step = 0; step < candidates.length; step++) {
+      const file = candidates[(start + step) % candidates.length];
+      if (count && (count >= maxFiles || bytes + file.size > maxBytes)) break;
+      checkAbort(signal);
+      const actual = await this.disk.read(file.path);
+      bytes += actual?.data.length ?? file.size;
+      count++;
+      this.sweepCursor = file.path;
+      if (!actual) {
+        dirty.add(file.path);
+        continue;
+      }
+      const digest = await sha256(actual.data);
+      const base = this.e.state.files.get(file.path);
+      if (!base || base.blob.plainSha256 !== digest) dirty.add(file.path);
     }
   }
   async run(
@@ -120,6 +170,7 @@ export class Cycle {
     try {
       await this.flushPending(signal);
       const force = new Set(dirty);
+      const coldStart = this.initial;
       if (this.initial) {
         const listed = new Map(disk.list().map((file) => [file.path, file]));
         for (const [path, file] of listed) {
@@ -148,6 +199,7 @@ export class Cycle {
             dirty.add(file.path);
         }
       }
+      if (!coldStart) await this.sweepUnchanged(signal, dirty, force, held);
       const changes: Change[] = [];
       const overlay = new Map<
         string,

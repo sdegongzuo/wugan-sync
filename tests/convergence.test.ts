@@ -215,6 +215,125 @@ test("retired device rotates identity and salvages its outbox without reviving t
   c.state.close();
 });
 
+test("retired rotation crash before outbox cleanup resumes salvage after reopen", async () => {
+  const remote = new FakeRemoteStore();
+  const session = await connect(remote, "pw");
+  const a = await engineDevice("conv-retire-crash-a1", remote, session);
+  const b = await engineDevice("conv-retire-crash-b1", remote, session);
+  const c = await engineDevice("conv-retire-crash-c1", remote, session);
+  a.files.set("a.md", "alpha");
+  await a.engine.push("a.md", utf8("alpha"), 1);
+  await b.engine.pull();
+  const oldId = a.engine.deviceId;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(5000);
+  try {
+    await createSnapshot(b.engine);
+  } finally {
+    clock.mockRestore();
+  }
+  remote.before = (call) => {
+    if (call.method === "put" && call.key.includes("/commits/"))
+      throw new Error("offline");
+  };
+  a.files.set("b.md", "beta");
+  await expect(a.engine.push("b.md", utf8("beta"), 2)).rejects.toThrow(
+    "offline"
+  );
+  remote.before = undefined;
+  await remote.delete(headKey(oldId));
+  await remote.delete(commitKey(oldId, 1));
+  const commit = a.state.commit.bind(a.state);
+  a.state.commit = async (batch) => {
+    await commit(batch);
+    if (batch.deviceId && batch.salvage)
+      throw new Error("crash after rotation");
+  };
+  await expect(a.engine.pull()).rejects.toThrow("crash after rotation");
+  const salvage = await a.state.getSalvage();
+  expect(salvage?.affected).toEqual(["b.md"]);
+  expect(salvage?.oldSeqs).toHaveLength(1);
+  expect(await a.state.outbox()).toHaveLength(1);
+  a.state.close();
+  const reopened = await StateStore.open("conv-retire-crash-a1");
+  const recovered = await SyncEngine.open(remote, reopened, session, a.disk);
+  expect(recovered.deviceId).not.toBe(oldId);
+  await recovered.recover();
+  expect(await reopened.getSalvage()).toBeUndefined();
+  expect(await reopened.outbox()).toEqual([]);
+  expect(await remote.head(headKey(oldId))).toBeNull();
+  expect(await remote.get(headKey(recovered.deviceId))).not.toBeNull();
+  await b.engine.pull();
+  await c.engine.pull();
+  await assertConverged(remote, "pw", [
+    { files: a.files, state: reopened },
+    { files: b.files, state: b.state },
+    { files: c.files, state: c.state },
+  ]);
+  reopened.close();
+  b.state.close();
+  c.state.close();
+});
+test("retired rotation crash after old outbox cleanup still publishes salvage changes", async () => {
+  const remote = new FakeRemoteStore();
+  const session = await connect(remote, "pw");
+  const a = await engineDevice("conv-retire-crash-a2", remote, session);
+  const b = await engineDevice("conv-retire-crash-b2", remote, session);
+  const c = await engineDevice("conv-retire-crash-c2", remote, session);
+  a.files.set("a.md", "alpha");
+  await a.engine.push("a.md", utf8("alpha"), 1);
+  await b.engine.pull();
+  const oldId = a.engine.deviceId;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(5000);
+  try {
+    await createSnapshot(b.engine);
+  } finally {
+    clock.mockRestore();
+  }
+  remote.before = (call) => {
+    if (call.method === "put" && call.key.includes("/commits/"))
+      throw new Error("offline");
+  };
+  a.files.set("b.md", "beta");
+  await expect(a.engine.push("b.md", utf8("beta"), 2)).rejects.toThrow(
+    "offline"
+  );
+  remote.before = undefined;
+  await remote.delete(headKey(oldId));
+  await remote.delete(commitKey(oldId, 1));
+  const commit = a.state.commit.bind(a.state);
+  a.state.commit = async (batch) => {
+    await commit(batch);
+    if (
+      batch.removeOutbox?.length &&
+      batch.salvage &&
+      batch.salvage.oldSeqs.length === 0
+    )
+      throw new Error("crash after outbox cleanup");
+  };
+  await expect(a.engine.pull()).rejects.toThrow("crash after outbox cleanup");
+  expect(await a.state.getSalvage()).toEqual({
+    affected: ["b.md"],
+    oldSeqs: [],
+  });
+  expect(await a.state.outbox()).toEqual([]);
+  a.state.close();
+  const reopened = await StateStore.open("conv-retire-crash-a2");
+  const recovered = await SyncEngine.open(remote, reopened, session, a.disk);
+  await recovered.recover();
+  expect(await reopened.getSalvage()).toBeUndefined();
+  expect(await reopened.outbox()).toEqual([]);
+  expect(await remote.get(headKey(recovered.deviceId))).not.toBeNull();
+  await b.engine.pull();
+  await c.engine.pull();
+  await assertConverged(remote, "pw", [
+    { files: a.files, state: reopened },
+    { files: b.files, state: b.state },
+    { files: c.files, state: c.state },
+  ]);
+  reopened.close();
+  b.state.close();
+  c.state.close();
+});
 test("device missing causal dependency enters snapshot catchup automatically", async () => {
   const remote = new FakeRemoteStore();
   const session = await connect(remote, "pw");

@@ -149,6 +149,12 @@ export class Controller implements Actions {
       this.log.add({ level: "warn", summary, paths: [from, to] });
       new Notice(summary, 8000);
     };
+    this.disk.onIsolationPaths = (pairs) => {
+      if (!this.cycle || !this.scheduler) return;
+      for (const pair of pairs) this.cycle.notify(pair.to, pair.from);
+      this.renderStatus();
+      this.scheduler.edit(true);
+    };
   }
   async init() {
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
@@ -752,7 +758,7 @@ export class Controller implements Actions {
         if (!row || row.blob.plainSha256 !== digest)
           changes.push({
             path: file.path,
-            data: actual.data,
+            size: actual.data.length,
             mtimeMs: actual.mtimeMs,
           });
       }

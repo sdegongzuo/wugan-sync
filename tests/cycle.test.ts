@@ -100,6 +100,42 @@ test("cold start skips hashing unchanged files by mtime and size", async () => {
   expect(await remote.list("wugan/commits/")).toHaveLength(2);
   state.close();
 });
+test("periodic background sweep catches same-size same-mtime edits", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const files = new Map([["x.md", "aaaa"]]);
+  let reads: string[] = [];
+  const base = syncDisk(files);
+  const disk = {
+    files,
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(path: string) {
+      reads.push(path);
+      return base.read(path);
+    },
+    apply: base.apply,
+  };
+  const state = await StateStore.open("cycle-sweep");
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  const cycle = new Cycle(engine, disk);
+  const signal = new AbortController().signal;
+  await cycle.run(signal);
+  reads = [];
+  files.set("x.md", "bbbb");
+  await cycle.run(signal);
+  expect(reads).toContain("x.md");
+  expect(state.files.get("x.md")?.blob.plainSha256).toBe(
+    await sha256(utf8("bbbb"))
+  );
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  state.close();
+});
 test("initial scan deletes files removed while closed", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();

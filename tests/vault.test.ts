@@ -227,7 +227,9 @@ test("vault adapter isolates file/folder collisions before remote writes", async
   });
   const d = new VaultAdapter(local.app);
   const isolated: [string, string][] = [];
+  const mappings: { from: string; to: string }[][] = [];
   d.onIsolation = (from, to) => isolated.push([from, to]);
+  d.onIsolationPaths = (pairs) => mappings.push(pairs);
   const hash = "0".repeat(64);
   const put = (path: string, text: string) =>
     d.apply(
@@ -268,6 +270,15 @@ test("vault adapter isolates file/folder collisions before remote writes", async
     "file at former folder"
   );
   expect(local.folders.has("dir.md (冲突隔离)")).toBe(true);
+  expect(mappings).toEqual([
+    [{ from: "notes", to: "notes (冲突隔离)" }],
+    [
+      {
+        from: "dir.md/inner.md",
+        to: "dir.md (冲突隔离)/inner.md",
+      },
+    ],
+  ]);
 });
 test("three independent edits converge without dropping characters", async () => {
   const remote = new FakeRemoteStore();

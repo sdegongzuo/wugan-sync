@@ -68,6 +68,10 @@ export class SyncEngine {
   }
   recover(signal?: AbortSignal) {
     return this.exclusive(async () => {
+      if (await this.state.getSalvage()) {
+        await this.completeSalvage(signal);
+        return;
+      }
       const seen = (await this.state.getSeen()) ?? {};
       if (seen[this.deviceId]) {
         const list = await this.remote.list(heads, { signal });
@@ -76,9 +80,7 @@ export class SyncEngine {
       await resume(this, signal);
     });
   }
-  private async salvageOutbox(old: OutboxEntry[], signal?: AbortSignal) {
-    const { state, disk } = this;
-    if (!old.length) return;
+  private affectedPaths(old: OutboxEntry[]) {
     const affected = new Set<string>();
     for (const row of old) {
       for (const draft of row.blobs) affected.add(draft.path);
@@ -88,21 +90,40 @@ export class SyncEngine {
           affected.add(op.to);
         } else affected.add(op.path);
     }
+    return [...affected];
+  }
+  private async completeSalvage(signal?: AbortSignal) {
+    const { state, disk } = this;
+    const salvage = await state.getSalvage();
+    if (!salvage) return;
+    if (salvage.oldSeqs.length) {
+      checkAbort(signal);
+      await state.commit({
+        removeOutbox: salvage.oldSeqs,
+        salvage: { affected: salvage.affected, oldSeqs: [] },
+      });
+    }
+    if ((await state.outbox()).length) await resume(this, signal);
     const changes: Change[] = [];
     if (disk.read) {
-      for (const path of affected) {
+      for (const path of salvage.affected) {
+        checkAbort(signal);
         const row = state.files.get(path);
         const actual = await disk.read(path);
         if (actual) {
           const digest = await sha256(actual.data);
           if (!row || row.blob.plainSha256 !== digest)
-            changes.push({ path, data: actual.data, mtimeMs: actual.mtimeMs });
+            changes.push({
+              path,
+              size: actual.data.length,
+              mtimeMs: actual.mtimeMs,
+            });
         } else if (row) changes.push({ kind: "delete", path });
       }
     }
     checkAbort(signal);
-    await state.commit({ removeOutbox: old.map((r) => r.seq) });
     if (changes.length) await publishMany(this, changes, signal);
+    await state.commit({ salvage: null });
   }
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
@@ -111,6 +132,11 @@ export class SyncEngine {
       let etags = (await state.getHeadEtags()) ?? {};
       let retriedCatchup = false;
       for (;;) {
+        if (await state.getSalvage()) {
+          await this.completeSalvage(signal);
+          seen = (await state.getSeen()) ?? {};
+          etags = (await state.getHeadEtags()) ?? {};
+        }
         const listHeads = await remote.list(heads, { signal });
         const retired =
           !!seen[this.deviceId] &&
@@ -127,11 +153,26 @@ export class SyncEngine {
           (h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1
         );
         if (retired) {
-          await catchup(this, listHeads, seen, true, true, signal);
-          await this.salvageOutbox(oldOutbox, signal);
+          const affected = this.affectedPaths(oldOutbox);
+          await catchup(
+            this,
+            listHeads,
+            seen,
+            true,
+            true,
+            signal,
+            oldOutbox.length
+              ? { affected, oldSeqs: oldOutbox.map((row) => row.seq) }
+              : undefined
+          );
           this.checkedEmptyHeads = listHeads.length === 0;
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
+          if (await state.getSalvage()) {
+            await this.completeSalvage(signal);
+            seen = (await state.getSeen()) ?? {};
+            etags = (await state.getHeadEtags()) ?? {};
+          }
         } else {
           await resume(this, signal);
           seen = (await state.getSeen()) ?? {};
