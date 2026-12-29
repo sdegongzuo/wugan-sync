@@ -289,12 +289,26 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "Access Key ID / WebDAV 用户名",
         desc: "仅保存在此设备",
-        control: { type: "secret", key: "accessKeyId" },
+        render: (setting) => {
+          setting.addText((t) => {
+            t.inputEl.type = "password";
+            t.setValue(this.credentials.accessKeyId).onChange((v) => {
+              this.credentials.accessKeyId = v;
+            });
+          });
+        },
       },
       {
         name: "Secret Access Key / WebDAV 应用密码",
         desc: "仅保存在此设备",
-        control: { type: "secret", key: "secretAccessKey" },
+        render: (setting) => {
+          setting.addText((t) => {
+            t.inputEl.type = "password";
+            t.setValue(this.credentials.secretAccessKey).onChange((v) => {
+              this.credentials.secretAccessKey = v;
+            });
+          });
+        },
       },
       {
         name: "使用桶名子域名（OSS 强制开启）",
