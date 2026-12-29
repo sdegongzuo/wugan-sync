@@ -298,6 +298,16 @@ export class StateStore {
   async getScopeSkipped(): Promise<ScopeSkipped> {
     return (await this.meta<ScopeSkipped>("scopeSkipped")) ?? {};
   }
+  async getIsolations(): Promise<Record<string, string>> {
+    return (await this.meta<Record<string, string>>("isolations")) ?? {};
+  }
+  setIsolations(value: Record<string, string>) {
+    return write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      if (Object.keys(value).length) m.put(value, "isolations");
+      else m.delete("isolations");
+    });
+  }
   async snapshotTrusted() {
     return (await this.meta<string>("snapshotGuard")) === "strict-v1";
   }

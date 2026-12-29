@@ -169,6 +169,7 @@ export const OutboxEntry = v.pipe(
     ]),
     commitBytesSha256: v.optional(hash),
     commitBytes: v.optional(v.instance(Uint8Array)),
+    commitSent: v.optional(v.boolean()),
     blobs: v.array(draft),
     ops: v.optional(v.pipe(v.array(Op), v.maxLength(256))),
     createdAtMs: int(),

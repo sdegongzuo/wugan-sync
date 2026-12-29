@@ -27,13 +27,38 @@ export class EditorGuard {
       throw new Error("Editor busy");
   }
 }
+type IsolationStore = {
+  getIsolations(): Promise<Record<string, string>>;
+  setIsolations(value: Record<string, string>): Promise<void>;
+};
 export class VaultAdapter implements Disk {
   readonly guard = new EditorGuard();
   onIsolation?: (from: string, to: string) => void;
   onIsolationPaths?: (pairs: { from: string; to: string }[]) => void;
   private scope?: ReturnType<typeof createScopePolicy>;
   private isolations = new Map<string, string>();
-  constructor(private app: App) {}
+  private persistChain: Promise<void> = Promise.resolve();
+  constructor(
+    private app: App,
+    private store?: IsolationStore
+  ) {}
+  async load() {
+    if (!this.store) return;
+    const saved = await this.store.getIsolations();
+    const next = new Map<string, string>();
+    for (const [to, from] of Object.entries(saved))
+      if (typeof to === "string" && typeof from === "string")
+        next.set(normalizeSyncPath(to).path, normalizeSyncPath(from).path);
+    this.isolations = next;
+  }
+  private persistIsolations() {
+    if (!this.store) return Promise.resolve();
+    const snapshot = Object.fromEntries(this.isolations);
+    const store = this.store;
+    const run = this.persistChain.then(() => store.setIsolations(snapshot));
+    this.persistChain = run.catch(() => {});
+    return run;
+  }
   setScope(scope: ReturnType<typeof createScopePolicy>) {
     this.scope = scope;
   }
@@ -122,6 +147,7 @@ export class VaultAdapter implements Disk {
       if (source === undefined || this.isolations.has(normTo)) return;
       this.isolations.delete(normFrom);
       this.isolations.set(normTo, source);
+      this.persistIsolations().catch(() => {});
     };
     plugin.registerEvent(
       vault.on("modify", (f) => {
@@ -140,7 +166,8 @@ export class VaultAdapter implements Disk {
         const size = statSize(f);
         if (size === undefined) return;
         send(f.path, true, undefined, size);
-        this.isolations.delete(normalizeSyncPath(f.path).path);
+        if (this.isolations.delete(normalizeSyncPath(f.path).path))
+          this.persistIsolations().catch(() => {});
       })
     );
     plugin.registerEvent(
@@ -193,9 +220,11 @@ export class VaultAdapter implements Disk {
     const key = normalizeSyncPath(to).path;
     this.isolations.set(key, normalizeSyncPath(from).path);
     try {
+      await this.persistIsolations();
       await this.app.vault.rename(item, to);
     } catch (err) {
       this.isolations.delete(key);
+      await this.persistIsolations().catch(() => {});
       throw err;
     }
     this.onIsolationPaths?.(

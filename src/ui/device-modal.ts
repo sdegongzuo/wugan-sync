@@ -99,8 +99,8 @@ export class DeviceModal extends Modal {
           ? `最后发布 ${formatRelative(device.lastActiveAtMs)}`
           : "尚无发布记录",
         device.lastSeenAtMs
-          ? `最后在线 ${formatRelative(device.lastSeenAtMs)}`
-          : "尚无在线记录",
+          ? `最后登记在线 ${formatRelative(device.lastSeenAtMs)}`
+          : "尚无在线登记",
         status,
       ].join(" · ");
       const row = new Setting(list).setName(label).setDesc(desc);

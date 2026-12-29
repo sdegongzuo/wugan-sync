@@ -579,3 +579,165 @@ test("oversized and excluded files are never read by cycle or reconcile", async 
   stateA.close();
   stateB.close();
 });
+
+test("scope reconcile keeps local edits made during blob download and records conflict", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const filesA = new Map([["archive/x.md", "v1"]]);
+  const diskA = scopedDisk(filesA, createScopePolicy());
+  const stateA = await StateStore.open("scope-race-a");
+  const engA = await SyncEngine.open(remote, stateA, session, diskA.disk);
+  await new Cycle(engA, diskA.disk).run(signal);
+
+  const filesB = new Map<string, string>();
+  const diskB = scopedDisk(filesB, createScopePolicy());
+  const stateB = await StateStore.open("scope-race-b");
+  const engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("archive/x.md")).toBe("v1");
+
+  diskB.setPolicy(createScopePolicy({ ignorePrefixes: ["archive"] }));
+  filesA.set("archive/x.md", "v2");
+  const cycleA = new Cycle(engA, diskA.disk);
+  cycleA.notify("archive/x.md");
+  await cycleA.run(signal);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("archive/x.md")).toBe("v1");
+
+  diskB.setPolicy(createScopePolicy());
+  const originalGet = remote.get.bind(remote);
+  let edited = false;
+  remote.get = async (key, opts) => {
+    const result = await originalGet(key, opts);
+    if (!edited && key.startsWith("wugan/blobs/")) {
+      edited = true;
+      filesB.set("archive/x.md", "local edit");
+    }
+    return result;
+  };
+  const commitsBefore = remote.calls.filter(
+    (c) => c.method === "put" && c.key.includes("/commits/")
+  ).length;
+  expect(await engB.reconcileScope()).toBe(0);
+  expect(edited).toBe(true);
+  expect(filesB.get("archive/x.md")).toBe("local edit");
+  expect(await stateB.getScopeSkipped()).toHaveProperty("archive/x.md");
+  expect(await engB.reconcileScope()).toBe(0);
+  expect(
+    [...stateB.conflicts.values()].some(
+      (c) => c.path === "archive/x.md" && c.mode === "local-held"
+    )
+  ).toBe(true);
+  expect(await stateB.getScopeSkipped()).toEqual({});
+  expect(
+    remote.calls.filter(
+      (c) => c.method === "put" && c.key.includes("/commits/")
+    ).length
+  ).toBe(commitsBefore);
+  stateA.close();
+  stateB.close();
+});
+
+test("scope reconcile never resurrects an ordinary local deletion", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const files = new Map([
+    ["keep.md", "keep"],
+    ["deleted.md", "gone"],
+  ]);
+  const disk = scopedDisk(files, createScopePolicy());
+  const state = await StateStore.open("scope-delete-local");
+  const engine = await SyncEngine.open(remote, state, session, disk.disk);
+  await new Cycle(engine, disk.disk).run(signal);
+  files.delete("deleted.md");
+  expect(await engine.reconcileScope()).toBe(0);
+  expect(files.has("deleted.md")).toBe(false);
+  expect(state.files.has("deleted.md")).toBe(true);
+  await new Cycle(engine, disk.disk).run(signal);
+  expect(state.files.has("deleted.md")).toBe(false);
+  state.close();
+});
+
+test("cycle reconciles persisted scope skips before scanning dirty paths after restart", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const filesA = new Map([["archive/g.md", "v1"]]);
+  const diskA = scopedDisk(filesA, createScopePolicy());
+  const stateA = await StateStore.open("scope-restart-a");
+  const engA = await SyncEngine.open(remote, stateA, session, diskA.disk);
+  await new Cycle(engA, diskA.disk).run(signal);
+
+  const filesB = new Map<string, string>();
+  const diskB = scopedDisk(filesB, createScopePolicy());
+  let stateB = await StateStore.open("scope-restart-b");
+  const engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("archive/g.md")).toBe("v1");
+
+  diskB.setPolicy(createScopePolicy({ ignorePrefixes: ["archive"] }));
+  filesA.set("archive/g.md", "v2");
+  const cycleA = new Cycle(engA, diskA.disk);
+  cycleA.notify("archive/g.md");
+  await cycleA.run(signal);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("archive/g.md")).toBe("v1");
+  stateB.close();
+
+  diskB.setPolicy(createScopePolicy());
+  stateB = await StateStore.open("scope-restart-b");
+  const restarted = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  const commitsBefore = remote.calls.filter(
+    (c) => c.method === "put" && c.key.includes("/commits/")
+  ).length;
+  await new Cycle(restarted, diskB.disk).run(signal);
+  expect(filesB.get("archive/g.md")).toBe("v2");
+  expect(await stateB.getScopeSkipped()).toEqual({});
+  expect(
+    remote.calls.filter(
+      (c) => c.method === "put" && c.key.includes("/commits/")
+    ).length
+  ).toBe(commitsBefore);
+  stateA.close();
+  stateB.close();
+});
+
+test("inbound small update never reads an oversized local file", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const big = "b".repeat(1024 * 1024 + 1);
+  const filesA = new Map([["a.bin", "s1"]]);
+  const diskA = scopedDisk(filesA, createScopePolicy({ maxFileSizeMb: 1 }));
+  const stateA = await StateStore.open("scope-inbound-size-a");
+  const engA = await SyncEngine.open(remote, stateA, session, diskA.disk);
+  await new Cycle(engA, diskA.disk).run(signal);
+
+  const filesB = new Map<string, string>();
+  const diskB = scopedDisk(filesB, createScopePolicy({ maxFileSizeMb: 1 }));
+  const stateB = await StateStore.open("scope-inbound-size-b");
+  const engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("a.bin")).toBe("s1");
+
+  filesB.set("a.bin", big);
+  filesA.set("a.bin", "s2");
+  const cycleA = new Cycle(engA, diskA.disk);
+  cycleA.notify("a.bin");
+  await cycleA.run(signal);
+  const readsBefore = diskB.reads.length;
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(diskB.reads.slice(readsBefore)).not.toContain("a.bin");
+  expect(filesB.get("a.bin")).toBe(big);
+  expect(stateB.files.get("a.bin")?.blob.plainSha256).toBe(
+    await sha256(utf8("s2"))
+  );
+  stateA.close();
+  stateB.close();
+});

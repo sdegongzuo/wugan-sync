@@ -52,6 +52,10 @@ export async function applyCommit(
     disk.exceedsLimit?.(size, path) === true;
   const readDisk = (path: string) =>
     scopeIgnored(path) ? Promise.resolve(null) : disk.read?.(path);
+  const oversizedLocal = async (path: string) => {
+    const size = await disk.size?.(path);
+    return size !== null && size !== undefined && scopeExceeds(size, path);
+  };
   const skipped = new Map(Object.entries(await state.getScopeSkipped()));
   let skippedDirty = false;
   const recordSkip = (
@@ -210,6 +214,10 @@ export async function applyCommit(
           op.to
         );
     }
+    if (!scopeIgnored(path) && (await oversizedLocal(path))) {
+      acceptApplied(op);
+      continue;
+    }
     const actual = await readDisk(path);
     const digest = actual
       ? await sha256(actual.data)
@@ -234,6 +242,10 @@ export async function applyCommit(
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
       const targetRow = state.files.get(op.to);
+      if (await oversizedLocal(op.to)) {
+        acceptApplied(op);
+        continue;
+      }
       const targetActual = await readDisk(op.to);
       const materializedRename = () => {
         clearSkipped(op.to);

@@ -344,16 +344,19 @@ export async function resume(
         await state.commit({ removeOutbox: [row.seq] });
         continue;
       }
-      await state.commit({ removeOutbox: [row.seq] });
-      const changes = await rebuildChanges(engine, row, signal);
-      if (changes.length)
-        await publishMany(engine, changes, signal, resolutionRecovery);
-      continue;
+      if (row.commitSent !== true) {
+        await state.commit({ removeOutbox: [row.seq] });
+        const changes = await rebuildChanges(engine, row, signal);
+        if (changes.length)
+          await publishMany(engine, changes, signal, resolutionRecovery);
+        continue;
+      }
     }
     let sources: Bytes[] | undefined;
     let mtimeMs: number | undefined;
     if (
       !exists &&
+      row.commitSent !== true &&
       (row.blobs.length || (row.ops?.length ?? 0)) &&
       Date.now() - row.createdAtMs >= 30 * 86400000
     ) {
@@ -576,6 +579,10 @@ async function advance(
   if (row.state === "BlobsUploaded") {
     checkAbort(signal);
     await assertActive(engine, signal);
+    if (!row.commitSent) {
+      row.commitSent = true;
+      await state.commit({ outbox: [row] });
+    }
     try {
       await remote.put(commitKey(deviceId, seq), bytes.buffer, binary, {
         signal,

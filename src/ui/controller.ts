@@ -148,6 +148,7 @@ export class Controller implements Actions {
   private deduper = new NoticeDeduper(60_000);
   private devices = new Map<string, DeviceInfo>();
   private preparedEngine?: SyncEngine;
+  private lastProfileAt = 0;
   private platformName() {
     if (Platform.isWin) return "windows";
     if (Platform.isMacOS) return "macos";
@@ -192,7 +193,7 @@ export class Controller implements Actions {
       this.status.setAttr("role", "button");
       this.status.addEventListener("click", () => this.onStatusClick());
     }
-    this.disk = new VaultAdapter(plugin.app);
+    this.disk = new VaultAdapter(plugin.app, state);
     this.disk.onIsolation = (from, to) => {
       const summary = `本地与远端存在文件/文件夹同名冲突，已隔离「${from}」为「${to}」`;
       this.log.add({ level: "warn", summary, paths: [from, to] });
@@ -206,6 +207,7 @@ export class Controller implements Actions {
     };
   }
   async init() {
+    await this.disk.load();
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
     this.settings = publicSettings(stored ?? {});
     this.applyDiskScope();
@@ -310,6 +312,12 @@ export class Controller implements Actions {
             summary: `同步完成：推送 ${summary.pushed}，拉取 ${summary.pulled}`,
           });
         if (summary.conflicts.length) this.notifyConflicts(summary.conflicts);
+        if (Date.now() - this.lastProfileAt >= 300000) {
+          try {
+            await ensureOwnProfile(engine, this.platformName(), signal);
+            this.lastProfileAt = Date.now();
+          } catch {}
+        }
         if (cycle.pending) this.scheduler?.edit(false);
         this.renderStatus();
         return summary;
@@ -328,6 +336,7 @@ export class Controller implements Actions {
     this.preparedEngine = engine;
     try {
       await ensureOwnProfile(engine, this.platformName());
+      this.lastProfileAt = Date.now();
     } catch {}
     await this.refreshDevices();
     if (this.engine !== engine || !this.scheduler) return;

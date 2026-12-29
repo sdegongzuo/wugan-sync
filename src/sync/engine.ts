@@ -244,7 +244,7 @@ export class SyncEngine {
           .map((entry) => entry.path)
       );
       const conflicts: ConflictEntry[] = [];
-      const local: { path: string; data: Bytes; mtimeMs: number }[] = [];
+      const local: { path: string; mtimeMs: number; size: number }[] = [];
       let skippedDirty = false;
       let restored = 0;
       const clearSkip = (path: string) => {
@@ -255,7 +255,7 @@ export class SyncEngine {
       };
       const queueLocal = (path: string, data: Bytes, mtimeMs: number) => {
         if (!local.some((item) => item.path === path))
-          local.push({ path, data, mtimeMs });
+          local.push({ path, mtimeMs, size: data.length });
       };
       const readSafe = async (path: string, remoteSize?: number) => {
         if (held.has(path) || disk.ignored?.(path)) return { skip: true };
@@ -273,11 +273,10 @@ export class SyncEngine {
           return { skip: true };
         return { skip: false, actual };
       };
-      const materialize = async (row: {
-        path: string;
-        mtimeMs: number;
-        blob: BlobRef;
-      }) => {
+      const materialize = async (
+        row: { path: string; mtimeMs: number; blob: BlobRef },
+        expected: string | null
+      ) => {
         const bytes = await unpackFile(
           session.keys,
           session.vaultId,
@@ -286,10 +285,11 @@ export class SyncEngine {
         );
         checkAbort(signal);
         const checked = await readSafe(row.path, row.blob.plainSize);
-        if (checked.skip) return;
-        const expected = checked.actual
+        if (checked.skip) return false;
+        const digest = checked.actual
           ? await sha256(checked.actual.data)
           : null;
+        if (digest !== expected) return false;
         await disk.apply?.(
           {
             kind: "put",
@@ -301,6 +301,7 @@ export class SyncEngine {
           expected
         );
         restored++;
+        return true;
       };
       for (const [path, entry] of Object.entries(skipped)) {
         checkAbort(signal);
@@ -338,8 +339,7 @@ export class SyncEngine {
         const digest = actual ? await sha256(actual.data) : null;
         if (row) {
           if (!actual) {
-            await materialize(row);
-            clearSkip(path);
+            if (await materialize(row, null)) clearSkip(path);
             continue;
           }
           if (digest === row.blob.plainSha256) {
@@ -350,8 +350,7 @@ export class SyncEngine {
             entry.materializedSha256 !== null &&
             digest === entry.materializedSha256
           ) {
-            await materialize(row);
-            clearSkip(path);
+            if (await materialize(row, digest)) clearSkip(path);
             continue;
           }
           const id = conflictId(path, row.lastCommit.deviceId, "edit");
@@ -396,25 +395,6 @@ export class SyncEngine {
         clearSkip(path);
         queueLocal(path, actual.data, actual.mtimeMs);
       }
-      for (const row of [...state.files.values()]) {
-        checkAbort(signal);
-        if (held.has(row.path) || row.path in skipped) continue;
-        if (
-          disk.ignored(row.path) ||
-          disk.exceedsLimit(row.blob.plainSize, row.path)
-        )
-          continue;
-        const checked = await readSafe(row.path, row.blob.plainSize);
-        if (checked.skip) continue;
-        const actual = checked.actual;
-        if (!actual) {
-          await materialize(row);
-          continue;
-        }
-        const digest = await sha256(actual.data);
-        if (digest !== row.blob.plainSha256)
-          queueLocal(row.path, actual.data, actual.mtimeMs);
-      }
       if (skippedDirty || conflicts.length)
         await state.commit({
           ...(skippedDirty ? { scopeSkipped: skipped } : {}),
@@ -426,7 +406,7 @@ export class SyncEngine {
           this,
           local.map((item) => ({
             path: item.path,
-            data: item.data,
+            size: item.size,
             mtimeMs: item.mtimeMs,
           })),
           signal

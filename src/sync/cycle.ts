@@ -158,6 +158,8 @@ export class Cycle {
     for (const id of report.resolvedConflicts) this.carriedConflicts.delete(id);
     for (const record of report.conflicts)
       this.carriedConflicts.set(record.id, record);
+    if (Object.keys(await e.state.getScopeSkipped()).length)
+      await e.reconcileScope(signal);
     const held = new Set<string>();
     const autoCleared: string[] = [];
     const rebasedFiles: {
