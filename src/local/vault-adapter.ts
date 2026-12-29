@@ -31,6 +31,48 @@ type IsolationStore = {
   getIsolations(): Promise<Record<string, string>>;
   setIsolations(value: Record<string, string>): Promise<void>;
 };
+function resolveIn(map: Map<string, string>, path: string) {
+  let current = path;
+  for (let i = 0; i < 100; i++) {
+    let bestTo = "";
+    let bestFrom = "";
+    for (const [to, from] of map) {
+      if (
+        (current === to || current.startsWith(`${to}/`)) &&
+        to.length > bestTo.length
+      ) {
+        bestTo = to;
+        bestFrom = from;
+      }
+    }
+    if (!bestTo) return current;
+    current = bestFrom + current.slice(bestTo.length);
+  }
+  return current;
+}
+function moveMappings(map: Map<string, string>, from: string, to: string) {
+  let changed = false;
+  for (const [key, value] of [...map.entries()]) {
+    let nextKey: string | null = null;
+    if (key === from) nextKey = to;
+    else if (key.startsWith(`${from}/`)) nextKey = to + key.slice(from.length);
+    if (nextKey === null) continue;
+    map.delete(key);
+    map.set(nextKey, value);
+    changed = true;
+  }
+  return changed;
+}
+function removeMappings(map: Map<string, string>, from: string) {
+  let changed = false;
+  for (const key of [...map.keys()]) {
+    if (key === from || key.startsWith(`${from}/`)) {
+      map.delete(key);
+      changed = true;
+    }
+  }
+  return changed;
+}
 export class VaultAdapter implements Disk {
   readonly guard = new EditorGuard();
   onIsolation?: (from: string, to: string) => void;
@@ -38,6 +80,7 @@ export class VaultAdapter implements Disk {
   private scope?: ReturnType<typeof createScopePolicy>;
   private isolations = new Map<string, string>();
   private persistChain: Promise<void> = Promise.resolve();
+  private isolationPersistFailed = false;
   constructor(
     private app: App,
     private store?: IsolationStore
@@ -49,14 +92,24 @@ export class VaultAdapter implements Disk {
     for (const [to, from] of Object.entries(saved))
       if (typeof to === "string" && typeof from === "string")
         next.set(normalizeSyncPath(to).path, normalizeSyncPath(from).path);
-    this.isolations = next;
+    const flattened = new Map<string, string>();
+    for (const [to, from] of next) flattened.set(to, resolveIn(next, from));
+    this.isolations = flattened;
+    this.isolationPersistFailed = false;
   }
   private persistIsolations() {
     if (!this.store) return Promise.resolve();
     const snapshot = Object.fromEntries(this.isolations);
     const store = this.store;
     const run = this.persistChain.then(() => store.setIsolations(snapshot));
-    this.persistChain = run.catch(() => {});
+    this.persistChain = run.then(
+      () => {
+        this.isolationPersistFailed = false;
+      },
+      () => {
+        this.isolationPersistFailed = true;
+      }
+    );
     return run;
   }
   setScope(scope: ReturnType<typeof createScopePolicy>) {
@@ -72,13 +125,8 @@ export class VaultAdapter implements Disk {
   }
   ignored(path: string) {
     if (this.baseIgnored(path)) return true;
-    for (const [to, from] of this.isolations) {
-      if (path === to || path.startsWith(`${to}/`)) {
-        const source = from + path.slice(to.length);
-        if (this.baseIgnored(source)) return true;
-      }
-    }
-    return false;
+    const resolved = resolveIn(this.isolations, path);
+    return resolved !== path && this.baseIgnored(resolved);
   }
   exceedsLimit(size: number, path = "") {
     return this.scope ? this.scope.exceedsLimit(size, path) : false;
@@ -129,6 +177,7 @@ export class VaultAdapter implements Disk {
       old?: string,
       size?: number
     ) => {
+      if (this.isolationPersistFailed) return;
       if (!outOfScope(p, size))
         notify(
           normalizeSyncPath(p).path,
@@ -140,14 +189,11 @@ export class VaultAdapter implements Disk {
       else if (old && !outOfScope(old, size))
         notify(normalizeSyncPath(old).path, true);
     };
-    const relocate = (from: string, to: string) => {
+    const relocate = async (from: string, to: string) => {
       const normFrom = normalizeSyncPath(from).path;
       const normTo = normalizeSyncPath(to).path;
-      const source = this.isolations.get(normFrom);
-      if (source === undefined || this.isolations.has(normTo)) return;
-      this.isolations.delete(normFrom);
-      this.isolations.set(normTo, source);
-      this.persistIsolations().catch(() => {});
+      if (!moveMappings(this.isolations, normFrom, normTo)) return;
+      await this.persistIsolations().catch(() => {});
     };
     plugin.registerEvent(
       vault.on("modify", (f) => {
@@ -162,24 +208,27 @@ export class VaultAdapter implements Disk {
       })
     );
     plugin.registerEvent(
-      vault.on("delete", (f) => {
+      vault.on("delete", async (f) => {
+        const norm = normalizeSyncPath(f.path).path;
+        if (removeMappings(this.isolations, norm))
+          await this.persistIsolations().catch(() => {});
         const size = statSize(f);
         if (size === undefined) return;
         send(f.path, true, undefined, size);
-        if (this.isolations.delete(normalizeSyncPath(f.path).path))
-          this.persistIsolations().catch(() => {});
       })
     );
     plugin.registerEvent(
-      vault.on("rename", (f, old) => {
+      vault.on("rename", async (f, old) => {
+        await relocate(old, f.path);
         const size = statSize(f);
         if (size === undefined) return;
-        relocate(old, f.path);
         send(f.path, true, old, size);
       })
     );
   }
   list() {
+    if (this.isolationPersistFailed)
+      throw new Error("Isolation mapping persistence failed");
     return this.app.vault
       .getFiles()
       .filter((f) => !this.ignored(f.path))
@@ -218,12 +267,16 @@ export class VaultAdapter implements Disk {
       : [];
     const to = this.isolationName(from, folder);
     const key = normalizeSyncPath(to).path;
-    this.isolations.set(key, normalizeSyncPath(from).path);
+    const normFrom = normalizeSyncPath(from).path;
+    const source = resolveIn(this.isolations, normFrom);
+    const snapshot = new Map(this.isolations);
+    moveMappings(this.isolations, normFrom, key);
+    this.isolations.set(key, source);
     try {
       await this.persistIsolations();
       await this.app.vault.rename(item, to);
     } catch (err) {
-      this.isolations.delete(key);
+      this.isolations = snapshot;
       await this.persistIsolations().catch(() => {});
       throw err;
     }

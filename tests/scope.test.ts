@@ -741,3 +741,121 @@ test("inbound small update never reads an oversized local file", async () => {
   stateA.close();
   stateB.close();
 });
+test("cycle skips remaining reconcile markers instead of pushing race edits", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const filesA = new Map([["archive/r.md", "v1"]]);
+  const diskA = scopedDisk(filesA, createScopePolicy());
+  const stateA = await StateStore.open("scope-cycle-race-a");
+  const engA = await SyncEngine.open(remote, stateA, session, diskA.disk);
+  await new Cycle(engA, diskA.disk).run(signal);
+
+  const filesB = new Map<string, string>();
+  const diskB = scopedDisk(filesB, createScopePolicy());
+  let stateB = await StateStore.open("scope-cycle-race-b");
+  let engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("archive/r.md")).toBe("v1");
+
+  diskB.setPolicy(createScopePolicy({ ignorePrefixes: ["archive"] }));
+  filesA.set("archive/r.md", "v2");
+  const cycleA = new Cycle(engA, diskA.disk);
+  cycleA.notify("archive/r.md");
+  await cycleA.run(signal);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(await stateB.getScopeSkipped()).toHaveProperty("archive/r.md");
+  expect(filesB.get("archive/r.md")).toBe("v1");
+  const commitsBefore = remote.calls.filter(
+    (c) => c.method === "put" && c.key.includes("/commits/")
+  ).length;
+
+  stateB.close();
+  diskB.setPolicy(createScopePolicy());
+  stateB = await StateStore.open("scope-cycle-race-b");
+  engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  const originalGet = remote.get.bind(remote);
+  let edited = false;
+  remote.get = async (key, opts) => {
+    const result = await originalGet(key, opts);
+    if (!edited && key.startsWith("wugan/blobs/")) {
+      edited = true;
+      filesB.set("archive/r.md", "v3-local-edit");
+    }
+    return result;
+  };
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(edited).toBe(true);
+  expect(filesB.get("archive/r.md")).toBe("v3-local-edit");
+  expect(await stateB.getScopeSkipped()).toHaveProperty("archive/r.md");
+  expect(
+    remote.calls.filter(
+      (c) => c.method === "put" && c.key.includes("/commits/")
+    ).length
+  ).toBe(commitsBefore);
+
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(
+    [...stateB.conflicts.values()].some(
+      (c) => c.path === "archive/r.md" && c.mode === "local-held"
+    )
+  ).toBe(true);
+  expect(await stateB.getScopeSkipped()).toEqual({});
+  expect(
+    remote.calls.filter(
+      (c) => c.method === "put" && c.key.includes("/commits/")
+    ).length
+  ).toBe(commitsBefore);
+  stateA.close();
+  stateB.close();
+});
+
+test("oversized inbound update keeps skip baseline and materializes after widening", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const big = "b".repeat(1024 * 1024 + 1);
+  const filesA = new Map([["a.bin", big]]);
+  const diskA = scopedDisk(filesA, createScopePolicy({ maxFileSizeMb: 2 }));
+  const stateA = await StateStore.open("scope-oversized-inbound-a");
+  const engA = await SyncEngine.open(remote, stateA, session, diskA.disk);
+  await new Cycle(engA, diskA.disk).run(signal);
+
+  const filesB = new Map<string, string>();
+  const diskB = scopedDisk(filesB, createScopePolicy({ maxFileSizeMb: 2 }));
+  const stateB = await StateStore.open("scope-oversized-inbound-b");
+  const engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("a.bin")).toBe(big);
+
+  diskB.setPolicy(createScopePolicy({ maxFileSizeMb: 1 }));
+  filesA.set("a.bin", "s2");
+  const cycleA = new Cycle(engA, diskA.disk);
+  cycleA.notify("a.bin");
+  await cycleA.run(signal);
+  const readsBefore = diskB.reads.length;
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(diskB.reads.slice(readsBefore)).not.toContain("a.bin");
+  expect(filesB.get("a.bin")).toBe(big);
+  expect(stateB.files.get("a.bin")?.blob.plainSha256).toBe(
+    await sha256(utf8("s2"))
+  );
+  expect(await stateB.getScopeSkipped()).toHaveProperty("a.bin");
+  const commitsBefore = remote.calls.filter(
+    (c) => c.method === "put" && c.key.includes("/commits/")
+  ).length;
+
+  diskB.setPolicy(createScopePolicy({ maxFileSizeMb: 2 }));
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.get("a.bin")).toBe("s2");
+  expect(await stateB.getScopeSkipped()).toEqual({});
+  expect(
+    remote.calls.filter(
+      (c) => c.method === "put" && c.key.includes("/commits/")
+    ).length
+  ).toBe(commitsBefore);
+  stateA.close();
+  stateB.close();
+});

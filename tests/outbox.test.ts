@@ -300,6 +300,7 @@ test("excluded paths in an unpublished outbox task are dropped without reads", a
   ).rejects.toThrow("offline");
   remote.before = undefined;
   expect(await state.outbox()).toHaveLength(1);
+  expect((await state.outbox())[0].commitSent).toBe(false);
   excluded.add("secret/x.md");
   const readsBefore = reads.length;
   await e.recover();
@@ -367,6 +368,65 @@ test("delayed excluded commit PUT keeps original sequence identity", async () =>
   });
   const [row] = await state.outbox();
   expect(row.commitSent).toBe(true);
+  excluded.add("a.md");
+  await e.recover();
+  expect(await state.outbox()).toEqual([]);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(1);
+  await delayed?.();
+  files.set("b.md", utf8("b2"));
+  await e.push("b.md", utf8("b2"), 2);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(2);
+  expect(await state.outbox()).toEqual([]);
+  expect(await remote.list("wugan/commits/")).toHaveLength(2);
+  state.close();
+});
+test("legacy blobs-uploaded outbox without commitSent keeps sequence identity", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("legacy-commit");
+  const files = new Map([
+    ["a.md", utf8("a")],
+    ["b.md", utf8("b")],
+  ]);
+  const excluded = new Set<string>();
+  const disk = {
+    async apply() {},
+    async read(path: string) {
+      if (excluded.has(path)) throw new Error("read excluded");
+      const data = files.get(path);
+      return data ? { data, mtimeMs: 1 } : null;
+    },
+    ignored: (path: string) => excluded.has(path),
+    exceedsLimit: () => false,
+    size: (path: string) => {
+      const data = files.get(path);
+      return data ? data.length : null;
+    },
+  };
+  const e = await SyncEngine.open(remote, state, session, disk);
+  const original = remote.put.bind(remote);
+  let delayed: (() => Promise<void>) | undefined;
+  let intercepted = false;
+  remote.put = async (key, body, contentType, options) => {
+    if (!intercepted && key === commitKey(e.deviceId, 1)) {
+      intercepted = true;
+      const captured = body.slice(0);
+      delayed = async () => {
+        try {
+          await original(key, captured, contentType, options);
+        } catch {}
+      };
+      throw new RemoteError(408);
+    }
+    return original(key, body, contentType, options);
+  };
+  await expect(e.push("a.md", utf8("a"), 1)).rejects.toMatchObject({
+    status: 408,
+  });
+  const [row] = await state.outbox();
+  expect(row.commitSent).toBe(true);
+  const { commitSent: _sent, ...legacy } = row;
+  await state.commit({ outbox: [legacy] });
+  expect((await state.outbox())[0].commitSent).toBeUndefined();
   excluded.add("a.md");
   await e.recover();
   expect(await state.outbox()).toEqual([]);

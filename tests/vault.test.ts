@@ -144,6 +144,7 @@ function fakeVault(initial: Record<string, string>) {
       folders.add(dir);
     }
   };
+  const handlers = new Map<string, (file: never, old?: string) => unknown>();
   for (const [path, text] of Object.entries(initial)) {
     const data = utf8(text);
     ensureParents(path);
@@ -163,8 +164,15 @@ function fakeVault(initial: Record<string, string>) {
         return;
       }
       const from = item.path;
+      item.path = to;
       folders.delete(from);
       folders.add(to);
+      for (const folder of [...folders]) {
+        if (folder.startsWith(`${from}/`)) {
+          folders.delete(folder);
+          folders.add(to + folder.slice(from.length));
+        }
+      }
       for (const file of [...files.values()]) {
         if (file.path.startsWith(`${from}/`)) {
           const next = to + file.path.slice(from.length);
@@ -210,7 +218,10 @@ function fakeVault(initial: Record<string, string>) {
       file.data = next;
       file.stat = { mtime: options?.mtime ?? 0, size: next.length };
     },
-    on: () => ({}),
+    on: (event: string, cb: (file: never, old?: string) => unknown) => {
+      handlers.set(event, cb);
+      return {};
+    },
   };
   const app = {
     vault,
@@ -221,7 +232,7 @@ function fakeVault(initial: Record<string, string>) {
       },
     },
   } as unknown as App;
-  return { app, files, folders };
+  return { app, files, folders, handlers };
 }
 test("persisted isolation mapping protects ignored sources after restart", async () => {
   const local = fakeVault({
@@ -320,6 +331,147 @@ test("failed isolation rename rolls back persisted mapping", async () => {
   expect(await store.getIsolations()).toEqual({});
   expect(local.files.has("docs/note.md")).toBe(true);
   store.close();
+});
+test("double isolation keeps final original mapping after restart and cycles no private paths", async () => {
+  const local = fakeVault({
+    "docs/private/secret.md": "secret",
+    "docs/note.md": "note",
+  });
+  const scope = createScopePolicy({ ignorePrefixes: ["docs/private"] });
+  const appId = "vault-isolation-double";
+  const hash = "0".repeat(64);
+  const put = (path: string, text: string) => ({
+    kind: "put" as const,
+    path,
+    blob: {
+      kind: "single" as const,
+      blobId: hash,
+      plainSha256: hash,
+      plainSize: utf8(text).length,
+      cipherSize: 37,
+    },
+    mtimeMs: 5,
+  });
+  const store1 = await StateStore.open(appId);
+  const d1 = new VaultAdapter(local.app, store1);
+  await d1.load();
+  d1.setScope(scope);
+  await d1.apply(put("docs", "remote docs"), utf8("remote docs"));
+  const first = "docs (冲突隔离)";
+  expect((await store1.getIsolations())[first]).toBe("docs");
+  await d1.apply(put(first, "remote isolated"), utf8("remote isolated"));
+  const second = "docs (冲突隔离) (冲突隔离)";
+  expect((await store1.getIsolations())[second]).toBe("docs");
+  const privatePath = `${second}/private/secret.md`;
+  expect(local.files.has(privatePath)).toBe(true);
+  expect(d1.ignored(privatePath)).toBe(true);
+  expect(d1.list().map((f) => f.path)).not.toContain(privatePath);
+  await expect(d1.read(privatePath)).rejects.toThrow("Protected local path");
+  store1.close();
+
+  const store2 = await StateStore.open(appId);
+  const d2 = new VaultAdapter(local.app, store2);
+  await d2.load();
+  d2.setScope(scope);
+  expect(d2.ignored(privatePath)).toBe(true);
+  expect(d2.list().map((f) => f.path)).not.toContain(privatePath);
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const engine = await SyncEngine.open(remote, store2, session, d2);
+  await new Cycle(engine, d2).run(new AbortController().signal);
+  expect(
+    [...store2.files.keys()].some((p) => p.endsWith("private/secret.md"))
+  ).toBe(false);
+  const commits = await remote.list("wugan/commits/");
+  expect(commits.length).toBeGreaterThan(0);
+  let hasAllowedNote = false;
+  for (const obj of commits) {
+    const raw = await remote.get(obj.key);
+    if (!raw) throw new Error("missing commit");
+    const c = await readCommit(
+      session,
+      new Uint8Array(raw.body),
+      engine.deviceId,
+      1
+    );
+    expect(
+      c.ops.some((op) => JSON.stringify(op).includes("private/secret.md"))
+    ).toBe(false);
+    if (c.ops.some((op) => op.kind === "put" && op.path.endsWith("/note.md")))
+      hasAllowedNote = true;
+  }
+  expect(hasAllowedNote).toBe(true);
+  store2.close();
+});
+test("folder rename moves persisted isolation mappings and blocks on persistence failure", async () => {
+  const local = fakeVault({
+    "docs/private/secret.md": "secret",
+    "docs (冲突隔离)/note.md": "note",
+  });
+  const store = await StateStore.open("vault-isolation-dir-rename");
+  await store.setIsolations({
+    "docs (冲突隔离)": "docs/private",
+    "docs (冲突隔离)/sub (冲突隔离)": "docs/private/sub",
+  });
+  const d = new VaultAdapter(local.app, store);
+  await d.load();
+  d.setScope(createScopePolicy({ ignorePrefixes: ["docs/private"] }));
+  const notified: string[] = [];
+  vi.stubGlobal("document", {});
+  const plugin = {
+    registerDomEvent: () => {},
+    registerEvent: () => {},
+  } as unknown as Plugin;
+  d.watch(plugin, (path) => notified.push(path));
+  expect(d.ignored("docs (冲突隔离)/secret.md")).toBe(true);
+  const folder = local.app.vault.getAbstractFileByPath("docs (冲突隔离)");
+  if (!folder) throw new Error("missing folder");
+  await (
+    local.app.vault as unknown as {
+      rename: (f: unknown, p: string) => Promise<void>;
+    }
+  ).rename(folder, "moved");
+  await (
+    local.handlers.get("rename") as
+      | ((f: unknown, old?: string) => Promise<void>)
+      | undefined
+  )?.(folder, "docs (冲突隔离)");
+  expect(await store.getIsolations()).toEqual({
+    moved: "docs/private",
+    "moved/sub (冲突隔离)": "docs/private/sub",
+  });
+  expect(d.ignored("moved/secret.md")).toBe(true);
+  expect(d.ignored("moved/sub (冲突隔离)/secret.md")).toBe(true);
+  await (
+    local.handlers.get("delete") as ((f: unknown) => Promise<void>) | undefined
+  )?.(folder);
+  expect(await store.getIsolations()).toEqual({});
+  store.close();
+
+  const failing = {
+    getIsolations: async () => ({ "pack (冲突隔离)": "pack" }),
+    setIsolations: async () => {
+      throw new Error("disk full");
+    },
+  };
+  const d2 = new VaultAdapter(local.app, failing);
+  await d2.load();
+  const notified2: string[] = [];
+  d2.watch(plugin, (path) => notified2.push(path));
+  const file = local.app.vault.getAbstractFileByPath("moved/note.md");
+  if (!file) throw new Error("missing file");
+  await (
+    local.handlers.get("rename") as
+      | ((f: unknown, old?: string) => Promise<void>)
+      | undefined
+  )?.(file, "pack (冲突隔离)");
+  expect(() => d2.list()).toThrow("Isolation mapping persistence failed");
+  await (
+    local.handlers.get("create") as ((f: unknown) => Promise<void>) | undefined
+  )?.(file);
+  expect(notified2).toEqual([]);
+  vi.unstubAllGlobals();
 });
 test("vault adapter isolates file/folder collisions before remote writes", async () => {
   const local = fakeVault({

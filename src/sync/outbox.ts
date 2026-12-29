@@ -46,6 +46,10 @@ async function assertActive(engine: SyncEngine, signal?: AbortSignal) {
   if (retired)
     throw new Error("当前设备已被标记遗失或淘汰，请重新同步以轮换身份");
 }
+function commitMayExist(row: OutboxEntry) {
+  if (row.commitSent !== undefined) return row.commitSent !== false;
+  return row.state !== "Preparing";
+}
 async function rowExcluded(engine: SyncEngine, row: OutboxEntry) {
   const { disk } = engine;
   for (const draft of row.blobs)
@@ -266,6 +270,7 @@ async function publishChunk(
     createdAtMs,
     blobs,
     ...(ops.length ? { ops } : {}),
+    commitSent: false,
     gcEpoch,
   };
   checkAbort(signal);
@@ -344,7 +349,7 @@ export async function resume(
         await state.commit({ removeOutbox: [row.seq] });
         continue;
       }
-      if (row.commitSent !== true) {
+      if (!commitMayExist(row)) {
         await state.commit({ removeOutbox: [row.seq] });
         const changes = await rebuildChanges(engine, row, signal);
         if (changes.length)
@@ -356,7 +361,7 @@ export async function resume(
     let mtimeMs: number | undefined;
     if (
       !exists &&
-      row.commitSent !== true &&
+      !commitMayExist(row) &&
       (row.blobs.length || (row.ops?.length ?? 0)) &&
       Date.now() - row.createdAtMs >= 30 * 86400000
     ) {
@@ -383,6 +388,13 @@ export async function resume(
       if (stale) {
         if (exists) throw new Error("Unexpected remote commit");
         checkAbort(signal);
+        if (commitMayExist(row)) {
+          throw new Error(
+            resolutionRecovery
+              ? "Frozen commit source changed during resolution"
+              : "Frozen commit source changed"
+          );
+        }
         if (resolutionRecovery) {
           if (row.commitBytes)
             throw new Error("Frozen commit source changed during resolution");

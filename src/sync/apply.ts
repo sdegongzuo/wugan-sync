@@ -215,7 +215,33 @@ export async function applyCommit(
         );
     }
     if (!scopeIgnored(path) && (await oversizedLocal(path))) {
-      acceptApplied(op);
+      if (op.kind === "rename") {
+        recordSkip(
+          op.from,
+          skipped.get(op.from)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "rename-source",
+          op.to
+        );
+        recordSkip(
+          op.to,
+          skipped.get(op.to)?.materializedSha256 ??
+            op.baseBlob?.plainSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "rename-target"
+        );
+      } else {
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          op.kind === "delete" ? "delete" : "put"
+        );
+      }
+      accepted.push(op);
       continue;
     }
     const actual = await readDisk(path);
@@ -243,7 +269,22 @@ export async function applyCommit(
       const base = op.baseBlob ?? prior?.blob;
       const targetRow = state.files.get(op.to);
       if (await oversizedLocal(op.to)) {
-        acceptApplied(op);
+        recordSkip(
+          op.from,
+          skipped.get(op.from)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "rename-source",
+          op.to
+        );
+        recordSkip(
+          op.to,
+          skipped.get(op.to)?.materializedSha256 ??
+            targetRow?.blob.plainSha256 ??
+            null,
+          "rename-target"
+        );
+        accepted.push(op);
         continue;
       }
       const targetActual = await readDisk(op.to);

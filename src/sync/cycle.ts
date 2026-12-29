@@ -60,12 +60,13 @@ export class Cycle {
     }
     return this.dirty.size;
   }
-  private async flushPending(signal: AbortSignal) {
+  private async flushPending(signal: AbortSignal, skipped: Set<string>) {
     const { e } = this;
     for (const row of await e.state.pending()) {
       checkAbort(signal);
       const op = row.op;
       if (op.kind === "rename") {
+        if (skipped.has(op.from) || skipped.has(op.to)) continue;
         const prior = e.state.files.get(op.from);
         if (
           !prior ||
@@ -78,12 +79,14 @@ export class Cycle {
         }
         await e.change({ kind: "rename", from: op.from, to: op.to }, signal);
       } else if (op.kind === "delete") {
+        if (skipped.has(op.path)) continue;
         if (!e.state.files.has(op.path) || (await this.outOfScope(op.path))) {
           await e.state.commit({ removePending: [row.opId] });
           continue;
         }
         await e.change({ kind: "delete", path: op.path }, signal);
       } else {
+        if (skipped.has(op.path)) continue;
         await e.state.commit({ removePending: [row.opId] });
         continue;
       }
@@ -94,12 +97,18 @@ export class Cycle {
     signal: AbortSignal,
     dirty: Set<string>,
     force: Set<string>,
-    held: Set<string>
+    held: Set<string>,
+    skipped: Set<string>
   ) {
     const candidates = this.disk
       .list()
       .filter((file) => {
-        if (dirty.has(file.path) || force.has(file.path) || held.has(file.path))
+        if (
+          dirty.has(file.path) ||
+          force.has(file.path) ||
+          held.has(file.path) ||
+          skipped.has(file.path)
+        )
           return false;
         if (
           this.disk.ignored?.(file.path) ||
@@ -160,6 +169,7 @@ export class Cycle {
       this.carriedConflicts.set(record.id, record);
     if (Object.keys(await e.state.getScopeSkipped()).length)
       await e.reconcileScope(signal);
+    const skipped = new Set(Object.keys(await e.state.getScopeSkipped()));
     const held = new Set<string>();
     const autoCleared: string[] = [];
     const rebasedFiles: {
@@ -207,7 +217,7 @@ export class Cycle {
     this.dirty = new Set();
     this.renames = new Map();
     try {
-      await this.flushPending(signal);
+      await this.flushPending(signal, skipped);
       const force = new Set(dirty);
       const coldStart = this.initial;
       if (this.initial) {
@@ -255,7 +265,8 @@ export class Cycle {
             dirty.add(file.path);
         }
       }
-      if (!coldStart) await this.sweepUnchanged(signal, dirty, force, held);
+      if (!coldStart)
+        await this.sweepUnchanged(signal, dirty, force, held, skipped);
       const changes: Change[] = [];
       const overlay = new Map<
         string,
@@ -274,6 +285,8 @@ export class Cycle {
         if (
           held.has(from) ||
           held.has(to) ||
+          skipped.has(from) ||
+          skipped.has(to) ||
           disk.ignored?.(from) ||
           disk.ignored?.(to)
         )
@@ -295,7 +308,8 @@ export class Cycle {
       }
       for (const path of dirty) {
         checkAbort(signal);
-        if (held.has(path) || disk.ignored?.(path)) continue;
+        if (held.has(path) || skipped.has(path) || disk.ignored?.(path))
+          continue;
         const known = await disk.size?.(path);
         if (
           known !== null &&
