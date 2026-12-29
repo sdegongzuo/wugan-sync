@@ -1,0 +1,107 @@
+import { expect, test } from "vitest";
+import { CHUNK_SIZE } from "../src/core/schema";
+import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
+import { StateStore } from "../src/local/state-store";
+import { WebDavStore } from "../src/remote/webdav-store";
+import { SyncEngine } from "../src/sync/engine";
+import { connect } from "../src/sync/vault";
+
+const config = {
+  endpoint: "https://dav.test/files/",
+  root: "笔记",
+  accessKeyId: "user",
+  secretAccessKey: "pw",
+};
+test("DAV validates paths and abort before transport", async () => {
+  const send = async () => {
+    throw new Error("unexpected request");
+  };
+  expect(
+    () => new WebDavStore({ ...config, endpoint: "http://dav.test" }, send)
+  ).toThrow();
+  const remote = new WebDavStore(config, send);
+  await expect(remote.delete("../x")).rejects.toThrow("Invalid");
+  await expect(
+    remote.get("x", { signal: AbortSignal.abort() })
+  ).rejects.toMatchObject({ name: "AbortError" });
+});
+test("DAV listing uses direct children and filters startAfter", async () => {
+  const remote = new WebDavStore(config, async (req) => {
+    expect(req.headers?.authorization).toBe("Basic dXNlcjpwdw==");
+    expect(req.headers?.depth).toBe("1");
+    const xml = ["", "b", "a", "c"]
+      .map(
+        (k) =>
+          `<d:response><d:href>${new URL(req.url).pathname}${k}</d:href><d:propstat><d:prop><d:resourcetype>${k ? "" : "<d:collection/>"}</d:resourcetype><d:getetag>"tag"</d:getetag><d:getcontentlength>1</d:getcontentlength><d:getlastmodified>Tue, 29 Dec 2026 05:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
+      )
+      .join("");
+    return {
+      status: 207,
+      headers: {},
+      arrayBuffer: utf8(`<d:multistatus xmlns:d="DAV:">${xml}</d:multistatus>`)
+        .buffer,
+    };
+  });
+  expect(
+    (await remote.list("wugan/", { startAfter: "wugan/a" })).map((x) => x.key)
+  ).toEqual(["wugan/b", "wugan/c"]);
+});
+const port = Number(
+  (import.meta as ImportMeta & { env: Record<string, string> }).env
+    .VITE_TEST_DAV_PORT
+);
+const endpoint = `http://127.0.0.1:${port}/`;
+test.runIf(port)(
+  "WebDAV encrypted two-device sync",
+  async () => {
+    const remote = new WebDavStore(
+      { ...config, endpoint, root: `测试/${crypto.randomUUID()}` },
+      async (req) => {
+        const r = await fetch(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: req.body,
+          redirect: "error",
+        });
+        return {
+          status: r.status,
+          headers: Object.fromEntries(
+            Array.from(["etag", "last-modified", "content-length"], (k) => [
+              k,
+              r.headers.get(k) ?? "",
+            ])
+          ),
+          arrayBuffer: await r.arrayBuffer(),
+        };
+      }
+    );
+    const session = await connect(remote, "pw");
+    await expect(
+      remote.put("wugan/vault.json", new ArrayBuffer(0), "application/json", {
+        createOnly: true,
+      })
+    ).rejects.toMatchObject({ status: 412 });
+    const a = await StateStore.open("dava"),
+      b = await StateStore.open("davb");
+    const x = await SyncEngine.open(remote, a, session, { async apply() {} });
+    const files = new Map<string, Bytes>();
+    const y = await SyncEngine.open(remote, b, await connect(remote, "pw"), {
+      async apply(op, data) {
+        if (op.kind === "put" && data) files.set(op.path, data);
+      },
+    });
+    await x.push("中文.md", utf8("你好"), 1);
+    const big = new Uint8Array(CHUNK_SIZE + 1);
+    await x.push("big.bin", big, 2);
+    expect(await y.pull()).toBe(2);
+    expect(await sha256(files.get("big.bin") ?? utf8(""))).toBe(
+      await sha256(big)
+    );
+    expect(files.get("中文.md")).toEqual(utf8("你好"));
+    expect(await y.pull()).toBe(0);
+    expect((await remote.list("wugan/commits/")).length).toBe(2);
+    a.close();
+    b.close();
+  },
+  30000
+);

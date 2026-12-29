@@ -1,0 +1,272 @@
+import { XMLParser, XMLValidator } from "fast-xml-parser";
+import { CHUNK_SIZE } from "../core/schema";
+import { decode, utf8 } from "../crypto/bytes";
+import { base64 } from "../crypto/keys";
+import type { Transport } from "./s3-store";
+import { type Config, validPath } from "./sign";
+import {
+  checkAbort,
+  type Options,
+  type PutOptions,
+  RemoteError,
+  type RemoteObject,
+  type RemoteStore,
+  retry,
+} from "./store";
+
+const encode = (path: string) =>
+  validPath(path).split("/").map(encodeURIComponent).join("/");
+function info(
+  key: string,
+  etag: string | null,
+  length: string | null,
+  date: string | null
+): RemoteObject {
+  const size = Number(length),
+    modifiedAtMs = Date.parse(date ?? "");
+  if (
+    !etag ||
+    !length ||
+    !Number.isSafeInteger(size) ||
+    size < 0 ||
+    !Number.isFinite(modifiedAtMs)
+  )
+    throw new Error("WebDAV 缺少有效的 ETag、长度或修改时间");
+  return {
+    key,
+    etag: etag.includes('"') ? etag : `"${etag}"`,
+    size,
+    modifiedAtMs,
+  };
+}
+function objectKey(key: string) {
+  if (!key || key.endsWith("/") || key.includes("//"))
+    throw new Error("Invalid WebDAV key");
+  return validPath(key);
+}
+export class WebDavStore implements RemoteStore {
+  private base: string;
+  private root: string;
+  private auth: string;
+  constructor(
+    config: Pick<
+      Config,
+      "endpoint" | "root" | "accessKeyId" | "secretAccessKey"
+    >,
+    private send: Transport
+  ) {
+    const url = new URL(config.endpoint);
+    if (
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      !(
+        url.protocol === "https:" ||
+        (url.protocol === "http:" &&
+          ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+      )
+    )
+      throw new Error("WebDAV 请使用 HTTPS 地址，凭据单独填写");
+    if (config.accessKeyId.includes(":"))
+      throw new Error("Invalid WebDAV username");
+    this.base = `${url.href.replace(/\/+$/, "")}/`;
+    const root = validPath(config.root ?? "").replace(/\/+$/, "");
+    this.root = root ? `${objectKey(root)}/` : "";
+    this.auth =
+      "Basic " +
+      base64(utf8(`${config.accessKeyId}:${config.secretAccessKey}`));
+  }
+  private request(
+    method: string,
+    path: string,
+    signal?: AbortSignal,
+    headers: Record<string, string> = {},
+    body?: ArrayBuffer
+  ) {
+    return retry(async () => {
+      const r = await this.send({
+        url: this.base + encode(path),
+        method,
+        headers: {
+          authorization: this.auth,
+          "cache-control": "no-cache",
+          ...headers,
+        },
+        body,
+        throw: false,
+      });
+      checkAbort(signal);
+      if (r.status === 404) return null;
+      if (method === "MKCOL" && r.status === 405) return r;
+      if (
+        r.status < 200 ||
+        r.status >= 300 ||
+        (r.status === 207 && method !== "PROPFIND")
+      )
+        throw new RemoteError(r.status);
+      return r;
+    }, signal);
+  }
+  async list(
+    prefix: string,
+    { signal, startAfter = "" }: Options & { startAfter?: string } = {}
+  ) {
+    validPath(prefix);
+    const todo = [prefix.slice(0, prefix.lastIndexOf("/") + 1)];
+    const out: RemoteObject[] = [];
+    const visited = new Set<string>();
+    while (todo.length) {
+      const dir = todo.pop() ?? "";
+      const path = this.root + dir;
+      const url = this.base + encode(path);
+      const response = await this.request(
+        "PROPFIND",
+        path,
+        signal,
+        { depth: "1", "content-type": "application/xml" },
+        utf8(
+          '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>'
+        ).buffer
+      );
+      if (!response) {
+        if (dir === prefix.slice(0, prefix.lastIndexOf("/") + 1)) return [];
+        throw new Error("WebDAV directory disappeared");
+      }
+      const xml = decode(new Uint8Array(response.arrayBuffer));
+      if (
+        response.status !== 207 ||
+        /<!DOCTYPE/i.test(xml) ||
+        XMLValidator.validate(xml) !== true
+      )
+        throw new Error("Invalid WebDAV response");
+      const entries = new XMLParser({
+        removeNSPrefix: true,
+        parseTagValue: false,
+        isArray: (k) => k === "response" || k === "propstat",
+      }).parse(xml).multistatus?.response;
+      if (!Array.isArray(entries)) throw new Error("Missing WebDAV responses");
+      const parent = decodeURIComponent(new URL(url).pathname);
+      let self = false;
+      for (const item of entries) {
+        if (typeof item.href !== "string" || !item.href)
+          throw new Error("Invalid WebDAV href");
+        const href = new URL(item.href, url);
+        const name = decodeURIComponent(href.pathname).replace(/\/$/, "");
+        if (
+          href.origin !== new URL(url).origin ||
+          href.search ||
+          href.hash ||
+          /%2f/i.test(href.pathname)
+        )
+          throw new Error("Invalid WebDAV path");
+        const props: Record<string, string> = {};
+        for (const stat of item.propstat ?? [])
+          if (/\s200\b/.test(stat.status)) Object.assign(props, stat.prop);
+        if (props.resourcetype === undefined)
+          throw new Error("Missing WebDAV resource type");
+        const collection = Object.keys(props.resourcetype).includes(
+          "collection"
+        );
+        if (name === parent.slice(0, -1) && collection) {
+          self = true;
+          continue;
+        }
+        const part = name.slice(parent.length);
+        if (!name.startsWith(parent) || part.includes("/") || !part)
+          throw new Error("Unexpected WebDAV child");
+        const key = objectKey(dir + part);
+        if (visited.has(key)) throw new Error("Duplicate WebDAV entry");
+        visited.add(key);
+        if (!key.startsWith(prefix)) continue;
+        if (collection) todo.push(`${key}/`);
+        else if (key > startAfter)
+          out.push(
+            info(
+              key,
+              props.getetag,
+              props.getcontentlength,
+              props.getlastmodified
+            )
+          );
+      }
+      if (!self) throw new Error("Incomplete WebDAV listing");
+    }
+    return out.sort((a, b) => (a.key < b.key ? -1 : 1));
+  }
+  async head(key: string, signal?: AbortSignal) {
+    const r = await this.request("HEAD", this.root + objectKey(key), signal);
+    if (!r) return null;
+    const h = new Headers(r.headers);
+    return info(
+      key,
+      h.get("etag"),
+      h.get("content-length"),
+      h.get("last-modified")
+    );
+  }
+  async get(key: string, { signal, etag }: Options & { etag?: string } = {}) {
+    const r = await this.request(
+      "GET",
+      this.root + objectKey(key),
+      signal,
+      etag ? { "if-match": etag } : {}
+    );
+    if (!r) return null;
+    const h = new Headers(r.headers);
+    if (etag && etag !== h.get("etag")) throw new RemoteError(412);
+    return {
+      ...info(
+        key,
+        h.get("etag"),
+        String(r.arrayBuffer.byteLength),
+        h.get("last-modified")
+      ),
+      body: r.arrayBuffer,
+    };
+  }
+  async put(
+    key: string,
+    body: ArrayBuffer,
+    contentType: string,
+    { signal, createOnly }: PutOptions = {}
+  ) {
+    if (body.byteLength > CHUNK_SIZE + 34)
+      throw new RangeError("Payload too large");
+    const path = this.root + objectKey(key);
+    const write = () =>
+      this.request(
+        "PUT",
+        path,
+        signal,
+        {
+          "content-type": contentType,
+          ...(createOnly ? { "if-none-match": "*" } : {}),
+        },
+        body
+      );
+    let result: Awaited<ReturnType<typeof write>> = null;
+    try {
+      result = await write();
+    } catch (e) {
+      if (!(e instanceof RemoteError && e.status === 409)) throw e;
+    }
+    if (!result) {
+      let dir = "";
+      for (const part of path.split("/").slice(0, -1)) {
+        dir += `${part}/`;
+        if (!(await this.request("MKCOL", dir, signal)))
+          throw new RemoteError(404);
+      }
+      result = await write();
+    }
+    if (!result) throw new RemoteError(404);
+    const meta = await this.head(key, signal);
+    if (!meta || meta.size !== body.byteLength)
+      throw new Error("WebDAV write unconfirmed");
+    return meta;
+  }
+  async delete(key: string, signal?: AbortSignal) {
+    await this.request("DELETE", this.root + objectKey(key), signal);
+  }
+}

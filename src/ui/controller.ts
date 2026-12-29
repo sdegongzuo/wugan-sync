@@ -7,6 +7,7 @@ import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
 import { RemoteError, type RemoteStore } from "../remote/store";
+import { WebDavStore } from "../remote/webdav-store";
 import { Cycle } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
 import { manualGC } from "../sync/gc-manager";
@@ -71,8 +72,17 @@ export class Controller implements Actions {
     });
   }
   private store(settings = this.settings, credentials = this.credentials) {
+    if (settings.provider === "webdav")
+      return new WebDavStore({ ...settings, ...credentials }, (req) =>
+        requestUrl(req)
+      );
     return new S3Store(
-      { ...settings, ...credentials, mobile: Platform.isMobile },
+      {
+        ...settings,
+        provider: settings.provider,
+        ...credentials,
+        mobile: Platform.isMobile,
+      },
       (req) => requestUrl(req)
     );
   }

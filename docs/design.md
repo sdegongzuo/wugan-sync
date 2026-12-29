@@ -538,7 +538,7 @@ S3 / OSS 兼容适配器（v1 首选）：
 - 对 `wugan/heads/`、`wugan/snapshots/`、`wugan/vault.json` 请求带 `Cache-Control: no-cache`，避免自定义域名/CDN 缓存陈旧 ETag。
 - 重试：对 429/503/网络超时做指数退避 + 抖动；上传并发双车道（小文件 16；大文件分片桌面 4 / 移动 2）。
 
-后续适配器：WebDAV 只需实现同一 `RemoteStore` 接口；同步引擎、冲突、加密逻辑不变。
+WebDAV 实现同一 `RemoteStore` 接口。服务地址指向已有的 HTTPS 集合，使用 Basic 用户名与应用密码，远端前缀由 MKCOL 逐级创建。要求服务支持强 ETag、Last-Modified、条件读写和 Depth 1 PROPFIND。按层遍历后按键排序并应用 startAfter，共用同步引擎、冲突与加密逻辑。
 
 ## 11. 测试与验证策略
 

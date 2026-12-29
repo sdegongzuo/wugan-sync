@@ -9,12 +9,15 @@ import {
 import type { Config } from "../remote/sign";
 export type Settings = Omit<
   Config,
-  "accessKeyId" | "secretAccessKey" | "mobile"
-> & { background: boolean };
+  "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
+> & { background: boolean; provider: Config["provider"] | "webdav" };
 export type Credentials = Pick<Config, "accessKeyId" | "secretAccessKey">;
 export function publicSettings(c: Partial<Settings>): Settings {
   return {
-    provider: c.provider === "oss" || c.provider === "r2" ? c.provider : "s3",
+    provider:
+      c.provider === "oss" || c.provider === "r2" || c.provider === "webdav"
+        ? c.provider
+        : "s3",
     endpoint: c.endpoint ?? "",
     bucket: c.bucket ?? "",
     region: c.region ?? "us-east-1",
@@ -105,30 +108,36 @@ export class SettingsTab extends PluginSettingTab {
           s3: "S3 / MinIO",
           oss: "阿里云 OSS",
           r2: "Cloudflare R2",
+          webdav: "WebDAV",
         })
         .setValue(config.provider)
         .onChange((v) => {
           config.provider = v as Settings["provider"];
           if (v === "r2") config.region = "auto";
           region.value = config.region;
+          updateProvider();
         })
     );
     let region: HTMLInputElement;
+    const bucketSettings: HTMLElement[] = [];
     for (const [key, name] of [
       ["endpoint", "服务地址（含 https://，不含桶名）"],
       ["region", "区域（OSS 示例 cn-hangzhou）"],
       ["bucket", "存储桶"],
       ["root", "远端目录前缀（可选）"],
-    ] as const)
-      new Setting(el).setName(name).addText((t) => {
+    ] as const) {
+      const row = new Setting(el).setName(name).addText((t) => {
         if (key === "region") region = t.inputEl;
         t.setValue(config[key] ?? "").onChange((v) => {
           config[key] = v.trim();
         });
       });
+      if (key === "region" || key === "bucket")
+        bucketSettings.push(row.settingEl);
+    }
     for (const [key, name] of [
-      ["accessKeyId", "Access Key ID"],
-      ["secretAccessKey", "Secret Access Key"],
+      ["accessKeyId", "Access Key ID / WebDAV 用户名"],
+      ["secretAccessKey", "Secret Access Key / WebDAV 应用密码"],
     ] as const)
       new Setting(el)
         .setName(name)
@@ -136,14 +145,21 @@ export class SettingsTab extends PluginSettingTab {
         .addText((t) => {
           t.inputEl.type = "password";
           t.setValue(credentials[key]).onChange((v) => {
-            credentials[key] = v.trim();
+            credentials[key] = v;
           });
         });
-    new Setting(el).setName("使用桶名子域名（OSS 强制开启）").addToggle((t) =>
-      t.setValue(!!config.virtualHost).onChange((v) => {
-        config.virtualHost = v;
-      })
-    );
+    const host = new Setting(el)
+      .setName("使用桶名子域名（OSS 强制开启）")
+      .addToggle((t) =>
+        t.setValue(!!config.virtualHost).onChange((v) => {
+          config.virtualHost = v;
+        })
+      );
+    bucketSettings.push(host.settingEl);
+    function updateProvider() {
+      for (const el of bucketSettings) el.toggle(config.provider !== "webdav");
+    }
+    updateProvider();
     new Setting(el).setName("定时检查远端").addToggle((t) =>
       t.setValue(config.background).onChange((v) => {
         config.background = v;

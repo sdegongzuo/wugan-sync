@@ -17,7 +17,7 @@ import {
 } from "./store";
 
 type Response = Pick<RequestUrlResponse, "status" | "headers" | "arrayBuffer">;
-type Transport = (req: RequestUrlParam) => Promise<Response>;
+export type Transport = (req: RequestUrlParam) => Promise<Response>;
 type Fields = Record<string, string>;
 type Request = Options & {
   query?: Fields;
