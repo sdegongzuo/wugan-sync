@@ -30,7 +30,12 @@ function signature(objects: RemoteObject[]) {
 }
 export async function manualGC(
   e: SyncEngine,
-  options: { desktop: boolean; execute?: boolean; signal?: AbortSignal }
+  options: {
+    desktop: boolean;
+    execute?: boolean;
+    signal?: AbortSignal;
+    preview?: string;
+  }
 ) {
   const { desktop, signal, execute } = options;
   if (!desktop) throw new Error("Desktop only");
@@ -124,6 +129,8 @@ export async function manualGC(
     bytes: candidates.reduce((sum, o) => sum + o.size, 0),
   };
   if (!execute) return plan;
+  if (options.preview !== undefined && JSON.stringify(plan) !== options.preview)
+    throw new Error("清理范围已变化，请重新预览");
   if (
     signature(history) !== signature(await list("wugan/commits/")) ||
     signature(snapshotList) !== signature(await list(snapshots)) ||

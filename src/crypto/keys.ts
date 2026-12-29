@@ -127,6 +127,14 @@ async function withMaster<T>(
 export function unlock(meta: VaultMeta, password: string) {
   return withMaster(meta, password, async (_, keys) => keys);
 }
+export async function verifyKeys(meta: VaultMeta, keys: Keys) {
+  if (
+    !meta.crypto ||
+    decode(await unwrap(keys.metaKey, meta.vaultId, meta.crypto.keyCheck)) !==
+      check
+  )
+    throw new Error("本地密钥与远端不匹配");
+}
 export function rekeyMasterKey(
   meta: VaultMeta,
   oldPassword: string,

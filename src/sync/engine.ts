@@ -13,6 +13,7 @@ import {
   readCommit,
   required,
 } from "./protocol";
+import { catchup, readHeads } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
@@ -138,5 +139,3 @@ export class SyncEngine {
     });
   }
 }
-
-import { catchup, readHeads } from "./snapshot-manager";

@@ -112,9 +112,10 @@ pnpm build       # 生产构建输出 main.js
 - [x] **M4.1 单机互斥调度与移动端生命周期（`src/sync/scheduler.ts`）**
   - 实现 `navigator.locks?.request("wugan-sync:" + app.appId, ...)` + 不支持时的 IndexedDB/`localStorage` TTL 租约锁降级；实现 `modify` 1.2s（最长 15s）与结构变更 500ms 防抖。
   - 实现前台墙钟差探针（3s 冷却）、移动端 `visibilitychange(hidden)`/`pagehide` 触发 `AbortController` 温和中止、`online` 延迟 1s 重放与后台指数退避（60s → 3m → 10m）。
-- [ ] **M4.2 设置页、状态栏与改密流程（`src/ui/` & `src/main.ts`）**
+- [x] **M4.2 设置页、状态栏与改密流程（`src/ui/` & `src/main.ts`）**
   - 实现 S3/OSS 配置页（含 provider 选项与本地隔离凭据存储）、密码解锁与「旧口令 + 新口令」信封改密弹窗、状态栏（`✓ 已同步` / `☁ 待同步 N` / `⟳ 同步中` / `⚠ 需处理`）及命令面板（立即同步、全量校验快照、手动清理 Dry-run）。
-  - 验收：桌面 + 移动端实机验证切前台 < 1s 对齐、打字不卡顿、iOS 切后台无挂死、`data.json` 零敏感字段。
+  - [x] 桌面端隔离双库验证同步、改密、焦点事件触发对齐及 `data.json` 零敏感字段。
+  - [ ] 补验桌面实际切窗和连续打字流畅度、移动端实机切前台 < 1s 对齐、打字不卡顿、iOS 切后台无挂死及 `data.json` 零敏感字段。
 
 ### M5（可选后续）
 

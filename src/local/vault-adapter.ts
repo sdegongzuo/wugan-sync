@@ -55,17 +55,30 @@ export class VaultAdapter implements Disk {
       else if (old && !this.ignored(old))
         notify(normalizeSyncPath(old).path, true);
     };
-    plugin.registerEvent(vault.on("modify", (f) => send(f.path, false)));
-    plugin.registerEvent(vault.on("create", (f) => send(f.path, true)));
-    plugin.registerEvent(vault.on("delete", (f) => send(f.path, true)));
     plugin.registerEvent(
-      vault.on("rename", (f, old) =>
-        send(
-          f.path,
-          true,
-          this.ignored(old) ? undefined : normalizeSyncPath(old).path
-        )
-      )
+      vault.on("modify", (f) => {
+        if ("stat" in f) send(f.path, false);
+      })
+    );
+    plugin.registerEvent(
+      vault.on("create", (f) => {
+        if ("stat" in f) send(f.path, true);
+      })
+    );
+    plugin.registerEvent(
+      vault.on("delete", (f) => {
+        if ("stat" in f) send(f.path, true);
+      })
+    );
+    plugin.registerEvent(
+      vault.on("rename", (f, old) => {
+        if ("stat" in f)
+          send(
+            f.path,
+            true,
+            this.ignored(old) ? undefined : normalizeSyncPath(old).path
+          );
+      })
     );
   }
   list() {

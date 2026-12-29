@@ -1,7 +1,35 @@
 import { Plugin } from "obsidian";
+import { StateStore } from "./local/state-store";
+import { Controller } from "./ui/controller";
+import { SettingsTab } from "./ui/settings";
 
 export default class WuganSyncPlugin extends Plugin {
   async onload() {
-    // Register commands, settings, and sync features here.
+    const appId = Reflect.get(this.app, "appId");
+    if (typeof appId !== "string" || !appId.trim())
+      throw new Error("无法识别当前 Vault");
+    const state = await StateStore.open(appId);
+    const controller = new Controller(this, appId, state);
+    this.register(() => {
+      void controller.dispose();
+    });
+    await controller.init();
+    this.addSettingTab(new SettingsTab(this.app, this, controller));
+    this.addCommand({
+      id: "sync-now",
+      name: "立即同步",
+      callback: () => controller.sync(),
+    });
+    this.addCommand({
+      id: "verify-snapshots",
+      name: "全量校验快照",
+      callback: controller.verify,
+    });
+    if (controller.desktop)
+      this.addCommand({
+        id: "gc-preview",
+        name: "手动清理 Dry-run",
+        callback: controller.clean,
+      });
   }
 }
