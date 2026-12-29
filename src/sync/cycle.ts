@@ -1,13 +1,31 @@
 import { sha256 } from "../crypto/bytes";
 import type { VaultAdapter } from "../local/vault-adapter";
 import { checkAbort } from "../remote/store";
+import type { ConflictRecord } from "./apply";
 import type { SyncEngine } from "./engine";
 import type { Change } from "./outbox";
 import { snapshotIfDue } from "./snapshot-manager";
+
+export interface CycleSummary {
+  pushed: number;
+  pulled: number;
+  merged: string[];
+  conflicts: ConflictRecord[];
+  durationMs: number;
+}
+
+export interface SyncProgress {
+  phase: "probe" | "pull" | "push" | "snapshot" | "gc";
+  done?: number;
+  total?: number;
+}
+
 export class Cycle {
   private dirty = new Set<string>();
   private renames = new Map<string, string>();
   private initial = true;
+  private carriedMerged = new Set<string>();
+  private carriedConflicts = new Map<string, ConflictRecord>();
   get pending() {
     return this.dirty.size;
   }
@@ -47,10 +65,19 @@ export class Cycle {
       await e.state.commit({ removePending: [row.opId] });
     }
   }
-  async run(signal: AbortSignal) {
+  async run(
+    signal: AbortSignal,
+    onProgress?: (progress: SyncProgress) => void
+  ): Promise<CycleSummary> {
+    const startedAt = Date.now();
     const { e, disk } = this;
+    onProgress?.({ phase: "probe" });
     await e.recover(signal);
-    const pulled = await e.pull(signal);
+    onProgress?.({ phase: "pull" });
+    const report = await e.pull(signal);
+    for (const path of report.merged) this.carriedMerged.add(path);
+    for (const record of report.conflicts)
+      this.carriedConflicts.set(`${record.source}\u0000${record.copy}`, record);
     const dirty = this.dirty;
     const renames = this.renames;
     this.dirty = new Set();
@@ -62,7 +89,7 @@ export class Cycle {
         for (const path of e.state.files.keys()) dirty.add(path);
         this.initial = false;
       }
-      if (pulled > 0) {
+      if (report.commits > 0) {
         for (const file of disk.list()) {
           const base = e.state.files.get(file.path);
           if (
@@ -115,8 +142,25 @@ export class Cycle {
           }
         }
       }
+      onProgress?.({ phase: "push", done: 0, total: changes.length });
       if (changes.length) await e.applyBatch(changes, signal);
+      onProgress?.({
+        phase: "push",
+        done: changes.length,
+        total: changes.length,
+      });
+      onProgress?.({ phase: "snapshot" });
       await snapshotIfDue(e, signal);
+      const summary: CycleSummary = {
+        pushed: changes.length,
+        pulled: report.commits,
+        merged: [...this.carriedMerged],
+        conflicts: [...this.carriedConflicts.values()],
+        durationMs: Date.now() - startedAt,
+      };
+      this.carriedMerged.clear();
+      this.carriedConflicts.clear();
+      return summary;
     } catch (err) {
       for (const p of dirty) this.dirty.add(p);
       for (const [p, to] of renames)

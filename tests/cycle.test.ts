@@ -412,3 +412,94 @@ test("batched chained structural changes resolve against in-batch state", async 
   expect(state.files.size).toBe(0);
   state.close();
 });
+
+test("cycle summary reports pushed, pulled, merged and progress phases", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["notes.md", "a\nb\nc\n"]]);
+  const filesB = new Map<string, string>();
+  const diskA = syncDisk(filesA);
+  const diskB = syncDisk(filesB);
+  const stateA = await StateStore.open("cycle-summary-a");
+  const stateB = await StateStore.open("cycle-summary-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  const signal = new AbortController().signal;
+  const phases: string[] = [];
+  const first = await new Cycle(a, diskA).run(signal, (p) =>
+    phases.push(p.phase)
+  );
+  expect(first).toMatchObject({
+    pushed: 1,
+    pulled: 0,
+    merged: [],
+    conflicts: [],
+  });
+  expect(first.durationMs).toBeGreaterThanOrEqual(0);
+  expect(phases).toEqual(["probe", "pull", "push", "push", "snapshot"]);
+  const second = await new Cycle(b, diskB).run(signal);
+  expect(second.pushed).toBe(0);
+  expect(second.merged).toEqual([]);
+  expect(second.conflicts).toEqual([]);
+  expect(filesB.get("notes.md")).toBe("a\nb\nc\n");
+
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("notes.md", "a1\nb\nc\n");
+    await a.push("notes.md", utf8("a1\nb\nc\n"), 1);
+    now = 2000;
+    filesB.set("notes.md", "a\nb\nc2\n");
+    await b.push("notes.md", utf8("a\nb\nc2\n"), 2);
+    now = 3000;
+    const mergedRun = await new Cycle(a, diskA).run(signal);
+    expect(mergedRun.pulled).toBe(1);
+    expect(mergedRun.merged).toEqual(["notes.md"]);
+    expect(mergedRun.conflicts).toEqual([]);
+    expect(mergedRun.pushed).toBe(1);
+    expect(filesA.get("notes.md")).toBe("a1\nb\nc2\n");
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
+  stateB.close();
+});
+
+test("cycle summary reports hard conflict source and copy", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["同步测试.md", "same"]]);
+  const filesB = new Map<string, string>();
+  const diskA = syncDisk(filesA);
+  const diskB = syncDisk(filesB);
+  const stateA = await StateStore.open("cycle-conflict-summary-a");
+  const stateB = await StateStore.open("cycle-conflict-summary-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  await a.push("同步测试.md", utf8("same"), 1);
+  await b.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("同步测试.md", "left");
+    await a.push("同步测试.md", utf8("left"), 1);
+    now = 2000;
+    filesB.set("同步测试.md", "right");
+    await b.push("同步测试.md", utf8("right"), 2);
+    now = 3000;
+    const summary = await new Cycle(a, diskA).run(new AbortController().signal);
+    expect(summary.merged).toEqual([]);
+    expect(summary.conflicts).toHaveLength(1);
+    const [conflict] = summary.conflicts;
+    expect(conflict.source).toBe("同步测试.md");
+    expect(conflict.copy).toContain("同步测试.conflict-");
+    expect(conflict.atMs).toBe(1000);
+    expect(filesA.has(conflict.copy)).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
+  stateA.close();
+  stateB.close();
+});

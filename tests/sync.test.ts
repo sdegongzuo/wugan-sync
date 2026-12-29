@@ -44,23 +44,23 @@ test("two vaults exchange encrypted notes and chunks, no-change probe only lists
       if (op.kind === "put" && data) content.set(op.path, data);
     },
   });
-  expect(await y.pull()).toBe(0);
+  expect((await y.pull()).commits).toBe(0);
   const big = new Uint8Array(CHUNK_SIZE + 2);
   big[CHUNK_SIZE] = 42;
   await x.push("é.md", utf8("hello"), 1);
   await x.push("a.bin", big, 2);
-  expect(await y.pull()).toBe(2);
+  expect((await y.pull()).commits).toBe(2);
   expect(content.get("é.md")).toEqual(utf8("hello"));
   expect(await sha256(content.get("a.bin") ?? utf8(""))).toBe(
     await sha256(big)
   );
   await y.push("é.md", utf8("你好"), 3);
-  expect(await x.pull()).toBe(1);
+  expect((await x.pull()).commits).toBe(1);
   expect(a.files.get("é.md")?.blob).toEqual(b.files.get("é.md")?.blob);
   const spy = vi.spyOn(IDBDatabase.prototype, "transaction");
   r.calls.length = 0;
   try {
-    expect(await x.pull()).toBe(0);
+    expect((await x.pull()).commits).toBe(0);
     expect(r.calls.map((c) => c.key)).toEqual(["wugan/heads/"]);
     expect(spy.mock.calls.filter((c) => c[1] === "readwrite")).toHaveLength(0);
   } finally {

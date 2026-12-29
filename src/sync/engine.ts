@@ -3,7 +3,7 @@ import type { Commit, Op } from "../core/schema";
 import type { Bytes } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
-import { applyCommit } from "./apply";
+import { applyCommit, type ConflictRecord, type PullReport } from "./apply";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
   commitKey,
@@ -67,7 +67,7 @@ export class SyncEngine {
   recover(signal?: AbortSignal) {
     return this.exclusive(() => resume(this, signal));
   }
-  pull(signal?: AbortSignal) {
+  pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
       const { remote, state, session } = this;
       await resume(this, signal);
@@ -129,6 +129,8 @@ export class SyncEngine {
         changed = true;
       }
       const count = queue.length;
+      const merged = new Set<string>();
+      const conflicts = new Map<string, ConflictRecord>();
       while (queue.length) {
         const i = queue.findIndex(
           (c) =>
@@ -137,12 +139,24 @@ export class SyncEngine {
         );
         if (i < 0) throw new Error("Missing causal dependency");
         const [c] = queue.splice(i, 1);
-        const changes = await applyCommit(this, c, signal);
+        const applied = await applyCommit(this, c, signal);
+        for (const p of applied.merged) merged.add(p);
+        for (const record of applied.conflicts)
+          conflicts.set(`${record.source}\u0000${record.copy}`, record);
         seen[c.deviceId] = c.seq;
-        await state.commit({ ...changes, seen });
+        await state.commit({
+          files: applied.files,
+          removeFiles: applied.removeFiles,
+          pending: applied.pending,
+          seen,
+        });
       }
       if (changed) await state.commit({ headEtags: etags });
-      return count;
+      return {
+        commits: count,
+        merged: [...merged],
+        conflicts: [...conflicts.values()],
+      };
     });
   }
 }

@@ -7,9 +7,10 @@ import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
-import { RemoteError, type RemoteStore } from "../remote/store";
+import type { RemoteStore } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
-import { Cycle } from "../sync/cycle";
+import type { ConflictRecord } from "../sync/apply";
+import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
 import { backgroundGC, manualGC } from "../sync/gc-manager";
 import {
@@ -19,7 +20,7 @@ import {
   restoreVersion,
 } from "../sync/history";
 import { required } from "../sync/protocol";
-import { Scheduler, withLock } from "../sync/scheduler";
+import { type RunHooks, Scheduler, withLock } from "../sync/scheduler";
 import {
   createSnapshot,
   loadSnapshot,
@@ -28,22 +29,83 @@ import {
 import { connect, type VaultSession } from "../sync/vault";
 import { HistoryModal } from "./history-modal";
 import {
+  ActivityLog,
+  type ClassifiedError,
+  classifyError,
+  formatClock,
+  message,
+  NoticeDeduper,
+  ProgressNotice,
+} from "./messages";
+import {
   type Actions,
   type Credentials,
-  message,
   Prompt,
   publicSettings,
   type Settings,
 } from "./settings";
+import { StatusModal, type StatusSnapshot } from "./status-modal";
 
 const path = "wugan/vault.json";
 declare const __WUGAN_V2__: boolean;
+
+const providerNames: Record<Settings["provider"], string> = {
+  s3: "S3 / MinIO",
+  oss: "阿里云 OSS",
+  r2: "Cloudflare R2",
+  webdav: "WebDAV",
+};
+
+function remoteLabel(settings: Settings) {
+  if (settings.provider === "webdav") return settings.endpoint || "未配置";
+  const root = (settings.root ?? "").replace(/^\/+|\/+$/g, "");
+  return [settings.bucket || "未设置存储桶", root].filter(Boolean).join(" / ");
+}
+
+function actionError(err: unknown) {
+  const classified = classifyError(err);
+  return classified.kind === "unknown" ? message(err) : classified.userMessage;
+}
+
+function syncingLabel(progress: SyncProgress) {
+  if (progress.phase === "pull") return "⟳ 拉取中";
+  if (progress.phase === "push" && progress.total)
+    return `⟳ 上传 ${progress.done ?? 0}/${progress.total}`;
+  return "⟳ 同步中";
+}
+
+function progressLabel(progress: SyncProgress) {
+  switch (progress.phase) {
+    case "pull":
+      return "正在拉取远端变更…";
+    case "push":
+      return progress.total
+        ? `正在上传 ${progress.done ?? 0}/${progress.total}…`
+        : "正在同步…";
+    case "snapshot":
+      return "正在生成快照…";
+    case "gc":
+      return "正在清理…";
+    default:
+      return "正在检查远端…";
+  }
+}
+
+function summaryText(summary?: CycleSummary) {
+  if (!summary || (summary.pushed === 0 && summary.pulled === 0))
+    return "已是最新，无待同步变更";
+  let text = `已同步：推送 ${summary.pushed} 篇，拉取 ${summary.pulled} 篇`;
+  if (summary.merged.length) text += `，自动合并 ${summary.merged.length} 篇`;
+  return text;
+}
+
 async function metadata(remote: RemoteStore, signal?: AbortSignal) {
   return parse(
     VaultMeta,
     JSON.parse(decode(await required(remote, path, signal)))
   );
 }
+
 export class Controller implements Actions {
   desktop = Platform.isDesktop;
   autoGCEnabled = false;
@@ -70,25 +132,37 @@ export class Controller implements Actions {
   private status: HTMLElement;
   private disk: VaultAdapter;
   private manual?: AbortController;
+  private manualSync?: ProgressNotice;
   private disposed = false;
   private ready = false;
   private locked = true;
+  private syncingText?: string;
+  private waiting = false;
+  private issue?: ClassifiedError;
+  private conflicts: ConflictRecord[] = [];
+  private lastSync?: { atMs: number; pushed: number; pulled: number };
+  private log = new ActivityLog(30);
+  private deduper = new NoticeDeduper(60_000);
   constructor(
     private plugin: Plugin,
     private appId: string,
     private state: StateStore
   ) {
     this.status = plugin.addStatusBarItem();
+    this.status.addClass("mod-clickable");
+    this.status.setAttr("role", "button");
+    this.status.addEventListener("click", () => this.onStatusClick());
     this.disk = new VaultAdapter(plugin.app);
   }
   async init() {
     if (this.setAutoGC) this.autoGCEnabled = !!(await this.state.autoGC());
     this.settings = publicSettings((await this.plugin.loadData()) ?? {});
     this.credentials = (await this.state.getCredentials()) ?? this.credentials;
-    this.status.setText("同步已锁定");
+    this.renderStatus();
     this.disk.watch(this.plugin, (p, structural, old) => {
       if (!this.cycle || !this.scheduler) return;
-      this.status.setText(`☁ 待同步 ${this.cycle.notify(p, old)}`);
+      this.cycle.notify(p, old);
+      this.renderStatus();
       this.scheduler.edit(structural);
     });
     this.plugin.app.workspace.onLayoutReady(() => {
@@ -132,12 +206,16 @@ export class Controller implements Actions {
     this.locked = false;
     const cycle = new Cycle(engine, this.disk);
     this.cycle = cycle;
+    this.renderStatus();
     let verified = false;
     this.scheduler = new Scheduler(
       this.appId,
       this.state,
-      async (signal) => {
-        this.status.setText("⟳ 同步中");
+      async (signal, progress) => {
+        this.syncingText = "⟳ 同步中";
+        this.waiting = false;
+        this.issue = undefined;
+        this.renderStatus();
         if (!verified) {
           const meta = await metadata(remote, signal);
           if (meta.vaultId !== session.vaultId)
@@ -145,7 +223,11 @@ export class Controller implements Actions {
           await verifyKeys(meta, session.keys);
           verified = true;
         }
-        await cycle.run(signal);
+        const summary = await cycle.run(signal, (p) => {
+          this.syncingText = syncingLabel(p);
+          this.renderStatus();
+          progress(p);
+        });
         if (
           __WUGAN_V2__ &&
           this.desktop &&
@@ -154,37 +236,281 @@ export class Controller implements Actions {
           !cycle.pending
         ) {
           try {
+            progress({ phase: "gc" });
+            this.syncingText = syncingLabel({ phase: "gc" });
+            this.renderStatus();
             const cleaned = await backgroundGC(engine, this.desktop, signal);
             if (cleaned)
-              new Notice(
-                `后台清理完成，已删除 ${cleaned.blobs.length} 个孤立对象`
-              );
+              this.log.add({
+                level: "info",
+                summary: `后台清理完成，已删除 ${cleaned.blobs.length} 个孤立对象`,
+              });
           } catch (err) {
             if (signal.aborted) throw err;
-            new Notice(`后台清理中止：${message(err)}`);
+            this.log.add({
+              level: "warn",
+              summary: `后台清理中止：${message(err)}`,
+            });
           }
         }
-        this.status.title = "";
-        if (cycle.pending) {
-          this.status.setText(`☁ 待同步 ${cycle.pending}`);
-          this.scheduler?.edit(false);
-        } else this.status.setText("✓ 已同步");
+        this.syncingText = undefined;
+        this.waiting = false;
+        this.issue = undefined;
+        this.deduper.reset();
+        this.lastSync = {
+          atMs: Date.now(),
+          pushed: summary.pushed,
+          pulled: summary.pulled,
+        };
+        if (summary.merged.length)
+          this.log.add({
+            level: "info",
+            summary: `自动合并 ${summary.merged.length} 篇`,
+            paths: summary.merged,
+          });
+        if (summary.pushed > 0 || summary.pulled > 0)
+          this.log.add({
+            level: "info",
+            summary: `同步完成：推送 ${summary.pushed}，拉取 ${summary.pulled}`,
+          });
+        if (summary.conflicts.length) this.notifyConflicts(summary.conflicts);
+        if (cycle.pending) this.scheduler?.edit(false);
+        this.renderStatus();
+        return summary;
       },
-      (e) => this.failed(e),
+      (e, hooks) => this.failed(e, !!hooks?.manual),
       this.settings.background
     );
     if (this.ready) this.scheduler.start();
   }
-  private failed(e: unknown) {
-    this.status.setText("⚠ 需处理");
-    this.status.title = message(e);
-    if (
-      (e instanceof RemoteError && [401, 403].includes(e.status)) ||
-      /快照|口令|仓库标识|密钥/.test(message(e))
-    )
-      new Notice(message(e));
-    if (message(e) === "Editor busy" || message(e) === "Local file changed")
+  private failed(e: unknown, manual = false) {
+    const c = classifyError(e);
+    this.syncingText = undefined;
+    if (c.code === "editor-busy") {
+      this.waiting = true;
+      this.renderStatus();
       this.scheduler?.edit(false);
+      return;
+    }
+    if (c.code === "aborted") {
+      this.renderStatus();
+      return;
+    }
+    this.waiting = false;
+    if (c.kind === "silent-retry") {
+      this.renderStatus();
+      return;
+    }
+    this.issue = c;
+    this.renderStatus();
+    this.log.add({
+      level: c.kind === "offline" || c.kind === "busy" ? "warn" : "error",
+      summary: c.userMessage,
+      detail: message(e),
+    });
+    if (c.notifyInBackground && !manual && this.deduper.shouldNotify(c.code))
+      this.notifyIssue(c);
+  }
+  private notifyIssue(c: ClassifiedError) {
+    const action = c.action;
+    if (!action) {
+      new Notice(c.userMessage, 8000);
+      return;
+    }
+    const label =
+      action === "open-settings"
+        ? "[前往设置]"
+        : action === "unlock"
+          ? "[重新解锁]"
+          : "[重试]";
+    let notice: Notice;
+    notice = new Notice(
+      createFragment((fragment) => {
+        fragment.appendText(`${c.userMessage} `);
+        const link = fragment.createEl("a", { text: label });
+        link.style.cursor = "pointer";
+        link.onclick = () => {
+          notice.hide();
+          if (action === "open-settings") this.openSettings();
+          else if (action === "unlock") this.unlockPrompt();
+          else this.sync();
+        };
+      }),
+      8000
+    );
+  }
+  private notifyConflicts(items: ConflictRecord[]) {
+    for (const item of items) {
+      if (
+        !this.conflicts.some(
+          (c) => c.source === item.source && c.copy === item.copy
+        )
+      )
+        this.conflicts.push(item);
+    }
+    if (this.conflicts.length > 50)
+      this.conflicts.splice(0, this.conflicts.length - 50);
+    this.log.add({
+      level: "info",
+      summary: `产生 ${items.length} 个冲突副本`,
+      paths: items.flatMap((c) => [c.source, c.copy]),
+    });
+    if (items.length === 1) {
+      const item = items[0];
+      let notice: Notice;
+      notice = new Notice(
+        createFragment((fragment) => {
+          fragment.appendText(
+            `「${item.source}」已保留较新版本，旧版另存为冲突副本 `
+          );
+          const link = fragment.createEl("a", { text: "[打开副本]" });
+          link.style.cursor = "pointer";
+          link.onclick = () => {
+            notice.hide();
+            void this.plugin.app.workspace.openLinkText(item.copy, "", false);
+          };
+        }),
+        8000
+      );
+      return;
+    }
+    let notice: Notice;
+    notice = new Notice(
+      createFragment((fragment) => {
+        fragment.appendText(`本次同步产生 ${items.length} 个冲突副本 `);
+        const link = fragment.createEl("a", { text: "[查看列表]" });
+        link.style.cursor = "pointer";
+        link.onclick = () => {
+          notice.hide();
+          this.openStatus();
+        };
+      }),
+      8000
+    );
+  }
+  private statusInfo() {
+    if (this.locked)
+      return { text: "🔒 同步已锁定", title: "点击解锁或打开设置" };
+    if (this.syncingText)
+      return { text: this.syncingText, title: "正在同步，点击查看详情" };
+    if (this.issue) {
+      if (this.issue.kind === "offline") {
+        const pending = this.cycle?.pending ?? 0;
+        return {
+          text: pending > 0 ? `⊘ 离线（待同步 ${pending}）` : "⊘ 离线",
+          title: this.issue.userMessage,
+        };
+      }
+      if (this.issue.kind === "busy")
+        return { text: "☁ 稍后重试", title: this.issue.userMessage };
+      return { text: "⚠ 需处理", title: this.issue.userMessage };
+    }
+    if (this.waiting)
+      return {
+        text: "☁ 等待停笔",
+        title: "正在编辑，停笔后自动继续同步",
+      };
+    if (this.conflicts.length)
+      return {
+        text: `⚠ ${this.conflicts.length} 个冲突`,
+        title: "存在冲突副本，点击查看",
+      };
+    const pending = this.cycle?.pending ?? 0;
+    if (pending > 0)
+      return { text: `☁ 待同步 ${pending}`, title: "有本地变更等待同步" };
+    const last = this.lastSync;
+    return {
+      text: "✓ 已同步",
+      title: last
+        ? `上次同步 ${formatClock(last.atMs)} · 推送 ${last.pushed} / 拉取 ${last.pulled}`
+        : "点击查看同步状态与日志",
+    };
+  }
+  private renderStatus() {
+    const { text, title } = this.statusInfo();
+    this.status.setText(text);
+    this.status.title = title;
+    this.status.setAttr("aria-label", title);
+  }
+  statusSummary = () => {
+    const info = this.statusInfo();
+    if (this.locked) return "状态：🔒 已锁定";
+    const time = this.lastSync ? formatClock(this.lastSync.atMs) : "";
+    return `状态：${info.text}${time ? ` · 上次同步 ${time}` : ""}`;
+  };
+  private statusSnapshot(): StatusSnapshot {
+    const info = this.statusInfo();
+    const issue =
+      this.issue &&
+      ["offline", "auth", "fatal", "unknown"].includes(this.issue.kind)
+        ? this.issue
+        : undefined;
+    return {
+      locked: this.locked,
+      stateText: info.text,
+      stateTitle: info.title,
+      provider: providerNames[this.settings.provider],
+      remote: remoteLabel(this.settings),
+      lastSync: this.lastSync,
+      conflicts: [...this.conflicts],
+      issue,
+      log: this.log.list(),
+    };
+  }
+  private onStatusClick() {
+    if (this.locked) {
+      if (!this.settings.endpoint || !this.credentials.accessKeyId)
+        this.openSettings();
+      else this.unlockPrompt();
+      return;
+    }
+    this.openStatus();
+  }
+  openSettings() {
+    const setting = (
+      this.plugin.app as unknown as {
+        setting?: { open(): void; openTabById(id: string): void };
+      }
+    ).setting;
+    if (!setting) return;
+    setting.open();
+    setting.openTabById(this.plugin.manifest.id);
+  }
+  private unlockPrompt() {
+    new Prompt(
+      this.plugin.app,
+      "解锁同步",
+      ["同步口令"],
+      async ([password]) => {
+        const progress = new ProgressNotice("正在验证连接与口令…");
+        try {
+          await this.enable(this.settings, this.credentials, password);
+          progress.done("已解锁并开始同步");
+        } catch (err) {
+          const text = classifyError(err).userMessage;
+          progress.fail(text);
+          throw new Error(text);
+        }
+      },
+      "使用本设备已保存的云存储凭据解锁同步仓库"
+    ).open();
+  }
+  openStatus() {
+    new StatusModal(this.plugin.app, this.statusSnapshot(), {
+      sync: () => this.sync(),
+      openSettings: () => this.openSettings(),
+      lock: () => {
+        void this.lock();
+      },
+      unlock: () => this.unlockPrompt(),
+      openFile: (target) => {
+        void this.plugin.app.workspace.openLinkText(target, "", false);
+      },
+      clearConflicts: () => {
+        this.conflicts = [];
+        this.renderStatus();
+      },
+    }).open();
   }
   private async pause() {
     const scheduler = this.scheduler;
@@ -206,7 +532,8 @@ export class Controller implements Actions {
   async enable(settings: Settings, credentials: Credentials, password: string) {
     if (this.manual) throw new Error("操作进行中");
     await this.pause();
-    this.status.setText("同步已锁定");
+    this.locked = true;
+    this.renderStatus();
     const remote = this.store(settings, credentials);
     let unlocked: VaultSession | undefined;
     await this.exclusive(async (signal) => {
@@ -232,7 +559,10 @@ export class Controller implements Actions {
     this.manual?.abort();
     await this.pause();
     await this.state.lock();
-    this.status.setText("同步已锁定");
+    this.syncingText = undefined;
+    this.waiting = false;
+    this.issue = undefined;
+    this.renderStatus();
   }
   async dispose() {
     this.disposed = true;
@@ -246,10 +576,31 @@ export class Controller implements Actions {
   }
   sync() {
     if (!this.scheduler) {
-      new Notice("请先在无感同步设置中解锁");
+      new Notice(
+        this.locked ? "请先在无感同步设置中解锁" : "同步尚未就绪，请稍后再试"
+      );
       return;
     }
-    void this.scheduler.now();
+    if (this.manualSync) return;
+    const notice = new ProgressNotice("正在同步…");
+    this.manualSync = notice;
+    let settled = false;
+    const hooks: RunHooks = {
+      manual: true,
+      onProgress: (progress) => notice.update(progressLabel(progress)),
+      onSuccess: (result) => {
+        settled = true;
+        notice.done(summaryText(result as CycleSummary | undefined));
+      },
+      onFailure: (err) => {
+        settled = true;
+        notice.fail(classifyError(err).userMessage);
+      },
+    };
+    void this.scheduler.now(hooks).finally(() => {
+      if (!settled) notice.close();
+      if (this.manualSync === notice) this.manualSync = undefined;
+    });
   }
   changePassword = () => {
     const engine = this.engine;
@@ -283,6 +634,7 @@ export class Controller implements Actions {
               updated.crypto?.wrappedMasterKey
             )
               throw new Error("改密未确认");
+            this.log.add({ level: "info", summary: "同步口令已修改" });
             new Notice("同步口令已修改");
           });
         } finally {
@@ -291,35 +643,109 @@ export class Controller implements Actions {
       }
     ).open();
   };
+  private manualFail(progress: ProgressNotice, err: unknown) {
+    const text = actionError(err);
+    progress.fail(text);
+    this.log.add({ level: "warn", summary: text, detail: message(err) });
+  }
+  private manualTask(
+    startText: string,
+    fn: (engine: SyncEngine, signal: AbortSignal) => Promise<string | undefined>
+  ) {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    const progress = new ProgressNotice(startText);
+    void (async () => {
+      let doneText: string | undefined;
+      try {
+        await this.pause();
+        try {
+          await this.exclusive(async (signal) => {
+            doneText = await fn(engine, signal);
+          });
+        } finally {
+          await this.restart(engine);
+        }
+      } catch (err) {
+        this.manualFail(progress, err);
+        return;
+      }
+      if (doneText) {
+        progress.done(doneText);
+        this.log.add({ level: "info", summary: doneText });
+      } else progress.close();
+    })();
+  }
   verify = () =>
-    this.action(async (e, signal) => {
+    this.manualTask("正在校验云端快照…", async (e, signal) => {
       const name = await createSnapshot(e, signal);
       const list = await e.remote.list(snapshots, { signal });
       if (!list.some((o) => o.key === name)) throw new Error("快照未写入");
       for (const obj of list) await loadSnapshot(e, obj, signal);
-      new Notice(`已校验 ${list.length} 个快照`);
+      return `已校验 ${list.length} 个快照`;
     });
-  clean = () =>
-    this.action(async (e, signal) => {
-      const plan = await manualGC(e, { desktop: this.desktop, signal });
-      const summary = `可清理 ${plan.blobs.length} 个对象（${plan.bytes} 字节）及 ${plan.devices.length} 台过期设备的记录`;
-      if (!plan.blobs.length && !plan.devices.length) {
-        new Notice(summary);
+  clean = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    const progress = new ProgressNotice("正在扫描远端对象…");
+    void (async () => {
+      let plan: Awaited<ReturnType<typeof manualGC>> | undefined;
+      try {
+        await this.pause();
+        try {
+          await this.exclusive(async (signal) => {
+            plan = await manualGC(engine, { desktop: this.desktop, signal });
+          });
+        } finally {
+          await this.restart(engine);
+        }
+      } catch (err) {
+        this.manualFail(progress, err);
         return;
       }
+      if (!plan) return;
+      const planned = plan;
+      const summary = `可清理 ${planned.blobs.length} 个对象（${planned.bytes} 字节）及 ${planned.devices.length} 台过期设备的记录`;
+      if (!planned.blobs.length && !planned.devices.length) {
+        progress.done(summary);
+        this.log.add({ level: "info", summary });
+        return;
+      }
+      progress.close();
       new Prompt(
         this.plugin.app,
         "手动清理",
-        ["输入 DELETE 确认删除"],
+        [
+          {
+            label: "输入 DELETE 确认删除",
+            secret: false,
+            placeholder: "DELETE",
+          },
+        ],
         async ([confirm]) => {
           const current = this.engine;
           if (
             confirm !== "DELETE" ||
             !current ||
-            current.session.vaultId !== e.session.vaultId
+            current.session.vaultId !== engine.session.vaultId
           )
             throw new Error("未确认");
           if (this.manual) throw new Error("操作进行中");
+          const running = new ProgressNotice("正在清理远端对象…");
           await this.pause();
           try {
             await this.exclusive(async (signal) => {
@@ -327,17 +753,25 @@ export class Controller implements Actions {
                 desktop: this.desktop,
                 signal,
                 execute: true,
-                preview: JSON.stringify(plan),
+                preview: JSON.stringify(planned),
               });
             });
-            new Notice("清理完成");
+            running.done("清理完成");
+            this.log.add({
+              level: "info",
+              summary: "清理完成",
+              detail: summary,
+            });
+          } catch (err) {
+            this.manualFail(running, err);
           } finally {
             await this.restart(current);
           }
         },
         summary
       ).open();
-    });
+    })();
+  };
   private async runAction(
     fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>
   ) {
@@ -351,20 +785,6 @@ export class Controller implements Actions {
       await this.restart(engine);
     }
   }
-  private action(
-    fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>
-  ) {
-    const engine = this.engine;
-    if (!engine) {
-      new Notice("请先解锁");
-      return;
-    }
-    if (this.manual) {
-      new Notice("操作进行中");
-      return;
-    }
-    void this.runAction(fn).catch((err) => new Notice(message(err)));
-  }
   history = () => {
     const engine = this.engine;
     if (!engine) {
@@ -376,14 +796,14 @@ export class Controller implements Actions {
       new Notice("请先打开一篇笔记");
       return;
     }
-    let path: string;
+    let target: string;
     try {
-      path = normalizeSyncPath(file.path).path;
+      target = normalizeSyncPath(file.path).path;
     } catch (err) {
       new Notice(message(err));
       return;
     }
-    if (this.disk.ignored(path)) {
+    if (this.disk.ignored(target)) {
       new Notice("当前文件不在同步范围");
       return;
     }
@@ -391,33 +811,39 @@ export class Controller implements Actions {
       new Notice("操作进行中");
       return;
     }
+    const progress = new ProgressNotice("正在加载云端历史…");
     void (async () => {
       let versions: HistoryVersion[] = [];
-      await this.pause();
       try {
-        await this.exclusive(async (signal) => {
-          versions = await pathHistory(engine, path, signal);
-        });
+        await this.pause();
+        try {
+          await this.exclusive(async (signal) => {
+            versions = await pathHistory(engine, target, signal);
+          });
+        } finally {
+          await this.restart(engine);
+        }
       } catch (err) {
-        new Notice(message(err));
+        this.manualFail(progress, err);
         return;
-      } finally {
-        await this.restart(engine);
       }
-      new HistoryModal(this.plugin.app, path, versions, {
+      progress.close();
+      new HistoryModal(this.plugin.app, target, versions, {
         preview: (version) => this.previewHistory(version),
         restore: (version, mode) =>
           this.runAction(async (current, signal) => {
-            const target = await restoreVersion(
+            const restored = await restoreVersion(
               current,
-              path,
+              target,
               version,
               mode,
               signal
             );
-            this.status.setText("✓ 已同步");
+            this.renderStatus();
             new Notice(
-              mode === "copy" ? `已恢复为副本：${target}` : `已恢复：${target}`
+              mode === "copy"
+                ? `已恢复为副本：${restored}`
+                : `已恢复：${restored}`
             );
           }),
       }).open();

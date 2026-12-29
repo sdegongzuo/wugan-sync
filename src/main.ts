@@ -15,10 +15,16 @@ export default class WuganSyncPlugin extends Plugin {
     });
     await controller.init();
     this.addSettingTab(new SettingsTab(this.app, this, controller));
+    this.addRibbonIcon("cloud", "无感同步状态", () => controller.openStatus());
     this.addCommand({
       id: "sync-now",
       name: "立即同步",
       callback: () => controller.sync(),
+    });
+    this.addCommand({
+      id: "open-sync-status",
+      name: "查看同步状态与日志",
+      callback: () => controller.openStatus(),
     });
     this.addCommand({
       id: "verify-snapshots",

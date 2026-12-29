@@ -1,5 +1,6 @@
 import {
   type App,
+  type ButtonComponent,
   Modal,
   Notice,
   type Plugin,
@@ -7,6 +8,9 @@ import {
   Setting,
 } from "obsidian";
 import type { Config } from "../remote/sign";
+import { classifyError, message, ProgressNotice } from "./messages";
+
+export { message } from "./messages";
 
 declare const __WUGAN_V2__: boolean;
 export type Settings = Omit<
@@ -28,14 +32,16 @@ export function publicSettings(c: Partial<Settings>): Settings {
     virtualHost: c.virtualHost === true,
   };
 }
-export function message(err: unknown) {
-  return err instanceof Error ? err.message : "操作失败";
-}
+export type PromptField =
+  string | { label: string; secret?: boolean; placeholder?: string };
+
+type ResolvedField = { label: string; secret: boolean; placeholder?: string };
+
 export class Prompt extends Modal {
   constructor(
     app: App,
     private title: string,
-    private fields: string[],
+    private fields: PromptField[],
     private submit: (values: string[]) => Promise<void>,
     private warning = ""
   ) {
@@ -43,35 +49,65 @@ export class Prompt extends Modal {
   }
   onOpen() {
     this.setTitle(this.title);
-    const values = this.fields.map(() => "");
+    const fields = this.fields.map(
+      (field): ResolvedField =>
+        typeof field === "string"
+          ? { label: field, secret: true }
+          : {
+              label: field.label,
+              secret: field.secret !== false,
+              placeholder: field.placeholder,
+            }
+    );
+    const values = fields.map(() => "");
+    const inputs: HTMLInputElement[] = [];
+    let button: ButtonComponent | undefined;
+    let busy = false;
+    const submit = async () => {
+      if (busy) return;
+      const empty = fields.findIndex((_, i) => !values[i]);
+      if (empty >= 0) {
+        new Notice(`请填写「${fields[empty].label}」`);
+        inputs[empty]?.focus();
+        return;
+      }
+      busy = true;
+      button?.setDisabled(true).setButtonText("处理中…");
+      try {
+        await this.submit(values);
+        this.close();
+      } catch (err) {
+        new Notice(message(err));
+        busy = false;
+        button?.setDisabled(false).setButtonText("确认");
+      }
+    };
     if (this.warning) this.contentEl.createEl("p", { text: this.warning });
-    for (const [i, name] of this.fields.entries()) {
-      new Setting(this.contentEl).setName(name).addText((t) => {
-        t.inputEl.type = "password";
+    for (const [i, field] of fields.entries()) {
+      new Setting(this.contentEl).setName(field.label).addText((t) => {
+        if (field.secret) t.inputEl.type = "password";
+        if (field.placeholder) t.inputEl.placeholder = field.placeholder;
         t.onChange((v) => {
           values[i] = v;
         });
+        t.inputEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.isComposing) {
+            e.preventDefault();
+            void submit();
+          }
+        });
+        inputs.push(t.inputEl);
       });
     }
-    new Setting(this.contentEl).addButton((b) =>
-      b
-        .setButtonText("确认")
+    new Setting(this.contentEl).addButton((b) => {
+      button = b;
+      b.setButtonText("确认")
         .setCta()
-        .onClick(async () => {
-          if (values.some((v) => !v)) {
-            new Notice("请填写全部口令");
-            return;
-          }
-          b.setDisabled(true);
-          try {
-            await this.submit(values);
-            this.close();
-          } catch (err) {
-            new Notice(message(err));
-            b.setDisabled(false);
-          }
-        })
-    );
+        .onClick(() => {
+          void submit();
+        });
+    });
+    inputs[0]?.focus();
   }
   onClose() {
     this.contentEl.empty();
@@ -91,6 +127,7 @@ export interface Actions {
   desktop: boolean;
   autoGCEnabled: boolean;
   setAutoGC?: (enabled: boolean) => Promise<void>;
+  statusSummary: () => string;
 }
 export class SettingsTab extends PluginSettingTab {
   constructor(
@@ -104,6 +141,11 @@ export class SettingsTab extends PluginSettingTab {
     const el = this.containerEl;
     el.empty();
     const a = this.actions;
+    const summary = el.createEl("p", {
+      text: a.statusSummary(),
+      cls: "wugan-status-summary",
+    });
+    summary.style.fontWeight = "600";
     const config = { ...a.settings };
     const credentials = { ...a.credentials };
     new Setting(el).setName("服务商").addDropdown((d) =>
@@ -184,8 +226,16 @@ export class SettingsTab extends PluginSettingTab {
               "解锁或创建仓库",
               ["同步口令"],
               async ([password]) => {
-                await a.enable(config, credentials, password);
-                new Notice("已解锁");
+                const progress = new ProgressNotice("正在验证连接与口令…");
+                try {
+                  await a.enable(config, credentials, password);
+                  progress.done("已解锁并开始同步");
+                  this.display();
+                } catch (err) {
+                  const text = classifyError(err).userMessage;
+                  progress.fail(text);
+                  throw new Error(text);
+                }
               }
             ).open();
           })
@@ -196,7 +246,7 @@ export class SettingsTab extends PluginSettingTab {
       .addButton((b) =>
         b.setButtonText("锁定").onClick(async () => {
           await a.lock();
-          new Notice("已锁定");
+          this.display();
         })
       );
     if (a.desktop)
@@ -227,7 +277,13 @@ export class SettingsTab extends PluginSettingTab {
               new Prompt(
                 this.app,
                 "确认启用自动清理",
-                ["输入 DELETE 授权自动删除"],
+                [
+                  {
+                    label: "输入 DELETE 授权自动删除",
+                    secret: false,
+                    placeholder: "DELETE",
+                  },
+                ],
                 async ([confirm]) => {
                   if (confirm !== "DELETE") throw new Error("未确认");
                   await configure(true);

@@ -7,6 +7,16 @@ import { caseCollision, conflictPath, mergeText } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
 
+export interface ConflictRecord {
+  source: string;
+  copy: string;
+  atMs: number;
+}
+export interface PullReport {
+  commits: number;
+  merged: string[];
+  conflicts: ConflictRecord[];
+}
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 function numbered(path: string, n: number | string) {
   const dot = path.lastIndexOf(".");
@@ -21,6 +31,8 @@ export async function applyCommit(
   const { disk, state, remote, session } = engine;
   const accepted: Op[] = [];
   const pending: Pending[] = [];
+  const mergedPaths = new Set<string>();
+  const conflicts = new Map<string, ConflictRecord>();
   const load = (blob: BlobRef) =>
     unpackFile(session.keys, session.vaultId, blob, (hash) =>
       required(remote, blobKey(hash), signal)
@@ -58,9 +70,19 @@ export async function applyCommit(
         bytes,
         null
       );
-      return;
+      return name;
     }
     throw new Error("Conflict copy exists");
+  }
+  function recordConflict(
+    source: string,
+    copyPath: string | undefined,
+    atMs: number
+  ) {
+    if (!copyPath) return;
+    const key = `${source}\u0000${copyPath}`;
+    if (!conflicts.has(key))
+      conflicts.set(key, { source, copy: copyPath, atMs });
   }
   async function available(path: string) {
     for (let n = 0; n < 1000; n++) {
@@ -112,10 +134,14 @@ export async function applyCommit(
         const keep =
           targetHash !== digest && (!base || targetHash !== base.plainSha256);
         if (keep)
-          await copy(
+          recordConflict(
             op.to,
-            targetRow?.blob ?? base ?? prior?.blob,
-            targetActual.data
+            await copy(
+              op.to,
+              targetRow?.blob ?? base ?? prior?.blob,
+              targetActual.data
+            ),
+            c.createdAtMs
           );
         await disk.apply(
           { kind: "delete", path: op.to, baseBlob: targetRow?.blob },
@@ -124,7 +150,12 @@ export async function applyCommit(
         );
       }
       if (actual) {
-        if (changed && prior) await copy(path, prior.blob, actual.data);
+        if (changed && prior)
+          recordConflict(
+            path,
+            await copy(path, prior.blob, actual.data),
+            c.createdAtMs
+          );
         await disk.apply(op, undefined, digest);
         if (prior) accepted.push(op);
         else if (base)
@@ -212,7 +243,11 @@ export async function applyCommit(
         if (merged === undefined) {
           const localCommitted = !!prior && digest === prior.blob.plainSha256;
           if (!localCommitted) {
-            await copy(path, op.blob, incoming, c);
+            recordConflict(
+              path,
+              await copy(path, op.blob, incoming, c),
+              c.createdAtMs
+            );
             continue;
           }
           const localStamp = {
@@ -220,13 +255,22 @@ export async function applyCommit(
             createdAtMs: prior.lastCommit.createdAtMs ?? 0,
           };
           if (compareStamp(localStamp, c) < 0) {
-            await copy(path, prior.blob, actual.data, localStamp);
+            recordConflict(
+              path,
+              await copy(path, prior.blob, actual.data, localStamp),
+              localStamp.createdAtMs
+            );
           } else {
-            await copy(path, op.blob, incoming, c);
+            recordConflict(
+              path,
+              await copy(path, op.blob, incoming, c),
+              c.createdAtMs
+            );
             continue;
           }
         } else {
           output = utf8(merged);
+          mergedPaths.add(path);
         }
       } else if (changed && !disk.read)
         throw new Error("Conflict requires local read");
@@ -237,5 +281,10 @@ export async function applyCommit(
     }
     accepted.push(op);
   }
-  return { ...updates(state, { ...c, ops: accepted }), pending };
+  return {
+    ...updates(state, { ...c, ops: accepted }),
+    pending,
+    merged: [...mergedPaths],
+    conflicts: [...conflicts.values()],
+  };
 }

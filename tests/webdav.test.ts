@@ -108,12 +108,12 @@ test.runIf(port)(
     await x.push("中文.md", utf8("你好"), 1);
     const big = new Uint8Array(CHUNK_SIZE + 1);
     await x.push("big.bin", big, 2);
-    expect(await y.pull()).toBe(2);
+    expect((await y.pull()).commits).toBe(2);
     expect(await sha256(files.get("big.bin") ?? utf8(""))).toBe(
       await sha256(big)
     );
     expect(files.get("中文.md")).toEqual(utf8("你好"));
-    expect(await y.pull()).toBe(0);
+    expect((await y.pull()).commits).toBe(0);
     expect((await remote.list("wugan/commits/")).length).toBe(2);
     const probe = await remote.put(
       "wugan/probe",

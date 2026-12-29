@@ -1,12 +1,23 @@
 import type { StateStore } from "../local/state-store";
 import { checkAbort } from "../remote/store";
+import type { SyncProgress } from "./cycle";
 
-type Run = (signal: AbortSignal) => Promise<void>;
+export interface RunHooks {
+  manual?: boolean;
+  onProgress?: (progress: SyncProgress) => void;
+  onSuccess?: (result: unknown) => void;
+  onFailure?: (error: unknown) => void;
+}
+type Run = (
+  signal: AbortSignal,
+  onProgress: (progress: SyncProgress) => void
+) => Promise<unknown>;
+type LockRun = (signal: AbortSignal) => Promise<unknown>;
 export async function withLock(
   appId: string,
   state: StateStore,
   controller: AbortController,
-  run: Run
+  run: LockRun
 ) {
   const { signal } = controller;
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
@@ -53,11 +64,12 @@ export class Scheduler {
   private cleanup: (() => void)[] = [];
   private running?: Promise<void>;
   private replay = false;
+  private replayHooks?: RunHooks;
   constructor(
     private appId: string,
     private state: StateStore,
     private run: Run,
-    private failure: (e: unknown) => void,
+    private failure: (e: unknown, hooks?: RunHooks) => void,
     private background = true
   ) {}
   start() {
@@ -113,10 +125,11 @@ export class Scheduler {
   private idle() {
     if (this.background) this.schedule([60000, 180000, 600000][this.backoff]);
   }
-  now(): Promise<void> {
+  now(hooks?: RunHooks): Promise<void> {
     if (this.hidden || this.stopped) return Promise.resolve();
     if (this.running) {
       this.replay = true;
+      if (hooks) this.replayHooks = hooks;
       return this.running;
     }
     this.clear();
@@ -126,16 +139,24 @@ export class Scheduler {
     this.last = Date.now();
     const controller = new AbortController();
     this.controller = controller;
-    this.running = withLock(this.appId, this.state, controller, this.run)
+    this.running = withLock(this.appId, this.state, controller, (signal) =>
+      this.run(signal, (progress) => hooks?.onProgress?.(progress))
+    )
+      .then((result) => hooks?.onSuccess?.(result))
       .catch((error) => {
-        if (!controller.signal.aborted) this.failure(error);
+        if (!controller.signal.aborted) {
+          hooks?.onFailure?.(error);
+          this.failure(error, hooks);
+        }
       })
       .finally(() => {
         this.running = undefined;
         this.controller = undefined;
         if (this.replay) {
           this.replay = false;
-          return this.now();
+          const next = this.replayHooks;
+          this.replayHooks = undefined;
+          return this.now(next);
         }
         if (!this.pending) {
           this.idle();
