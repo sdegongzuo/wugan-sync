@@ -14,6 +14,7 @@ import {
   type ResolveAction,
   resolveConflict,
 } from "../sync/conflicts";
+import { inspectTarget } from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
 import { backgroundGC, manualGC } from "../sync/gc-manager";
@@ -37,6 +38,7 @@ import {
   ActivityLog,
   type ClassifiedError,
   classifyError,
+  connectionError,
   formatClock,
   message,
   NoticeDeduper,
@@ -564,6 +566,35 @@ export class Controller implements Actions {
       await withLock(this.appId, this.state, controller, fn);
     } finally {
       this.manual = undefined;
+    }
+  }
+  async testConnection(settings: Settings, credentials: Credentials) {
+    const remote = this.store(settings, credentials);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const state = await inspectTarget(remote, controller.signal);
+      if (state === "existing")
+        return {
+          ok: true,
+          message: "连接成功：已找到现有仓库，输入同步口令即可解锁",
+        };
+      if (state === "unrelated")
+        return {
+          ok: false,
+          message:
+            "远端前缀下已有无关对象但缺少仓库文件，请更换前缀或清空后重试",
+        };
+      return {
+        ok: true,
+        message: "连接成功：远端为空，首次解锁将创建新仓库",
+      };
+    } catch (err) {
+      if (controller.signal.aborted)
+        return { ok: false, message: "连接超时，请检查网络或服务地址" };
+      return { ok: false, message: connectionError(err) };
+    } finally {
+      window.clearTimeout(timer);
     }
   }
   async enable(settings: Settings, credentials: Credentials, password: string) {

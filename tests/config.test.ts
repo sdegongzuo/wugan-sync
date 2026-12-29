@@ -1,8 +1,12 @@
 import { expect, test } from "vitest";
 import {
   configFileName,
+  decryptConfig,
+  encryptConfig,
   exportConfig,
   importConfig,
+  importConfigText,
+  isEncryptedConfig,
 } from "../src/ui/config-transfer";
 
 const settings = {
@@ -117,4 +121,66 @@ test("importConfig rejects malformed or unsupported payloads", () => {
       })
     )
   ).toThrow("缺少必要的连接信息");
+});
+
+test("encryptConfig round-trips with password and hides credentials", async () => {
+  const plain = exportConfig(settings, credentials);
+  const encrypted = await encryptConfig(plain, "transfer-pass");
+  expect(isEncryptedConfig(encrypted)).toBe(true);
+  expect(isEncryptedConfig(plain)).toBe(false);
+  expect(encrypted).not.toContain(credentials.accessKeyId);
+  expect(encrypted).not.toContain(credentials.secretAccessKey);
+  expect(encrypted).not.toContain(settings.bucket);
+  expect(JSON.parse(encrypted).format).toBe("wugan-sync-config-encrypted");
+  expect(await decryptConfig(encrypted, "transfer-pass")).toEqual({
+    settings,
+    credentials,
+  });
+  expect(await importConfigText(encrypted, "transfer-pass")).toEqual({
+    settings,
+    credentials,
+  });
+});
+
+test("encryptConfig uses a fresh salt and iv each time", async () => {
+  const plain = exportConfig(settings, credentials);
+  const a = await encryptConfig(plain, "transfer-pass");
+  const b = await encryptConfig(plain, "transfer-pass");
+  expect(a).not.toBe(b);
+  const pa = JSON.parse(a);
+  const pb = JSON.parse(b);
+  expect(pa.salt).not.toBe(pb.salt);
+  expect(pa.iv).not.toBe(pb.iv);
+});
+
+test("encrypted config rejects wrong password and tampering", async () => {
+  const plain = exportConfig(settings, credentials);
+  const encrypted = await encryptConfig(plain, "transfer-pass");
+  await expect(decryptConfig(encrypted, "wrong-pass")).rejects.toThrow(
+    "加密口令不正确或配置文本已损坏"
+  );
+  await expect(importConfigText(encrypted)).rejects.toThrow(
+    "该配置已加密，请输入加密口令"
+  );
+  await expect(encryptConfig(plain, "")).rejects.toThrow("请输入加密口令");
+  const parsed = JSON.parse(encrypted);
+  const bytes = atob(parsed.ciphertext).split("");
+  bytes[0] = bytes[0] === "A" ? "B" : "A";
+  parsed.ciphertext = btoa(bytes.join(""));
+  await expect(
+    decryptConfig(JSON.stringify(parsed), "transfer-pass")
+  ).rejects.toThrow("加密口令不正确或配置文本已损坏");
+  parsed.ciphertext = "!!!";
+  await expect(
+    decryptConfig(JSON.stringify(parsed), "transfer-pass")
+  ).rejects.toThrow("配置文本格式不正确或已损坏");
+  parsed.ciphertext = btoa("short");
+  parsed.iv = btoa("short");
+  await expect(
+    decryptConfig(JSON.stringify(parsed), "transfer-pass")
+  ).rejects.toThrow("配置文本格式不正确或已损坏");
+  await expect(importConfigText(plain)).resolves.toEqual({
+    settings,
+    credentials,
+  });
 });

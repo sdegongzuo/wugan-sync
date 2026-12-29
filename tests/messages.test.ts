@@ -31,6 +31,7 @@ vi.mock("obsidian", () => {
 import {
   ActivityLog,
   classifyError,
+  connectionError,
   formatClock,
   formatRelative,
   NoticeDeduper,
@@ -127,6 +128,36 @@ test("classifyError maps auth, network and fatal errors", () => {
     kind: "unknown",
     userMessage: "同步失败：操作失败",
   });
+});
+
+test("connectionError gives actionable causes for remote failures", () => {
+  expect(connectionError(new Error("Invalid storage configuration"))).toContain(
+    "服务地址"
+  );
+  expect(
+    connectionError(new RemoteError(403, "SignatureDoesNotMatch"))
+  ).toContain("Secret");
+  expect(connectionError(new RemoteError(403, "InvalidAccessKeyId"))).toContain(
+    "AccessKey ID"
+  );
+  expect(connectionError(new RemoteError(403, "AccessDenied"))).toContain(
+    "权限不足"
+  );
+  expect(
+    connectionError(new RemoteError(403, "RequestTimeTooSkewed"))
+  ).toContain("时间");
+  expect(connectionError(new RemoteError(404, "NoSuchBucket"))).toContain(
+    "存储桶不存在"
+  );
+  expect(connectionError(new RemoteError(403, "UnknownCode"))).toContain(
+    "UnknownCode"
+  );
+  expect(connectionError(new Error("ERR_CONNECTION_REFUSED"))).toContain(
+    "无法连接"
+  );
+  expect(
+    classifyError(new RemoteError(403, "SignatureDoesNotMatch")).userMessage
+  ).toContain("Secret");
 });
 
 test("NoticeDeduper suppresses repeats within cooldown and resets on success", () => {

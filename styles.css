@@ -145,3 +145,11 @@
 .is-hidden {
   display: none;
 }
+
+.wugan-config-text {
+  width: 100%;
+  min-height: 180px;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  resize: vertical;
+}

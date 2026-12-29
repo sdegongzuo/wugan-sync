@@ -9,8 +9,19 @@ import {
   type SettingDefinitionItem,
 } from "obsidian";
 import type { Config } from "../remote/sign";
-import { configFileName, exportConfig, importConfig } from "./config-transfer";
-import { classifyError, message, ProgressNotice } from "./messages";
+import {
+  type ConfigBundle,
+  configFileName,
+  encryptConfig,
+  exportConfig,
+  importConfigText,
+} from "./config-transfer";
+import {
+  classifyError,
+  connectionError,
+  message,
+  ProgressNotice,
+} from "./messages";
 
 export { message } from "./messages";
 
@@ -115,6 +126,178 @@ export class Prompt extends Modal {
     this.contentEl.empty();
   }
 }
+function downloadText(text: string, filename: string) {
+  const url = URL.createObjectURL(
+    new Blob([text], { type: "application/json" })
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+class ExportConfigModal extends Modal {
+  private password = "";
+  private currentText: string;
+  constructor(
+    app: App,
+    private plainText: string
+  ) {
+    super(app);
+    this.currentText = plainText;
+  }
+  onOpen() {
+    this.setTitle("导出配置");
+    this.contentEl.createEl("p", {
+      text: "复制以下文本到另一台设备的「导入配置」，或下载为 JSON 文件。可在下方设置加密口令后再导出；不包含同步口令与本地密钥，请妥善保管。",
+    });
+    const area = this.contentEl.createEl("textarea", {
+      cls: "wugan-config-text",
+    });
+    area.value = this.currentText;
+    area.readOnly = true;
+    area.rows = 12;
+    const encryptRow = new Setting(this.contentEl)
+      .setName("加密口令（可选）")
+      .setDesc(
+        "设置后点击「加密」，导出内容将用 AES-GCM 加密，导入时需输入同一口令。"
+      )
+      .addText((t) => {
+        t.inputEl.type = "password";
+        t.inputEl.placeholder = "留空则导出明文";
+        t.onChange((v) => {
+          this.password = v;
+        });
+      });
+    encryptRow.addButton((b) =>
+      b.setButtonText("加密").onClick(() => {
+        if (!this.password) {
+          new Notice("请输入加密口令");
+          return;
+        }
+        const password = this.password;
+        b.setDisabled(true);
+        void encryptConfig(this.plainText, password)
+          .then((encrypted) => {
+            this.currentText = encrypted;
+            area.value = encrypted;
+            area.select();
+            new Notice("已加密，复制或下载后导入时需输入该口令");
+          })
+          .catch((err: unknown) => {
+            new Notice(message(err));
+          })
+          .finally(() => {
+            b.setDisabled(false);
+          });
+      })
+    );
+    new Setting(this.contentEl)
+      .addButton((b) =>
+        b
+          .setButtonText("复制")
+          .setCta()
+          .onClick(() => {
+            void navigator.clipboard.writeText(this.currentText).then(
+              () => new Notice("已复制到剪贴板"),
+              () => {
+                area.select();
+                new Notice("复制失败，请手动全选复制");
+              }
+            );
+          })
+      )
+      .addButton((b) =>
+        b.setButtonText("下载 JSON 文件").onClick(() => {
+          downloadText(this.currentText, configFileName());
+          new Notice("配置已导出为 JSON 文件，请妥善保管");
+        })
+      );
+    area.focus();
+    area.select();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+class ImportConfigModal extends Modal {
+  private password = "";
+  private busy = false;
+  constructor(
+    app: App,
+    private submit: (bundle: ConfigBundle) => void
+  ) {
+    super(app);
+  }
+  private async attempt(text: string) {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const bundle = await importConfigText(text, this.password);
+      this.submit(bundle);
+      this.close();
+    } catch (err) {
+      new Notice(message(err));
+    } finally {
+      this.busy = false;
+    }
+  }
+  onOpen() {
+    this.setTitle("导入配置");
+    this.contentEl.createEl("p", {
+      text: "粘贴另一台设备导出的配置文本，或选择导出的 JSON 文件：",
+    });
+    const area = this.contentEl.createEl("textarea", {
+      cls: "wugan-config-text",
+    });
+    area.rows = 12;
+    area.placeholder = "在此粘贴配置文本";
+    new Setting(this.contentEl)
+      .setName("加密口令")
+      .setDesc("导入加密配置时必填；明文配置留空即可。")
+      .addText((t) => {
+        t.inputEl.type = "password";
+        t.inputEl.placeholder = "加密配置必填";
+        t.onChange((v) => {
+          this.password = v;
+        });
+      });
+    new Setting(this.contentEl)
+      .addButton((b) =>
+        b
+          .setButtonText("导入")
+          .setCta()
+          .onClick(() => {
+            void this.attempt(area.value);
+          })
+      )
+      .addButton((b) =>
+        b.setButtonText("选择 JSON 文件").onClick(() => {
+          const input = document.createElement("input");
+          input.type = "file";
+          input.accept = ".json,application/json";
+          input.addEventListener("change", () => {
+            const file = input.files?.[0];
+            if (!file) return;
+            void file.text().then(
+              (text) => {
+                void this.attempt(text);
+              },
+              (err: unknown) => new Notice(message(err))
+            );
+          });
+          input.click();
+        })
+      );
+    area.focus();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
 export interface Actions {
   settings: Settings;
   credentials: Credentials;
@@ -123,6 +306,10 @@ export interface Actions {
     credentials: Credentials,
     password: string
   ) => Promise<void>;
+  testConnection: (
+    settings: Settings,
+    credentials: Credentials
+  ) => Promise<{ ok: boolean; message: string }>;
   lock: () => Promise<void>;
   changePassword: () => void;
   clean: () => void;
@@ -137,9 +324,25 @@ const providerOptions: Record<string, string> = {
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
+type Keychain = {
+  getSecret(id: string): string | null;
+  setSecret(id: string, value: string): void;
+};
+function keychain(app: App): Keychain | undefined {
+  const candidate: unknown = Reflect.get(app, "secretStorage");
+  if (
+    typeof candidate === "object" &&
+    candidate !== null &&
+    typeof Reflect.get(candidate, "getSecret") === "function" &&
+    typeof Reflect.get(candidate, "setSecret") === "function"
+  )
+    return candidate as Keychain;
+}
 export class SettingsTab extends PluginSettingTab {
   private draft: Settings;
   private credentials: Credentials;
+  private refs: Credentials;
+  private fixedRefs: Credentials;
   constructor(
     app: App,
     plugin: Plugin,
@@ -148,10 +351,69 @@ export class SettingsTab extends PluginSettingTab {
     super(app, plugin);
     this.draft = { ...actions.settings };
     this.credentials = { ...actions.credentials };
+    const appId: unknown = Reflect.get(app, "appId");
+    const key =
+      (typeof appId === "string" ? appId : "vault")
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "")
+        .slice(0, 24) || "vault";
+    this.fixedRefs = {
+      accessKeyId: `wugan-${key}-access-key-id`,
+      secretAccessKey: `wugan-${key}-secret-access-key`,
+    };
+    this.refs = { ...this.fixedRefs };
+    this.syncSecrets();
+  }
+  private testing = false;
+  private syncSecrets() {
+    const store = keychain(this.app);
+    if (!store) return;
+    for (const key of ["accessKeyId", "secretAccessKey"] as const) {
+      const value = this.credentials[key];
+      if (!value) continue;
+      try {
+        if (store.getSecret(this.refs[key]) !== value)
+          store.setSecret(this.refs[key], value);
+      } catch {}
+    }
+  }
+  private resolvedCredentials(): Credentials {
+    const store = keychain(this.app);
+    if (!store) return { ...this.credentials };
+    const read = (key: "accessKeyId" | "secretAccessKey") => {
+      try {
+        return store.getSecret(this.refs[key]) ?? "";
+      } catch {
+        return "";
+      }
+    };
+    return {
+      accessKeyId: read("accessKeyId"),
+      secretAccessKey: read("secretAccessKey"),
+    };
   }
   private resetDraft() {
     this.draft = { ...this.actions.settings };
     this.credentials = { ...this.actions.credentials };
+    this.refs = { ...this.fixedRefs };
+    this.syncSecrets();
+  }
+  private async testConnection() {
+    if (this.testing) return;
+    this.testing = true;
+    const progress = new ProgressNotice("正在测试连接…");
+    try {
+      const result = await this.actions.testConnection(
+        { ...this.draft },
+        this.resolvedCredentials()
+      );
+      if (result.ok) progress.done(result.message, 6000);
+      else progress.fail(result.message, 8000);
+    } catch (err) {
+      progress.fail(connectionError(err), 8000);
+    } finally {
+      this.testing = false;
+    }
   }
   private refresh() {
     const tab = this as unknown as { update?: () => void };
@@ -160,7 +422,7 @@ export class SettingsTab extends PluginSettingTab {
   }
   getControlValue(key: string): unknown {
     if (key === "accessKeyId" || key === "secretAccessKey")
-      return this.credentials[key];
+      return this.refs[key];
     if (key === "provider") return this.draft.provider;
     if (key === "endpoint") return this.draft.endpoint;
     if (key === "region") return this.draft.region;
@@ -172,7 +434,7 @@ export class SettingsTab extends PluginSettingTab {
   }
   setControlValue(key: string, value: unknown): void {
     if (key === "accessKeyId" || key === "secretAccessKey") {
-      this.credentials[key] = typeof value === "string" ? value : "";
+      this.refs[key] = typeof value === "string" ? value : "";
       return;
     }
     if (key === "provider") {
@@ -202,7 +464,7 @@ export class SettingsTab extends PluginSettingTab {
     new Prompt(this.app, "解锁或创建仓库", ["同步口令"], async ([password]) => {
       const progress = new ProgressNotice("正在验证连接与口令…");
       try {
-        await a.enable({ ...this.draft }, { ...this.credentials }, password);
+        await a.enable({ ...this.draft }, this.resolvedCredentials(), password);
         progress.done("已解锁并开始同步");
         this.resetDraft();
         this.refresh();
@@ -214,43 +476,20 @@ export class SettingsTab extends PluginSettingTab {
     }).open();
   }
   private exportConfig() {
-    const text = exportConfig(this.draft, { ...this.credentials });
-    const url = URL.createObjectURL(
-      new Blob([text], { type: "application/json" })
-    );
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = configFileName();
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    new Notice("配置已导出，文件含明文云存储密钥，请妥善保管");
+    const text = exportConfig(this.draft, this.resolvedCredentials());
+    new ExportConfigModal(this.app, text).open();
   }
   private importConfig() {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = ".json,application/json";
-    input.addEventListener("change", () => {
-      const file = input.files?.[0];
-      if (!file) return;
-      void file
-        .text()
-        .then((text) => {
-          const parsed = importConfig(text);
-          this.draft = parsed.settings;
-          this.credentials = parsed.credentials;
-          const tab = this as unknown as { update?: () => void };
-          if (typeof tab.update === "function") tab.update();
-          new Notice("已导入配置，请输入同步口令解锁并开始同步");
-          this.openEnable();
-        })
-        .catch((err: unknown) => {
-          new Notice(message(err));
-        });
-    });
-    input.click();
+    new ImportConfigModal(this.app, (bundle) => {
+      this.draft = bundle.settings;
+      this.credentials = bundle.credentials;
+      this.refs = { ...this.fixedRefs };
+      this.syncSecrets();
+      const tab = this as unknown as { update?: () => void };
+      if (typeof tab.update === "function") tab.update();
+      new Notice("已导入配置，请输入同步口令解锁并开始同步");
+      window.setTimeout(() => this.openEnable(), 0);
+    }).open();
   }
   private async lockNow() {
     await this.actions.lock();
@@ -328,27 +567,13 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "Access Key ID / WebDAV 用户名",
-        desc: "仅保存在此设备",
-        render: (setting) => {
-          setting.addText((t) => {
-            t.inputEl.type = "password";
-            t.setValue(this.credentials.accessKeyId).onChange((v) => {
-              this.credentials.accessKeyId = v;
-            });
-          });
-        },
+        desc: "通过 Obsidian 密钥库保存，仅保存在此设备",
+        control: { type: "secret", key: "accessKeyId" },
       },
       {
         name: "Secret Access Key / WebDAV 应用密码",
-        desc: "仅保存在此设备",
-        render: (setting) => {
-          setting.addText((t) => {
-            t.inputEl.type = "password";
-            t.setValue(this.credentials.secretAccessKey).onChange((v) => {
-              this.credentials.secretAccessKey = v;
-            });
-          });
-        },
+        desc: "通过 Obsidian 密钥库保存，仅保存在此设备",
+        control: { type: "secret", key: "secretAccessKey" },
       },
       {
         name: "使用桶名子域名（OSS 强制开启）",
@@ -358,6 +583,17 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "定时检查远端",
         control: { type: "toggle", key: "background" },
+      },
+      {
+        name: "连接检查",
+        desc: "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。",
+        render: (setting) => {
+          setting.addButton((b) =>
+            b.setButtonText("测试连接").onClick(() => {
+              void this.testConnection();
+            })
+          );
+        },
       },
       {
         name: "端到端加密",
@@ -388,7 +624,7 @@ export class SettingsTab extends PluginSettingTab {
     ];
     items.push({
       name: "配置迁移",
-      desc: "导出文件含明文云存储密钥与 Access Key，不包含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
+      desc: "默认导出为可复制的文本（也可下载 JSON 文件），可选设置加密口令加密导出；内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
       render: (setting) => {
         setting
           .addButton((b) =>
@@ -496,6 +732,16 @@ export class SettingsTab extends PluginSettingTab {
       })
     );
     new Setting(el)
+      .setName("连接检查")
+      .setDesc(
+        "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。"
+      )
+      .addButton((b) =>
+        b.setButtonText("测试连接").onClick(() => {
+          void this.testConnection();
+        })
+      );
+    new Setting(el)
       .setName("端到端加密")
       .setDesc(
         "首次连接空桶将创建加密仓库并开始双向同步。请妥善保存口令，遗失无法恢复。"
@@ -519,7 +765,7 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(el)
       .setName("配置迁移")
       .setDesc(
-        "导出文件含明文云存储密钥与 Access Key，不包含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
+        "默认导出为可复制的文本（也可下载 JSON 文件），可选设置加密口令加密导出；内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
       )
       .addButton((b) =>
         b.setButtonText("导出配置").onClick(() => {

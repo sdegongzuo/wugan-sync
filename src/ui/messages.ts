@@ -20,6 +20,40 @@ function statusOf(err: unknown) {
   return typeof value === "number" ? value : undefined;
 }
 
+function codeOf(err: unknown) {
+  const value = (err as { code?: unknown } | null)?.code;
+  return typeof value === "string" ? value : "";
+}
+
+export function connectionError(err: unknown) {
+  const raw = message(err);
+  const status = statusOf(err);
+  const code = codeOf(err);
+  if (raw === "Invalid storage configuration")
+    return "配置不完整或格式不正确：检查服务地址（需 https://、不含桶名和路径）、区域、存储桶与 Access Key";
+  if (code === "InvalidAccessKeyId") return "AccessKey ID 无效或已被禁用";
+  if (code === "SignatureDoesNotMatch")
+    return "AccessKey Secret 不正确，或区域与 Endpoint 不匹配";
+  if (code === "AccessDenied")
+    return "Access Key 权限不足，请检查存储桶的列表、读取与写入权限";
+  if (code === "RequestTimeTooSkewed")
+    return "本机时间与服务器偏差过大，请校准系统时间";
+  if (code === "NoSuchBucket")
+    return "存储桶不存在，或服务地址与存储桶所在地域不匹配";
+  if (status === 401 || status === 403)
+    return `认证或权限失败${code ? `（${code}）` : ""}，请检查 Access Key、存储桶权限与区域配置`;
+  if (status === 404)
+    return `远端地址不可用${code ? `（${code}）` : ""}，请检查服务地址、存储桶与前缀`;
+  if (status === 409 || status === 412) return "远端状态冲突，请稍后重试";
+  if (
+    /Failed to fetch|network|timeout|ERR_|Load failed|ECONN|ENOTFOUND/i.test(
+      raw
+    )
+  )
+    return "无法连接服务地址，请检查网络与服务地址是否为可访问的 https:// 地址";
+  return `连接检查失败：${raw}`;
+}
+
 export function classifyError(err: unknown): ClassifiedError {
   const raw = message(err);
   const name = err instanceof Error ? err.name : "";
@@ -53,7 +87,7 @@ export function classifyError(err: unknown): ClassifiedError {
     return {
       kind: "auth",
       code: "remote-auth",
-      userMessage: "云存储认证失败，请检查 Access Key 与存储桶权限",
+      userMessage: connectionError(err),
       action: "open-settings",
       notifyInBackground: true,
     };
