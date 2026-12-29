@@ -81,6 +81,7 @@ export class VaultAdapter implements Disk {
   private isolations = new Map<string, string>();
   private persistChain: Promise<void> = Promise.resolve();
   private isolationPersistFailed = false;
+  private isolationIntegrityFailed = false;
   constructor(
     private app: App,
     private store?: IsolationStore
@@ -104,12 +105,20 @@ export class VaultAdapter implements Disk {
     for (const [to, from] of next) flattened.set(to, resolveIn(next, from));
     this.isolations = flattened;
     this.isolationPersistFailed = false;
+    this.isolationIntegrityFailed = false;
     for (const key of flattened.keys()) {
       if (!this.isolationTargetExists(key)) {
-        this.isolationPersistFailed = true;
+        this.isolationIntegrityFailed = true;
         break;
       }
     }
+  }
+  private assertIsolationSafe() {
+    if (this.isolationPersistFailed || this.isolationIntegrityFailed)
+      throw new Error("Isolation mapping persistence failed");
+  }
+  assertOutboundAllowed() {
+    this.assertIsolationSafe();
   }
   private persistIsolations() {
     if (!this.store) return Promise.resolve();
@@ -191,7 +200,7 @@ export class VaultAdapter implements Disk {
       old?: string,
       size?: number
     ) => {
-      if (this.isolationPersistFailed) return;
+      if (this.isolationPersistFailed || this.isolationIntegrityFailed) return;
       if (!outOfScope(p, size))
         notify(
           normalizeSyncPath(p).path,
@@ -241,8 +250,7 @@ export class VaultAdapter implements Disk {
     );
   }
   list() {
-    if (this.isolationPersistFailed)
-      throw new Error("Isolation mapping persistence failed");
+    this.assertIsolationSafe();
     return this.app.vault
       .getFiles()
       .filter((f) => !this.ignored(f.path))

@@ -476,11 +476,15 @@ test("folder rename moves persisted isolation mappings and blocks on persistence
 test("isolation persistence failure after folder rename keeps outbound blocked after restart", async () => {
   const local = fakeVault({
     "pack (冲突隔离)/private/secret.md": "secret",
+    "other (冲突隔离)/note.md": "note",
   });
   const appId = "vault-isolation-failure-restart";
   const scope = createScopePolicy({ ignorePrefixes: ["pack/private"] });
   const seeded = await StateStore.open(appId);
-  await seeded.setIsolations({ "pack (冲突隔离)": "pack/private" });
+  await seeded.setIsolations({
+    "pack (冲突隔离)": "pack/private",
+    "other (冲突隔离)": "other/private",
+  });
   seeded.close();
 
   const store1 = await StateStore.open(appId);
@@ -521,14 +525,31 @@ test("isolation persistence failure after folder rename keeps outbound blocked a
   const d2 = new VaultAdapter(local.app, store2);
   await d2.load();
   d2.setScope(scope);
+  d2.watch(plugin, () => {});
+  expect(() => d2.list()).toThrow("Isolation mapping persistence failed");
+  const other = local.app.vault.getAbstractFileByPath("other (冲突隔离)");
+  if (!other) throw new Error("missing other folder");
+  await (
+    local.handlers.get("delete") as ((f: unknown) => Promise<void>) | undefined
+  )?.(other);
+  expect(await store2.getIsolations()).toEqual({
+    "pack (冲突隔离)": "pack/private",
+  });
   expect(() => d2.list()).toThrow("Isolation mapping persistence failed");
   const remote = new FakeRemoteStore();
+  let remoteListCalls = 0;
+  const originalList = remote.list.bind(remote);
+  remote.list = (key, options) => {
+    remoteListCalls++;
+    return originalList(key, options);
+  };
   const { keys, meta } = await createVault("pw");
   const session = { keys, vaultId: meta.vaultId };
   const engine = await SyncEngine.open(remote, store2, session, d2);
   await expect(
     new Cycle(engine, d2).run(new AbortController().signal)
   ).rejects.toThrow("Isolation mapping persistence failed");
+  expect(remoteListCalls).toBe(0);
   expect(await remote.list("wugan/commits/")).toHaveLength(0);
   expect(
     [...store2.files.keys()].some((p) => p.endsWith("private/secret.md"))

@@ -26,6 +26,7 @@ export type CycleDisk = {
   ignored?(path: string): boolean;
   exceedsLimit?(size: number, path?: string): boolean;
   size?(path: string): Promise<number | null> | number | null;
+  assertOutboundAllowed?(): void;
 };
 export class Cycle {
   private dirty = new Set<string>();
@@ -159,6 +160,7 @@ export class Cycle {
   ): Promise<CycleSummary> {
     const startedAt = Date.now();
     const { e, disk } = this;
+    disk.assertOutboundAllowed?.();
     onProgress?.({ phase: "probe" });
     await resumePendingResolution(e, signal);
     onProgress?.({ phase: "pull" });
