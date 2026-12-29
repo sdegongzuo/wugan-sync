@@ -184,3 +184,35 @@ test("encrypted config rejects wrong password and tampering", async () => {
     credentials,
   });
 });
+
+test("scope survives encrypted transfer and excludes unrelated fields", async () => {
+  const scope = {
+    ignorePrefixes: ["private"],
+    ignoreSuffixes: [".tmp"],
+    maxFileSizeMb: 10,
+    mobileMaxTextKb: 32,
+    mobileMaxAttachmentMb: 2,
+    syncObsidianConfig: false,
+  };
+  const source = { ...settings, ...scope, deviceId: "private-id" };
+  const plain = exportConfig(source, credentials);
+  expect(JSON.parse(plain).scope).toEqual(scope);
+  expect(
+    (await importConfigText(await encryptConfig(plain, "pass"), "pass"))
+      .settings
+  ).toEqual({ ...settings, ...scope });
+  const legacy = JSON.parse(exportConfig(settings, credentials));
+  expect(legacy.scope).toBeUndefined();
+  expect(
+    importConfig(JSON.stringify({ ...legacy, scope: { ignorePrefixes: [] } }))
+      .settings
+  ).toEqual({ ...settings, ignorePrefixes: [] });
+  for (const invalid of [
+    { maxFileSizeMb: 0 },
+    { ignorePrefixes: [42] },
+    { syncObsidianConfig: "true" },
+  ])
+    expect(() =>
+      importConfig(JSON.stringify({ ...legacy, scope: invalid }))
+    ).toThrow();
+});

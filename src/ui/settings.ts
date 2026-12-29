@@ -344,7 +344,7 @@ class ImportConfigModal extends Modal {
   onOpen() {
     this.setTitle("导入配置");
     this.contentEl.createEl("p", {
-      text: "粘贴另一台设备导出的配置文本，或选择导出的 JSON 文件：",
+      text: "导入会应用配置中包含的同步范围规则。请粘贴配置文本或选择 JSON 文件。",
     });
     const area = this.contentEl.createEl("textarea", {
       cls: "wugan-config-text",
@@ -636,8 +636,8 @@ export class SettingsTab extends PluginSettingTab {
   private importConfig() {
     new ImportConfigModal(this.app, (bundle) => {
       this.draft = {
-        ...bundle.settings,
         ...scopePrefs(this.actions.settings),
+        ...bundle.settings,
       };
       this.credentials = bundle.credentials;
       this.refs = { ...this.fixedRefs };
@@ -826,7 +826,7 @@ export class SettingsTab extends PluginSettingTab {
     ];
     items.push({
       name: "配置迁移",
-      desc: "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
+      desc: "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。包含同步范围规则，不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
       render: (setting) => {
         setting
           .addButton((b) =>
@@ -840,10 +840,10 @@ export class SettingsTab extends PluginSettingTab {
     if (this.actions.desktop)
       items.push({
         name: "手动安全清理",
-        desc: "先 Dry-run 统计可清理的陈旧对象与过期设备记录，确认后执行删除；执行前会复核远端 Head 未变化，清理期间写入会自动避让。",
+        desc: "仅 Dry-run 预览，不执行远端删除。",
         render: (setting) => {
           setting.addButton((b) =>
-            b.setButtonText("预览并清理").onClick(this.actions.clean)
+            b.setButtonText("预览清理").onClick(this.actions.clean)
           );
         },
       });
@@ -1035,7 +1035,7 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(el)
       .setName("配置迁移")
       .setDesc(
-        "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。内容不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
+        "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。包含同步范围规则，不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
       )
       .addButton((b) =>
         b.setButtonText("导出配置").onClick(() => {
@@ -1050,10 +1050,8 @@ export class SettingsTab extends PluginSettingTab {
     if (a.desktop)
       new Setting(el)
         .setName("手动安全清理")
-        .setDesc(
-          "先 Dry-run 统计可清理的陈旧对象与过期设备记录，确认后执行删除；执行前会复核远端 Head 未变化，清理期间写入会自动避让。"
-        )
-        .addButton((b) => b.setButtonText("预览并清理").onClick(a.clean));
+        .setDesc("仅 Dry-run 预览，不执行远端删除。")
+        .addButton((b) => b.setButtonText("预览清理").onClick(a.clean));
     this.renderAdvanced(el);
   }
   private renderAdvanced(el: HTMLElement) {

@@ -138,10 +138,22 @@ export async function importConfigText(
   return decryptConfig(text, password);
 }
 
+const limit = (min: number, max: number) =>
+  v.optional(v.pipe(v.number(), v.integer(), v.minValue(min), v.maxValue(max)));
+const scopeSchema = v.object({
+  ignorePrefixes: v.optional(v.array(v.string())),
+  ignoreSuffixes: v.optional(v.array(v.string())),
+  maxFileSizeMb: limit(1, 4096),
+  mobileMaxTextKb: limit(16, 10240),
+  mobileMaxAttachmentMb: limit(1, 2048),
+  syncObsidianConfig: v.optional(v.boolean()),
+});
+
 const bundleSchema = v.object({
   format: v.literal(CONFIG_FORMAT),
   version: v.literal(1),
   exportedAt: v.optional(v.string(), ""),
+  scope: v.optional(scopeSchema),
   settings: v.object({
     provider: v.picklist(["s3", "oss", "r2", "webdav"]),
     endpoint: v.string(),
@@ -167,7 +179,11 @@ export function exportConfig(
   credentials: Credentials,
   now = new Date()
 ): string {
+  const scope = v.parse(scopeSchema, settings);
   const payload = {
+    scope: Object.values(scope).some((value) => value !== undefined)
+      ? scope
+      : undefined,
     format: CONFIG_FORMAT,
     version: 1,
     exportedAt: now.toISOString(),
@@ -203,6 +219,7 @@ export function importConfig(text: string): ConfigBundle {
   return {
     settings: {
       provider: settings.provider,
+      ...parsed.output.scope,
       endpoint: settings.endpoint.trim(),
       bucket: settings.bucket.trim(),
       region: settings.region.trim(),
