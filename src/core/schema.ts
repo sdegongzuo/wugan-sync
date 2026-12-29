@@ -1,0 +1,175 @@
+import * as v from "valibot";
+import { normalizeSyncPath } from "./path";
+export const CHUNK_SIZE = 4 * 1024 * 1024;
+const formatVersion = v.literal(1);
+const id = v.pipe(
+  v.string(),
+  v.regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  v.check((s) => !(s in Object.prototype))
+);
+const int = (min = 0, max = Number.MAX_SAFE_INTEGER) =>
+  v.pipe(v.number(), v.safeInteger(), v.minValue(min), v.maxValue(max));
+const hash = v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/));
+const base64 = (size: number) =>
+  v.pipe(
+    v.string(),
+    v.length(Math.ceil(size / 3) * 4),
+    v.check((s) => {
+      try {
+        return atob(s).length === size && btoa(atob(s)) === s;
+      } catch {
+        return false;
+      }
+    })
+  );
+const path = v.pipe(
+  v.string(),
+  v.check((s) => {
+    try {
+      return normalizeSyncPath(s).path === s;
+    } catch {
+      return false;
+    }
+  })
+);
+export const VaultMeta = v.strictObject({
+  formatVersion,
+  vaultId: id,
+  crypto: v.nullable(
+    v.strictObject({
+      algorithm: v.literal("AES-256-GCM"),
+      kdf: v.literal("pbkdf2-sha256"),
+      params: v.strictObject({ iterations: v.literal(600000) }),
+      salt: base64(16),
+      wrappedMasterKey: base64(60),
+      keyCheck: base64(46),
+    })
+  ),
+});
+export type VaultMeta = v.InferOutput<typeof VaultMeta>;
+export const DeviceHead = v.pipe(
+  v.strictObject({
+    formatVersion,
+    deviceId: id,
+    latestSeq: int(),
+    minRetainedSeq: int(1),
+    updatedAtMs: int(),
+    status: v.optional(v.picklist(["active", "retired"])),
+  }),
+  v.check((h) => h.minRetainedSeq <= h.latestSeq + 1)
+);
+export type DeviceHead = v.InferOutput<typeof DeviceHead>;
+export const BlobRef = v.pipe(
+  v.variant("kind", [
+    v.strictObject({
+      kind: v.literal("single"),
+      blobId: hash,
+      plainSha256: hash,
+      plainSize: int(0, CHUNK_SIZE),
+      cipherSize: int(),
+    }),
+    v.strictObject({
+      kind: v.literal("chunked"),
+      manifestBlobId: hash,
+      plainSha256: hash,
+      plainSize: int(CHUNK_SIZE + 1),
+      chunkSize: v.literal(CHUNK_SIZE),
+      chunkCount: int(2, 0xffffffff),
+    }),
+  ]),
+  v.check((b) =>
+    b.kind === "single"
+      ? b.cipherSize === b.plainSize + 34 || b.cipherSize === b.plainSize
+      : b.chunkCount === Math.ceil(b.plainSize / CHUNK_SIZE)
+  )
+);
+export type BlobRef = v.InferOutput<typeof BlobRef>;
+const baseBlob = v.optional(BlobRef);
+export const Op = v.variant("kind", [
+  v.strictObject({
+    kind: v.literal("put"),
+    path,
+    blob: BlobRef,
+    mtimeMs: int(),
+    baseBlob,
+  }),
+  v.strictObject({ kind: v.literal("delete"), path, baseBlob }),
+  v.strictObject({ kind: v.literal("rename"), from: path, to: path, baseBlob }),
+]);
+export type Op = v.InferOutput<typeof Op>;
+export const Commit = v.pipe(
+  v.strictObject({
+    formatVersion,
+    vaultId: id,
+    deviceId: id,
+    seq: int(1),
+    seen: v.record(id, int()),
+    createdAtMs: int(),
+    ops: v.pipe(v.array(Op), v.maxLength(256)),
+  }),
+  v.check(
+    (c) => new TextEncoder().encode(JSON.stringify(c)).length <= 512 * 1024
+  )
+);
+export type Commit = v.InferOutput<typeof Commit>;
+export const ChunkManifest = v.pipe(
+  v.strictObject({
+    formatVersion,
+    plainSha256: hash,
+    plainSize: int(CHUNK_SIZE + 1),
+    chunks: v.array(
+      v.strictObject({
+        index: int(),
+        blobId: hash,
+        plainSize: int(1, CHUNK_SIZE),
+        cipherSize: int(),
+      })
+    ),
+  }),
+  v.check(
+    (m) =>
+      m.chunks.length === Math.ceil(m.plainSize / CHUNK_SIZE) &&
+      m.chunks.every(
+        (c, i) =>
+          c.index === i &&
+          c.plainSize === Math.min(CHUNK_SIZE, m.plainSize - i * CHUNK_SIZE) &&
+          c.cipherSize === c.plainSize + 34
+      )
+  )
+);
+export type ChunkManifest = v.InferOutput<typeof ChunkManifest>;
+const draft = v.pipe(
+  v.strictObject({
+    path,
+    plainSha256: hash,
+    kind: v.picklist(["single", "chunked"]),
+    fileSeedBase64: base64(16),
+    targetBlobIds: v.array(hash),
+    uploadedIndices: v.array(int()),
+  }),
+  v.check(
+    (b) =>
+      (b.kind === "single"
+        ? b.targetBlobIds.length === 1
+        : b.targetBlobIds.length >= 3) &&
+      new Set(b.uploadedIndices).size === b.uploadedIndices.length &&
+      b.uploadedIndices.every((i) => i < b.targetBlobIds.length)
+  )
+);
+export const OutboxEntry = v.pipe(
+  v.strictObject({
+    seq: int(1),
+    state: v.picklist([
+      "Preparing",
+      "BlobsUploaded",
+      "CommitUploaded",
+      "HeadUploaded",
+      "Ack",
+    ]),
+    commitBytesSha256: v.optional(hash),
+    blobs: v.array(draft),
+    createdAtMs: int(),
+  }),
+  v.check((e) => e.state === "Preparing" || !!e.commitBytesSha256)
+);
+export type OutboxEntry = v.InferOutput<typeof OutboxEntry>;

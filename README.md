@@ -11,6 +11,7 @@ pnpm install
 pnpm dev        # 监听构建
 pnpm build      # 生产构建，输出 main.js
 pnpm typecheck  # TypeScript 检查
+pnpm test       # 运行测试
 pnpm check      # Biome 检查
 ```
 
@@ -30,7 +31,6 @@ pnpm check      # Biome 检查
 
 ## 待办
 
-- 填写 `manifest.json` 和 `LICENSE` 中的作者信息
 - 按 `docs/design.md` 实现 S3 兼容后端与基础同步逻辑
 - 实现设置页、状态栏和端到端加密
 

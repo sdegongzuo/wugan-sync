@@ -1,5 +1,7 @@
 # AGENTS.md
 
+# 区分目标和手段，永远以目标最最高核心
+
 面向 AI 编程代理与开发者的仓库协作规范与任务清单。架构与协议细节以 `docs/design.md` 为唯一事实来源。
 
 ## 1. 项目概览
@@ -33,6 +35,7 @@
    - 路径强制 NFC 规范化并维护 `foldPath` 索引；支持 0 篇笔记（空库）起步；v1 不同步空文件夹、默认忽略 `.obsidian/**`。
    - 并发删除与修改遵循 **Modify > Delete**；**绝不向活跃编辑器插入 `<<<<<<<`**；输入法组合（IME）期间绝不覆盖文档。
 8. **v1 只增不删**：v1 严禁开启自动后台 GC；仅在 M3 实现桌面端手动 Dry-run 与带「全量现存 commit 扫描 + `PreSweepRecheck` 屏障」的清理命令。
+9. 代码注释最小必要原则，并且要编号，如无必要，不准注释
 
 ## 3. 常用命令与验收门禁
 
@@ -49,20 +52,20 @@ pnpm build       # 生产构建输出 main.js
 
 ### M0：脚手架与纯核心底座（不依赖 Obsidian 运行时）
 
-- [ ] **M0.1 脚手架、版本对齐与测试基建**
+- [x] **M0.1 脚手架、版本对齐与测试基建**
   - 统一 `manifest.json`（`minAppVersion: "1.5.0"`）与 `versions.json`（`{"0.1.0": "1.5.0"}`），补齐 `LICENSE` 版权人并清理 `README.md` 过期作者待办。
   - 安装 `vitest`、`fake-indexeddb`（devDependencies），在 `package.json` 增加 `"test": "vitest run"` 并配置 `vitest.config.ts`。
-- [ ] **M0.2 核心类型、路径规范化与因果向量（`src/core/`）**
+- [x] **M0.2 核心类型、路径规范化与因果向量（`src/core/`）**
   - 定义 `VaultMeta`、`DeviceHead`、`Commit`、`BlobRef`（`single | chunked`）、`ChunkManifest`、`Op`、`OutboxEntry` schema 与运行时校验。
   - 实现 `normalizeSyncPath()`（`/` 分隔、拒绝 `..` 与控制字符、`canonicalPath.normalize("NFC")`、`foldPath`）。
   - 实现 `seen` 因果向量比较（`happensBefore`、`isConcurrent`、`mergeMax`）与 `(createdAtMs, deviceId)` tie-breaker。
   - 验收：补齐边界单测（空库、macOS NFD 路径、非法路径、并发向量）。
-- [ ] **M0.3 信封加密、18B 二进制信封与 HKDF 分片 AEAD（`src/crypto/`）**
+- [x] **M0.3 信封加密、18B 二进制信封与 HKDF 分片 AEAD（`src/crypto/`）**
   - 实现 `PBKDF2-SHA256`（600k）、`HKDF-SHA256`、`wrappedMasterKey` 加解包、`keyCheck` 校验与「旧口令 + 新口令」零迁移改密（`rekeyMasterKey`，用完清零原始字节）。
   - 实现 18B 明文头二进制信封（`WGN1` + `objectType` + `flags` + 12B `nonce`）、16B `fileSeed` HKDF 派生确定性 12B `manifestNonce`/`chunkNonce(i)`，以及单对象（`<= 4 MiB`）与 4 MiB 独立分片 + `ChunkManifest` 严格 AAD 编解码。
   - 实现 `CompressionStream("gzip")` / `DecompressionStream("gzip")` 元数据编解码。
   - 验收：固定测试向量单测覆盖 18B 信封/12B nonce/AAD、错误口令立即识别、篡改分片序号/长度/AAD 必报错、旧/新口令改密不重传数据。
-- [ ] **M0.4 按 `app.appId` 隔离的 IndexedDB 状态存储与凭据隔离（`src/local/state-store.ts`）**
+- [x] **M0.4 按 `app.appId` 隔离的 IndexedDB 状态存储与凭据隔离（`src/local/state-store.ts`）**
   - 实现 `wugan-sync-${app.appId}` 5 张表（`meta`、`files` 含 `foldPath` 索引、`pending`、`outbox`、`textBaseCache` 本机有界 LRU）。
   - 实现启动加载 `files` 到内存 Map、运行期 write-through 与单 `readwrite` 事务批量提交。
   - 实现设备本地私有凭据、`deviceId` 与 `extractable: false` 子密钥存储（老 WebView 不支持 IDB 存 `CryptoKey` 时降级内存驻留），与 `data.json` 彻底隔离。
