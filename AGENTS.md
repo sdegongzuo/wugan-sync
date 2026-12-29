@@ -79,7 +79,7 @@ pnpm build       # 生产构建输出 main.js
 - [x] **M1.2 S3 / OSS 兼容适配器（`src/remote/s3-store.ts`）**
   - 基于 Obsidian `requestUrl` 实现 SigV4 签名（HTTPS 支持 `UNSIGNED-PAYLOAD` 自动回退）、Virtual-Hosted Style（阿里云 OSS）、`createOnly` 按 provider 映射（S3/R2 `If-None-Match: *`，OSS `x-oss-forbid-overwrite: true`）、`Cache-Control: no-cache`（heads/snapshots/vault.json）、`DeleteObjects` 带 `Content-MD5`。
   - 指数退避 + 抖动重试；上传并发双车道（小文件 16，大文件分片桌面 4 / 移动 2）。
-- [ ] **M1.3 空库初始化与基础推送/拉取闭环（`src/sync/`）**
+- [x] **M1.3 空库初始化与基础推送/拉取闭环（`src/sync/`）**
   - 实现 `vault.json` 防脑裂初始化（`createOnly: true` + 回读 `vaultId` 兜底），支持 0 篇笔记空库冷启动。
   - 实现推送（blob/分片 → manifest → commit → head）与拉取（List `heads/` ETag 比对 → `StartAfter` 连续拉取 commit → 落盘后推进 `seen`）。
   - 验收：基于 `FakeRemoteStore` 跑通空库起步、小文件与 `> 4 MiB` 大文件双端同步、无变更探针 0 次 IDB 写入。
