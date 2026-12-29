@@ -1,5 +1,5 @@
 import { normalizeSyncPath } from "../core/path";
-import type { BlobRef } from "../core/schema";
+import type { BlobRef, Op } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
@@ -20,18 +20,30 @@ export type HistoryVersion = {
   from?: string;
   to?: string;
 };
+export type HistoryQuery = { offset?: number; limit?: number };
+type IndexedCommit = {
+  deviceId: string;
+  seq: number;
+  createdAtMs: number;
+  ops: Op[];
+};
 const commitPattern =
   /^wugan\/commits\/([a-zA-Z0-9_-]+)\/(\d{12})\.json\.gz\.enc$/;
 const batchSize = 8;
+const indexCaches = new WeakMap<
+  SyncEngine,
+  Map<string, { etag: string; commit: IndexedCommit }>
+>();
 function stamp(ms: number) {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 export async function pathHistory(
   engine: SyncEngine,
   input: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  query: HistoryQuery = {}
 ): Promise<HistoryVersion[]> {
   const target = normalizeSyncPath(input).path;
   const list = await engine.remote.list(commitsRoot, { signal });
@@ -47,65 +59,101 @@ export async function pathHistory(
       etag: obj.etag,
     });
   }
-  const out: HistoryVersion[] = [];
-  for (let i = 0; i < items.length; i += batchSize) {
+  items.sort(
+    (a, b) =>
+      b.seq - a.seq ||
+      (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0)
+  );
+  let cache = indexCaches.get(engine);
+  if (!cache) {
+    cache = new Map();
+    indexCaches.set(engine, cache);
+  }
+  const live = new Set(items.map((item) => item.key));
+  for (const key of cache.keys()) if (!live.has(key)) cache.delete(key);
+  const decoded: IndexedCommit[] = [];
+  const missing: typeof items = [];
+  for (const item of items) {
+    const hit = cache.get(item.key);
+    if (hit && hit.etag === item.etag) decoded.push(hit.commit);
+    else missing.push(item);
+  }
+  for (let i = 0; i < missing.length; i += batchSize) {
     checkAbort(signal);
     const loaded = await Promise.all(
-      items.slice(i, i + batchSize).map(async (item) => {
+      missing.slice(i, i + batchSize).map(async (item) => {
         const bytes = await required(
           engine.remote,
           item.key,
           signal,
           item.etag
         );
-        return readCommit(engine.session, bytes, item.deviceId, item.seq);
+        const c = await readCommit(
+          engine.session,
+          bytes,
+          item.deviceId,
+          item.seq
+        );
+        const commit: IndexedCommit = {
+          deviceId: c.deviceId,
+          seq: c.seq,
+          createdAtMs: c.createdAtMs,
+          ops: c.ops,
+        };
+        cache.set(item.key, { etag: item.etag, commit });
+        return commit;
       })
     );
-    for (const c of loaded) {
-      for (const op of c.ops) {
-        if (op.kind === "put") {
-          if (op.path !== target) continue;
-          out.push({
-            path: op.path,
-            deviceId: c.deviceId,
-            seq: c.seq,
-            createdAtMs: c.createdAtMs,
-            kind: "put",
-            blob: op.blob,
-            mtimeMs: op.mtimeMs,
-          });
-        } else if (op.kind === "rename") {
-          if (op.from !== target && op.to !== target) continue;
-          out.push({
-            path: target,
-            deviceId: c.deviceId,
-            seq: c.seq,
-            createdAtMs: c.createdAtMs,
-            kind: "rename",
-            blob: op.baseBlob,
-            from: op.from,
-            to: op.to,
-          });
-        } else {
-          if (op.path !== target) continue;
-          out.push({
-            path: op.path,
-            deviceId: c.deviceId,
-            seq: c.seq,
-            createdAtMs: c.createdAtMs,
-            kind: "delete",
-            blob: op.baseBlob,
-          });
-        }
+    for (const c of loaded) decoded.push(c);
+  }
+  const out: HistoryVersion[] = [];
+  for (const c of decoded) {
+    for (const op of c.ops) {
+      if (op.kind === "put") {
+        if (op.path !== target) continue;
+        out.push({
+          path: op.path,
+          deviceId: c.deviceId,
+          seq: c.seq,
+          createdAtMs: c.createdAtMs,
+          kind: "put",
+          blob: op.blob,
+          mtimeMs: op.mtimeMs,
+        });
+      } else if (op.kind === "rename") {
+        if (op.from !== target && op.to !== target) continue;
+        out.push({
+          path: target,
+          deviceId: c.deviceId,
+          seq: c.seq,
+          createdAtMs: c.createdAtMs,
+          kind: "rename",
+          blob: op.baseBlob,
+          from: op.from,
+          to: op.to,
+        });
+      } else {
+        if (op.path !== target) continue;
+        out.push({
+          path: op.path,
+          deviceId: c.deviceId,
+          seq: c.seq,
+          createdAtMs: c.createdAtMs,
+          kind: "delete",
+          blob: op.baseBlob,
+        });
       }
     }
   }
-  return out.sort(
+  out.sort(
     (a, b) =>
       b.createdAtMs - a.createdAtMs ||
       (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0) ||
       b.seq - a.seq
   );
+  const offset = query.offset ?? 0;
+  if (query.limit === undefined) return out.slice(offset);
+  return out.slice(offset, offset + query.limit);
 }
 export function readVersion(
   engine: SyncEngine,

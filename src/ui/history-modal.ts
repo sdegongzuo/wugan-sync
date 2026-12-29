@@ -27,12 +27,7 @@ function describe(v: HistoryVersion) {
     v.kind === "rename" && v.from && v.to
       ? `重命名 ${v.from} → ${v.to}`
       : kindLabel[v.kind];
-  const size =
-    v.blob && v.kind !== "rename"
-      ? ` · ${v.blob.plainSize} 字节`
-      : v.blob
-        ? ` · ${v.blob.plainSize} 字节`
-        : "";
+  const size = v.blob ? ` · ${v.blob.plainSize} 字节` : "";
   return `${formatTime(v.createdAtMs)} · ${kind} · 设备 ${v.deviceId.slice(0, 8)} · #${v.seq}${size}`;
 }
 export class HistoryModal extends Modal {
@@ -80,6 +75,12 @@ export class HistoryModal extends Modal {
       });
       overwrite.style.marginLeft = "8px";
       buttons = { copy, overwrite };
+      if (!v.blob) {
+        pre.textContent = "该记录没有可恢复的正文。";
+        copy.disabled = true;
+        overwrite.disabled = true;
+        return;
+      }
       copy.onclick = () => void restore(v, "copy");
       overwrite.onclick = () => {
         if (!armOverwrite) {

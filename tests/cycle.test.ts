@@ -371,3 +371,44 @@ test("concurrent hard conflict converges to later edit with one deduped conflict
   stateA.close();
   stateB.close();
 });
+
+test("batched chained structural changes resolve against in-batch state", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const files = new Map([["a.md", "one"]]);
+  const disk = syncDisk(files);
+  const state = await StateStore.open("cycle-chained");
+  const engine = await SyncEngine.open(
+    remote,
+    state,
+    { keys, vaultId: meta.vaultId },
+    disk
+  );
+  await engine.push("a.md", utf8("one"), 1);
+  const commits = await engine.applyBatch([
+    { kind: "rename", from: "a.md", to: "b.md" },
+    { kind: "rename", from: "b.md", to: "c.md" },
+  ]);
+  expect(commits).toHaveLength(1);
+  const saved = await readCommit(
+    { keys, vaultId: meta.vaultId },
+    await (async () => {
+      const r = await remote.get(commitKey(engine.deviceId, 2));
+      if (!r) throw new Error("missing commit");
+      return new Uint8Array(r.body);
+    })(),
+    engine.deviceId,
+    2
+  );
+  expect(saved.ops.map((op) => op.kind)).toEqual(["rename", "rename"]);
+  expect(state.files.has("a.md")).toBe(false);
+  expect(state.files.has("b.md")).toBe(false);
+  expect(state.files.has("c.md")).toBe(true);
+  const deleted = await engine.applyBatch([
+    { kind: "rename", from: "c.md", to: "d.md" },
+    { kind: "delete", path: "d.md" },
+  ]);
+  expect(deleted).toHaveLength(1);
+  expect(state.files.size).toBe(0);
+  state.close();
+});

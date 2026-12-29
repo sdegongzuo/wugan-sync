@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { CHUNK_SIZE } from "../src/core/schema";
+import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault, type Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
@@ -122,3 +123,72 @@ test("history records rename and delete with restorable base content", async () 
   expect(a.files.get(restored)).toBe("alpha");
   a.state.close();
 }, 15000);
+test("chunked historical versions decrypt and restore", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const state = await StateStore.open(`history-${crypto.randomUUID()}`);
+  const files = new Map<string, Bytes>();
+  const disk: Disk = {
+    async read(path) {
+      const data = files.get(path);
+      return data ? { data: data.slice(), mtimeMs: 1 } : null;
+    },
+    async apply(op, content) {
+      if (op.kind === "put") {
+        if (!content) throw new Error("missing content");
+        files.set(op.path, content.slice());
+      } else if (op.kind === "delete") files.delete(op.path);
+      else {
+        const data = files.get(op.from);
+        if (!data) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, data);
+      }
+    },
+  };
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  const big = new Uint8Array(CHUNK_SIZE + 128);
+  for (let i = 0; i < big.length; i += 4096) big[i] = i % 251;
+  files.set("big.bin", big.slice());
+  await engine.push("big.bin", big, 1);
+  files.set("big.bin", utf8("small"));
+  await engine.push("big.bin", utf8("small"), 2);
+  const versions = await pathHistory(engine, "big.bin");
+  expect(versions).toHaveLength(2);
+  const old = versions.find((v) => v.blob?.kind === "chunked");
+  if (!old?.blob) throw new Error("missing chunked version");
+  const bytes = await readVersion(engine, old.blob);
+  expect(bytes.length).toBe(big.length);
+  expect(bytes[CHUNK_SIZE]).toBe(big[CHUNK_SIZE]);
+  const restoredPath = await restoreVersion(engine, "big.bin", old, "copy");
+  expect(files.get(restoredPath)).toEqual(big);
+  expect(files.get("big.bin")).toEqual(utf8("small"));
+  expect(state.files.get(restoredPath)?.blob.kind).toBe("chunked");
+  state.close();
+}, 15000);
+
+test("history pagination and commit index cache", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["note.md", "v1"]]));
+  for (let n = 1; n <= 4; n++) {
+    a.files.set("note.md", "v" + n);
+    await a.engine.push("note.md", utf8("v" + n), n);
+  }
+  const all = await pathHistory(a.engine, "note.md");
+  expect(all).toHaveLength(4);
+  const page = await pathHistory(a.engine, "note.md", undefined, {
+    offset: 1,
+    limit: 2,
+  });
+  expect(page.map((v) => v.mtimeMs)).toEqual([3, 2]);
+  const isCommitGet = (c: { key: string }) =>
+    c.key.startsWith("wugan/commits/") && c.key.endsWith(".enc");
+  const before = remote.calls.filter(isCommitGet).length;
+  await pathHistory(a.engine, "note.md");
+  const after = remote.calls.filter(isCommitGet).length;
+  expect(after).toBe(before);
+  a.state.close();
+});

@@ -45,27 +45,31 @@ async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
   row.commitBytesSha256 = await sha256(bytes);
   return { c, bytes };
 }
+function changePaths(change: Change) {
+  return "data" in change ? [change.path] : paths(change);
+}
 function chunkChanges(changes: Change[]) {
   const out: Change[][] = [];
   let current: Change[] = [];
   let size = 0;
+  let putPaths = new Set<string>();
   for (const change of changes) {
-    const length =
-      "data" in change
-        ? change.path.length
-        : change.kind === "rename"
-          ? change.from.length + change.to.length
-          : change.path.length;
+    const changePathsList = changePaths(change);
+    const length = changePathsList.reduce((sum, p) => sum + p.length, 0);
     const estimate = length * 4 + 800;
+    const overlaps = changePathsList.some((p) => putPaths.has(p));
     if (
       current.length >= 256 ||
+      (overlaps && current.length) ||
       (current.length && size + estimate > 400 * 1024)
     ) {
       out.push(current);
       current = [];
       size = 0;
+      putPaths = new Set();
     }
     current.push(change);
+    if ("data" in change) putPaths.add(change.path);
     size += estimate;
   }
   if (current.length) out.push(current);
@@ -90,6 +94,9 @@ async function publishChunk(
   const blobs: OutboxEntry["blobs"] = [];
   const ops: Op[] = [];
   const sources: Bytes[] = [];
+  const live = new Map<string, { blob: BlobRef } | null>();
+  const current = (path: string) =>
+    live.has(path) ? live.get(path) : (state.files.get(path) ?? null);
   for (const change of changes) {
     if ("data" in change) {
       const { path, mtimeMs } = change;
@@ -103,12 +110,19 @@ async function publishChunk(
         kind: source.length <= CHUNK_SIZE ? "single" : "chunked",
         uploadedIndices: [],
         mtimeMs,
-        baseBlob: state.files.get(path)?.blob,
+        baseBlob: current(path)?.blob,
       });
-    } else {
-      const prior = state.files.get(paths(change)[0]);
-      if (!prior || (change.kind === "rename" && state.files.has(change.to)))
+    } else if (change.kind === "rename") {
+      const prior = current(change.from);
+      if (!prior || current(change.to))
         throw new Error("Invalid structural change");
+      live.set(change.from, null);
+      live.set(change.to, prior);
+      ops.push({ ...change, baseBlob: prior.blob });
+    } else {
+      const prior = current(change.path);
+      if (!prior) throw new Error("Invalid structural change");
+      live.set(change.path, null);
       ops.push({ ...change, baseBlob: prior.blob });
     }
   }
