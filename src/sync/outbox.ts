@@ -287,6 +287,11 @@ async function advance(
         await persist("Preparing");
       });
       refs.push(blob);
+      if (draft.path.toLowerCase().endsWith(".md") && blob.kind === "single") {
+        try {
+          await state.cacheText(draft.path, blob.blobId, decode(source));
+        } catch {}
+      }
     }
     if (c) {
       for (let b = 0; b < row.blobs.length; b++) {

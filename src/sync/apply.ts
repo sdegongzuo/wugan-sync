@@ -1,27 +1,45 @@
-import type { BlobRef, Commit, Op } from "../core/schema";
+import type {
+  BlobRef,
+  Commit,
+  ConflictEntry,
+  ConflictVersion,
+  Op,
+} from "../core/schema";
 import { compareStamp } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
-import { caseCollision, conflictPath, mergeText } from "./conflict-resolver";
+import { caseCollision, mergeText } from "./conflict-resolver";
+import {
+  conflictId,
+  encodeBytesBase64,
+  supersededConflicts,
+} from "./conflicts";
 import type { SyncEngine } from "./engine";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
 
-export interface ConflictRecord {
-  source: string;
-  copy: string;
-  atMs: number;
-}
 export interface PullReport {
   commits: number;
   merged: string[];
-  conflicts: ConflictRecord[];
+  conflicts: ConflictEntry[];
+  resolvedConflicts: string[];
 }
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 function numbered(path: string, n: number | string) {
   const dot = path.lastIndexOf(".");
   const pos = dot > path.lastIndexOf("/") + 1 ? dot : path.length;
   return `${path.slice(0, pos)}-${n}${path.slice(pos)}`;
+}
+async function cacheMd(
+  engine: SyncEngine,
+  path: string,
+  blob: BlobRef,
+  bytes: Bytes
+) {
+  if (!path.toLowerCase().endsWith(".md") || blob.kind !== "single") return;
+  try {
+    await engine.state.cacheText(path, blob.blobId, decode(bytes));
+  } catch {}
 }
 export async function applyCommit(
   engine: SyncEngine,
@@ -32,57 +50,22 @@ export async function applyCommit(
   const accepted: Op[] = [];
   const pending: Pending[] = [];
   const mergedPaths = new Set<string>();
-  const conflicts = new Map<string, ConflictRecord>();
+  const conflicts = new Map<string, ConflictEntry>();
+  const removeConflicts = new Set<string>();
   const load = (blob: BlobRef) =>
     unpackFile(session.keys, session.vaultId, blob, (hash) =>
       required(remote, blobKey(hash), signal)
     );
-  async function copy(
-    path: string,
-    blob: BlobRef | undefined,
-    bytes: Bytes,
-    stamp: { deviceId: string; createdAtMs: number } = c
-  ) {
-    const digest = await sha256(bytes);
-    const base = conflictPath(path, stamp);
-    const short = digest.slice(0, 6);
-    for (let n = 0; n < 2000; n++) {
-      const name =
-        n === 0
-          ? base
-          : n <= 1000
-            ? numbered(base, n)
-            : numbered(base, `${short}${n === 1001 ? "" : `-${n - 1001}`}`);
-      const existing = await disk.read?.(name);
-      if (existing) {
-        if ((await sha256(existing.data)) === digest) return;
-        continue;
-      }
-      const ref: BlobRef = blob ?? {
-        kind: "single",
-        blobId: digest,
-        plainSha256: digest,
-        plainSize: bytes.length,
-        cipherSize: bytes.length,
-      };
-      await disk.apply(
-        { kind: "put", blob: ref, path: name, mtimeMs: stamp.createdAtMs },
-        bytes,
-        null
-      );
-      return name;
-    }
-    throw new Error("Conflict copy exists");
+  function recordConflict(entry: ConflictEntry) {
+    removeConflicts.delete(entry.id);
+    conflicts.set(entry.id, entry);
   }
-  function recordConflict(
-    source: string,
-    copyPath: string | undefined,
-    atMs: number
-  ) {
-    if (!copyPath) return;
-    const key = `${source}\u0000${copyPath}`;
-    if (!conflicts.has(key))
-      conflicts.set(key, { source, copy: copyPath, atMs });
+  function clearSuperseded(path: string, diskDigest?: string | null) {
+    const existing = [...state.conflicts.values(), ...conflicts.values()];
+    for (const id of supersededConflicts(existing, path, c, diskDigest)) {
+      conflicts.delete(id);
+      removeConflicts.add(id);
+    }
   }
   async function available(path: string) {
     for (let n = 0; n < 1000; n++) {
@@ -105,9 +88,10 @@ export async function applyCommit(
       createdAtMs: Date.now(),
     });
   }
+  const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   for (const op of c.ops) {
     const touched = paths(op);
-    if (touched.some((p) => disk.ignored?.(p) === true))
+    if (touched.some((p) => p.toLowerCase().split("/")[0] === ".obsidian"))
       throw new Error("Protected local path");
     const path = touched[0];
     const prior = state.files.get(path);
@@ -117,14 +101,21 @@ export async function applyCommit(
       : disk.read
         ? null
         : undefined;
-    const changed =
-      digest !== undefined
+    const localCommitted = !!prior && digest === prior.blob.plainSha256;
+    // 1. A remote commit whose seen vector covers our local committed version is a causal fast-forward.
+    const remoteSupersedesLocal =
+      localCommitted &&
+      (c.seen[prior.lastCommit.deviceId] ?? 0) >= prior.lastCommit.seq;
+    const changed = remoteSupersedesLocal
+      ? false
+      : digest !== undefined
         ? digest !== (op.baseBlob?.plainSha256 ?? null)
         : blobId(prior?.blob) !== blobId(op.baseBlob);
     checkAbort(signal);
     if (op.kind === "delete") {
       if (changed && digest !== null) continue;
       await disk.apply(op, undefined, digest);
+      clearSuperseded(path, null);
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
       const targetRow = state.files.get(op.to);
@@ -133,16 +124,49 @@ export async function applyCommit(
         const targetHash = await sha256(targetActual.data);
         const keep =
           targetHash !== digest && (!base || targetHash !== base.plainSha256);
-        if (keep)
-          recordConflict(
-            op.to,
-            await copy(
-              op.to,
-              targetRow?.blob ?? base ?? prior?.blob,
-              targetActual.data
-            ),
-            c.createdAtMs
-          );
+        if (keep) {
+          const targetCommitted =
+            !!targetRow && targetHash === targetRow.blob.plainSha256;
+          if (targetCommitted)
+            await cacheMd(engine, op.to, targetRow.blob, targetActual.data);
+          const otherVer: ConflictVersion = targetCommitted
+            ? {
+                blob: targetRow.blob,
+                deviceId: targetRow.lastCommit.deviceId,
+                ...(targetRow.lastCommit.seq > 0
+                  ? { seq: targetRow.lastCommit.seq }
+                  : {}),
+                createdAtMs:
+                  targetRow.lastCommit.createdAtMs ?? targetActual.mtimeMs,
+                plainSha256: targetHash,
+                plainSize: targetActual.data.length,
+              }
+            : {
+                inlineBase64: encodeBytesBase64(targetActual.data),
+                deviceId: engine.deviceId,
+                createdAtMs: targetActual.mtimeMs,
+                plainSha256: targetHash,
+                plainSize: targetActual.data.length,
+              };
+          const currentVer: ConflictVersion = {
+            ...(base ? { blob: base } : {}),
+            deviceId: c.deviceId,
+            ...commitSeq,
+            createdAtMs: c.createdAtMs,
+            plainSha256: base?.plainSha256 ?? digest ?? targetHash,
+            plainSize: base?.plainSize ?? actual?.data.length ?? 0,
+          };
+          recordConflict({
+            id: conflictId(op.to, otherVer.deviceId, "rename-target"),
+            path: op.to,
+            kind: "rename-target",
+            mode: "converged",
+            baseBlob: base,
+            current: currentVer,
+            other: otherVer,
+            detectedAtMs: Date.now(),
+          });
+        }
         await disk.apply(
           { kind: "delete", path: op.to, baseBlob: targetRow?.blob },
           undefined,
@@ -150,21 +174,25 @@ export async function applyCommit(
         );
       }
       if (actual) {
-        if (changed && prior)
-          recordConflict(
-            path,
-            await copy(path, prior.blob, actual.data),
-            c.createdAtMs
-          );
         await disk.apply(op, undefined, digest);
-        if (prior) accepted.push(op);
-        else if (base)
+        if (prior && base && changed) {
+          accepted.push({ kind: "delete", path, baseBlob: prior.blob });
+          accepted.push({
+            kind: "put",
+            path: op.to,
+            blob: base,
+            mtimeMs: c.createdAtMs,
+          });
+        } else if (prior) {
+          accepted.push(op);
+        } else if (base) {
           accepted.push({
             kind: "put",
             path: op.to,
             blob: base,
             mtimeMs: actual.mtimeMs,
           });
+        }
         continue;
       }
       if (actual === undefined) {
@@ -182,6 +210,7 @@ export async function applyCommit(
           bytes,
           null
         );
+        await cacheMd(engine, op.to, base, bytes);
         if (prior)
           accepted.push({ kind: "delete", path, baseBlob: prior.blob });
         accepted.push({
@@ -196,6 +225,8 @@ export async function applyCommit(
       const incoming = await load(op.blob);
       checkAbort(signal);
       if (digest === op.blob.plainSha256) {
+        await cacheMd(engine, path, op.blob, incoming);
+        clearSuperseded(path, digest);
         accepted.push(op);
         continue;
       }
@@ -229,43 +260,89 @@ export async function applyCommit(
       }
       let output = incoming;
       if (changed && actual) {
+        const localStamp = localCommitted
+          ? {
+              deviceId: prior.lastCommit.deviceId,
+              createdAtMs: prior.lastCommit.createdAtMs ?? 0,
+            }
+          : { deviceId: engine.deviceId, createdAtMs: actual.mtimeMs };
         let merged: string | undefined;
         if (
           path.toLowerCase().endsWith(".md") &&
-          op.baseBlob &&
-          op.baseBlob.kind === "single"
+          (!op.baseBlob || op.baseBlob.kind === "single")
         ) {
-          const id = op.baseBlob.blobId;
-          const base =
-            (await state.readText(id)) ?? decode(await load(op.baseBlob));
-          merged = mergeText(decode(actual.data), base, decode(incoming));
+          const base = op.baseBlob
+            ? ((await state.readText(op.baseBlob.blobId)) ??
+              decode(await load(op.baseBlob)))
+            : undefined;
+          try {
+            merged = mergeText(decode(actual.data), base, decode(incoming), {
+              local: localStamp,
+              remote: { deviceId: c.deviceId, createdAtMs: c.createdAtMs },
+            });
+          } catch {
+            merged = undefined;
+          }
         }
         if (merged === undefined) {
-          const localCommitted = !!prior && digest === prior.blob.plainSha256;
+          await cacheMd(engine, path, op.blob, incoming);
+          const remoteVer: ConflictVersion = {
+            blob: op.blob,
+            deviceId: c.deviceId,
+            ...commitSeq,
+            createdAtMs: c.createdAtMs,
+            plainSha256: op.blob.plainSha256,
+            plainSize: op.blob.plainSize,
+          };
           if (!localCommitted) {
-            recordConflict(
+            recordConflict({
+              id: conflictId(path, c.deviceId, "edit"),
               path,
-              await copy(path, op.blob, incoming, c),
-              c.createdAtMs
-            );
+              kind: "edit",
+              mode: "local-held",
+              baseBlob: op.baseBlob,
+              current: {
+                deviceId: engine.deviceId,
+                createdAtMs: actual.mtimeMs,
+                plainSha256: digest ?? (await sha256(actual.data)),
+                plainSize: actual.data.length,
+              },
+              other: remoteVer,
+              detectedAtMs: Date.now(),
+            });
             continue;
           }
-          const localStamp = {
+          await cacheMd(engine, path, prior.blob, actual.data);
+          const localVer: ConflictVersion = {
+            blob: prior.blob,
             deviceId: prior.lastCommit.deviceId,
-            createdAtMs: prior.lastCommit.createdAtMs ?? 0,
+            ...(prior.lastCommit.seq > 0 ? { seq: prior.lastCommit.seq } : {}),
+            createdAtMs: localStamp.createdAtMs,
+            plainSha256: prior.blob.plainSha256,
+            plainSize: prior.blob.plainSize,
           };
           if (compareStamp(localStamp, c) < 0) {
-            recordConflict(
+            recordConflict({
+              id: conflictId(path, localVer.deviceId, "edit"),
               path,
-              await copy(path, prior.blob, actual.data, localStamp),
-              localStamp.createdAtMs
-            );
+              kind: "edit",
+              mode: "converged",
+              baseBlob: op.baseBlob,
+              current: remoteVer,
+              other: localVer,
+              detectedAtMs: Date.now(),
+            });
           } else {
-            recordConflict(
+            recordConflict({
+              id: conflictId(path, remoteVer.deviceId, "edit"),
               path,
-              await copy(path, op.blob, incoming, c),
-              c.createdAtMs
-            );
+              kind: "edit",
+              mode: "converged",
+              baseBlob: op.baseBlob,
+              current: localVer,
+              other: remoteVer,
+              detectedAtMs: Date.now(),
+            });
             continue;
           }
         } else {
@@ -276,8 +353,8 @@ export async function applyCommit(
         throw new Error("Conflict requires local read");
       checkAbort(signal);
       await disk.apply(op, output, digest);
-      if (path.toLowerCase().endsWith(".md") && op.blob.kind === "single")
-        await state.cacheText(path, op.blob.blobId, decode(incoming));
+      await cacheMd(engine, path, op.blob, incoming);
+      clearSuperseded(path, await sha256(output));
     }
     accepted.push(op);
   }
@@ -286,5 +363,6 @@ export async function applyCommit(
     pending,
     merged: [...mergedPaths],
     conflicts: [...conflicts.values()],
+    removeConflicts: [...removeConflicts],
   };
 }

@@ -16,7 +16,7 @@ test("composition and typing block remote changes", () => {
     vi.advanceTimersByTime(5000);
     expect(() => g.check(false)).toThrow();
     g.composition(false);
-    vi.advanceTimersByTime(1999);
+    vi.advanceTimersByTime(799);
     expect(() => g.check(true)).toThrow();
     vi.advanceTimersByTime(1);
     g.check(true);
@@ -81,9 +81,12 @@ test("editor guard normalizes active path and ignores non-editor input", async (
     vi.stubGlobal("document", {});
     d.watch(plugin, () => {});
     const input = handlers.get("input");
+    const beforeinput = handlers.get("beforeinput");
     const start = handlers.get("compositionstart");
     const end = handlers.get("compositionend");
-    if (!input || !start || !end) throw new Error("Missing handlers");
+    expect(handlers.has("keydown")).toBe(false);
+    if (!input || !beforeinput || !start || !end)
+      throw new Error("Missing handlers");
     const target = (editor: boolean) =>
       ({
         target: {

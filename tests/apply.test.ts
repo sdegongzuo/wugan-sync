@@ -3,7 +3,7 @@ import { decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault, type Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { conflictPath } from "../src/sync/conflict-resolver";
+import { loadConflict, resolveConflict } from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
@@ -51,7 +51,7 @@ async function device(
   const engine = await SyncEngine.open(remote, state, session, disk);
   return { state, disk, engine, files };
 }
-test("rename onto an existing target preserves both files", async () => {
+test("rename onto an existing target preserves displaced content in conflict inbox without vault pollution", async () => {
   const remote = new FakeRemoteStore();
   const { keys, meta } = await createVault("pw");
   const session = { keys, vaultId: meta.vaultId };
@@ -67,11 +67,14 @@ test("rename onto an existing target preserves both files", async () => {
   await a.engine.pull();
   expect(a.state.files.has("A.md")).toBe(false);
   expect(a.files.get("B.md")).toBe("a");
-  const conflicts = [...a.files.keys()].filter((key) =>
-    key.startsWith("B.conflict-")
-  );
-  expect(conflicts).toHaveLength(1);
-  expect(a.files.get(conflicts[0])).toBe("b");
+  expect([...a.files.keys()]).toEqual(["B.md"]);
+  const inbox = a.state.getConflicts();
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0].path).toBe("B.md");
+  expect(inbox[0].kind).toBe("rename-target");
+  const loaded = await loadConflict(a.engine, inbox[0]);
+  expect(loaded.currentText).toBe("a");
+  expect(loaded.otherText).toBe("b");
   expect(a.state.files.get("B.md")?.blob.plainSha256).toBe(
     await sha256(utf8("a"))
   );
@@ -100,7 +103,7 @@ test("rename with a locally deleted source restores remote content", async () =>
   a.state.close();
   b.state.close();
 });
-test("same-second conflict copies get unique suffixes", async () => {
+test("multiple remote commits on same competing branch coalesce into one inbox entry", async () => {
   const remote = new FakeRemoteStore();
   const { keys, meta } = await createVault("pw");
   const session = { keys, vaultId: meta.vaultId };
@@ -112,19 +115,28 @@ test("same-second conflict copies get unique suffixes", async () => {
   const stamp = 1_700_000_000_000;
   const clock = vi.spyOn(Date, "now").mockReturnValue(stamp);
   try {
+    a.files.set("x.md", "remote1");
     await a.engine.push("x.md", utf8("remote1"), 2);
+    a.files.set("x.md", "remote2");
     await a.engine.push("x.md", utf8("remote2"), 3);
   } finally {
     clock.mockRestore();
   }
   await b.engine.pull();
-  const base = conflictPath("x.md", {
-    deviceId: a.engine.deviceId,
-    createdAtMs: stamp,
-  });
+  expect([...b.files.keys()]).toEqual(["x.md"]);
   expect(b.files.get("x.md")).toBe("local");
-  expect(b.files.get(base)).toBe("remote1");
-  expect(b.files.get(base.replace(".md", "-1.md"))).toBe("remote2");
+  const inbox = b.state.getConflicts();
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0].mode).toBe("local-held");
+  const loaded = await loadConflict(b.engine, inbox[0]);
+  expect(loaded.currentText).toBe("local");
+  expect(loaded.otherText).toBe("remote2");
+  await resolveConflict(b.engine, inbox[0].id, { kind: "concat" });
+  expect(b.files.get("x.md")).toBe("local\n\nremote2");
+  expect(b.state.getConflicts()).toEqual([]);
+  await a.engine.pull();
+  expect(a.files.get("x.md")).toBe("local\n\nremote2");
+  expect(a.state.getConflicts()).toEqual([]);
   b.state.close();
   a.state.close();
 });

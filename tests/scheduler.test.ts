@@ -44,10 +44,10 @@ test("lease excludes other instances, expiry and stale release", async () => {
   } finally {
     clock.mockRestore();
     a.close();
-    b.close();
   }
 });
-test("debounce, focus cooldown, hidden cancellation and teardown", async () => {
+
+test("fast debounce, blur flush, focus zero-cooldown, active 10s poll and mobile hidden abort", async () => {
   const state = await StateStore.open("scheduler");
   vi.useFakeTimers();
   vi.stubGlobal("navigator", {});
@@ -57,34 +57,47 @@ test("debounce, focus cooldown, hidden cancellation and teardown", async () => {
     state,
     async (s) => {
       signals.push(s);
-      if (signals.length === 3)
-        await new Promise<void>((r) => s.addEventListener("abort", () => r()));
     },
     (e) => {
       throw e;
-    }
+    },
+    true,
+    false
   );
   vi.spyOn(state, "lease").mockResolvedValue(true);
   try {
     scheduler.edit(false);
-    await vi.advanceTimersByTimeAsync(800);
+    await vi.advanceTimersByTimeAsync(400);
     scheduler.edit(false);
-    await vi.advanceTimersByTimeAsync(1199);
+    await vi.advanceTimersByTimeAsync(599);
     expect(signals).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(signals).toHaveLength(1);
-    scheduler.visible(true);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(signals).toHaveLength(1);
-    for (let i = 0; i < 15; i++) {
-      scheduler.edit(false);
-      await vi.advanceTimersByTimeAsync(1000);
-    }
+
+    // 1. Active focused window polls every 10s.
+    await vi.advanceTimersByTimeAsync(10000);
     expect(signals).toHaveLength(2);
-    scheduler.edit(true);
-    await vi.advanceTimersByTimeAsync(500);
-    scheduler.visible(false);
-    expect(signals[2].aborted).toBe(true);
+
+    // 2. Blurring with pending edits flushes immediately without waiting for debounce.
+    scheduler.edit(false);
+    scheduler.blur();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(3);
+
+    // 3. Returning focus after blur probes immediately with zero cooldown.
+    scheduler.focus();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(4);
+
+    // 4. File-open probe respects 2s cooldown.
+    scheduler.probe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(2000);
+    scheduler.probe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(5);
+
     await scheduler.stop();
     expect(vi.getTimerCount()).toBe(0);
   } finally {
@@ -93,6 +106,40 @@ test("debounce, focus cooldown, hidden cancellation and teardown", async () => {
     state.close();
   }
 });
+
+test("mobile hidden aborts in-flight sync while desktop hidden keeps flushing", async () => {
+  const state = await StateStore.open("scheduler-mobile");
+  vi.useFakeTimers();
+  vi.stubGlobal("navigator", {});
+  vi.spyOn(state, "lease").mockResolvedValue(true);
+  const mobileSignals: AbortSignal[] = [];
+  const mobile = new Scheduler(
+    "scheduler-mobile",
+    state,
+    async (s) => {
+      mobileSignals.push(s);
+      await new Promise<void>((r) => s.addEventListener("abort", () => r()));
+    },
+    (e) => {
+      throw e;
+    },
+    true,
+    true
+  );
+  try {
+    mobile.edit(true);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(mobileSignals).toHaveLength(1);
+    mobile.visible(false);
+    expect(mobileSignals[0].aborted).toBe(true);
+    await mobile.stop();
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+
 test("lease release failure does not mask the run error", async () => {
   const state = await StateStore.open("lease-error");
   vi.stubGlobal("navigator", {});

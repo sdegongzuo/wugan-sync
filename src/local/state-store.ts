@@ -1,6 +1,6 @@
 import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
-import { BlobRef, Op, OutboxEntry } from "../core/schema";
+import { BlobRef, ConflictEntry, Op, OutboxEntry } from "../core/schema";
 import type { Seen } from "../core/vector";
 import { type Bytes, decode, gunzip, gzip, utf8 } from "../crypto/bytes";
 import type { Keys } from "../crypto/keys";
@@ -24,6 +24,8 @@ type Batch = {
   removePending?: string[];
   outbox?: OutboxEntry[];
   removeOutbox?: number[];
+  conflicts?: ConflictEntry[];
+  removeConflicts?: string[];
   seen?: Seen;
   vaultId?: string;
 };
@@ -103,6 +105,7 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
 }
 export class StateStore {
   private readonly rows = new Map<string, FileRow>();
+  private readonly conflictRows = new Map<string, ConflictEntry>();
   private volatileKeys?: Keys;
   private constructor(
     private db: IDBDatabase,
@@ -110,6 +113,14 @@ export class StateStore {
   ) {}
   get files(): ReadonlyMap<string, FileRow> {
     return this.rows;
+  }
+  get conflicts(): ReadonlyMap<string, ConflictEntry> {
+    return this.conflictRows;
+  }
+  getConflicts(): ConflictEntry[] {
+    return [...this.conflictRows.values()].sort(
+      (a, b) => b.detectedAtMs - a.detectedAtMs
+    );
   }
   static async open(appId: string, limit = 32 * 1024 * 1024) {
     if (
@@ -131,6 +142,17 @@ export class StateStore {
         db.transaction("files").objectStore("files").getAll()
       );
       for (const row of files) store.rows.set(row.path, row);
+      const savedConflicts = await request<unknown>(
+        db.transaction("meta").objectStore("meta").get("conflicts")
+      );
+      if (Array.isArray(savedConflicts)) {
+        for (const item of savedConflicts) {
+          try {
+            const entry = parse(ConflictEntry, item);
+            store.conflictRows.set(entry.id, entry);
+          } catch {}
+        }
+      }
       return store;
     } catch (e) {
       db.close();
@@ -266,6 +288,21 @@ export class StateStore {
       blob: parse(BlobRef, f.blob),
       lastCommit: { ...f.lastCommit },
     }));
+    const touchConflicts =
+      !!batch.conflicts?.length || !!batch.removeConflicts?.length;
+    const nextConflicts = touchConflicts
+      ? new Map(this.conflictRows)
+      : undefined;
+    if (nextConflicts) {
+      for (const id of batch.removeConflicts ?? []) nextConflicts.delete(id);
+      for (const entry of batch.conflicts ?? []) {
+        const parsed = parse(ConflictEntry, {
+          ...entry,
+          path: normalizeSyncPath(entry.path).path,
+        });
+        nextConflicts.set(parsed.id, parsed);
+      }
+    }
     await write(this.db, stores.slice(0, 4), (tx) => {
       const files = tx.objectStore("files");
       for (const path of remove) files.delete(path);
@@ -283,9 +320,14 @@ export class StateStore {
       if (batch.deviceId) m.put(batch.deviceId, "deviceId");
       if (batch.headEtags) m.put(batch.headEtags, "headEtags");
       if (batch.vaultId) m.put(batch.vaultId, "vaultId");
+      if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
     });
     for (const path of remove) this.rows.delete(path);
     for (const row of rows) this.rows.set(row.path, row);
+    if (nextConflicts) {
+      this.conflictRows.clear();
+      for (const [id, entry] of nextConflicts) this.conflictRows.set(id, entry);
+    }
   }
   private touch(fn: (cache: IDBObjectStore, used: number) => void) {
     return write(this.db, ["textBaseCache", "meta"], (tx) => {

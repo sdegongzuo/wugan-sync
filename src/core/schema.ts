@@ -186,3 +186,24 @@ export const OutboxEntry = v.pipe(
   })
 );
 export type OutboxEntry = v.InferOutput<typeof OutboxEntry>;
+export const ConflictVersion = v.strictObject({
+  blob: v.optional(BlobRef),
+  inlineBase64: v.optional(v.string()),
+  deviceId: id,
+  seq: v.optional(int(1)),
+  createdAtMs: int(),
+  plainSha256: hash,
+  plainSize: int(),
+});
+export type ConflictVersion = v.InferOutput<typeof ConflictVersion>;
+export const ConflictEntry = v.strictObject({
+  id: v.pipe(v.string(), v.minLength(1)),
+  path,
+  kind: v.picklist(["edit", "rename-target", "rename-source"]),
+  mode: v.picklist(["local-held", "converged"]),
+  baseBlob,
+  current: ConflictVersion,
+  other: ConflictVersion,
+  detectedAtMs: int(),
+});
+export type ConflictEntry = v.InferOutput<typeof ConflictEntry>;

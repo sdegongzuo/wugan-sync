@@ -1,5 +1,5 @@
 import { type App, Modal, Setting } from "obsidian";
-import type { ConflictRecord } from "../sync/apply";
+import type { ConflictEntry } from "../core/schema";
 import {
   type ActivityEntry,
   type ClassifiedError,
@@ -14,7 +14,8 @@ export interface StatusSnapshot {
   provider: string;
   remote: string;
   lastSync?: { atMs: number; pushed: number; pulled: number };
-  conflicts: ConflictRecord[];
+  conflicts: ConflictEntry[];
+  deviceId?: string;
   issue?: ClassifiedError;
   log: ActivityEntry[];
 }
@@ -25,7 +26,7 @@ export interface StatusActions {
   lock: () => void;
   unlock: () => void;
   openFile: (path: string) => void;
-  clearConflicts: () => void;
+  resolveConflict: (entryId: string) => void;
 }
 
 const actionLabel: Record<NonNullable<ClassifiedError["action"]>, string> = {
@@ -101,27 +102,33 @@ export class StatusModal extends Modal {
 
     if (s.conflicts.length) {
       new Setting(root)
-        .setName(`冲突副本（${s.conflicts.length}）`)
-        .addButton((b) =>
-          b.setButtonText("清空提示").onClick(() => {
-            this.close();
-            a.clearConflicts();
-          })
-        );
+        .setName(`冲突收件箱（${s.conflicts.length}）`)
+        .setDesc("未在笔记目录生成多余文件，点击下方按钮对比并一键解决");
       for (const item of s.conflicts) {
+        const who =
+          item.other.deviceId === s.deviceId
+            ? "本机旧版"
+            : `设备 ${item.other.deviceId.slice(0, 8)}`;
+        const modeTag =
+          item.mode === "local-held" ? "保留本地待合并" : "已保留较新版";
         new Setting(root)
-          .setName(item.source)
-          .setDesc(`副本：${item.copy} · ${formatClock(item.atMs)}`)
-          .addButton((b) =>
-            b.setButtonText("打开原文件").onClick(() => {
-              this.close();
-              a.openFile(item.source);
-            })
+          .setName(item.path)
+          .setDesc(
+            `${modeTag} · 另一版本来自${who} · ${formatClock(item.other.createdAtMs)}`
           )
           .addButton((b) =>
-            b.setButtonText("打开副本").onClick(() => {
+            b
+              .setButtonText("对比处理")
+              .setCta()
+              .onClick(() => {
+                this.close();
+                a.resolveConflict(item.id);
+              })
+          )
+          .addButton((b) =>
+            b.setButtonText("打开笔记").onClick(() => {
               this.close();
-              a.openFile(item.copy);
+              a.openFile(item.path);
             })
           );
       }

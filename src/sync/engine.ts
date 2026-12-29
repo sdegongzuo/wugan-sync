@@ -1,9 +1,9 @@
 import { normalizeSyncPath } from "../core/path";
-import type { Commit, Op } from "../core/schema";
+import type { Commit, ConflictEntry, Op } from "../core/schema";
 import type { Bytes } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
-import { applyCommit, type ConflictRecord, type PullReport } from "./apply";
+import { applyCommit, type PullReport } from "./apply";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
   commitKey,
@@ -131,7 +131,8 @@ export class SyncEngine {
       }
       const count = queue.length;
       const merged = new Set<string>();
-      const conflicts = new Map<string, ConflictRecord>();
+      const conflicts = new Map<string, ConflictEntry>();
+      const resolvedConflicts = new Set<string>();
       while (queue.length) {
         const i = queue.findIndex(
           (c) =>
@@ -142,13 +143,21 @@ export class SyncEngine {
         const [c] = queue.splice(i, 1);
         const applied = await applyCommit(this, c, signal);
         for (const p of applied.merged) merged.add(p);
-        for (const record of applied.conflicts)
-          conflicts.set(`${record.source}\u0000${record.copy}`, record);
+        for (const id of applied.removeConflicts) {
+          conflicts.delete(id);
+          resolvedConflicts.add(id);
+        }
+        for (const record of applied.conflicts) {
+          resolvedConflicts.delete(record.id);
+          conflicts.set(record.id, record);
+        }
         seen[c.deviceId] = c.seq;
         await state.commit({
           files: applied.files,
           removeFiles: applied.removeFiles,
           pending: applied.pending,
+          conflicts: applied.conflicts,
+          removeConflicts: applied.removeConflicts,
           seen,
         });
       }
@@ -157,6 +166,7 @@ export class SyncEngine {
         commits: count,
         merged: [...merged],
         conflicts: [...conflicts.values()],
+        resolvedConflicts: [...resolvedConflicts],
       };
     });
   }

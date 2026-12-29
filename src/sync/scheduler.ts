@@ -59,6 +59,8 @@ export class Scheduler {
   private pending = false;
   private stopped = false;
   private hidden = false;
+  private focused = true;
+  private blurredSinceFocus = false;
   private last = -Infinity;
   private backoff = 0;
   private cleanup: (() => void)[] = [];
@@ -70,7 +72,8 @@ export class Scheduler {
     private state: StateStore,
     private run: Run,
     private failure: (e: unknown, hooks?: RunHooks) => void,
-    private background = true
+    private background = true,
+    private mobile = false
   ) {}
   start() {
     const listen = (target: EventTarget, event: string, fn: () => void) => {
@@ -80,19 +83,76 @@ export class Scheduler {
     listen(document, "visibilitychange", () => this.visible(!document.hidden));
     listen(window, "pagehide", () => this.visible(false));
     listen(window, "pageshow", () => this.visible(true));
+    listen(window, "blur", () => this.blur());
     listen(window, "focus", () => {
-      if (!document.hidden) this.visible(true);
+      if (!document.hidden) this.focus();
     });
     listen(window, "online", () => this.schedule(1000));
+    this.focused =
+      typeof document.hasFocus === "function" ? document.hasFocus() : true;
     this.visible(!document.hidden);
+  }
+  blur() {
+    this.focused = false;
+    this.blurredSinceFocus = true;
+    if (this.stopped) return;
+    if (this.pending && (!this.hidden || !this.mobile)) {
+      this.flush();
+      return;
+    }
+    this.clear();
+    this.idle();
+  }
+  focus() {
+    this.focused = true;
+    this.backoff = 0;
+    if (this.hidden) {
+      this.visible(true);
+      return;
+    }
+    if (
+      this.pending ||
+      this.blurredSinceFocus ||
+      Date.now() - this.last >= 500
+    ) {
+      this.blurredSinceFocus = false;
+      this.schedule(0);
+    } else this.idle();
   }
   visible(show: boolean) {
     this.hidden = !show;
     if (!show) {
-      this.controller?.abort();
-      this.clear();
-    } else if (this.pending || Date.now() - this.last >= 3000) this.schedule(0);
-    else this.idle();
+      this.focused = false;
+      this.blurredSinceFocus = true;
+      if (this.mobile) {
+        this.controller?.abort();
+        this.clear();
+      } else if (this.pending) {
+        this.flush();
+      } else {
+        this.clear();
+      }
+      return;
+    }
+    this.focused = true;
+    this.backoff = 0;
+    if (
+      this.pending ||
+      this.blurredSinceFocus ||
+      Date.now() - this.last >= 500
+    ) {
+      this.blurredSinceFocus = false;
+      this.schedule(0);
+    } else this.idle();
+  }
+  probe() {
+    if (this.hidden || this.stopped || this.running) return;
+    if (this.pending || Date.now() - this.last >= 2000) this.schedule(0);
+  }
+  private flush() {
+    if (this.stopped) return;
+    this.clear();
+    void this.now();
   }
   private clear() {
     window.clearTimeout(this.timer);
@@ -107,8 +167,8 @@ export class Scheduler {
     if (!this.structural) this.clear();
     this.schedule(
       structural
-        ? 500
-        : Math.max(0, Math.min(1200, this.first + 15000 - Date.now()))
+        ? 400
+        : Math.max(0, Math.min(600, this.first + 10000 - Date.now()))
     );
   }
   private schedule(ms: number) {
@@ -123,10 +183,13 @@ export class Scheduler {
     }, ms);
   }
   private idle() {
-    if (this.background) this.schedule([60000, 180000, 600000][this.backoff]);
+    if (!this.background || this.hidden || this.stopped) return;
+    this.schedule(this.focused ? 10000 : [60000, 180000, 600000][this.backoff]);
   }
   now(hooks?: RunHooks): Promise<void> {
-    if (this.hidden || this.stopped) return Promise.resolve();
+    if (this.stopped) return Promise.resolve();
+    if (this.hidden && (this.mobile || (!this.pending && !hooks?.manual)))
+      return Promise.resolve();
     if (this.running) {
       this.replay = true;
       if (hooks) this.replayHooks = hooks;
@@ -160,7 +223,7 @@ export class Scheduler {
         }
         if (!this.pending) {
           this.idle();
-          this.backoff = Math.min(2, this.backoff + 1);
+          if (!this.focused) this.backoff = Math.min(2, this.backoff + 1);
         }
       });
     return this.running;

@@ -16,7 +16,7 @@ export class EditorGuard {
     this.input();
   }
   check(active: boolean) {
-    if (this.composing || (active && Date.now() - this.last < 2000))
+    if (this.composing || (active && Date.now() - this.last < 800))
       throw new Error("Editor busy");
   }
 }
@@ -39,7 +39,7 @@ export class VaultAdapter implements Disk {
       !!(
         event.target as { closest?: (selector: string) => unknown } | null
       )?.closest?.(".cm-editor");
-    for (const event of ["input", "keydown"] as const)
+    for (const event of ["beforeinput", "input"] as const)
       plugin.registerDomEvent(
         document,
         event,

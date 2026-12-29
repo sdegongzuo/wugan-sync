@@ -1,7 +1,7 @@
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
-import { VaultMeta } from "../core/schema";
+import { type ConflictEntry, VaultMeta } from "../core/schema";
 import { decode, utf8 } from "../crypto/bytes";
 import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
@@ -9,7 +9,11 @@ import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
 import type { RemoteStore } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
-import type { ConflictRecord } from "../sync/apply";
+import {
+  loadConflict,
+  type ResolveAction,
+  resolveConflict,
+} from "../sync/conflicts";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
 import { SyncEngine } from "../sync/engine";
 import { backgroundGC, manualGC } from "../sync/gc-manager";
@@ -27,6 +31,7 @@ import {
   snapshots,
 } from "../sync/snapshot-manager";
 import { connect, type VaultSession } from "../sync/vault";
+import { ConflictModal } from "./conflict-modal";
 import { HistoryModal } from "./history-modal";
 import {
   ActivityLog,
@@ -139,7 +144,6 @@ export class Controller implements Actions {
   private syncingText?: string;
   private waiting = false;
   private issue?: ClassifiedError;
-  private conflicts: ConflictRecord[] = [];
   private lastSync?: { atMs: number; pushed: number; pulled: number };
   private log = new ActivityLog(30);
   private deduper = new NoticeDeduper(60_000);
@@ -166,6 +170,11 @@ export class Controller implements Actions {
       this.renderStatus();
       this.scheduler.edit(structural);
     });
+    this.plugin.registerEvent(
+      this.plugin.app.workspace.on("file-open", () => {
+        this.scheduler?.probe();
+      })
+    );
     this.plugin.app.workspace.onLayoutReady(() => {
       this.ready = true;
       if (this.disposed) return;
@@ -280,7 +289,8 @@ export class Controller implements Actions {
         return summary;
       },
       (e, hooks) => this.failed(e, !!hooks?.manual),
-      this.settings.background
+      this.settings.background,
+      Platform.isMobile
     );
     if (this.ready) this.scheduler.start();
   }
@@ -340,35 +350,23 @@ export class Controller implements Actions {
       8000
     );
   }
-  private notifyConflicts(items: ConflictRecord[]) {
-    for (const item of items) {
-      if (
-        !this.conflicts.some(
-          (c) => c.source === item.source && c.copy === item.copy
-        )
-      )
-        this.conflicts.push(item);
-    }
-    if (this.conflicts.length > 50)
-      this.conflicts.splice(0, this.conflicts.length - 50);
+  private notifyConflicts(items: ConflictEntry[]) {
     this.log.add({
-      level: "info",
-      summary: `产生 ${items.length} 个冲突副本`,
-      paths: items.flatMap((c) => [c.source, c.copy]),
+      level: "warn",
+      summary: `发现 ${items.length} 篇冲突（已收入收件箱）`,
+      paths: items.map((c) => c.path),
     });
     if (items.length === 1) {
       const item = items[0];
       let notice: Notice;
       notice = new Notice(
         createFragment((fragment) => {
-          fragment.appendText(
-            `「${item.source}」已保留较新版本，旧版另存为冲突副本 `
-          );
-          const link = fragment.createEl("a", { text: "[打开副本]" });
+          fragment.appendText(`「${item.path}」存在冲突，未生成多余副本 `);
+          const link = fragment.createEl("a", { text: "[立即对比处理]" });
           link.addClass("wugan-clickable");
           link.onclick = () => {
             notice.hide();
-            void this.plugin.app.workspace.openLinkText(item.copy, "", false);
+            this.openConflict(item.id);
           };
         }),
         8000
@@ -378,8 +376,10 @@ export class Controller implements Actions {
     let notice: Notice;
     notice = new Notice(
       createFragment((fragment) => {
-        fragment.appendText(`本次同步产生 ${items.length} 个冲突副本 `);
-        const link = fragment.createEl("a", { text: "[查看列表]" });
+        fragment.appendText(
+          `本次同步发现 ${items.length} 篇冲突，已收入冲突收件箱 `
+        );
+        const link = fragment.createEl("a", { text: "[查看处理]" });
         link.addClass("wugan-clickable");
         link.onclick = () => {
           notice.hide();
@@ -411,10 +411,11 @@ export class Controller implements Actions {
         text: "☁ 等待停笔",
         title: "正在编辑，停笔后自动继续同步",
       };
-    if (this.conflicts.length)
+    const conflicts = this.state.getConflicts();
+    if (conflicts.length)
       return {
-        text: `⚠ ${this.conflicts.length} 个冲突`,
-        title: "存在冲突副本，点击查看",
+        text: `⚠ ${conflicts.length} 个冲突`,
+        title: "存在待处理冲突，点击打开冲突收件箱",
       };
     const pending = this.cycle?.pending ?? 0;
     if (pending > 0)
@@ -453,7 +454,8 @@ export class Controller implements Actions {
       provider: providerNames[this.settings.provider],
       remote: remoteLabel(this.settings),
       lastSync: this.lastSync,
-      conflicts: [...this.conflicts],
+      conflicts: this.state.getConflicts(),
+      deviceId: this.engine?.deviceId,
       issue,
       log: this.log.list(),
     };
@@ -496,6 +498,43 @@ export class Controller implements Actions {
       "使用本设备已保存的云存储凭据解锁同步仓库"
     ).open();
   }
+  openConflict(entryId: string) {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    const entry = this.state.conflicts.get(entryId);
+    if (!entry) {
+      this.renderStatus();
+      new Notice("该冲突已解决");
+      return;
+    }
+    new ConflictModal(this.plugin.app, entry, engine.deviceId, {
+      load: (item) => {
+        const current = this.engine;
+        if (!current) throw new Error("请先解锁");
+        return loadConflict(current, item);
+      },
+      resolve: (item, action: ResolveAction) =>
+        this.runAction(async (current, signal) => {
+          const done = await resolveConflict(current, item.id, action, signal);
+          this.renderStatus();
+          const summary = done.copyPath
+            ? `已解决「${done.path}」冲突并另存副本：${done.copyPath}`
+            : `已解决「${done.path}」冲突并同步`;
+          this.log.add({
+            level: "info",
+            summary,
+            paths: done.copyPath ? [done.path, done.copyPath] : [done.path],
+          });
+          new Notice(summary);
+        }),
+      openFile: (target) => {
+        void this.plugin.app.workspace.openLinkText(target, "", false);
+      },
+    }).open();
+  }
   openStatus() {
     new StatusModal(this.plugin.app, this.statusSnapshot(), {
       sync: () => this.sync(),
@@ -507,10 +546,7 @@ export class Controller implements Actions {
       openFile: (target) => {
         void this.plugin.app.workspace.openLinkText(target, "", false);
       },
-      clearConflicts: () => {
-        this.conflicts = [];
-        this.renderStatus();
-      },
+      resolveConflict: (entryId) => this.openConflict(entryId),
     }).open();
   }
   private async pause() {

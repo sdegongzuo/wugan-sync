@@ -3,6 +3,7 @@ import { sha256, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { loadConflict, resolveConflict } from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
@@ -268,7 +269,7 @@ function syncDisk(files: Map<string, string>) {
     },
   };
 }
-test("cycle pulls before pushing so later local edits win without fake concurrency", async () => {
+test("uncommitted local conflict is held without polluting vault and converges on resolve", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
@@ -295,7 +296,14 @@ test("cycle pulls before pushing so later local edits win without fake concurren
     filesB.set("同步测试.md", "111223呵呵");
     cycleB.notify("同步测试.md");
     now = 2000;
-    await cycleB.run(signal);
+    const heldRun = await cycleB.run(signal);
+    expect(heldRun.pushed).toBe(0);
+    expect(heldRun.conflicts).toHaveLength(1);
+    expect(heldRun.conflicts[0].mode).toBe("local-held");
+    expect([...filesB.keys()]).toEqual(["同步测试.md"]);
+    expect(filesB.get("同步测试.md")).toBe("111223呵呵");
+    now = 2500;
+    await resolveConflict(b, heldRun.conflicts[0].id, { kind: "keep-current" });
     const obj = await remote.get(commitKey(b.deviceId, 1));
     if (!obj) throw new Error("Missing commit");
     const commit = await readCommit(
@@ -312,20 +320,14 @@ test("cycle pulls before pushing so later local edits win without fake concurren
   }
   expect(filesA.get("同步测试.md")).toBe("111223呵呵");
   expect(filesB.get("同步测试.md")).toBe("111223呵呵");
-  const conflictsA = [...filesA.keys()].filter((key) =>
-    key.includes(".conflict-")
-  );
-  const conflictsB = [...filesB.keys()].filter((key) =>
-    key.includes(".conflict-")
-  );
-  expect(conflictsA).toHaveLength(1);
-  expect(conflictsB).toHaveLength(1);
-  expect(conflictsA[0]).toBe(conflictsB[0]);
-  expect(filesA.get(conflictsA[0])).toBe("111223啊啊");
+  expect([...filesA.keys()]).toEqual(["同步测试.md"]);
+  expect([...filesB.keys()]).toEqual(["同步测试.md"]);
+  expect(stateA.getConflicts()).toEqual([]);
+  expect(stateB.getConflicts()).toEqual([]);
   stateA.close();
   stateB.close();
 });
-test("concurrent hard conflict converges to later edit with one deduped conflict copy", async () => {
+test("concurrent hard conflict converges cleanly in inbox and resolving on one device clears all devices", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
@@ -357,17 +359,23 @@ test("concurrent hard conflict converges to later edit with one deduped conflict
   }
   expect(filesA.get("同步测试.md")).toBe("111223呵呵");
   expect(filesB.get("同步测试.md")).toBe("111223呵呵");
-  const conflictsA = [...filesA.keys()].filter(
-    (key) =>
-      key.includes(".conflict-") && filesA.get(key)?.includes("111223啊啊")
-  );
-  const conflictsB = [...filesB.keys()].filter(
-    (key) =>
-      key.includes(".conflict-") && filesB.get(key)?.includes("111223啊啊")
-  );
-  expect(conflictsA).toHaveLength(1);
-  expect(conflictsB).toHaveLength(1);
-  expect(new Set([...conflictsA, ...conflictsB]).size).toBe(1);
+  expect([...filesA.keys()]).toEqual(["同步测试.md"]);
+  expect([...filesB.keys()]).toEqual(["同步测试.md"]);
+  expect(stateA.getConflicts()).toHaveLength(1);
+  expect(stateB.getConflicts()).toHaveLength(1);
+  expect(stateA.getConflicts()[0].id).toBe(stateB.getConflicts()[0].id);
+  const loaded = await loadConflict(a, stateA.getConflicts()[0]);
+  expect(loaded.currentText).toBe("111223呵呵");
+  expect(loaded.otherText).toBe("111223啊啊");
+  await resolveConflict(a, stateA.getConflicts()[0].id, {
+    kind: "custom",
+    text: "111223合体",
+  });
+  await new Cycle(b, diskB).run(new AbortController().signal);
+  expect(filesA.get("同步测试.md")).toBe("111223合体");
+  expect(filesB.get("同步测试.md")).toBe("111223合体");
+  expect(stateA.getConflicts()).toEqual([]);
+  expect(stateB.getConflicts()).toEqual([]);
   stateA.close();
   stateB.close();
 });
@@ -466,7 +474,7 @@ test("cycle summary reports pushed, pulled, merged and progress phases", async (
   stateB.close();
 });
 
-test("cycle summary reports hard conflict source and copy", async () => {
+test("cycle summary reports inbox conflict persisted across restarts and optional save-copy", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
@@ -492,14 +500,62 @@ test("cycle summary reports hard conflict source and copy", async () => {
     const summary = await new Cycle(a, diskA).run(new AbortController().signal);
     expect(summary.merged).toEqual([]);
     expect(summary.conflicts).toHaveLength(1);
+    expect(summary.pushed).toBe(0);
     const [conflict] = summary.conflicts;
-    expect(conflict.source).toBe("同步测试.md");
-    expect(conflict.copy).toContain("同步测试.conflict-");
-    expect(conflict.atMs).toBe(1000);
-    expect(filesA.has(conflict.copy)).toBe(true);
+    expect(conflict.path).toBe("同步测试.md");
+    expect(conflict.mode).toBe("converged");
+    expect(conflict.other.createdAtMs).toBe(1000);
+    expect([...filesA.keys()]).toEqual(["同步测试.md"]);
   } finally {
     clock.mockRestore();
   }
+  stateA.close();
+  const reopened = await StateStore.open("cycle-conflict-summary-a");
+  expect(reopened.getConflicts()).toHaveLength(1);
+  const a2 = await SyncEngine.open(remote, reopened, session, diskA);
+  const saved = await resolveConflict(a2, reopened.getConflicts()[0].id, {
+    kind: "save-copy",
+  });
+  expect(saved.copyPath).toContain("同步测试 (冲突 ");
+  expect(filesA.get(saved.copyPath ?? "")).toBe("left");
+  expect(reopened.getConflicts()).toEqual([]);
+  reopened.close();
+  stateB.close();
+});
+
+test("concurrent append-append across two devices auto-merges with zero conflicts", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([["日记.md", "- 第一条"]]);
+  const filesB = new Map<string, string>();
+  const diskA = syncDisk(filesA);
+  const diskB = syncDisk(filesB);
+  const stateA = await StateStore.open("cycle-append-a");
+  const stateB = await StateStore.open("cycle-append-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  await a.push("日记.md", utf8("- 第一条"), 1);
+  await b.pull();
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    filesA.set("日记.md", "- 第一条\n- 电脑新增");
+    await a.push("日记.md", utf8("- 第一条\n- 电脑新增"), 1);
+    now = 2000;
+    filesB.set("日记.md", "- 第一条\n- 手机新增");
+    await b.push("日记.md", utf8("- 第一条\n- 手机新增"), 2);
+    now = 3000;
+    const runA = await new Cycle(a, diskA).run(new AbortController().signal);
+    expect(runA.merged).toEqual(["日记.md"]);
+    expect(runA.conflicts).toEqual([]);
+    const runB = await new Cycle(b, diskB).run(new AbortController().signal);
+    expect(runB.conflicts).toEqual([]);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(filesA.get("日记.md")).toBe("- 第一条\n- 电脑新增\n- 手机新增");
+  expect(filesB.get("日记.md")).toBe("- 第一条\n- 电脑新增\n- 手机新增");
   stateA.close();
   stateB.close();
 });

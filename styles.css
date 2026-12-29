@@ -32,3 +32,116 @@
 .wugan-log-line {
   margin: 2px 0;
 }
+.wugan-conflict-modal {
+  width: min(760px, 92vw);
+}
+.wugan-conflict-hint {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.wugan-conflict-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.wugan-conflict-badge {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: var(--font-ui-small);
+}
+.wugan-conflict-badge-add {
+  background: rgba(var(--color-green-rgb), 0.12);
+  border-left: 3px solid rgb(var(--color-green-rgb));
+}
+.wugan-conflict-badge-del {
+  background: rgba(var(--color-red-rgb), 0.12);
+  border-left: 3px solid rgb(var(--color-red-rgb));
+}
+.wugan-conflict-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.wugan-conflict-open {
+  margin-left: auto;
+}
+.wugan-diff-panel {
+  max-height: 44vh;
+  overflow: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-secondary);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+}
+.wugan-diff-line {
+  display: flex;
+  padding: 1px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.wugan-diff-add {
+  background: rgba(var(--color-green-rgb), 0.14);
+}
+.wugan-diff-del {
+  background: rgba(var(--color-red-rgb), 0.14);
+}
+.wugan-diff-gutter {
+  flex: 0 0 18px;
+  user-select: none;
+  color: var(--text-muted);
+}
+.wugan-diff-text {
+  flex: 1 1 auto;
+}
+.wugan-diff-seg-add {
+  background: rgba(var(--color-green-rgb), 0.34);
+  border-radius: 2px;
+}
+.wugan-diff-seg-del {
+  background: rgba(var(--color-red-rgb), 0.34);
+  border-radius: 2px;
+}
+.wugan-diff-truncated {
+  padding: 8px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.wugan-edit-helpers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.wugan-conflict-editor {
+  width: 100%;
+  min-height: 36vh;
+  resize: vertical;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+}
+.wugan-conflict-binary {
+  padding: 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-secondary);
+}
+.wugan-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.wugan-conflict-secondary {
+  margin-left: auto;
+}
+.wugan-conflict-error {
+  color: var(--text-error);
+}
+.is-hidden {
+  display: none;
+}

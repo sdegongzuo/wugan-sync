@@ -1,7 +1,7 @@
+import type { ConflictEntry } from "../core/schema";
 import { sha256 } from "../crypto/bytes";
 import type { VaultAdapter } from "../local/vault-adapter";
 import { checkAbort } from "../remote/store";
-import type { ConflictRecord } from "./apply";
 import type { SyncEngine } from "./engine";
 import type { Change } from "./outbox";
 import { snapshotIfDue } from "./snapshot-manager";
@@ -10,7 +10,7 @@ export interface CycleSummary {
   pushed: number;
   pulled: number;
   merged: string[];
-  conflicts: ConflictRecord[];
+  conflicts: ConflictEntry[];
   durationMs: number;
 }
 
@@ -25,7 +25,7 @@ export class Cycle {
   private renames = new Map<string, string>();
   private initial = true;
   private carriedMerged = new Set<string>();
-  private carriedConflicts = new Map<string, ConflictRecord>();
+  private carriedConflicts = new Map<string, ConflictEntry>();
   get pending() {
     return this.dirty.size;
   }
@@ -76,8 +76,44 @@ export class Cycle {
     onProgress?.({ phase: "pull" });
     const report = await e.pull(signal);
     for (const path of report.merged) this.carriedMerged.add(path);
+    for (const id of report.resolvedConflicts) this.carriedConflicts.delete(id);
     for (const record of report.conflicts)
-      this.carriedConflicts.set(`${record.source}\u0000${record.copy}`, record);
+      this.carriedConflicts.set(record.id, record);
+    const held = new Set<string>();
+    const autoCleared: string[] = [];
+    const rebasedFiles: {
+      path: string;
+      blob: NonNullable<ConflictEntry["other"]["blob"]>;
+      mtimeMs: number;
+      lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+    }[] = [];
+    for (const entry of e.state.conflicts.values()) {
+      if (entry.mode !== "local-held") continue;
+      const actual = await disk.read(entry.path);
+      if (actual && (await sha256(actual.data)) === entry.other.plainSha256) {
+        autoCleared.push(entry.id);
+        this.carriedConflicts.delete(entry.id);
+        if (entry.other.blob && entry.other.seq) {
+          rebasedFiles.push({
+            path: entry.path,
+            blob: entry.other.blob,
+            mtimeMs: entry.other.createdAtMs,
+            lastCommit: {
+              deviceId: entry.other.deviceId,
+              seq: entry.other.seq,
+              createdAtMs: entry.other.createdAtMs,
+            },
+          });
+        }
+        continue;
+      }
+      held.add(entry.path);
+    }
+    if (autoCleared.length)
+      await e.state.commit({
+        files: rebasedFiles,
+        removeConflicts: autoCleared,
+      });
     const dirty = this.dirty;
     const renames = this.renames;
     this.dirty = new Set();
@@ -115,6 +151,7 @@ export class Cycle {
           : e.state.files.get(path)?.blob.plainSha256;
       for (const [from, to] of renames) {
         checkAbort(signal);
+        if (held.has(from) || held.has(to)) continue;
         const hash = priorHash(from);
         if (hash === undefined || exists(to)) continue;
         const current = await disk.read(to);
@@ -126,6 +163,7 @@ export class Cycle {
       }
       for (const path of dirty) {
         checkAbort(signal);
+        if (held.has(path)) continue;
         const hash = priorHash(path);
         const has = exists(path);
         const actual = await disk.read(path);
