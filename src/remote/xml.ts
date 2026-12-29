@@ -1,5 +1,4 @@
-import { type X2jOptions, XMLParser } from "fast-xml-parser";
-import { SyntaxValidator } from "fast-xml-validator";
+import { type X2jOptions, XMLParser, XMLValidator } from "fast-xml-parser";
 
 export type XmlRecord = Record<string, unknown>;
 export function isRecord(value: unknown): value is XmlRecord {
@@ -7,11 +6,8 @@ export function isRecord(value: unknown): value is XmlRecord {
 }
 export function parseXml(text: string, options: X2jOptions): unknown {
   if (/<!DOCTYPE/i.test(text)) throw new Error("Invalid XML response");
-  try {
-    SyntaxValidator.validate(text);
-  } catch {
+  if (XMLValidator.validate(text) !== true)
     throw new Error("Invalid XML response");
-  }
   return new XMLParser(options).parse(text) as unknown;
 }
 export function xmlText(value: unknown): string | undefined {

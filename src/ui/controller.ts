@@ -136,7 +136,7 @@ export class Controller implements Actions {
   private scheduler?: Scheduler;
   private engine?: SyncEngine;
   private cycle?: Cycle;
-  private status: HTMLElement;
+  private status?: HTMLElement;
   private disk: VaultAdapter;
   private manual?: AbortController;
   private manualSync?: ProgressNotice;
@@ -154,10 +154,12 @@ export class Controller implements Actions {
     private appId: string,
     private state: StateStore
   ) {
-    this.status = plugin.addStatusBarItem();
-    this.status.addClass("mod-clickable");
-    this.status.setAttr("role", "button");
-    this.status.addEventListener("click", () => this.onStatusClick());
+    if (this.desktop) {
+      this.status = plugin.addStatusBarItem();
+      this.status.addClass("mod-clickable");
+      this.status.setAttr("role", "button");
+      this.status.addEventListener("click", () => this.onStatusClick());
+    }
     this.disk = new VaultAdapter(plugin.app);
   }
   async init() {
@@ -431,6 +433,7 @@ export class Controller implements Actions {
     };
   }
   private renderStatus() {
+    if (!this.status) return;
     const { text, title } = this.statusInfo();
     this.status.setText(text);
     this.status.title = title;
