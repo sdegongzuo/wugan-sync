@@ -1,6 +1,6 @@
 {
   "id": "wugan-sync",
-  "name": "无感同步",
+  "name": "Wugan Sync",
   "version": "0.1.0",
   "minAppVersion": "1.5.0",
   "description": "Seamlessly sync your vault with cloud storage.",
