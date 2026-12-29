@@ -125,6 +125,7 @@ export async function applyCommit(
         const keep =
           targetHash !== digest && (!base || targetHash !== base.plainSha256);
         if (keep) {
+          clearSuperseded(op.to, targetHash);
           const targetCommitted =
             !!targetRow && targetHash === targetRow.blob.plainSha256;
           if (targetCommitted)
@@ -222,14 +223,14 @@ export async function applyCommit(
       }
       continue;
     } else {
-      const incoming = await load(op.blob);
-      checkAbort(signal);
-      if (digest === op.blob.plainSha256) {
-        await cacheMd(engine, path, op.blob, incoming);
+      if (actual && digest === op.blob.plainSha256) {
+        await cacheMd(engine, path, op.blob, actual.data);
         clearSuperseded(path, digest);
         accepted.push(op);
         continue;
       }
+      const incoming = await load(op.blob);
+      checkAbort(signal);
       const collision =
         !prior &&
         [...state.files.values()].find(
@@ -295,6 +296,7 @@ export async function applyCommit(
             plainSize: op.blob.plainSize,
           };
           if (!localCommitted) {
+            clearSuperseded(path, digest);
             recordConflict({
               id: conflictId(path, c.deviceId, "edit"),
               path,
@@ -322,6 +324,7 @@ export async function applyCommit(
             plainSize: prior.blob.plainSize,
           };
           if (compareStamp(localStamp, c) < 0) {
+            clearSuperseded(path, digest);
             recordConflict({
               id: conflictId(path, localVer.deviceId, "edit"),
               path,
@@ -333,6 +336,7 @@ export async function applyCommit(
               detectedAtMs: Date.now(),
             });
           } else {
+            clearSuperseded(path, digest);
             recordConflict({
               id: conflictId(path, remoteVer.deviceId, "edit"),
               path,

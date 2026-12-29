@@ -4,6 +4,7 @@ import type { Bytes } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
+import { foldCommits, orderCommits } from "./fold";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
   commitKey,
@@ -130,18 +131,20 @@ export class SyncEngine {
         changed = true;
       }
       const count = queue.length;
+      const ordered = orderCommits(queue, seen);
+      const folded = foldCommits(ordered, state.files);
       const merged = new Set<string>();
       const conflicts = new Map<string, ConflictEntry>();
       const resolvedConflicts = new Set<string>();
-      while (queue.length) {
-        const i = queue.findIndex(
-          (c) =>
-            c.seq === (seen[c.deviceId] ?? 0) + 1 &&
-            Object.entries(c.seen).every(([d, n]) => (seen[d] ?? 0) >= n)
-        );
-        if (i < 0) throw new Error("Missing causal dependency");
-        const [c] = queue.splice(i, 1);
-        const applied = await applyCommit(this, c, signal);
+      let seenDirty = false;
+      for (const c of ordered) {
+        const ops = folded.get(c) ?? [];
+        if (!ops.length) {
+          seen[c.deviceId] = c.seq;
+          seenDirty = true;
+          continue;
+        }
+        const applied = await applyCommit(this, { ...c, ops }, signal);
         for (const p of applied.merged) merged.add(p);
         for (const id of applied.removeConflicts) {
           conflicts.delete(id);
@@ -152,6 +155,7 @@ export class SyncEngine {
           conflicts.set(record.id, record);
         }
         seen[c.deviceId] = c.seq;
+        seenDirty = false;
         await state.commit({
           files: applied.files,
           removeFiles: applied.removeFiles,
@@ -161,7 +165,11 @@ export class SyncEngine {
           seen,
         });
       }
-      if (changed) await state.commit({ headEtags: etags });
+      if (seenDirty || changed)
+        await state.commit({
+          ...(seenDirty ? { seen } : {}),
+          ...(changed ? { headEtags: etags } : {}),
+        });
       return {
         commits: count,
         merged: [...merged],

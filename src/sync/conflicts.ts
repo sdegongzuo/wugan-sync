@@ -72,9 +72,24 @@ export function supersededConflicts(
       continue;
     }
     if (
-      entry.mode === "local-held" &&
+      entry.mode === "converged" &&
       diskDigest &&
-      diskDigest === entry.other.plainSha256
+      ((entry.current.seq === undefined &&
+        diskDigest === entry.current.plainSha256 &&
+        versionCoveredBy(entry.other, c)) ||
+        (entry.other.seq === undefined &&
+          diskDigest === entry.other.plainSha256 &&
+          versionCoveredBy(entry.current, c)))
+    ) {
+      remove.push(entry.id);
+      continue;
+    }
+    if (
+      entry.mode === "local-held" &&
+      (versionCoveredBy(entry.other, c) ||
+        (diskDigest !== undefined &&
+          diskDigest !== null &&
+          diskDigest === entry.other.plainSha256))
     ) {
       remove.push(entry.id);
     }
