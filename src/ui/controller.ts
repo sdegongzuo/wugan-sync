@@ -69,6 +69,7 @@ import {
   scopeSettings,
 } from "./settings";
 import { StatusModal, type StatusSnapshot } from "./status-modal";
+import { showStorage } from "./storage-modal";
 
 const path = "wugan/vault.json";
 
@@ -1078,6 +1079,8 @@ export class Controller implements Actions {
   clean = () =>
     this.manualTask("正在扫描远端对象…", async (e, signal) => {
       const plan = await manualGC(e, { desktop: this.desktop, signal });
+      if (signal.aborted || this.disposed) return;
+      showStorage(this.plugin.app, plan);
       const work =
         plan.blobs.length +
         plan.devices.length +
@@ -1085,7 +1088,7 @@ export class Controller implements Actions {
         plan.headUpdates.length;
       if (!work) return "没有可清理的陈旧对象或过期设备记录";
       const lines = [
-        `陈旧孤立对象 ${plan.blobs.length} 个（${plan.bytes} 字节）`,
+        `陈旧孤立对象 ${plan.blobs.length} 个（含候选提交共 ${plan.bytes} 字节）`,
         `过期或遗失设备 ${plan.devices.length} 台（对应 Head ${plan.heads.length} 个、提交 ${plan.commits.length} 条）`,
         `可裁剪过旧提交的活跃设备 ${plan.headUpdates.length} 台`,
       ];

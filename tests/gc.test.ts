@@ -41,6 +41,7 @@ test("dry-run reports stale orphans and real execution stays disabled", async ()
   const plan = await manualGC(e, { desktop: true });
   expect(plan.blobs).toEqual([orphan]);
   expect(plan.bytes).toBe(1);
+  expect(plan.storage.orphan).toBe(2);
   expect(plan.executed).toBe(false);
   await expect(manualGC(e, { desktop: false })).rejects.toThrow("Desktop");
   r.calls.length = 0;
@@ -58,6 +59,37 @@ test("dry-run reports stale orphans and real execution stays disabled", async ()
   state.close();
 });
 
+test("storage counts encrypted objects once and separates history from current", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("storage-stats");
+  const e = await SyncEngine.open(
+    remote,
+    state,
+    { keys, vaultId: meta.vaultId },
+    { async apply() {} }
+  );
+  await e.push("a", utf8("old"), 1);
+  await e.push("a", utf8("now!"), 2);
+  await e.push("large", new Uint8Array(4194305), 3);
+  await createSnapshot(e);
+  const objects = await remote.list("wugan/blobs/");
+  remote.calls.length = 0;
+  const { storage } = await manualGC(e, { desktop: true });
+  expect(storage.history).toBe(37);
+  expect(storage.current).toBe(
+    objects.reduce((total, o) => total + o.size, 0) - 37
+  );
+  expect(storage.orphan).toBe(0);
+  expect(storage.largest).toEqual([
+    { path: "large", size: 4194305 },
+    { path: "a", size: 4 },
+  ]);
+  expect(
+    remote.calls.some((c) => c.method === "put" || c.method === "delete")
+  ).toBe(false);
+  state.close();
+});
 test("dry-run ignores legacy sweep markers and never writes gc state", async () => {
   const { keys, meta } = await createVault("pw");
   const r = new FakeRemoteStore();

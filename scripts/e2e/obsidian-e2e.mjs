@@ -1219,14 +1219,11 @@ async function main() {
         });
         await pageA.waitFor(
           () =>
-            Array.from(document.querySelectorAll(".modal-title")).some((el) =>
-              (el.textContent ?? "").includes("清理")
-            ) ||
-            Array.from(document.querySelectorAll(".notice")).some(
+            Array.from(document.querySelectorAll(".modal")).some(
               (el) =>
-                (el.textContent ?? "").includes("无需清理") ||
-                (el.textContent ?? "").includes("Dry-run") ||
-                (el.textContent ?? "").includes("可清理")
+                el.textContent.includes("云端存储分析与清理预览") &&
+                el.querySelectorAll("progress").length === 3 &&
+                el.textContent.includes("附件/大文件.bin")
             ),
           [],
           { timeoutMs: 15_000, label: "gc-preview response" }

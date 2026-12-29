@@ -43,6 +43,13 @@ type CommitRow = {
 };
 type PlanCommit = CommitRow & { kind: "device" | "prune" };
 type Plan = {
+  storage: {
+    current: number;
+    history: number;
+    orphan: number;
+    largest: { path: string; size: number }[];
+    behind: boolean;
+  };
   blobs: string[];
   devices: string[];
   heads: string[];
@@ -91,6 +98,18 @@ async function collectPlan(
     for (const item of manifest.chunks) marked.add(item.blobId);
   }
   for (const f of state.files.values()) await mark(f.blob);
+  const current = new Set(marked);
+  const seen = (await state.getSeen()) ?? {};
+  const storage: Plan["storage"] = {
+    current: 0,
+    history: 0,
+    orphan: 0,
+    behind: owners.some((h) => (seen[h.deviceId] ?? 0) < h.latestSeq),
+    largest: [...state.files.values()]
+      .map((f) => ({ path: f.path, size: f.blob.plainSize }))
+      .sort((a, b) => b.size - a.size || a.path.localeCompare(b.path))
+      .slice(0, 10),
+  };
   for (const draft of drafts)
     for (const blob of draft.blobs)
       for (const id of blob.targetBlobIds) marked.add(id);
@@ -196,7 +215,15 @@ async function collectPlan(
     for (const row of rows)
       if (row.seq < boundary) planCommits.push({ ...row, kind: "prune" });
   }
-  const blobCandidates = (await list("wugan/blobs/")).filter(
+  const objects = await list("wugan/blobs/");
+  for (const obj of objects) {
+    if (!blobPattern.test(obj.key)) continue;
+    const id = obj.key.slice("wugan/blobs/".length);
+    if (current.has(id)) storage.current += obj.size;
+    else if (marked.has(id)) storage.history += obj.size;
+    else storage.orphan += obj.size;
+  }
+  const blobCandidates = objects.filter(
     (o) =>
       blobPattern.test(o.key) &&
       !marked.has(o.key.slice("wugan/blobs/".length)) &&
@@ -211,6 +238,7 @@ async function collectPlan(
       .reduce((sum, row) => sum + row.size, 0);
   return {
     blobs: blobCandidates.map((o) => o.key),
+    storage,
     devices: [...removedDevices],
     heads: [...removedDevices]
       .filter((id) => headObjects.some((o) => o.key === headKey(id)))
@@ -246,6 +274,7 @@ export async function manualGC(
   const plan = await collectPlan(e, thresholds, Date.now(), signal);
   return {
     blobs: plan.blobs,
+    storage: plan.storage,
     devices: plan.devices,
     heads: plan.heads,
     commits: plan.commits.map((row) => row.key),
