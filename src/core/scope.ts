@@ -72,11 +72,12 @@ export function normalizeIgnoreList(
   return [...new Set((values ?? []).map(normalize).filter((item) => !!item))];
 }
 export function createScopePolicy(settings: ScopeSettings = {}) {
-  const configDir = (settings.configDir ?? ".obsidian")
-    .trim()
-    .replace(/^\/+|\/+$/g, "")
-    .normalize("NFC")
-    .toLowerCase();
+  const configDir =
+    (settings.configDir ?? ".obsidian")
+      .trim()
+      .replace(/^\/+|\/+$/g, "")
+      .normalize("NFC")
+      .toLowerCase() || ".obsidian";
   const prefixes = normalizeIgnoreList(
     settings.ignorePrefixes,
     normalizeIgnorePrefix
@@ -124,14 +125,16 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       return true;
     const top = segments[0];
     if (top === ".git" || top === ".trash") return true;
+    for (let i = 0; i + 1 < segments.length; i++)
+      if (segments[i] === "plugins" && segments[i + 1] === "wugan-sync")
+        return true;
+    if (top.startsWith(".obsidian") && top !== configDir) return true;
     if (
       configDir &&
       (foldPath === configDir || foldPath.startsWith(`${configDir}/`))
     ) {
       const rel = foldPath.slice(configDir.length + 1);
       if (!rel) return true;
-      if (rel === "plugins/wugan-sync" || rel.startsWith("plugins/wugan-sync/"))
-        return true;
       if (!rel.includes("/") && /^workspace.*\.json$/.test(rel)) return true;
       if (!settings.syncObsidianConfig) return true;
       const allowed =

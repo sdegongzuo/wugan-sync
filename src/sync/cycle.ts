@@ -25,6 +25,7 @@ export type CycleDisk = {
   read(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   ignored?(path: string): boolean;
   exceedsLimit?(size: number, path?: string): boolean;
+  size?(path: string): Promise<number | null> | number | null;
 };
 export class Cycle {
   private dirty = new Set<string>();
@@ -40,6 +41,17 @@ export class Cycle {
     private e: SyncEngine,
     private disk: CycleDisk
   ) {}
+  private async outOfScope(path: string, knownSize?: number) {
+    if (this.disk.ignored?.(path)) return true;
+    if (knownSize !== undefined && this.disk.exceedsLimit?.(knownSize, path))
+      return true;
+    const size = await this.disk.size?.(path);
+    return (
+      size !== null &&
+      size !== undefined &&
+      this.disk.exceedsLimit?.(size, path) === true
+    );
+  }
   notify(path: string, old?: string) {
     this.dirty.add(path);
     if (old) {
@@ -54,13 +66,19 @@ export class Cycle {
       checkAbort(signal);
       const op = row.op;
       if (op.kind === "rename") {
-        if (!e.state.files.has(op.from) || e.state.files.has(op.to)) {
+        const prior = e.state.files.get(op.from);
+        if (
+          !prior ||
+          e.state.files.has(op.to) ||
+          (await this.outOfScope(op.from)) ||
+          (await this.outOfScope(op.to, prior.blob.plainSize))
+        ) {
           await e.state.commit({ removePending: [row.opId] });
           continue;
         }
         await e.change({ kind: "rename", from: op.from, to: op.to }, signal);
       } else if (op.kind === "delete") {
-        if (!e.state.files.has(op.path)) {
+        if (!e.state.files.has(op.path) || (await this.outOfScope(op.path))) {
           await e.state.commit({ removePending: [row.opId] });
           continue;
         }
@@ -82,6 +100,11 @@ export class Cycle {
       .list()
       .filter((file) => {
         if (dirty.has(file.path) || force.has(file.path) || held.has(file.path))
+          return false;
+        if (
+          this.disk.ignored?.(file.path) ||
+          this.disk.exceedsLimit?.(file.size, file.path)
+        )
           return false;
         const base = this.e.state.files.get(file.path);
         return (
@@ -145,6 +168,13 @@ export class Cycle {
     }[] = [];
     for (const entry of e.state.conflicts.values()) {
       if (entry.mode !== "local-held") continue;
+      if (
+        (await this.outOfScope(entry.path, entry.other.plainSize)) ||
+        disk.exceedsLimit?.(entry.current.plainSize, entry.path)
+      ) {
+        held.add(entry.path);
+        continue;
+      }
       const actual = await disk.read(entry.path);
       if (actual && (await sha256(actual.data)) === entry.other.plainSha256) {
         autoCleared.push(entry.id);
@@ -179,7 +209,16 @@ export class Cycle {
       const force = new Set(dirty);
       const coldStart = this.initial;
       if (this.initial) {
-        const listed = new Map(disk.list().map((file) => [file.path, file]));
+        const listed = new Map(
+          disk
+            .list()
+            .filter(
+              (file) =>
+                !disk.ignored?.(file.path) &&
+                !disk.exceedsLimit?.(file.size, file.path)
+            )
+            .map((file) => [file.path, file])
+        );
         for (const [path, file] of listed) {
           const base = e.state.files.get(path);
           if (
@@ -200,6 +239,11 @@ export class Cycle {
       }
       if (report.commits > 0) {
         for (const file of disk.list()) {
+          if (
+            disk.ignored?.(file.path) ||
+            disk.exceedsLimit?.(file.size, file.path)
+          )
+            continue;
           const base = e.state.files.get(file.path);
           if (
             !base ||
@@ -235,7 +279,10 @@ export class Cycle {
         const hash = priorHash(from);
         if (hash === undefined || exists(to)) continue;
         const fromRow = e.state.files.get(from);
-        if (fromRow && disk.exceedsLimit?.(fromRow.blob.plainSize, to))
+        if (
+          (fromRow && disk.exceedsLimit?.(fromRow.blob.plainSize, to)) ||
+          (await this.outOfScope(to))
+        )
           continue;
         const current = await disk.read(to);
         if (current && (await sha256(current.data)) === hash) {
@@ -247,6 +294,13 @@ export class Cycle {
       for (const path of dirty) {
         checkAbort(signal);
         if (held.has(path) || disk.ignored?.(path)) continue;
+        const known = await disk.size?.(path);
+        if (
+          known !== null &&
+          known !== undefined &&
+          disk.exceedsLimit?.(known, path) === true
+        )
+          continue;
         const hash = priorHash(path);
         const has = exists(path);
         const actual = await disk.read(path);

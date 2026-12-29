@@ -61,7 +61,11 @@ test("two vaults exchange encrypted notes and chunks, no-change probe only lists
   r.calls.length = 0;
   try {
     expect((await x.pull()).commits).toBe(0);
-    expect(r.calls.map((c) => c.key)).toEqual(["wugan/heads/"]);
+    expect(
+      r.calls
+        .filter((c) => !c.key.startsWith("wugan/retired/"))
+        .map((c) => c.key)
+    ).toEqual(["wugan/heads/"]);
     expect(spy.mock.calls.filter((c) => c[1] === "readwrite")).toHaveLength(0);
   } finally {
     spy.mockRestore();

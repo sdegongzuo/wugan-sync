@@ -96,8 +96,11 @@ export class DeviceModal extends Modal {
       const desc = [
         platformLabel(device.platform) || "未知平台",
         device.lastActiveAtMs
-          ? `最后活跃 ${formatRelative(device.lastActiveAtMs)}`
-          : "尚无活跃记录",
+          ? `最后发布 ${formatRelative(device.lastActiveAtMs)}`
+          : "尚无发布记录",
+        device.lastSeenAtMs
+          ? `最后在线 ${formatRelative(device.lastSeenAtMs)}`
+          : "尚无在线记录",
         status,
       ].join(" · ");
       const row = new Setting(list).setName(label).setDesc(desc);

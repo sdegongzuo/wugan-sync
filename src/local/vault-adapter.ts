@@ -6,6 +6,12 @@ import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { renameSteps } from "../sync/conflict-resolver";
 import type { Disk } from "../sync/engine";
 
+function statSize(file: TAbstractFile) {
+  if (!("stat" in file)) return undefined;
+  const size = (file as TFile).stat?.size;
+  return typeof size === "number" ? size : undefined;
+}
+
 export class EditorGuard {
   private composing = false;
   private last = -Infinity;
@@ -26,11 +32,12 @@ export class VaultAdapter implements Disk {
   onIsolation?: (from: string, to: string) => void;
   onIsolationPaths?: (pairs: { from: string; to: string }[]) => void;
   private scope?: ReturnType<typeof createScopePolicy>;
+  private isolations = new Map<string, string>();
   constructor(private app: App) {}
   setScope(scope: ReturnType<typeof createScopePolicy>) {
     this.scope = scope;
   }
-  ignored(path: string) {
+  private baseIgnored(path: string) {
     if (this.scope) return this.scope.ignored(path);
     const root = path.split("/")[0].toLowerCase();
     return (
@@ -38,8 +45,22 @@ export class VaultAdapter implements Disk {
       path.endsWith(".__wugan_case_tmp__")
     );
   }
+  ignored(path: string) {
+    if (this.baseIgnored(path)) return true;
+    for (const [to, from] of this.isolations) {
+      if (path === to || path.startsWith(`${to}/`)) {
+        const source = from + path.slice(to.length);
+        if (this.baseIgnored(source)) return true;
+      }
+    }
+    return false;
+  }
   exceedsLimit(size: number, path = "") {
     return this.scope ? this.scope.exceedsLimit(size, path) : false;
+  }
+  async size(path: string) {
+    const file = this.file(path);
+    return file ? file.stat.size : null;
   }
   watch(
     plugin: Plugin,
@@ -75,34 +96,59 @@ export class VaultAdapter implements Disk {
       },
       true
     );
-    const send = (p: string, structural: boolean, old?: string) => {
-      if (!this.ignored(p)) notify(normalizeSyncPath(p).path, structural, old);
-      else if (old && !this.ignored(old))
+    const outOfScope = (p: string, size?: number) =>
+      this.ignored(p) || (size !== undefined && this.exceedsLimit(size, p));
+    const send = (
+      p: string,
+      structural: boolean,
+      old?: string,
+      size?: number
+    ) => {
+      if (!outOfScope(p, size))
+        notify(
+          normalizeSyncPath(p).path,
+          structural,
+          old && !outOfScope(old, size)
+            ? normalizeSyncPath(old).path
+            : undefined
+        );
+      else if (old && !outOfScope(old, size))
         notify(normalizeSyncPath(old).path, true);
+    };
+    const relocate = (from: string, to: string) => {
+      const normFrom = normalizeSyncPath(from).path;
+      const normTo = normalizeSyncPath(to).path;
+      const source = this.isolations.get(normFrom);
+      if (source === undefined || this.isolations.has(normTo)) return;
+      this.isolations.delete(normFrom);
+      this.isolations.set(normTo, source);
     };
     plugin.registerEvent(
       vault.on("modify", (f) => {
-        if ("stat" in f) send(f.path, false);
+        const size = statSize(f);
+        if (size !== undefined) send(f.path, false, undefined, size);
       })
     );
     plugin.registerEvent(
       vault.on("create", (f) => {
-        if ("stat" in f) send(f.path, true);
+        const size = statSize(f);
+        if (size !== undefined) send(f.path, true, undefined, size);
       })
     );
     plugin.registerEvent(
       vault.on("delete", (f) => {
-        if ("stat" in f) send(f.path, true);
+        const size = statSize(f);
+        if (size === undefined) return;
+        send(f.path, true, undefined, size);
+        this.isolations.delete(normalizeSyncPath(f.path).path);
       })
     );
     plugin.registerEvent(
       vault.on("rename", (f, old) => {
-        if ("stat" in f)
-          send(
-            f.path,
-            true,
-            this.ignored(old) ? undefined : normalizeSyncPath(old).path
-          );
+        const size = statSize(f);
+        if (size === undefined) return;
+        relocate(old, f.path);
+        send(f.path, true, old, size);
       })
     );
   }
@@ -144,7 +190,14 @@ export class VaultAdapter implements Disk {
           .filter((p) => p.startsWith(`${from}/`))
       : [];
     const to = this.isolationName(from, folder);
-    await this.app.vault.rename(item, to);
+    const key = normalizeSyncPath(to).path;
+    this.isolations.set(key, normalizeSyncPath(from).path);
+    try {
+      await this.app.vault.rename(item, to);
+    } catch (err) {
+      this.isolations.delete(key);
+      throw err;
+    }
     this.onIsolationPaths?.(
       folder
         ? children.map((p) => ({ from: p, to: to + p.slice(from.length) }))

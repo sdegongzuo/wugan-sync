@@ -1,11 +1,22 @@
 import { normalizeSyncPath } from "../core/path";
-import type { Commit, ConflictEntry, Op, OutboxEntry } from "../core/schema";
+import type {
+  BlobRef,
+  Commit,
+  ConflictEntry,
+  Op,
+  OutboxEntry,
+} from "../core/schema";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, sha256 } from "../crypto/bytes";
-import type { StateStore } from "../local/state-store";
+import type { ScopeSkipped, StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
-import { readDeviceRetirement } from "./devices";
+import { conflictId, encodeBytesBase64 } from "./conflicts";
+import {
+  readDeviceProfile,
+  readDeviceRetirement,
+  writeOwnProfile,
+} from "./devices";
 import { foldCommits, orderCommits } from "./fold";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
@@ -24,6 +35,7 @@ export interface Disk {
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
   ignored?(path: string): boolean;
   exceedsLimit?(size: number, path?: string): boolean;
+  size?(path: string): Promise<number | null> | number | null;
 }
 export class SyncEngine {
   private busy = false;
@@ -99,6 +111,7 @@ export class SyncEngine {
   recover(signal?: AbortSignal, resolutionRecovery = false) {
     return this.exclusive(async () => {
       if (!resolutionRecovery) await this.requireNoResolution();
+      await this.rotateIfRetired(signal);
       if (await this.state.getSalvage()) {
         await this.completeSalvage(signal, resolutionRecovery);
         return;
@@ -148,10 +161,19 @@ export class SyncEngine {
     if (disk.read) {
       for (const path of salvage.affected) {
         checkAbort(signal);
-        if (held.has(path)) continue;
+        if (held.has(path) || disk.ignored?.(path)) continue;
         const row = state.files.get(path);
+        if (row && disk.exceedsLimit?.(row.blob.plainSize, path)) continue;
+        const size = await disk.size?.(path);
+        if (
+          size !== null &&
+          size !== undefined &&
+          disk.exceedsLimit?.(size, path)
+        )
+          continue;
         const actual = await disk.read(path);
         if (actual) {
+          if (disk.exceedsLimit?.(actual.data.length, path)) continue;
           const digest = await sha256(actual.data);
           if (!row || row.blob.plainSha256 !== digest)
             changes.push({
@@ -168,22 +190,23 @@ export class SyncEngine {
     await state.commit({ salvage: null });
   }
   async rotateIfRetired(signal?: AbortSignal) {
-    let retirement: Awaited<ReturnType<typeof readDeviceRetirement>>;
-    try {
-      retirement = await readDeviceRetirement(this, this.deviceId, signal);
-    } catch {
-      checkAbort(signal);
-      return false;
-    }
+    const retirement = await readDeviceRetirement(this, this.deviceId, signal);
     if (!retirement) return false;
+    const oldId = this.deviceId;
+    let profile: Awaited<ReturnType<typeof readDeviceProfile>> = null;
+    try {
+      profile = await readDeviceProfile(this, oldId, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
     const listHeads = await this.remote.list(heads, { signal });
     const oldOutbox = await this.state.outbox();
     const seen = (await this.state.getSeen()) ?? {};
     const affected = this.affectedPaths(oldOutbox);
     try {
       await createSnapshot(this, signal, 0);
-    } catch {
-      checkAbort(signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
     }
     await catchup(
       this,
@@ -197,27 +220,64 @@ export class SyncEngine {
         : undefined
     );
     if (await this.state.getSalvage()) await this.completeSalvage(signal);
+    if (this.deviceId !== oldId)
+      await writeOwnProfile(
+        this,
+        {
+          ...(profile?.name ? { name: profile.name } : {}),
+          ...(profile?.platform ? { platform: profile.platform } : {}),
+        },
+        signal
+      );
     return true;
   }
   reconcileScope(signal?: AbortSignal) {
     return this.exclusive(async () => {
       const { disk, state, remote, session } = this;
       if (!disk.read || !disk.ignored || !disk.exceedsLimit) return 0;
+      const skipped: ScopeSkipped = {
+        ...(await state.getScopeSkipped()),
+      };
       const held = new Set(
         [...state.conflicts.values()]
           .filter((entry) => entry.mode === "local-held")
           .map((entry) => entry.path)
       );
+      const conflicts: ConflictEntry[] = [];
+      const local: { path: string; data: Bytes; mtimeMs: number }[] = [];
+      let skippedDirty = false;
       let restored = 0;
-      for (const row of [...state.files.values()]) {
-        checkAbort(signal);
+      const clearSkip = (path: string) => {
+        if (path in skipped) {
+          delete skipped[path];
+          skippedDirty = true;
+        }
+      };
+      const queueLocal = (path: string, data: Bytes, mtimeMs: number) => {
+        if (!local.some((item) => item.path === path))
+          local.push({ path, data, mtimeMs });
+      };
+      const readSafe = async (path: string, remoteSize?: number) => {
+        if (held.has(path) || disk.ignored?.(path)) return { skip: true };
+        if (remoteSize !== undefined && disk.exceedsLimit?.(remoteSize, path))
+          return { skip: true };
+        const size = await disk.size?.(path);
         if (
-          held.has(row.path) ||
-          disk.ignored(row.path) ||
-          disk.exceedsLimit(row.blob.plainSize, row.path)
+          size !== null &&
+          size !== undefined &&
+          disk.exceedsLimit?.(size, path)
         )
-          continue;
-        if (await disk.read(row.path)) continue;
+          return { skip: true };
+        const actual = await disk.read?.(path);
+        if (actual && disk.exceedsLimit?.(actual.data.length, path))
+          return { skip: true };
+        return { skip: false, actual };
+      };
+      const materialize = async (row: {
+        path: string;
+        mtimeMs: number;
+        blob: BlobRef;
+      }) => {
         const bytes = await unpackFile(
           session.keys,
           session.vaultId,
@@ -225,7 +285,12 @@ export class SyncEngine {
           (hash) => required(remote, blobKey(hash), signal)
         );
         checkAbort(signal);
-        await disk.apply(
+        const checked = await readSafe(row.path, row.blob.plainSize);
+        if (checked.skip) return;
+        const expected = checked.actual
+          ? await sha256(checked.actual.data)
+          : null;
+        await disk.apply?.(
           {
             kind: "put",
             path: row.path,
@@ -233,16 +298,146 @@ export class SyncEngine {
             mtimeMs: row.mtimeMs,
           },
           bytes,
-          null
+          expected
         );
         restored++;
+      };
+      for (const [path, entry] of Object.entries(skipped)) {
+        checkAbort(signal);
+        if (entry.kind === "rename-source") {
+          const target = entry.target;
+          if (!target || held.has(target) || disk.ignored?.(target)) continue;
+          const targetRow = state.files.get(target);
+          if (
+            targetRow &&
+            disk.exceedsLimit?.(targetRow.blob.plainSize, target)
+          )
+            continue;
+          const checked = await readSafe(path);
+          if (checked.skip) continue;
+          const actual = checked.actual;
+          const digest = actual ? await sha256(actual.data) : null;
+          if (
+            actual &&
+            (entry.materializedSha256 === null ||
+              digest !== entry.materializedSha256)
+          ) {
+            clearSkip(path);
+            queueLocal(path, actual.data, actual.mtimeMs);
+          } else {
+            if (actual)
+              await disk.apply?.({ kind: "delete", path }, undefined, digest);
+            clearSkip(path);
+          }
+          continue;
+        }
+        const row = state.files.get(path);
+        const checked = await readSafe(path, row?.blob.plainSize);
+        if (checked.skip) continue;
+        const actual = checked.actual;
+        const digest = actual ? await sha256(actual.data) : null;
+        if (row) {
+          if (!actual) {
+            await materialize(row);
+            clearSkip(path);
+            continue;
+          }
+          if (digest === row.blob.plainSha256) {
+            clearSkip(path);
+            continue;
+          }
+          if (
+            entry.materializedSha256 !== null &&
+            digest === entry.materializedSha256
+          ) {
+            await materialize(row);
+            clearSkip(path);
+            continue;
+          }
+          const id = conflictId(path, row.lastCommit.deviceId, "edit");
+          conflicts.push({
+            id,
+            path,
+            kind: "edit",
+            mode: "local-held",
+            current: {
+              inlineBase64: encodeBytesBase64(actual.data),
+              deviceId: this.deviceId,
+              createdAtMs: actual.mtimeMs,
+              plainSha256: digest ?? (await sha256(actual.data)),
+              plainSize: actual.data.length,
+            },
+            other: {
+              blob: row.blob,
+              deviceId: row.lastCommit.deviceId,
+              ...(row.lastCommit.seq > 0 ? { seq: row.lastCommit.seq } : {}),
+              createdAtMs: row.lastCommit.createdAtMs ?? row.mtimeMs,
+              plainSha256: row.blob.plainSha256,
+              plainSize: row.blob.plainSize,
+            },
+            detectedAtMs: Date.now(),
+          });
+          held.add(path);
+          clearSkip(path);
+          continue;
+        }
+        if (!actual) {
+          clearSkip(path);
+          continue;
+        }
+        if (
+          entry.materializedSha256 !== null &&
+          digest === entry.materializedSha256
+        ) {
+          await disk.apply?.({ kind: "delete", path }, undefined, digest);
+          clearSkip(path);
+          continue;
+        }
+        clearSkip(path);
+        queueLocal(path, actual.data, actual.mtimeMs);
       }
+      for (const row of [...state.files.values()]) {
+        checkAbort(signal);
+        if (held.has(row.path) || row.path in skipped) continue;
+        if (
+          disk.ignored(row.path) ||
+          disk.exceedsLimit(row.blob.plainSize, row.path)
+        )
+          continue;
+        const checked = await readSafe(row.path, row.blob.plainSize);
+        if (checked.skip) continue;
+        const actual = checked.actual;
+        if (!actual) {
+          await materialize(row);
+          continue;
+        }
+        const digest = await sha256(actual.data);
+        if (digest !== row.blob.plainSha256)
+          queueLocal(row.path, actual.data, actual.mtimeMs);
+      }
+      if (skippedDirty || conflicts.length)
+        await state.commit({
+          ...(skippedDirty ? { scopeSkipped: skipped } : {}),
+          ...(conflicts.length ? { conflicts } : {}),
+        });
+      checkAbort(signal);
+      if (local.length)
+        await publishMany(
+          this,
+          local.map((item) => ({
+            path: item.path,
+            data: item.data,
+            mtimeMs: item.mtimeMs,
+          })),
+          signal
+        );
       return restored;
     });
   }
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
       await this.requireNoResolution();
+      await this.rotateIfRetired(signal);
       const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
@@ -376,6 +571,9 @@ export class SyncEngine {
             pending: applied.pending,
             conflicts: applied.conflicts,
             removeConflicts: applied.removeConflicts,
+            ...(applied.scopeSkipped
+              ? { scopeSkipped: applied.scopeSkipped }
+              : {}),
             seen,
           });
         }

@@ -39,7 +39,11 @@ test("initial scan, no-op cycle, offline retry, rename and deletion", async () =
   await run();
   remote.calls.length = 0;
   await run();
-  expect(remote.calls.map((c) => c.key)).toEqual(["wugan/heads/"]);
+  expect(
+    remote.calls
+      .filter((c) => !c.key.startsWith("wugan/retired/"))
+      .map((c) => c.key)
+  ).toEqual(["wugan/heads/"]);
   files.set("x.md", "two");
   cycle.notify("x.md");
   remote.before = () => {

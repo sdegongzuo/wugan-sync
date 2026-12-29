@@ -1,6 +1,7 @@
 import type { App, Plugin } from "obsidian";
 import { expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
+import { createScopePolicy } from "../src/core/scope";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
@@ -323,4 +324,40 @@ test("three independent edits converge without dropping characters", async () =>
     expect(d.notes.size).toBe(1);
     d.state.close();
   }
+});
+
+test("isolated collisions keep ignored source paths protected", async () => {
+  const local = fakeVault({
+    "docs/private/secret.md": "secret",
+    "docs/note.md": "note",
+    "keep.md": "keep",
+  });
+  const d = new VaultAdapter(local.app);
+  d.setScope(createScopePolicy({ ignorePrefixes: ["docs/private"] }));
+  const hash = "0".repeat(64);
+  await d.apply(
+    {
+      kind: "put",
+      path: "docs",
+      blob: {
+        kind: "single",
+        blobId: hash,
+        plainSha256: hash,
+        plainSize: 10,
+        cipherSize: 37,
+      },
+      mtimeMs: 5,
+    },
+    utf8("remote docs")
+  );
+  const isolated = "docs (冲突隔离)";
+  expect(local.files.has(`${isolated}/private/secret.md`)).toBe(true);
+  expect(d.ignored(`${isolated}/private/secret.md`)).toBe(true);
+  expect(d.ignored(`${isolated}/note.md`)).toBe(false);
+  const listed = d.list().map((f) => f.path);
+  expect(listed).not.toContain(`${isolated}/private/secret.md`);
+  expect(listed).toContain(`${isolated}/note.md`);
+  await expect(d.read(`${isolated}/private/secret.md`)).rejects.toThrow(
+    "Protected local path"
+  );
 });

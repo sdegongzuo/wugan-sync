@@ -11,7 +11,7 @@ import { createFileDraft, packFile } from "../crypto/blob";
 import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
 import { checkAbort, delay, RemoteError } from "../remote/store";
-import { readGcState } from "./devices";
+import { readDeviceRetirement, readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import {
   blobId,
@@ -30,6 +30,83 @@ const binary = "application/octet-stream";
 const maxBatchBytes = 16 * 1024 * 1024;
 function isEdit(change: Change): change is Edit {
   return !("kind" in change);
+}
+async function outOfScope(engine: SyncEngine, path: string) {
+  const { disk } = engine;
+  if (disk.ignored?.(path) === true) return true;
+  const size = await disk.size?.(path);
+  return (
+    size !== null &&
+    size !== undefined &&
+    disk.exceedsLimit?.(size, path) === true
+  );
+}
+async function assertActive(engine: SyncEngine, signal?: AbortSignal) {
+  const retired = await readDeviceRetirement(engine, engine.deviceId, signal);
+  if (retired)
+    throw new Error("当前设备已被标记遗失或淘汰，请重新同步以轮换身份");
+}
+async function rowExcluded(engine: SyncEngine, row: OutboxEntry) {
+  const { disk } = engine;
+  for (const draft of row.blobs)
+    if (await outOfScope(engine, draft.path)) return true;
+  for (const op of row.ops ?? []) {
+    if (op.kind === "rename") {
+      if (disk.ignored?.(op.from) === true) return true;
+      if (disk.ignored?.(op.to) === true) return true;
+      if (await outOfScope(engine, op.to)) return true;
+    } else if (disk.ignored?.(op.path) === true) return true;
+  }
+  return false;
+}
+async function rebuildChanges(
+  engine: SyncEngine,
+  row: OutboxEntry,
+  signal?: AbortSignal
+) {
+  const { state, disk } = engine;
+  const changes: Change[] = [];
+  if (!disk.read) return changes;
+  for (const draft of row.blobs) {
+    checkAbort(signal);
+    if (await outOfScope(engine, draft.path)) continue;
+    const size = await disk.size?.(draft.path);
+    if (
+      size !== null &&
+      size !== undefined &&
+      disk.exceedsLimit?.(size, draft.path) === true
+    )
+      continue;
+    const edit = await disk.read(draft.path);
+    if (edit) {
+      if (disk.exceedsLimit?.(edit.data.length, draft.path) === true) continue;
+      changes.push({ path: draft.path, ...edit });
+    } else if (state.files.has(draft.path))
+      changes.push({ kind: "delete", path: draft.path });
+  }
+  for (const op of row.ops ?? []) {
+    if (op.kind === "put") continue;
+    if (op.kind === "rename") {
+      if (disk.ignored?.(op.from) === true) continue;
+      if (disk.ignored?.(op.to) === true) continue;
+      const targetSize = await disk.size?.(op.to);
+      if (
+        targetSize !== null &&
+        targetSize !== undefined &&
+        disk.exceedsLimit?.(targetSize, op.to) === true
+      )
+        continue;
+    } else if (disk.ignored?.(op.path) === true) continue;
+    const prior = state.files.get(paths(op)[0]);
+    if (!prior || (op.kind === "rename" && state.files.has(op.to))) continue;
+    if (
+      op.kind === "rename" &&
+      disk.exceedsLimit?.(prior.blob.plainSize, op.to) === true
+    )
+      continue;
+    changes.push(op);
+  }
+  return changes;
 }
 async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
   const {
@@ -97,7 +174,19 @@ async function publishChunk(
   const { state, disk } = engine;
   if (!allowPendingResolution && (await state.getResolution()))
     throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
-  await engine.rotateIfRetired(signal);
+  let retirementFailure: unknown;
+  let tombstoned = false;
+  try {
+    tombstoned = !!(await readDeviceRetirement(
+      engine,
+      engine.deviceId,
+      signal
+    ));
+  } catch (err) {
+    checkAbort(signal);
+    retirementFailure = err;
+  }
+  if (tombstoned) await engine.rotateIfRetired(signal);
   const deviceId = engine.deviceId;
   if ((await state.outbox()).length)
     throw new Error("Recover outbox before pushing");
@@ -107,10 +196,12 @@ async function publishChunk(
   if (targets.some((p) => disk.ignored?.(p) === true))
     throw new Error("Excluded path");
   let gcEpoch = 0;
-  try {
-    gcEpoch = (await readGcState(engine, signal)).state.epoch;
-  } catch {
-    checkAbort(signal);
+  if (!retirementFailure) {
+    try {
+      gcEpoch = (await readGcState(engine, signal)).state.epoch;
+    } catch {
+      checkAbort(signal);
+    }
   }
   const seen = (await state.getSeen()) ?? {};
   const seq = (seen[deviceId] ?? 0) + 1;
@@ -125,6 +216,13 @@ async function publishChunk(
     if (isEdit(change)) {
       const { path, mtimeMs } = change;
       checkAbort(signal);
+      const size = await disk.size?.(path);
+      if (
+        size !== null &&
+        size !== undefined &&
+        disk.exceedsLimit?.(size, path) === true
+      )
+        throw new Error("File exceeds local size limit");
       const source = change.data ?? (await disk.read?.(path))?.data;
       if (!source) throw new Error("Missing source");
       if (disk.exceedsLimit?.(source.length, path) === true)
@@ -144,6 +242,14 @@ async function publishChunk(
       const prior = current(change.from);
       if (!prior || current(change.to))
         throw new Error("Invalid structural change");
+      const size = await disk.size?.(change.to);
+      if (
+        (size !== null &&
+          size !== undefined &&
+          disk.exceedsLimit?.(size, change.to) === true) ||
+        disk.exceedsLimit?.(prior.blob.plainSize, change.to) === true
+      )
+        throw new Error("File exceeds local size limit");
       live.set(change.from, null);
       live.set(change.to, prior);
       ops.push({ ...change, baseBlob: prior.blob });
@@ -164,6 +270,7 @@ async function publishChunk(
   };
   checkAbort(signal);
   await state.commit({ outbox: [row] });
+  if (retirementFailure) throw retirementFailure;
   return advance(engine, row, { sources }, signal);
 }
 export async function publish(
@@ -207,9 +314,10 @@ export async function resume(
   signal?: AbortSignal,
   resolutionRecovery = false
 ): Promise<void> {
-  const { state, session, deviceId, disk } = engine;
+  const { state, session, disk } = engine;
   for (const item of await state.outbox()) {
     const row = parse(OutboxEntry, item);
+    const deviceId = engine.deviceId;
     const bytes = row.commitBytes ? new Uint8Array(row.commitBytes) : undefined;
     if (bytes) {
       if ((await sha256(bytes)) !== row.commitBytesSha256)
@@ -226,6 +334,22 @@ export async function resume(
       ["CommitUploaded", "HeadUploaded", "Ack"].includes(row.state)
     )
       throw new Error("Missing remote commit");
+    const published =
+      exists || ["CommitUploaded", "HeadUploaded", "Ack"].includes(row.state);
+    if (!published && (await rowExcluded(engine, row))) {
+      checkAbort(signal);
+      if (resolutionRecovery) {
+        if (row.commitBytes)
+          throw new Error("Frozen commit source changed during resolution");
+        await state.commit({ removeOutbox: [row.seq] });
+        continue;
+      }
+      await state.commit({ removeOutbox: [row.seq] });
+      const changes = await rebuildChanges(engine, row, signal);
+      if (changes.length)
+        await publishMany(engine, changes, signal, resolutionRecovery);
+      continue;
+    }
     let sources: Bytes[] | undefined;
     let mtimeMs: number | undefined;
     if (
@@ -241,6 +365,10 @@ export async function resume(
       const found: Bytes[] = [];
       let stale = false;
       for (const draft of row.blobs) {
+        if (!published && (await outOfScope(engine, draft.path))) {
+          stale = true;
+          break;
+        }
         const edit = await disk.read(draft.path);
         if (!edit || (await sha256(edit.data)) !== draft.plainSha256) {
           stale = true;
@@ -259,20 +387,7 @@ export async function resume(
           continue;
         }
         await state.commit({ removeOutbox: [row.seq] });
-        const changes: Change[] = [];
-        for (const draft of row.blobs) {
-          const edit = await disk.read(draft.path);
-          if (edit) changes.push({ path: draft.path, ...edit });
-          else if (state.files.has(draft.path))
-            changes.push({ kind: "delete", path: draft.path });
-        }
-        for (const op of row.ops ?? []) {
-          if (op.kind === "put") continue;
-          const prior = state.files.get(paths(op)[0]);
-          if (!prior || (op.kind === "rename" && state.files.has(op.to)))
-            continue;
-          changes.push(op);
-        }
+        const changes = await rebuildChanges(engine, row, signal);
         if (changes.length)
           await publishMany(engine, changes, signal, resolutionRecovery);
         continue;
@@ -303,6 +418,8 @@ async function repackMissing(
   let index = 0;
   const sources: Bytes[] = [];
   for (const draft of row.blobs) {
+    if (await outOfScope(engine, draft.path))
+      throw new Error("Frozen commit source changed during GC barrier");
     const edit = await disk.read?.(draft.path);
     if (!edit || (await sha256(edit.data)) !== draft.plainSha256)
       throw new Error("Frozen commit source changed during GC barrier");
@@ -458,6 +575,7 @@ async function advance(
   if (!c || !bytes) throw new Error("Missing frozen commit");
   if (row.state === "BlobsUploaded") {
     checkAbort(signal);
+    await assertActive(engine, signal);
     try {
       await remote.put(commitKey(deviceId, seq), bytes.buffer, binary, {
         signal,
@@ -477,6 +595,7 @@ async function advance(
   }
   await settleGcBarrier(engine, row, c, signal);
   checkAbort(signal);
+  await assertActive(engine, signal);
   const key = headKey(deviceId);
   let etag = "";
   for (let attempt = 0; ; attempt++) {
@@ -516,8 +635,19 @@ async function advance(
   if (row.state === "CommitUploaded") await persist("HeadUploaded");
   if (row.state === "HeadUploaded") await persist("Ack");
   checkAbort(signal);
+  const skipped = { ...(await state.getScopeSkipped()) };
+  let skippedChanged = false;
+  for (const op of c.ops) {
+    for (const path of paths(op)) {
+      if (path in skipped) {
+        delete skipped[path];
+        skippedChanged = true;
+      }
+    }
+  }
   await state.commit({
     ...updates(state, c),
+    ...(skippedChanged ? { scopeSkipped: skipped } : {}),
     seen: { ...(await state.getSeen()), [deviceId]: seq },
     headEtags: { ...(await state.getHeadEtags()), [deviceId]: etag },
     removeOutbox: [seq],

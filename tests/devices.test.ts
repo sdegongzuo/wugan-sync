@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
@@ -18,7 +18,8 @@ import {
   writeOwnProfile,
 } from "../src/sync/devices";
 import { SyncEngine } from "../src/sync/engine";
-import { headKey } from "../src/sync/protocol";
+import { commitKey, headKey } from "../src/sync/protocol";
+import { createSnapshot } from "../src/sync/snapshot-manager";
 
 function filesDisk(files: Map<string, string>) {
   return {
@@ -163,4 +164,194 @@ test("retirement marker rotates a reconnecting device without dropping data", as
   );
   stateA.close();
   stateB.close();
+});
+
+test("retirement lookup failure refuses publishing but keeps a preparing outbox", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("devices-tombstone-fail");
+  const disk = filesDisk(new Map([["x.md", "x"]]));
+  const e = await SyncEngine.open(remote, state, session, disk);
+  remote.before = (c) => {
+    if (c.method === "get" && c.key === retiredKey(e.deviceId))
+      throw new Error("tombstone offline");
+  };
+  await expect(e.push("x.md", utf8("x"), 1)).rejects.toThrow(
+    "tombstone offline"
+  );
+  expect(
+    remote.calls.filter((c) => c.method === "put" || c.method === "delete")
+  ).toEqual([]);
+  const [row] = await state.outbox();
+  expect(row?.state).toBe("Preparing");
+  expect(row?.blobs[0]?.path).toBe("x.md");
+  expect(row?.blobs[0]?.targetBlobIds).toEqual([]);
+  expect(state.files.has("x.md")).toBe(false);
+  remote.before = undefined;
+  await e.recover();
+  expect(await state.outbox()).toEqual([]);
+  expect(state.files.has("x.md")).toBe(true);
+  state.close();
+});
+
+test("retirement before commit upload blocks old identity and rotates on recovery", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const stateA = await StateStore.open("devices-precommit-a");
+  const stateB = await StateStore.open("devices-precommit-b");
+  const filesA = new Map([["a.md", "alpha"]]);
+  const filesB = new Map<string, string>();
+  const a = await SyncEngine.open(remote, stateA, session, filesDisk(filesA));
+  const b = await SyncEngine.open(remote, stateB, session, filesDisk(filesB));
+  await a.push("a.md", utf8("alpha"), 1);
+  await b.pull();
+  await createSnapshot(b);
+  filesA.set("b.md", "beta");
+  const oldId = a.deviceId;
+  const originalPut = remote.put.bind(remote);
+  let retired = false;
+  remote.put = async (key, body, contentType, options) => {
+    const result = await originalPut(key, body, contentType, options);
+    if (!retired && key.startsWith("wugan/blobs/")) {
+      retired = true;
+      await retireDevice(b, oldId);
+    }
+    return result;
+  };
+  try {
+    await expect(a.push("b.md", utf8("beta"), 2)).rejects.toThrow(
+      "当前设备已被标记遗失或淘汰"
+    );
+  } finally {
+    remote.put = originalPut;
+  }
+  expect(retired).toBe(true);
+  expect(await stateA.outbox()).toHaveLength(1);
+  expect(await remote.head(headKey(oldId))).not.toBeNull();
+  expect(await remote.head(commitKey(oldId, 2))).toBeNull();
+  await a.recover();
+  const newId = a.deviceId;
+  expect(newId).not.toBe(oldId);
+  expect(await stateA.outbox()).toEqual([]);
+  expect(await remote.head(headKey(newId))).not.toBeNull();
+  expect(stateA.files.has("a.md")).toBe(true);
+  expect(stateA.files.has("b.md")).toBe(true);
+  await b.pull();
+  expect(filesB.get("a.md")).toBe("alpha");
+  expect(filesB.get("b.md")).toBe("beta");
+  stateA.close();
+  stateB.close();
+});
+
+test("retirement before head upload blocks old identity and rotates on recovery", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const stateA = await StateStore.open("devices-prehead-a");
+  const stateB = await StateStore.open("devices-prehead-b");
+  const filesA = new Map([["a.md", "alpha"]]);
+  const filesB = new Map<string, string>();
+  const a = await SyncEngine.open(remote, stateA, session, filesDisk(filesA));
+  const b = await SyncEngine.open(remote, stateB, session, filesDisk(filesB));
+  await a.push("a.md", utf8("alpha"), 1);
+  await b.pull();
+  await createSnapshot(b);
+  filesA.set("b.md", "beta");
+  const oldId = a.deviceId;
+  const originalPut = remote.put.bind(remote);
+  let retired = false;
+  remote.put = async (key, body, contentType, options) => {
+    const result = await originalPut(key, body, contentType, options);
+    if (!retired && key.includes("/commits/") && key.includes(oldId)) {
+      retired = true;
+      await retireDevice(b, oldId);
+    }
+    return result;
+  };
+  try {
+    await expect(a.push("b.md", utf8("beta"), 2)).rejects.toThrow(
+      "当前设备已被标记遗失或淘汰"
+    );
+  } finally {
+    remote.put = originalPut;
+  }
+  expect(retired).toBe(true);
+  expect(await stateA.outbox()).toHaveLength(1);
+  expect(await remote.head(commitKey(oldId, 2))).not.toBeNull();
+  const oldHead = await remote.get(headKey(oldId));
+  expect(oldHead).not.toBeNull();
+  await a.recover();
+  const newId = a.deviceId;
+  expect(newId).not.toBe(oldId);
+  expect(await stateA.outbox()).toEqual([]);
+  expect(await remote.head(headKey(newId))).not.toBeNull();
+  expect(stateA.files.has("a.md")).toBe(true);
+  expect(stateA.files.has("b.md")).toBe(true);
+  await b.pull();
+  expect(filesB.get("a.md")).toBe("alpha");
+  expect(filesB.get("b.md")).toBe("beta");
+  stateA.close();
+  stateB.close();
+});
+
+test("rotation refreshes the new device profile with old identity metadata", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const filesA = new Map([["a.md", "alpha"]]);
+  const filesB = new Map<string, string>();
+  const stateA = await StateStore.open("devices-profile-rotate-a");
+  const stateB = await StateStore.open("devices-profile-rotate-b");
+  const a = await SyncEngine.open(remote, stateA, session, filesDisk(filesA));
+  const b = await SyncEngine.open(remote, stateB, session, filesDisk(filesB));
+  await a.push("a.md", utf8("alpha"), 1);
+  await b.pull();
+  await writeOwnProfile(a, { name: "主桌面", platform: "windows" });
+  const oldId = a.deviceId;
+  await retireDevice(b, oldId);
+  filesA.set("b.md", "beta");
+  await a.push("b.md", utf8("beta"), 2);
+  expect(a.deviceId).not.toBe(oldId);
+  const rotated = await readDeviceProfile(a, a.deviceId);
+  expect(rotated).toMatchObject({ name: "主桌面", platform: "windows" });
+  expect(rotated?.lastSeenAtMs).toBeGreaterThan(0);
+  expect(await readDeviceProfile(a, oldId)).toMatchObject({
+    name: "主桌面",
+    platform: "windows",
+  });
+  stateA.close();
+  stateB.close();
+});
+
+test("device profiles distinguish last seen from last publish", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open(`devices-seen-${crypto.randomUUID()}`);
+  const files = new Map([["a.md", "alpha"]]);
+  const e = await SyncEngine.open(remote, state, session, filesDisk(files));
+  const clock = vi.spyOn(Date, "now");
+  try {
+    clock.mockReturnValue(1_700_000_000_000);
+    await e.push("a.md", utf8("alpha"), 1);
+    clock.mockReturnValue(1_700_000_010_000);
+    const first = await ensureOwnProfile(e, "windows");
+    expect(first.lastSeenAtMs).toBe(1_700_000_010_000);
+    clock.mockReturnValue(1_700_000_020_000);
+    const renamed = await updateOwnName(e, "书房电脑");
+    expect(renamed.lastSeenAtMs).toBe(1_700_000_020_000);
+    clock.mockReturnValue(1_700_000_030_000);
+    const refreshed = await ensureOwnProfile(e, "windows");
+    expect(refreshed.lastSeenAtMs).toBe(1_700_000_030_000);
+    const info = (await listDevices(e)).find(
+      (item) => item.deviceId === e.deviceId
+    );
+    expect(info?.lastActiveAtMs).toBe(1_700_000_000_000);
+    expect(info?.lastSeenAtMs).toBe(1_700_000_030_000);
+  } finally {
+    clock.mockRestore();
+  }
+  state.close();
 });

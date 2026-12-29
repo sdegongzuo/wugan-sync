@@ -71,11 +71,6 @@ export default class WuganSyncPlugin extends Plugin {
         name: "手动清理 Dry-run",
         callback: controller.clean,
       });
-      this.addCommand({
-        id: "gc-execute",
-        name: "手动清理执行（删除远端过期对象）",
-        callback: controller.cleanExecute,
-      });
     }
   }
 }

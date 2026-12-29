@@ -45,7 +45,6 @@ import {
   snapshots,
 } from "../sync/snapshot-manager";
 import { connect, type VaultSession } from "../sync/vault";
-import { ConfirmModal } from "./confirm-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
 import { HistoryModal } from "./history-modal";
@@ -834,10 +833,25 @@ export class Controller implements Actions {
       if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
       const changes: Change[] = [];
       const seen = new Set<string>();
+      const skipped = await e.state.getScopeSkipped();
       for (const file of this.disk.list()) {
         seen.add(file.path);
+        if (
+          this.disk.ignored(file.path) ||
+          this.disk.exceedsLimit(file.size, file.path) ||
+          file.path in skipped
+        )
+          continue;
+        const size = await this.disk.size(file.path);
+        if (
+          size !== null &&
+          size !== undefined &&
+          this.disk.exceedsLimit(size, file.path)
+        )
+          continue;
         const actual = await this.disk.read(file.path);
         if (!actual) continue;
+        if (this.disk.exceedsLimit(actual.data.length, file.path)) continue;
         const digest = await sha256(actual.data);
         const row = e.state.files.get(file.path);
         if (!row || row.blob.plainSha256 !== digest)
@@ -847,8 +861,16 @@ export class Controller implements Actions {
             mtimeMs: actual.mtimeMs,
           });
       }
-      for (const path of e.state.files.keys())
-        if (!seen.has(path)) changes.push({ kind: "delete", path });
+      for (const [path, row] of e.state.files) {
+        if (
+          seen.has(path) ||
+          this.disk.ignored(path) ||
+          this.disk.exceedsLimit(row.blob.plainSize, path) ||
+          path in skipped
+        )
+          continue;
+        changes.push({ kind: "delete", path });
+      }
       if (changes.length) await e.applyBatch(changes, signal);
       const name = await createSnapshot(e, signal, this.cycle?.pending ?? 0);
       const list = await e.remote.list(snapshots, { signal });
@@ -870,47 +892,45 @@ export class Controller implements Actions {
         `过期或遗失设备 ${plan.devices.length} 台（对应 Head ${plan.heads.length} 个、提交 ${plan.commits.length} 条）`,
         `可裁剪过旧提交的活跃设备 ${plan.headUpdates.length} 台`,
       ];
-      new ConfirmModal(
-        this.plugin.app,
-        "确认执行远端清理",
-        `${lines.join("；")}。执行前会再次复核远端 Head 未变化；清理期间其他设备写入会自动避让并补传对象，过期设备重连会自动轮换身份。`,
-        "确认执行清理",
-        () => this.cleanExecute()
-      ).open();
-      return `Dry-run 完成：${lines.join("；")}`;
-    });
-  cleanExecute = () =>
-    this.manualTask("正在执行远端清理…", async (e, signal) => {
-      const plan = await manualGC(e, {
-        desktop: this.desktop,
-        execute: true,
-        signal,
-      });
-      return `清理完成：删除 ${plan.blobs.length} 个陈旧对象、${plan.devices.length} 台过期设备记录，GC epoch 更新为 ${plan.epoch}`;
+      return `Dry-run 完成（未删除任何远端对象）：${lines.join("；")}`;
     });
   applyScope = async (input: Settings) => {
+    const previous = scopeSettings(this.settings);
     const next = publicSettings({
       ...this.settings,
       ...scopeSettings(input),
     });
-    this.settings = next;
-    await this.plugin.saveData(this.settings);
-    this.applyDiskScope();
-    this.renderStatus();
+    const updated = scopeSettings(next);
+    const changed =
+      previous.ignorePrefixes.join("\n") !==
+        updated.ignorePrefixes.join("\n") ||
+      previous.ignoreSuffixes.join("\n") !==
+        updated.ignoreSuffixes.join("\n") ||
+      previous.maxFileSizeMb !== updated.maxFileSizeMb ||
+      previous.mobileMaxTextKb !== updated.mobileMaxTextKb ||
+      previous.mobileMaxAttachmentMb !== updated.mobileMaxAttachmentMb ||
+      previous.syncObsidianConfig !== updated.syncObsidianConfig;
     const engine = this.engine;
     const scheduler = this.scheduler;
-    if (engine && scheduler) {
-      const restored = await scheduler.task((signal) =>
-        engine.reconcileScope(signal)
-      );
-      if (restored > 0) {
-        this.log.add({
-          level: "info",
-          summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
-        });
-        this.renderStatus();
-      }
+    const apply = async (signal?: AbortSignal) => {
+      this.settings = next;
+      await this.plugin.saveData(this.settings);
+      this.applyDiskScope(next);
+      this.renderStatus();
+      return engine ? engine.reconcileScope(signal) : 0;
+    };
+    const restored =
+      engine && scheduler
+        ? await scheduler.task((signal) => apply(signal))
+        : await apply();
+    if (restored > 0) {
+      this.log.add({
+        level: "info",
+        summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
+      });
+      this.renderStatus();
     }
+    if (changed && scheduler && engine) scheduler.edit(true);
     new Notice("同步范围设置已保存");
   };
   private async runAction(

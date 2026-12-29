@@ -7,7 +7,7 @@ import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError } from "../src/remote/store";
 import { SyncEngine } from "../src/sync/engine";
-import { commitKey, headKey } from "../src/sync/protocol";
+import { commitKey, headKey, readCommit } from "../src/sync/protocol";
 
 const { keys, meta } = await createVault("pw");
 const session = { keys, vaultId: meta.vaultId };
@@ -261,4 +261,97 @@ test("batched outbox recovers multiple files after crash", async () => {
   expect(reopened.files.has("b.md")).toBe(true);
   expect(await remote.list("wugan/blobs/")).toHaveLength(2);
   reopened.close();
+});
+
+test("excluded paths in an unpublished outbox task are dropped without reads", async () => {
+  const remote = new FakeRemoteStore();
+  const files = new Map([
+    ["a.md", "alpha"],
+    ["secret/x.md", "hidden"],
+  ]);
+  const state = await StateStore.open("excluded-outbox");
+  const excluded = new Set<string>();
+  const reads: string[] = [];
+  const disk = {
+    async apply() {},
+    async read(path: string) {
+      reads.push(path);
+      if (excluded.has(path)) throw new Error("read excluded");
+      const text = files.get(path);
+      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
+    },
+    ignored: (path: string) => excluded.has(path),
+    exceedsLimit: () => false,
+    size: (path: string) => {
+      const text = files.get(path);
+      return text === undefined ? null : utf8(text).length;
+    },
+  };
+  const e = await SyncEngine.open(remote, state, session, disk);
+  remote.before = (c) => {
+    if (c.method === "put" && c.key.includes("/commits/"))
+      throw new Error("offline");
+  };
+  await expect(
+    e.applyBatch([
+      { path: "a.md", data: utf8("alpha"), mtimeMs: 1 },
+      { path: "secret/x.md", data: utf8("hidden"), mtimeMs: 1 },
+    ])
+  ).rejects.toThrow("offline");
+  remote.before = undefined;
+  expect(await state.outbox()).toHaveLength(1);
+  excluded.add("secret/x.md");
+  const readsBefore = reads.length;
+  await e.recover();
+  expect(await state.outbox()).toEqual([]);
+  expect(state.files.has("a.md")).toBe(true);
+  expect(state.files.has("secret/x.md")).toBe(false);
+  expect(reads.slice(readsBefore)).not.toContain("secret/x.md");
+  const commits = await remote.list("wugan/commits/");
+  expect(commits).toHaveLength(1);
+  const obj = await remote.get(commits[0].key);
+  if (!obj) throw new Error("missing commit");
+  const commit = await readCommit(
+    session,
+    new Uint8Array(obj.body),
+    e.deviceId,
+    1
+  );
+  expect(commit.ops.map((op) => (op.kind === "put" ? op.path : ""))).toEqual([
+    "a.md",
+  ]);
+  state.close();
+});
+
+test("frozen excluded outbox refuses resolution recovery", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("excluded-frozen");
+  const excluded = new Set<string>();
+  const disk = {
+    async apply() {},
+    async read(path: string) {
+      if (excluded.has(path)) throw new Error("read excluded");
+      return { data: utf8("v1"), mtimeMs: 1 };
+    },
+    ignored: (path: string) => excluded.has(path),
+    exceedsLimit: () => false,
+  };
+  const e = await SyncEngine.open(remote, state, session, disk);
+  remote.before = (c) => {
+    if (c.method === "put" && c.key.includes("/commits/"))
+      throw new Error("offline");
+  };
+  await expect(e.push("x.md", utf8("v1"), 1)).rejects.toThrow("offline");
+  remote.before = undefined;
+  const [row] = await state.outbox();
+  expect(row.commitBytes).toBeDefined();
+  excluded.add("x.md");
+  await expect(e.recover(undefined, true)).rejects.toThrow(
+    "Frozen commit source changed during resolution"
+  );
+  expect(await state.outbox()).toHaveLength(1);
+  await e.recover();
+  expect(await state.outbox()).toEqual([]);
+  expect(state.files.has("x.md")).toBe(false);
+  state.close();
 });

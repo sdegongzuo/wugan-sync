@@ -193,6 +193,7 @@ export const DeviceProfile = v.strictObject({
   deviceId: id,
   name: v.optional(v.pipe(v.string(), v.maxLength(64))),
   platform: v.optional(v.pipe(v.string(), v.maxLength(32))),
+  lastSeenAtMs: v.optional(int()),
   updatedAtMs: int(),
 });
 export type DeviceProfile = v.InferOutput<typeof DeviceProfile>;

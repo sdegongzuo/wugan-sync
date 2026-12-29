@@ -32,6 +32,7 @@ export type DeviceInfo = {
   name?: string;
   platform?: string;
   lastActiveAtMs?: number;
+  lastSeenAtMs?: number;
   status: DeviceStatus;
   retiredAtMs?: number;
   retiredBy?: string;
@@ -125,18 +126,20 @@ export async function listRetirements(e: SyncEngine, signal?: AbortSignal) {
 }
 export async function writeOwnProfile(
   e: SyncEngine,
-  input: { name?: string; platform?: string },
+  input: { name?: string; platform?: string; lastSeenAtMs?: number },
   signal?: AbortSignal
 ) {
   const name = input.name?.trim().slice(0, 64) || undefined;
   const platform = input.platform?.trim().slice(0, 32) || undefined;
+  const now = Date.now();
   const profile = parse(DeviceProfile, {
     formatVersion: 1,
     vaultId: e.session.vaultId,
     deviceId: e.deviceId,
     ...(name ? { name } : {}),
     ...(platform ? { platform } : {}),
-    updatedAtMs: Date.now(),
+    lastSeenAtMs: input.lastSeenAtMs ?? now,
+    updatedAtMs: now,
   });
   const bytes = await encodeMetadata(
     e.session.keys.metaKey,
@@ -155,7 +158,6 @@ export async function ensureOwnProfile(
   signal?: AbortSignal
 ) {
   const existing = await readDeviceProfile(e, e.deviceId, signal);
-  if (existing && existing.platform === platform) return existing;
   return writeOwnProfile(e, { name: existing?.name, platform }, signal);
 }
 export async function updateOwnName(
@@ -307,6 +309,8 @@ export async function listDevices(
       const info = ensure(profile.deviceId);
       if (profile.name) info.name = profile.name;
       if (profile.platform) info.platform = profile.platform;
+      if (profile.lastSeenAtMs !== undefined)
+        info.lastSeenAtMs = profile.lastSeenAtMs;
     } catch {}
   }
   const retirements = await remote.list(retiredRoot, { signal });
@@ -327,6 +331,8 @@ export async function listDevices(
     if (a.deviceId === e.deviceId) return -1;
     if (b.deviceId === e.deviceId) return 1;
     return (
+      (b.lastSeenAtMs ?? b.lastActiveAtMs ?? 0) -
+        (a.lastSeenAtMs ?? a.lastActiveAtMs ?? 0) ||
       (b.lastActiveAtMs ?? 0) - (a.lastActiveAtMs ?? 0) ||
       (a.deviceId < b.deviceId ? -1 : 1)
     );

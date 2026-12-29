@@ -305,6 +305,8 @@ export async function catchup(
     pending.push(...changes.pending);
     conflicts.push(...changes.conflicts);
     removeConflicts.push(...changes.removeConflicts);
+    if (changes.scopeSkipped)
+      await e.state.commit({ scopeSkipped: changes.scopeSkipped });
   }
   const deviceId = retired ? randomUUID() : e.deviceId;
   checkAbort(signal);

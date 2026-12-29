@@ -22,6 +22,7 @@
     - 若 `baseBlob` 缺失，回退为该路径在因果历史上最后一次 `put` 的 blob；仍缺失则标记 `restorable: false`。
     - 查询条件：`path`（大小写不敏感的路径子串）、`fromMs` / `toMs`（删除时间范围）、`offset` / `limit`；结果按 `(createdAtMs DESC, deviceId ASC, seq DESC)` 排序。
   - 恢复仍复用 `restoreVersion`：原路径写入使用 `mode: "overwrite"`（带磁盘基线校验），副本使用 `mode: "copy"`（`-恢复-<时间>` 后缀并自动避让重名）。
+- 恢复门禁：下载 blob 前先检查未完成冲突解决、当前范围忽略规则与体积上限，并绑定目标基线（overwrite 为当前磁盘哈希，copy 为目标不存在）；下载后、写盘前再次复核，期间目标被修改或创建则取消恢复并报错。
 - 新增命令「查看云端已删除文件」，打开 `RecycleModal`：
   - 顶部路径搜索框与起止日期筛选；列表最多渲染 200 条，提示总数。
   - 点击一条展示元数据并解密预览（文本预览截断 50,000 字符；二进制显示字节数），提供「恢复为原路径」「恢复为副本」；原路径若当前存在文件，需二次点击确认覆盖。
@@ -39,7 +40,7 @@
 ### 2.3 rename 链跨重命名溯源
 
 - 为保持“重命名零正文流量”语义，历史归属按路径身份追踪：
-  - 读取全量 commit 后，按 `(createdAtMs, deviceId, seq)` 稳定排序所有 op；
+  - 读取全量 commit 后，按因果顺序（同设备 `seq` 与 `commit.seen` 依赖做拓扑排序，`createdAtMs/deviceId/seq` 仅作并发 tie-breaker）处理所有 op，时钟回拨不破坏路径身份链；
   - 维护 `owner: Map<path, identity>` 与 `lastOwner: Map<path, identity>`：`put` 保留当前 identity（无则新建），`rename` 将 `from` 的 identity 移到 `to`，`delete` 结束当前占用但保留 `lastOwner`；
   - 查询某路径时，以 `lastOwner.get(target)` 为身份（目标从未出现则空），收集该 identity 在所有路径名上的 `put / rename / delete` 事件，输出时附带 `from`/`to` 与当时路径。
 - 该方式自然支持 A→B→C 链，并避免“a.md 改名为 b.md 后又新建 a.md”把两个不同文件生命周期混在一起。
@@ -63,7 +64,7 @@
 
 `VaultAdapter` 接受可选的忽略/限额策略（`ScopePolicy`），规则按顺序判定：
 
-1. **永久强制忽略（不可关闭）**：`.git/**`、`.trash/**`、`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`、`*.tmp`、`*.__wugan_case_tmp__`；`.obsidian/workspace*.json`（含 `workspace.json` / `workspace-mobile.json`）；`.obsidian/plugins/wugan-sync/**`（整个插件目录，含 `data.json`，保持凭据隔离红线）。
+1. **永久强制忽略（不可关闭）**：`.git/**`、`.trash/**`、`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`、`*.tmp`、`*.__wugan_case_tmp__`；任意路径段包含 `plugins/wugan-sync`（含 `data.json`，保持凭据隔离红线）；除当前 `configDir` 外的所有 `.obsidian*` 顶层目录；`.obsidian/workspace*.json`（含 `workspace.json` / `workspace-mobile.json`）。
 2. **`.obsidian` 其他路径**：默认全部忽略；仅当 `syncObsidianConfig === true` 且命中白名单时放行：
    - 精确文件：`.obsidian/app.json`、`.obsidian/appearance.json`、`.obsidian/hotkeys.json`、`.obsidian/community-plugins.json`、`.obsidian/core-plugins.json`；
    - 目录前缀：`.obsidian/snippets/`、`.obsidian/themes/`。
@@ -77,7 +78,10 @@
 - **入站**：`applyCommit` 对命中忽略或超过本机限额的路径**不写磁盘**，但仍把该 op 记入本地状态表（保持因果折叠、rename、快照与未来取消忽略后可物化）。此判断通过 `Disk` 可选方法 `ignored(path)` / `exceedsLimit(size, path?)` 完成，纯内存测试 Disk 未实现时保持原行为。对 `.obsidian` 路径不再一律抛错，而是依据 `Disk.ignored` 决定；若 Disk 未提供 `ignored` 则继续按旧安全行为拒绝。
 - **避免误删**：开启新忽略规则后，`Cycle` 的初始/增量扫描不得把“因忽略而看不到”的已同步路径当作本地删除来推送；只有允许范围内的磁盘文件缺失才产生 delete。
 - **重新放行**：设置变更后调用 `engine.reconcileScope(signal)`，对现在允许但磁盘不存在、且无未解决 local-held 冲突的 `state.files` 条目按需拉取并写回磁盘。
-- `VaultAdapter.apply` 仍拒绝向被排除路径写入（本地保护），避免远端历史中的旧路径绕过当前范围。
+- `VaultAdapter.apply` 仍拒绝向被排除路径写入（本地保护），避免远端历史中的旧路径绕过当前范围；本地冲突隔离重命名后，通过映射回查原路径继续套用忽略规则，避免隔离副本泄露已排除内容。
+- **跳过记录**：被忽略或超限的入站 op 将 `ScopeSkipped`（含 `kind`/`target`/`materializedSha256`）记录在 `meta` 表；`reconcileScope` 做三方比较，正确处理重放、远端删除、本地编辑冲突（`local-held`）与本地分叉发布；不读取排除文件。
+- **出站与崩溃恢复**：`pending`、`flushPending`、`dirty`、`rename`、`list`、`cycle` 与 outbox 恢复均按忽略/体积规则过滤且不读取排除文件；未发布的 outbox 任务若包含排除路径，不提交该任务，移除后重建非排除的本地变更（冲突解决恢复期间 frozen commit 源变化则中止并保留任务）。
+- **设备退休轮换**：墓碑读取失败时拒绝发布，但先保留 Preparing outbox 供重试；commit 与 head 上传前均复核本机是否已被标记退休，已退休则轮换新身份后重新发布。
 
 ## 4. 功能三：设备管理与 v2 安全 GC
 
@@ -86,18 +90,18 @@
 为避免改变既有 `DeviceHead` 的 JSON 结构与破坏旧客户端，新增两个元数据对象（18B 信封 + `metaKey` 加密）：
 
 - 设备档案：`wugan/devices/<deviceId>.json.gz.enc`（objectType `6`）
-  `{ formatVersion: 1, vaultId, deviceId, name?: string(≤64), platform?: string(≤32), updatedAtMs }`
-  仅由设备自己写入（覆盖更新）。
+  `{ formatVersion: 1, vaultId, deviceId, name?: string(≤64), platform?: string(≤32), lastSeenAtMs?: number, updatedAtMs }`
+  仅由设备自己写入（覆盖更新），每次写入/刷新档案时更新 `lastSeenAtMs`。
 - 退休墓碑：`wugan/retired/<deviceId>.json.gz.enc`（objectType `7`）
   `{ formatVersion: 1, vaultId, deviceId, retiredAtMs, retiredBy }`
   任意已解锁设备可写入（createOnly 幂等；已存在则校验后复用）。`retiredBy` 不做信任授权，仅审计展示。
 
 设备列表（跨设备聚合 `heads/` + `devices/` + `retired/`）：
 
-- `lastActiveAtMs = head.updatedAtMs`；`status` 为 `retired`（存在墓碑或 head.status === "retired"）否则 `active`；
+- `lastActiveAtMs = head.updatedAtMs`（最后一次发布）；`lastSeenAtMs` 来自设备档案（最后一次在线写入）；`status` 为 `retired`（存在墓碑或 head.status === "retired"）否则 `active`；
 - 展示标签：`本机` / 用户昵称 / 平台可读名（windows→Windows 桌面、macos→macOS 桌面、linux→Linux 桌面、ios→iOS、android→Android），附加 `#xxxxxxxx` 短 ID；未知时显示「未知设备 #xxxxxxxx」，彻底替换 `设备 xxxxxxxx`。
-- 新增 `DeviceModal` 命令「管理同步设备」与状态弹窗入口：显示设备列表、昵称（本机可编辑）、平台、最后活跃相对时间、状态；对非本机活跃设备提供两段确认「标记为遗失/淘汰（retired）」。
-- **退休设备重新上线**：设备在推送前/初始化时检查自身墓碑；若存在则走已有 retired 轮换流程（必要时先生成快照，再 `SNAPSHOT_CATCHUP`，清理旧 outbox/salvage，签发新 `deviceId` 后继续），旧流不再复活。
+- 新增 `DeviceModal` 命令「管理同步设备」与状态弹窗入口：显示设备列表、昵称（本机可编辑）、平台、「最后发布」「最后在线」时间与状态；对非本机活跃设备提供两段确认「标记为遗失/淘汰（retired）」。
+- **退休设备重新上线**：设备在恢复/拉取阶段检查自身墓碑（读取墓碑失败不吞错），若存在则走 retired 轮换流程（必要时先生成快照，再 `SNAPSHOT_CATCHUP`，清理旧 outbox/salvage，签发新 `deviceId` 并刷新档案元数据后继续）；commit 与 head 上传前都会复核是否被标记退休，旧流不再复活。
 - 历史/冲突/状态弹窗统一接收设备标签解析器，不再直接输出裸 `设备 xxxxxxxx`。
 
 ### 4.2 v2 GC 并发安全协议
@@ -113,21 +117,21 @@ v1 的 `PreSweepRecheck` 只检查 heads ETag，无法覆盖“blob 已上传、
   3. 若状态 `epoch > row.gcEpoch`（期间发生过清扫）或发现任一目标 blob 缺失：利用 `fileSeedBase64` 确定性重打包并仅补传缺失对象（所有 blob 必须与冻结 commit 引用严格一致）；必要时从磁盘读取内容并校验 `draft.plainSha256`；补传成功后持久化 `gcEpoch`；
   4. 完成后再写 head。此后新启动的清扫会从已存在的 commit 重建可达集，不会删除已引用对象。
 - **GC 端（桌面端手动执行）**：
-  1. 通过 CAS 写入 `sweep` 并自增 `epoch`，同时持有本机同步锁；若已有未过期其他清扫则拒绝并提示稍后重试；清扫标记 TTL 默认 5 分钟、批间续期，结束/异常都 CAS 清除自身标记；
+  1. **1.0 范围**：只开放 Dry-run 预览，不写 GC 状态、不删除任何远端对象；`execute: true` 明确报「当前版本仅提供清理预览（Dry-run），真实远端删除尚未开放」，真实清扫协议与批量删除延期到后续版本。移动端拒绝执行；
   2. 扫描 `heads/`、`snapshots/`、`commits/`、`blobs/`、`retired/` 及本地 `outbox`，重建可达集；`chunked` 必须展开 manifest 与全部 chunk；
-  3. 候选：
+  3. 候选（Dry-run 预览）：
      - 未被引用的 blob，且对象年龄 > 37 天；
-     - 僵尸设备（>90 天且被最近 3 个有效快照覆盖）与退休设备（墓碑后 >7 天且被有效快照覆盖）的 head/commits；
-     - 活跃/本机设备的过旧 commit：仅删除同时满足“早于 30 天”且“不在最近 1000 个 seq 内”的提交，并且要求存在有效快照覆盖到裁剪边界；裁剪后通过 CAS 更新该设备 head 的 `minRetainedSeq`（保留 `latestSeq`/`updatedAtMs`/状态字段；CAS 失败则放弃该设备的提交裁剪）；删除前仍需 `PreSweepRecheck`（heads ETag 变化或出现新设备立即中止）；
-  4. 执行按批删除（单批 ≤500），遇错立即停止并由 `finally` 清除屏障；Dry-run 只读预览，不写状态、不删除；
+     - 僵尸设备（`max(head.updatedAtMs, profile.lastSeenAtMs) > 90 天`，且被最近 3 个有效快照全部覆盖）与退休设备（墓碑后 >7 天且被同一个有效覆盖快照覆盖）的 head/commits；所有设备移除与活跃设备裁剪共用同一个 `selectSnapshot(valid)` 覆盖结果；
+     - 活跃/本机设备的过旧 commit：仅预览同时满足“早于 30 天”且“不在最近 1000 个 seq 内”的提交，并且要求有效快照覆盖到裁剪边界，附 `minRetainedSeq` 更新建议；
+  4. 发布端已实现的屏障（读取 `gc/state`、等待未过期 `sweep`、`epoch` 前进或目标 blob 缺失时确定性补传并更新 `gcEpoch`）继续保留，用于兼容未来开启真实清扫；
   5. 提供测试用阈值覆盖参数（默认 30 天 / 1000 条 / 37 天 / 90 天 / 7 天），不暴露到 UI。
-- 能力开关：设置页桌面端「手动清理」先 Dry-run 展示候选与字节数，二次确认后执行；移动端仍拒绝执行。
+- 能力开关：设置页桌面端「手动清理」只展示 Dry-run 候选与字节数，不执行远端删除；移动端仍拒绝执行。
 
 ## 5. 测试与验收
 
-- 功能一：删除记录按路径/时间筛选与恢复（原路径/副本）；历史 Diff 数据与 rename 链（A→B→C 及路径复用不串身份）；旧测试保持通过。
-- 功能二：忽略前缀/后缀；`.obsidian` 默认关闭、开启后白名单放行且强制排除 `workspace*.json` 与 `plugins/wugan-sync/**`；移动端/桌面端体积上限；忽略不触发误删；取消忽略可物化；旧测试保持通过。
-- 功能三：设备档案/墓碑读写与标签；退休标记幂等、本机拒绝；退休设备重连轮换；GC Dry-run 只读；执行删除 37 天孤立 blob、退休/僵尸设备、过旧 commit 与 `minRetainedSeq` 更新；`PreSweepRecheck` 并发写入中止；屏障期间发布端等待/代际变化后补传缺失 blob 并成功发布（模拟 GC 与 commit 上传竞态）。
+- 功能一：删除记录按路径/时间筛选与恢复（原路径/副本）；历史 Diff 数据与 rename 链（A→B→C 及路径复用不串身份）；时钟回拨下同设备与跨设备因果排序；恢复前门禁与下载期间目标变化取消；旧测试保持通过。
+- 功能二：忽略前缀/后缀；`.obsidian` 默认关闭、开启后白名单放行且强制排除 `workspace*.json`、任意 `plugins/wugan-sync` 段与其他 `.obsidian*` 根；移动端/桌面端体积上限；忽略不触发误删；取消忽略可物化；跳过记录处理重放/删除/local-held 冲突；未发布 outbox 与 frozen outbox 过滤排除路径；隔离重命名路径隐私；旧测试保持通过。
+- 功能三：设备档案（昵称/平台/最后在线）与墓碑读写及标签；退休标记幂等、本机拒绝；墓碑读取失败保留 Preparing outbox；commit/head 前退休阻断与恢复轮换；GC Dry-run 只读且真实删除拒绝、共用一个覆盖快照、僵尸判断计入最后在线；屏障期间发布端等待/代际变化后补传缺失 blob 并成功发布（模拟 GC 与 commit 上传竞态）。
 - 全仓门禁：`pnpm typecheck && pnpm check && pnpm test && pnpm build` 全绿；`pnpm check` 仅允许既有 `tests/history.test.ts` 两条 `useTemplate` info。
 
 ## 6. 兼容与安全说明

@@ -30,6 +30,12 @@ type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
 export type SalvageState = { affected: string[]; oldSeqs: number[] };
+export type ScopeSkippedEntry = {
+  materializedSha256: string | null;
+  kind?: "put" | "delete" | "rename-source" | "rename-target";
+  target?: string;
+};
+export type ScopeSkipped = Record<string, ScopeSkippedEntry>;
 export type PendingResolution = {
   entryId: string;
   phase: "prepared" | "copying" | "copy-pushed" | "pushing";
@@ -60,6 +66,7 @@ type Batch = {
   vaultId?: string;
   salvage?: SalvageState | null;
   resolution?: PendingResolution | null;
+  scopeSkipped?: ScopeSkipped;
 };
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
@@ -287,6 +294,9 @@ export class StateStore {
   }
   getResolution() {
     return this.meta<PendingResolution>("resolution");
+  }
+  async getScopeSkipped(): Promise<ScopeSkipped> {
+    return (await this.meta<ScopeSkipped>("scopeSkipped")) ?? {};
   }
   async snapshotTrusted() {
     return (await this.meta<string>("snapshotGuard")) === "strict-v1";
@@ -523,6 +533,11 @@ export class StateStore {
       else if (batch.salvage) m.put(batch.salvage, "salvage");
       if (batch.resolution === null) m.delete("resolution");
       else if (batch.resolution) m.put(batch.resolution, "resolution");
+      if (batch.scopeSkipped !== undefined) {
+        if (Object.keys(batch.scopeSkipped).length)
+          m.put(batch.scopeSkipped, "scopeSkipped");
+        else m.delete("scopeSkipped");
+      }
       if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
     });
     for (const path of remove) this.rows.delete(path);

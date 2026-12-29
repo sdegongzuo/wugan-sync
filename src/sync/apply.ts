@@ -52,7 +52,30 @@ export async function applyCommit(
     disk.exceedsLimit?.(size, path) === true;
   const readDisk = (path: string) =>
     scopeIgnored(path) ? Promise.resolve(null) : disk.read?.(path);
+  const skipped = new Map(Object.entries(await state.getScopeSkipped()));
+  let skippedDirty = false;
+  const recordSkip = (
+    path: string,
+    materializedSha256: string | null,
+    kind: "put" | "delete" | "rename-source" | "rename-target",
+    target?: string
+  ) => {
+    const previous = skipped.get(path);
+    skipped.set(path, {
+      materializedSha256: previous?.materializedSha256 ?? materializedSha256,
+      kind,
+      ...(target ? { target } : {}),
+    });
+    skippedDirty = true;
+  };
+  const clearSkipped = (path: string) => {
+    if (skipped.delete(path)) skippedDirty = true;
+  };
   const accepted: Op[] = [];
+  const acceptApplied = (op: Op) => {
+    for (const p of paths(op)) clearSkipped(p);
+    accepted.push(op);
+  };
   const pending: Pending[] = [];
   const mergedPaths = new Set<string>();
   const conflicts = new Map<string, ConflictEntry>();
@@ -105,35 +128,87 @@ export async function applyCommit(
     const prior = state.files.get(path);
     if (op.kind === "put") {
       if (scopeIgnored(path) || scopeExceeds(op.blob.plainSize, path)) {
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "put"
+        );
         accepted.push(op);
         continue;
       }
     } else if (op.kind === "delete") {
       if (scopeIgnored(path)) {
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "delete"
+        );
         accepted.push(op);
         continue;
       }
     } else {
       const base = op.baseBlob;
-      if (
-        scopeIgnored(op.to) ||
-        (!!base && scopeExceeds(base.plainSize, op.to))
-      ) {
-        if (!scopeIgnored(op.from)) {
-          const source = await disk.read?.(op.from);
-          if (source) {
-            const digest = await sha256(source.data);
-            if (!prior || digest === prior.blob.plainSha256)
-              await disk.apply(
-                { kind: "delete", path: op.from, baseBlob: prior?.blob },
-                undefined,
-                digest
-              );
+      const fromIgnored = scopeIgnored(op.from);
+      const targetSkipped =
+        scopeIgnored(op.to) || (!!base && scopeExceeds(base.plainSize, op.to));
+      if (targetSkipped) {
+        if (!fromIgnored) {
+          const size = await disk.size?.(op.from);
+          const oversized =
+            size !== null && size !== undefined && scopeExceeds(size, op.from);
+          if (!oversized) {
+            const source = await disk.read?.(op.from);
+            if (source) {
+              const digest = await sha256(source.data);
+              if (!prior || digest === prior.blob.plainSha256)
+                await disk.apply(
+                  { kind: "delete", path: op.from, baseBlob: prior?.blob },
+                  undefined,
+                  digest
+                );
+            }
+          } else if (!skipped.has(op.from)) {
+            recordSkip(
+              op.from,
+              prior?.blob.plainSha256 ?? null,
+              "rename-source",
+              op.to
+            );
           }
         }
+        recordSkip(
+          op.to,
+          skipped.get(op.to)?.materializedSha256 ??
+            base?.plainSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "rename-target"
+        );
+        if (fromIgnored)
+          recordSkip(
+            op.from,
+            skipped.get(op.from)?.materializedSha256 ??
+              prior?.blob.plainSha256 ??
+              null,
+            "rename-source",
+            op.to
+          );
         accepted.push(op);
         continue;
       }
+      if (fromIgnored)
+        recordSkip(
+          op.from,
+          skipped.get(op.from)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "rename-source",
+          op.to
+        );
     }
     const actual = await readDisk(path);
     const digest = actual
@@ -160,6 +235,10 @@ export async function applyCommit(
       const base = op.baseBlob ?? prior?.blob;
       const targetRow = state.files.get(op.to);
       const targetActual = await readDisk(op.to);
+      const materializedRename = () => {
+        clearSkipped(op.to);
+        if (!scopeIgnored(op.from)) clearSkipped(op.from);
+      };
       if (targetActual) {
         const targetHash = await sha256(targetActual.data);
         const keep =
@@ -219,6 +298,7 @@ export async function applyCommit(
       }
       if (actual) {
         await disk.apply(op, undefined, digest);
+        materializedRename();
         if (prior && base && changed) {
           accepted.push({ kind: "delete", path, baseBlob: prior.blob });
           accepted.push({
@@ -242,6 +322,7 @@ export async function applyCommit(
       if (actual === undefined) {
         if (prior) {
           await disk.apply(op, undefined, digest);
+          materializedRename();
           accepted.push(op);
         }
         continue;
@@ -254,6 +335,7 @@ export async function applyCommit(
           bytes,
           null
         );
+        materializedRename();
         await cacheMd(engine, op.to, base, bytes);
         if (prior)
           accepted.push({ kind: "delete", path, baseBlob: prior.blob });
@@ -269,7 +351,7 @@ export async function applyCommit(
       if (actual && digest === op.blob.plainSha256) {
         await cacheMd(engine, path, op.blob, actual.data);
         clearSuperseded(path, digest);
-        accepted.push(op);
+        acceptApplied(op);
         continue;
       }
       const incoming = await load(op.blob);
@@ -291,7 +373,7 @@ export async function applyCommit(
         const to = await available(decision.rename.to);
         if (decision.loser.path === path) {
           await disk.apply({ ...op, path: to }, incoming, null);
-          accepted.push(op);
+          acceptApplied(op);
           queueRename(path, to, op.blob);
           continue;
         }
@@ -401,7 +483,7 @@ export async function applyCommit(
       await cacheMd(engine, path, op.blob, incoming);
       clearSuperseded(path, await sha256(output));
     }
-    accepted.push(op);
+    acceptApplied(op);
   }
   return {
     ...updates(state, { ...c, ops: accepted }),
@@ -409,5 +491,6 @@ export async function applyCommit(
     merged: [...mergedPaths],
     conflicts: [...conflicts.values()],
     removeConflicts: [...removeConflicts],
+    ...(skippedDirty ? { scopeSkipped: Object.fromEntries(skipped) } : {}),
   };
 }

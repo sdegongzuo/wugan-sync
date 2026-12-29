@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault, type Keys } from "../src/crypto/keys";
@@ -254,5 +254,171 @@ test("path reuse creates a fresh identity while rename chains stay traceable", a
   const oldest = chain[chain.length - 1];
   if (!oldest.blob) throw new Error("missing old blob");
   expect(decode(await readVersion(a.engine, oldest.blob))).toBe("v1");
+  a.state.close();
+}, 15000);
+
+test("history orders commits causally when clocks roll back", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["a.md", "alpha"]]));
+  const b = await device(remote, session);
+  const clock = vi.spyOn(Date, "now");
+  try {
+    clock.mockReturnValue(2_000_000);
+    await a.engine.push("a.md", utf8("alpha"), 1);
+    await b.engine.pull();
+    clock.mockReturnValue(1_000_000);
+    await a.engine.change({ kind: "rename", from: "a.md", to: "b.md" });
+    const sameDevice = await pathHistory(a.engine, "b.md");
+    expect(sameDevice.map((v) => v.kind).sort()).toEqual(
+      ["put", "rename"].sort()
+    );
+  } finally {
+    clock.mockRestore();
+  }
+  a.state.close();
+  b.state.close();
+}, 15000);
+
+test("history follows cross-device seen dependencies when clocks roll back", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["x.md", "alpha"]]));
+  const b = await device(remote, session);
+  const clock = vi.spyOn(Date, "now");
+  try {
+    clock.mockReturnValue(2_000_000);
+    await a.engine.push("x.md", utf8("alpha"), 1);
+    await b.engine.pull();
+    clock.mockReturnValue(1_000_000);
+    await b.engine.change({ kind: "rename", from: "x.md", to: "y.md" });
+    const crossDevice = await pathHistory(b.engine, "y.md");
+    expect(crossDevice.map((v) => v.kind).sort()).toEqual(
+      ["put", "rename"].sort()
+    );
+    const original = crossDevice.find((v) => v.kind === "put");
+    if (!original?.blob) throw new Error("missing original blob");
+    expect(decode(await readVersion(b.engine, original.blob))).toBe("alpha");
+  } finally {
+    clock.mockRestore();
+  }
+  a.state.close();
+  b.state.close();
+}, 15000);
+
+test("restore gates scope size and resolution before downloading blobs", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["note.md", "v1"]]));
+  await a.engine.push("note.md", utf8("v1"), 1);
+  const versions = await pathHistory(a.engine, "note.md");
+  const oldest = versions.find((v) => v.kind === "put");
+  if (!oldest) throw new Error("missing version");
+  const blobGets = () =>
+    remote.calls.filter(
+      (c) => c.method === "get" && c.key.startsWith("wugan/blobs/")
+    ).length;
+  const before = blobGets();
+  await a.state.commit({
+    resolution: {
+      entryId: "entry",
+      phase: "prepared",
+      path: "note.md",
+      nextBytes: utf8("next"),
+      diskSha256: null,
+      mainSha256: "0".repeat(64),
+      now: Date.now(),
+    },
+  });
+  await expect(
+    restoreVersion(a.engine, "note.md", oldest, "overwrite")
+  ).rejects.toThrow("存在未完成的冲突解决操作");
+  expect(blobGets()).toBe(before);
+  await a.state.commit({ resolution: null });
+  a.engine.disk.ignored = (path) => path === "note.md";
+  await expect(
+    restoreVersion(a.engine, "note.md", oldest, "overwrite")
+  ).rejects.toThrow("当前文件不在同步范围");
+  expect(blobGets()).toBe(before);
+  a.engine.disk.ignored = () => false;
+  a.engine.disk.exceedsLimit = () => true;
+  await expect(
+    restoreVersion(a.engine, "note.md", oldest, "overwrite")
+  ).rejects.toThrow("文件超过当前同步大小上限");
+  expect(blobGets()).toBe(before);
+  a.state.close();
+}, 15000);
+
+test("restore cancels when the target changes during blob download", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["note.md", "v1"]]));
+  await a.engine.push("note.md", utf8("v1"), 1);
+  a.files.set("note.md", "v2");
+  await a.engine.push("note.md", utf8("v2"), 2);
+  const versions = await pathHistory(a.engine, "note.md");
+  const oldest = versions.find((v) => v.kind === "put" && v.seq === 1);
+  if (!oldest) throw new Error("missing version");
+  const originalGet = remote.get.bind(remote);
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let blocked = false;
+  remote.get = async (key, options) => {
+    if (!blocked && key.startsWith("wugan/blobs/")) {
+      blocked = true;
+      entered();
+      await gate;
+    }
+    return originalGet(key, options);
+  };
+  const overwrite = restoreVersion(a.engine, "note.md", oldest, "overwrite");
+  await started;
+  a.files.set("note.md", "local edit");
+  release();
+  await expect(overwrite).rejects.toThrow(
+    "目标文件在恢复期间已变化，已取消恢复"
+  );
+  expect(a.files.get("note.md")).toBe("local edit");
+
+  const fixedNow = 1_700_000_000_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+  try {
+    const target = await availableRestorePath(a.engine, "note.md", fixedNow);
+    let releaseCopy!: () => void;
+    let enteredCopy!: () => void;
+    const copyGate = new Promise<void>((resolve) => {
+      releaseCopy = resolve;
+    });
+    const copyStarted = new Promise<void>((resolve) => {
+      enteredCopy = resolve;
+    });
+    let blockedCopy = false;
+    remote.get = async (key, options) => {
+      if (!blockedCopy && key.startsWith("wugan/blobs/")) {
+        blockedCopy = true;
+        enteredCopy();
+        await copyGate;
+      }
+      return originalGet(key, options);
+    };
+    const copy = restoreVersion(a.engine, "note.md", oldest, "copy");
+    await copyStarted;
+    a.files.set(target, "intruder");
+    releaseCopy();
+    await expect(copy).rejects.toThrow("目标文件在恢复期间已创建，已取消恢复");
+    expect(a.files.get(target)).toBe("intruder");
+  } finally {
+    clock.mockRestore();
+  }
   a.state.close();
 }, 15000);
