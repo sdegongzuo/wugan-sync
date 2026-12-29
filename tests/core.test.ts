@@ -72,22 +72,23 @@ test("wire boundaries", () => {
     ops: [],
   };
   expect(is(Commit, c)).toBe(true);
+  expect(is(Commit, { ...c, future: true })).toBe(false);
+  const head = {
+    formatVersion: 1,
+    deviceId: "a",
+    latestSeq: 0,
+    minRetainedSeq: 1,
+    updatedAtMs: 0,
+  };
+  const meta = { formatVersion: 1, vaultId: "v", crypto: null };
+  expect(is(DeviceHead, { ...head, future: true })).toBe(false);
+  expect(is(VaultMeta, { ...meta, future: true })).toBe(false);
   expect(is(Commit, { ...c, ops: [{ kind: "delete", path: "../x" }] })).toBe(
     false
   );
   expect(is(Commit, { ...c, seen: { a: -1 } })).toBe(false);
-  expect(
-    is(DeviceHead, {
-      formatVersion: 1,
-      deviceId: "a",
-      latestSeq: 0,
-      minRetainedSeq: 1,
-      updatedAtMs: 0,
-    })
-  ).toBe(true);
-  expect(is(VaultMeta, { formatVersion: 1, vaultId: "v", crypto: null })).toBe(
-    true
-  );
+  expect(is(DeviceHead, head)).toBe(true);
+  expect(is(VaultMeta, meta)).toBe(true);
   expect(
     is(OutboxEntry, { seq: 1, state: "Ack", createdAtMs: 0, blobs: [] })
   ).toBe(false);
@@ -105,6 +106,9 @@ test("outbox preparing allows partial targets while committed states require com
   };
   const base = { seq: 1, createdAtMs: 0, blobs: [draft] };
   expect(is(OutboxEntry, { ...base, state: "Preparing" })).toBe(true);
+  expect(is(OutboxEntry, { ...base, state: "Preparing", future: true })).toBe(
+    false
+  );
   expect(
     is(OutboxEntry, {
       ...base,
