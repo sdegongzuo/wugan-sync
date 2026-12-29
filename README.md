@@ -26,13 +26,13 @@ pnpm check      # Biome 检查
 
 ## 设计文档
 
-- [S3 无感同步精简实战方案](docs/s3_seamless_sync_design.md)
+- [无感同步：全新同步架构设计（v1）](docs/design.md)
 
 ## 待办
 
 - 填写 `manifest.json` 和 `LICENSE` 中的作者信息
-- 确定要支持的第一个云服务（建议先做 S3 或 WebDAV）
-- 实现设置页和基础同步逻辑
+- 按 `docs/design.md` 实现 S3 兼容后端与基础同步逻辑
+- 实现设置页、状态栏和端到端加密
 
 ## 许可证
 
