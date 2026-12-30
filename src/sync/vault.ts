@@ -2,9 +2,25 @@ import { parse } from "valibot";
 import { VaultMeta } from "../core/schema";
 import { decode, utf8 } from "../crypto/bytes";
 import { createVault, type Keys, unlock } from "../crypto/keys";
-import { delay, RemoteError, type RemoteStore } from "../remote/store";
+import {
+  checkAbort,
+  delay,
+  RemoteError,
+  type RemoteStore,
+} from "../remote/store";
 export type VaultSession = { vaultId: string; keys: Keys };
 const path = "wugan/vault.json";
+export async function verifyRunningPassword(
+  meta: VaultMeta,
+  vaultId: string,
+  password: string,
+  signal?: AbortSignal
+) {
+  checkAbort(signal);
+  if (meta.vaultId !== vaultId) throw new Error("仓库标识不一致");
+  await unlock(meta, password);
+  checkAbort(signal);
+}
 export async function connect(
   remote: RemoteStore,
   password: string,

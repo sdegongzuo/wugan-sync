@@ -816,6 +816,13 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
       totalSteps,
       "中文路径、嵌套目录、>4MiB 分片大文件同步与切窗焦点自动对齐",
       async () => {
+        await openSettingsTab(pageA);
+        await clearNotices(pageA);
+        await clickButton(pageA, "保存并解锁");
+        await submitPromptModal(pageA, "解锁或创建仓库", ["incorrect-e2e"]);
+        await waitNoticeContains(pageA, "同步口令不正确");
+        await closeAllModals(pageA);
+        await syncAndWait(pageA);
         await pageA.call(async (bigB64) => {
           await window.app.vault.createFolder("日记").catch(() => {});
           await window.app.vault.createFolder("归档").catch(() => {});

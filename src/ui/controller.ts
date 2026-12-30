@@ -8,7 +8,7 @@ import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
-import { RemoteError, type RemoteStore } from "../remote/store";
+import { checkAbort, RemoteError, type RemoteStore } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
 import {
   loadConflict,
@@ -48,7 +48,11 @@ import {
   snapshotBlockReason,
   snapshots,
 } from "../sync/snapshot-manager";
-import { connect, type VaultSession } from "../sync/vault";
+import {
+  connect,
+  type VaultSession,
+  verifyRunningPassword,
+} from "../sync/vault";
 import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
@@ -66,6 +70,7 @@ import {
   ProgressNotice,
 } from "./messages";
 import { RecycleModal } from "./recycle-modal";
+import { sameTarget } from "./same-target";
 import {
   type Actions,
   type Credentials,
@@ -343,7 +348,11 @@ export class Controller implements Actions {
     const remote = this.store();
     await this.start(remote, { keys, vaultId });
   }
-  private async start(remote: RemoteStore, session: VaultSession) {
+  private async start(
+    remote: RemoteStore,
+    session: VaultSession,
+    signal?: AbortSignal
+  ) {
     const engine = await SyncEngine.open(
       remote,
       this.state,
@@ -351,6 +360,7 @@ export class Controller implements Actions {
       this.disk,
       Platform.isMobile
     );
+    checkAbort(signal);
     if (this.disposed) return;
     this.engine = engine;
     this.applyDiskScope();
@@ -1078,14 +1088,18 @@ export class Controller implements Actions {
     this.cycle = undefined;
     await scheduler?.stop();
   }
-  private async exclusive(fn: (signal: AbortSignal) => Promise<void>) {
-    if (this.manual || this.disposed) throw new Error("操作进行中");
-    const controller = new AbortController();
+  private async exclusive(
+    fn: (signal: AbortSignal) => Promise<void>,
+    owner?: AbortController
+  ) {
+    if ((this.manual && this.manual !== owner) || this.disposed)
+      throw new Error("操作进行中");
+    const controller = owner ?? new AbortController();
     this.manual = controller;
     try {
       await withLock(this.appId, this.state, controller, fn);
     } finally {
-      this.manual = undefined;
+      if (!owner && this.manual === controller) this.manual = undefined;
     }
   }
   async testConnection(settings: Settings, credentials: Credentials) {
@@ -1136,30 +1150,65 @@ export class Controller implements Actions {
     }
   }
   async enable(settings: Settings, credentials: Credentials, password: string) {
-    if (this.manual) throw new Error("操作进行中");
-    await this.pause();
-    this.locked = true;
-    this.renderStatus();
-    const remote = this.store(settings, credentials);
-    let unlocked: VaultSession | undefined;
-    await this.exclusive(async (signal) => {
-      const existing = await this.state.getVaultId();
-      if (existing && (await metadata(remote, signal)).vaultId !== existing)
-        throw new Error("仓库标识不一致");
-      const session = await connect(remote, password, signal);
-      if (existing && session.vaultId !== existing)
-        throw new Error("仓库标识不一致");
-      this.settings = publicSettings(settings);
-      this.credentials = { ...credentials };
-      this.applyDiskScope();
-      await this.plugin.saveData(this.settings);
-      await this.state.setCredentials(credentials);
-      await this.state.commit({ vaultId: session.vaultId });
-      const mode = await this.state.setKeys(session.keys);
-      if (mode === "memory") new Notice("当前设备需在重启后重新解锁");
-      unlocked = session;
-    });
-    if (unlocked) await this.start(remote, unlocked);
+    if (this.manual || this.disposed) throw new Error("操作进行中");
+    const owner = new AbortController();
+    this.manual = owner;
+    try {
+      const running = this.engine;
+      if (
+        running &&
+        !this.locked &&
+        sameTarget(this.settings, settings, this.credentials, credentials)
+      ) {
+        const meta = await metadata(running.remote, owner.signal);
+        await verifyRunningPassword(
+          meta,
+          running.session.vaultId,
+          password,
+          owner.signal
+        );
+        checkAbort(owner.signal);
+        if (this.engine !== running || this.locked || this.disposed)
+          throw new Error("同步会话已变更");
+      }
+      checkAbort(owner.signal);
+      await this.pause();
+      checkAbort(owner.signal);
+      this.locked = true;
+      this.renderStatus();
+      const remote = this.store(settings, credentials);
+      let unlocked: VaultSession | undefined;
+      await this.exclusive(async (signal) => {
+        checkAbort(signal);
+        const existing = await this.state.getVaultId();
+        if (existing && (await metadata(remote, signal)).vaultId !== existing)
+          throw new Error("仓库标识不一致");
+        const session = await connect(remote, password, signal);
+        checkAbort(signal);
+        if (existing && session.vaultId !== existing)
+          throw new Error("仓库标识不一致");
+        this.settings = publicSettings(settings);
+        this.credentials = { ...credentials };
+        this.applyDiskScope();
+        await this.plugin.saveData(this.settings);
+        checkAbort(signal);
+        await this.state.setCredentials(credentials);
+        checkAbort(signal);
+        await this.state.commit({ vaultId: session.vaultId });
+        checkAbort(signal);
+        const mode = await this.state.setKeys(session.keys);
+        if (signal.aborted) {
+          await this.state.lock();
+          checkAbort(signal);
+        }
+        if (mode === "memory") new Notice("当前设备需在重启后重新解锁");
+        unlocked = session;
+      }, owner);
+      checkAbort(owner.signal);
+      if (unlocked) await this.start(remote, unlocked, owner.signal);
+    } finally {
+      if (this.manual === owner) this.manual = undefined;
+    }
   }
   async lock() {
     this.locked = true;
