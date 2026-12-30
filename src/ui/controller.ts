@@ -155,6 +155,7 @@ export class Controller implements Actions {
   private disposed = false;
   private ready = false;
   private locked = true;
+  isLocked = () => this.locked;
   private syncingText?: string;
   private waiting = false;
   private issue?: ClassifiedError;

@@ -43,6 +43,7 @@ function createTab() {
       settings,
       credentials: { accessKeyId: "", secretAccessKey: "" },
       desktop: true,
+      isLocked: () => false,
       statusSummary: () => "已同步",
       testConnection: async () => ({ ok: true, message: "ok" }),
       enable: async () => {},

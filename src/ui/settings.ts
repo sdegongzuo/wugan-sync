@@ -420,6 +420,7 @@ class ImportConfigModal extends Modal {
   }
 }
 export interface Actions {
+  isLocked: () => boolean;
   settings: Settings;
   credentials: Credentials;
   enable: (
@@ -669,7 +670,7 @@ export class SettingsTab extends PluginSettingTab {
         this.resetDraft();
         this.refresh();
       } catch (err) {
-        const text = classifyError(err).userMessage;
+        const text = `${classifyError(err).userMessage}${a.isLocked() ? "。当前同步已锁定，请检查配置并重新解锁。" : ""}`;
         progress.fail(text);
         throw new Error(text);
       }
