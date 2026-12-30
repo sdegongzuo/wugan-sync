@@ -86,7 +86,7 @@ test("ambiguous change timeout without remote apply reports not applied", async 
     .mockRejectedValueOnce(new RemoteError(503));
   await expect(
     changeVaultPassword(remote, session, "old-pass", "new-pass")
-  ).rejects.toThrow("改密未生效：远端口令仍为旧口令");
+  ).rejects.toThrow("当前回读仍为旧口令，原请求最终结果未知");
   expect(put).toHaveBeenCalledTimes(1);
   const current = await connect(remote, "old-pass");
   expect(current.vaultId).toBe(session.vaultId);

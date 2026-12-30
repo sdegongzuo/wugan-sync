@@ -38,8 +38,9 @@ async function readHead(remote: FakeRemoteStore, key: string) {
   return parse(DeviceHead, JSON.parse(decode(new Uint8Array(obj.body))));
 }
 
-async function setup(names: string[]) {
+async function setup(names: string[], oss = false) {
   const remote = new FakeRemoteStore();
+  if (oss) remote.supportsPutIfMatch = false;
   const session = await connect(remote, "pw");
   const states = await Promise.all(names.map((n) => StateStore.open(n)));
   const content = names.map(() => new Map<string, Bytes>());
@@ -65,11 +66,10 @@ type Heal = {
 };
 
 test("OSS delayed head overwrite is detected, healed by origin and receivers keep state", async () => {
-  const { remote, states, content, engines } = await setup([
-    "rollback-a",
-    "rollback-b",
-    "rollback-c",
-  ]);
+  const { remote, states, content, engines } = await setup(
+    ["rollback-a", "rollback-b", "rollback-c"],
+    true
+  );
   const [a, b, c] = engines;
   const [sa, sb, sc] = states;
   await a.push("a.md", utf8("v1"), 1);
@@ -298,4 +298,89 @@ test("heal refuses missing head, retired device, archived identity and broken co
   expect((await readHead(broken.remote, k4)).latestSeq).toBe(1);
   expect((await broken.states[0].getSeen())?.[a4.deviceId]).toBe(3);
   for (const s of broken.states) s.close();
+}, 20000);
+
+test("receiver with pending outbox rejects rollback before resuming or mutating state", async () => {
+  const { remote, states, content, engines } = await setup(
+    ["rb-outbox-a", "rb-outbox-b"],
+    true
+  );
+  const [a, b] = engines;
+  const [sa, sb] = states;
+  await a.push("a.md", utf8("v1"), 1);
+  await a.push("a.md", utf8("v2"), 2);
+  const ownHeadKey = headKey(a.deviceId);
+  const head2 = await remote.get(ownHeadKey);
+  await a.push("a.md", utf8("v3"), 3);
+  await b.pull();
+  const seenBBefore = await sb.getSeen();
+  const bHeadKey = headKey(b.deviceId);
+  const put = remote.put.bind(remote);
+  const spy = vi
+    .spyOn(remote, "put")
+    .mockImplementation(async (key, body, type, options) => {
+      if (key === bHeadKey) throw new Error("socket timeout");
+      return put(key, body, type, options);
+    });
+  await expect(b.push("b.md", utf8("b1"), 2)).rejects.toThrow("socket timeout");
+  spy.mockRestore();
+  const outboxBefore = await sb.outbox();
+  expect(outboxBefore).toHaveLength(1);
+  if (!head2) throw new Error("Missing seq2 head");
+  await put(ownHeadKey, head2.body.slice(0), "application/json", {});
+
+  await expect(b.pull()).rejects.toMatchObject({ code: "head-rollback" });
+  expect(await sb.outbox()).toEqual(outboxBefore);
+  expect(await sb.getSeen()).toEqual(seenBBefore);
+  expect(await remote.get(bHeadKey)).toBeNull();
+  expect(decode(content[1].get("a.md") ?? utf8(""))).toBe("v3");
+
+  await a.pull();
+  expect((await readHead(remote, ownHeadKey)).latestSeq).toBe(3);
+  expect((await sa.getSeen())?.[a.deviceId]).toBe(3);
+  await b.pull();
+  expect(await sb.outbox()).toHaveLength(0);
+  expect((await readHead(remote, bHeadKey)).latestSeq).toBe(1);
+  for (const s of states) s.close();
+}, 20000);
+
+test("heal rechecks head after verifying chain and stops when remote already advanced", async () => {
+  const { remote, states, engines } = await setup(["heal-recheck"], true);
+  const [a] = engines;
+  const [sa] = states;
+  await a.push("a.md", utf8("v1"), 1);
+  await a.push("a.md", utf8("v2"), 2);
+  const ownHeadKey = headKey(a.deviceId);
+  const head2 = await remote.get(ownHeadKey);
+  await a.push("a.md", utf8("v3"), 3);
+  const head3 = await remote.get(ownHeadKey);
+  if (!head2 || !head3) throw new Error("Missing heads");
+  await remote.put(ownHeadKey, head2.body.slice(0), "application/json", {});
+  const originalList = remote.list.bind(remote);
+  const originalPut = remote.put.bind(remote);
+  let restored = false;
+  const listSpy = vi
+    .spyOn(remote, "list")
+    .mockImplementation(async (key, options) => {
+      const result = await originalList(key, options);
+      if (!restored && key.startsWith(`wugan/commits/${a.deviceId}/`)) {
+        restored = true;
+        await originalPut(
+          ownHeadKey,
+          head3.body.slice(0),
+          "application/json",
+          {}
+        );
+      }
+      return result;
+    });
+  const putSpy = vi.spyOn(remote, "put");
+  await a.pull();
+  listSpy.mockRestore();
+  putSpy.mockRestore();
+  expect(restored).toBe(true);
+  expect(putSpy.mock.calls.some((call) => call[0] === ownHeadKey)).toBe(false);
+  expect((await readHead(remote, ownHeadKey)).latestSeq).toBe(3);
+  expect((await sa.getSeen())?.[a.deviceId]).toBe(3);
+  for (const s of states) s.close();
 }, 20000);

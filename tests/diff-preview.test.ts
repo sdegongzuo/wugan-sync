@@ -46,6 +46,31 @@ test("clips extremely long lines and bounds total preview size", () => {
     many.lines.reduce((sum, line) => sum + line.text.length, 0)
   ).toBeLessThanOrEqual(160000 + 100);
 });
+test("detects a middle-only change inside an extremely long line", () => {
+  const prefix = "a".repeat(2000);
+  const suffix = "b".repeat(2000);
+  const result = diffPreview(`${prefix}old${suffix}`, `${prefix}new${suffix}`);
+  const changed = result.lines.filter(
+    (line) => line.kind === "add" || line.kind === "del"
+  );
+  expect(changed).toHaveLength(2);
+  expect(changed[0].text).not.toBe(changed[1].text);
+});
+
+test("applies total character budget to small line counts too", () => {
+  const oldLines = Array.from({ length: 300 }, (_, i) =>
+    `old${i}`.padEnd(300, "y")
+  );
+  const newLines = Array.from({ length: 300 }, (_, i) =>
+    `new${i}`.padEnd(300, "q")
+  );
+  const result = diffPreview(oldLines.join("\n"), newLines.join("\n"));
+  expect(result.truncated).toBe(true);
+  expect(
+    result.lines.reduce((sum, line) => sum + line.text.length, 0)
+  ).toBeLessThanOrEqual(160000 + 100);
+});
+
 test("identical text has no changes", () => {
   expect(diffPreview("same", "same").lines).toEqual([]);
 });

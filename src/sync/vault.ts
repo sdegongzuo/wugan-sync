@@ -89,7 +89,7 @@ export async function changeVaultPassword(
       return saved;
     if (saved.crypto?.wrappedMasterKey === previous.crypto?.wrappedMasterKey)
       throw new Error(
-        "改密未生效：远端口令仍为旧口令，请确认网络后重试（不会自动重放旧改密请求）"
+        "当前回读仍为旧口令，原请求最终结果未知：请保留本次使用的新旧两套口令，不要立即以另一新口令重试（不会自动重放旧改密请求）"
       );
     throw unknownPasswordState();
   }

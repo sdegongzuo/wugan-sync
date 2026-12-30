@@ -270,6 +270,32 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
   }
 }, 15000);
 
+test("read-only OSS blocks change password without remote writes or pausing", async () => {
+  const state = await StateStore.open(`ctrl-oss-pw-ro-${crypto.randomUUID()}`);
+  await seedSession(state);
+  await state.setOssRiskAck();
+  h.request = async (req) => {
+    if (req.method === "GET" && req.url.includes("versioning"))
+      return response(200, versioningXml("Enabled"));
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, internal } = makeController(
+    state,
+    "ctrl-oss-pw-ro",
+    ossSettings
+  );
+  await internal.restore();
+  expect(internal.engine?.writeBlockedReason).toContain("已开启");
+  h.calls.length = 0;
+  h.notices.length = 0;
+  controller.changePassword();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(h.calls).toEqual([]);
+  expect(h.notices.join("")).toContain("已开启");
+  expect(internal.engine).toBeDefined();
+  state.close();
+}, 15000);
+
 test("enable rejects unacknowledged OSS before any remote request or credential save", async () => {
   const state = await StateStore.open(
     `ctrl-oss-enable-risk-${crypto.randomUUID()}`
@@ -402,5 +428,48 @@ test("cancel unknown versioning confirmation rejects enable without saving state
   expect(await state.getCredentials()).toBeUndefined();
   expect(await state.getVaultId()).toBeUndefined();
   expect(plugin.saveData).not.toHaveBeenCalled();
+  state.close();
+}, 15000);
+
+test("unknown versioning race after empty probe still requires confirmation and preserves config on cancel", async () => {
+  const state = await StateStore.open(`ctrl-oss-race-${crypto.randomUUID()}`);
+  await state.setOssRiskAck();
+  const { meta } = await createVault("pw");
+  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
+  h.request = async (req) => {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.searchParams.has("versioning"))
+      return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    if (req.method === "GET" && url.searchParams.get("list-type") === "2")
+      return response(
+        200,
+        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+      );
+    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
+      return response(200, metaBytes, {
+        ETag: '"vault-etag"',
+        "Last-Modified": "2026-01-01T00:00:00.000Z",
+      });
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, plugin } = makeController(
+    state,
+    "ctrl-oss-race",
+    ossSettings
+  );
+  const enabling = controller.enable(
+    publicSettings(ossSettings),
+    credentials,
+    "pw"
+  );
+  const cancel = await waitForButton("取消");
+  cancel();
+  await expect(enabling).rejects.toThrow("未确认 OSS 版本控制状态");
+  expect(await state.getOssUnknownVersioningAck()).toBeUndefined();
+  expect(await state.getKeys()).toBeUndefined();
+  expect(await state.getCredentials()).toBeUndefined();
+  expect(await state.getVaultId()).toBeUndefined();
+  expect(plugin.saveData).not.toHaveBeenCalled();
+  expect(h.calls.some((call) => call.method === "PUT")).toBe(false);
   state.close();
 }, 15000);

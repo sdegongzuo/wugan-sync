@@ -1,9 +1,11 @@
 import { parse } from "valibot";
 import { expect, test, vi } from "vitest";
 import { DeviceHead } from "../src/core/schema";
-import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
+import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { resolveConflict } from "../src/sync/conflicts";
+import { Cycle, type CycleDisk } from "../src/sync/cycle";
 import { retireDevice, writeOwnProfile } from "../src/sync/devices";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { archiveHead } from "../src/sync/gc-archive";
@@ -11,8 +13,14 @@ import { manualGC } from "../src/sync/gc-manager";
 import { createSnapshot } from "../src/sync/snapshot-manager";
 import { connect } from "../src/sync/vault";
 
-function makeDisk(content: Map<string, Bytes>): Disk {
+function makeDisk(content: Map<string, Bytes>): Disk & CycleDisk {
   return {
+    list: () =>
+      [...content].map(([path, data]) => ({
+        path,
+        size: data.length,
+        mtimeMs: 1,
+      })),
     async apply(op, data) {
       if (op.kind === "put" && data) content.set(op.path, data);
       else if (op.kind === "delete") content.delete(op.path);
@@ -40,13 +48,9 @@ async function setup(
 ) {
   const state = await StateStore.open(appId);
   const content = new Map<string, Bytes>();
-  const engine = await SyncEngine.open(
-    remote,
-    state,
-    session,
-    makeDisk(content)
-  );
-  return { state, content, engine };
+  const disk = makeDisk(content);
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  return { state, content, disk, engine };
 }
 
 test("read-only engine can pull commits locally but rejects every remote write", async () => {
@@ -100,6 +104,51 @@ test("read-only engine can pull commits locally but rejects every remote write",
 
   const plan = await manualGC(b.engine, { desktop: true });
   expect(plan.executed).toBe(false);
+  expect(writes).toEqual([]);
+  a.state.close();
+  b.state.close();
+}, 20000);
+
+test("read-only engine blocks conflict resolution and preserves pending resolution", async () => {
+  const remote = new FakeRemoteStore();
+  const session = await connect(remote, "pw");
+  const a = await setup("readonly-conf-a", remote, session);
+  const b = await setup("readonly-conf-b", remote, session);
+  await a.engine.push("x.md", utf8("base"), 1);
+  await b.engine.pull();
+  b.content.set("x.md", utf8("local"));
+  await a.engine.push("x.md", utf8("remote"), 2);
+  await b.engine.pull();
+  const [entry] = b.state.getConflicts();
+  if (!entry) throw new Error("Missing conflict entry");
+  b.engine.writeBlockedReason = reason;
+  const writes: string[] = [];
+  vi.spyOn(remote, "put").mockImplementation(async (key) => {
+    writes.push(key);
+    throw new Error("unexpected remote put");
+  });
+  await expect(
+    resolveConflict(b.engine, entry.id, { kind: "concat" })
+  ).rejects.toThrow(reason);
+  expect(b.content.get("x.md")).toEqual(utf8("local"));
+  expect(b.state.getConflicts()).toHaveLength(1);
+  expect(await b.state.getResolution()).toBeUndefined();
+  expect(writes).toEqual([]);
+
+  const pending = {
+    entryId: entry.id,
+    phase: "prepared" as const,
+    path: "x.md",
+    nextBytes: utf8("local\n\nremote"),
+    diskSha256: await sha256(utf8("local")),
+    mainSha256: await sha256(utf8("local\n\nremote")),
+    now: 1,
+  };
+  await b.state.commit({ resolution: pending });
+  await new Cycle(b.engine, b.disk).run(new AbortController().signal);
+  expect(b.content.get("x.md")).toEqual(utf8("local"));
+  expect(await b.state.getResolution()).toEqual(pending);
+  expect(b.state.getConflicts()).toHaveLength(1);
   expect(writes).toEqual([]);
   a.state.close();
   b.state.close();

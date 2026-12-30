@@ -183,7 +183,7 @@ export class Cycle {
     const { e, disk } = this;
     disk.assertOutboundAllowed?.();
     onProgress?.({ phase: "probe" });
-    await resumePendingResolution(e, signal);
+    if (!e.writeBlockedReason) await resumePendingResolution(e, signal);
     onProgress?.({ phase: "pull" });
     const report = await e.pull(signal);
     for (const path of report.merged) this.carriedMerged.add(path);

@@ -502,8 +502,8 @@ export class SyncEngine {
   }
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
-      await this.requireNoResolution();
       const readOnly = !!this.writeBlockedReason;
+      if (!readOnly) await this.requireNoResolution();
       if (!readOnly) await this.rotateIfRetired(signal);
       const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
@@ -511,12 +511,21 @@ export class SyncEngine {
       let retriedCatchup = false;
       const catchupChanges: SyncActivityChange[] = [];
       for (;;) {
+        const listHeads = await remote.list(heads, { signal });
+        const changedHeads = listHeads.filter(
+          (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
+        );
+        const fetched = await readHeads(this, changedHeads, signal);
+        if (
+          await this.checkHeadRollbacks(listHeads, fetched, seen, etags, signal)
+        )
+          continue;
         if (!readOnly && (await state.getSalvage())) {
           await this.completeSalvage(signal);
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
+          continue;
         }
-        const listHeads = await remote.list(heads, { signal });
         const retired =
           !readOnly &&
           !!seen[this.deviceId] &&
@@ -525,10 +534,6 @@ export class SyncEngine {
         const fresh =
           !Object.keys(seen).length &&
           (listHeads.length > 0 || !this.checkedEmptyHeads);
-        const changedHeads = listHeads.filter(
-          (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
-        );
-        const fetched = await readHeads(this, changedHeads, signal);
         const headKeys = new Set(listHeads.map((o) => o.key));
         const checkArchives =
           !this.lastHeadKeys ||
@@ -773,6 +778,32 @@ export class SyncEngine {
       checkAbort(signal);
     }
   }
+  private async checkHeadRollbacks(
+    listHeads: Awaited<ReturnType<RemoteStore["list"]>>,
+    fetched: DeviceHead[],
+    seen: Record<string, number>,
+    etags: Record<string, string>,
+    signal?: AbortSignal
+  ) {
+    for (const obj of listHeads) {
+      const id = obj.key.slice(heads.length, -5);
+      if (etags[id] === obj.etag) continue;
+      const h =
+        fetched.find((x) => x.deviceId === id) ??
+        (await readHeads(this, [obj], signal))[0];
+      if (obj.key !== headKey(h.deviceId))
+        throw new Error("Invalid head identity");
+      const current = seen[id] ?? 0;
+      if (current <= h.latestSeq) continue;
+      if (id !== this.deviceId) {
+        throw new RemoteHeadRollback(id, current, h.latestSeq, false);
+      }
+      const healed = await this.healOwnHeadRollback(h, current, signal);
+      if (!healed.restart) etags[id] = healed.etag;
+      return true;
+    }
+    return false;
+  }
   private async healOwnHeadRollback(
     observed: DeviceHead,
     targetSeq: number,
@@ -793,11 +824,6 @@ export class SyncEngine {
       );
       if (meta.vaultId !== session.vaultId)
         throw new Error("仓库标识不一致，拒绝自动修复");
-      if (await readDeviceRetirement(this, this.deviceId, signal))
-        throw new Error("本机设备已被标记遗失或淘汰，拒绝自动重建旧身份");
-      const floor = await archiveFloor(this, signal);
-      if ((floor[this.deviceId] ?? 0) > 0)
-        throw new Error("本机设备记录已归档，拒绝自动重建旧身份");
       const key = headKey(this.deviceId);
       const readFresh = async () => {
         const obj = await remote.get(key, { signal });
@@ -812,30 +838,38 @@ export class SyncEngine {
           throw new Error("本机设备已被标记遗失或淘汰，拒绝自动重建旧身份");
         return { head, etag: obj.etag };
       };
-      const first = await readFresh();
-      if (!first) throw new Error("本机远端 Head 已缺失，拒绝自动重建旧身份");
-      if (
-        first.head.latestSeq >= targetSeq ||
-        first.head.latestSeq > observed.latestSeq
-      )
-        return { restart: true };
-      await this.verifyCommitChain(first.head.latestSeq, targetSeq, signal);
-      let fresh = first;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (attempt > 0) {
-          const again = await readFresh();
-          if (!again)
-            throw new Error("本机远端 Head 已缺失，拒绝自动重建旧身份");
-          if (
-            again.head.latestSeq >= targetSeq ||
-            again.head.latestSeq > observed.latestSeq
-          )
-            return { restart: true };
-          await this.verifyCommitChain(again.head.latestSeq, targetSeq, signal);
-          fresh = again;
+      const assertActive = async () => {
+        if (await readDeviceRetirement(this, this.deviceId, signal))
+          throw new Error("本机设备已被标记遗失或淘汰，拒绝自动重建旧身份");
+        const floor = await archiveFloor(this, signal);
+        if ((floor[this.deviceId] ?? 0) > 0)
+          throw new Error("本机设备记录已归档，拒绝自动重建旧身份");
+      };
+      const settled = (head: DeviceHead) =>
+        head.latestSeq >= targetSeq || head.latestSeq > observed.latestSeq;
+      await assertActive();
+      let replans = 0;
+      for (let attempt = 0; attempt < 3; ) {
+        const before = await readFresh();
+        if (!before)
+          throw new Error("本机远端 Head 已缺失，拒绝自动重建旧身份");
+        if (settled(before.head)) return { restart: true };
+        await assertActive();
+        await this.verifyCommitChain(before.head.latestSeq, targetSeq, signal);
+        const after = await readFresh();
+        if (!after) throw new Error("本机远端 Head 已缺失，拒绝自动重建旧身份");
+        if (settled(after.head)) return { restart: true };
+        await assertActive();
+        if (
+          after.etag !== before.etag ||
+          after.head.latestSeq !== before.head.latestSeq
+        ) {
+          if (++replans > 3)
+            throw new Error("远端 Head 持续变化，稍后自动重试");
+          continue;
         }
         const minRetainedSeq = Math.max(
-          fresh.head.minRetainedSeq,
+          after.head.minRetainedSeq,
           observed.minRetainedSeq
         );
         let writtenEtag: string;
@@ -848,14 +882,16 @@ export class SyncEngine {
               signal,
               ...(remote.supportsPutIfMatch === false
                 ? {}
-                : { ifMatch: fresh.etag }),
+                : { ifMatch: after.etag }),
             }
           );
           writtenEtag = written.etag;
         } catch (err) {
           if (signal?.aborted) throw err;
-          if (err instanceof RemoteError && [409, 412].includes(err.status))
+          if (err instanceof RemoteError && [409, 412].includes(err.status)) {
+            attempt++;
             continue;
+          }
           throw err;
         }
         const confirmed = await remote.get(key, { signal });

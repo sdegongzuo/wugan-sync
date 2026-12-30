@@ -339,6 +339,7 @@ async function resumeResolution(
   initial: PendingResolution,
   signal?: AbortSignal
 ): Promise<{ path: string; copyPath?: string }> {
+  engine.assertWritable();
   const { state } = engine;
   if ((await state.outbox()).length) await engine.recover(signal, true);
   let res = initial;
@@ -440,6 +441,7 @@ export async function resumePendingResolution(
   engine: SyncEngine,
   signal?: AbortSignal
 ) {
+  engine.assertWritable();
   const pending = await engine.state.getResolution();
   if (!pending) return;
   await resumeResolution(engine, pending, signal);
@@ -450,6 +452,7 @@ export async function resolveConflict(
   action: ResolveAction,
   signal?: AbortSignal
 ): Promise<{ path: string; copyPath?: string }> {
+  engine.assertWritable();
   const pending = await engine.state.getResolution();
   if (pending) {
     if (pending.entryId !== entryId)
@@ -523,6 +526,7 @@ export async function resolveConflictWithRemote(
   entryId: string,
   signal?: AbortSignal
 ): Promise<{ path: string; copyPath?: string }> {
+  engine.assertWritable();
   const pending = await engine.state.getResolution();
   if (pending) {
     if (pending.entryId !== entryId)
@@ -541,6 +545,7 @@ export async function resolveAllConflictsWithRemote(
   signal?: AbortSignal,
   onProgress?: (done: number, total: number, path: string) => void
 ): Promise<BatchOverwriteResult> {
+  engine.assertWritable();
   const uniqueIds = [...new Set(entryIds)].filter((id) =>
     engine.state.conflicts.has(id)
   );

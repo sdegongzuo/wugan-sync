@@ -1363,6 +1363,15 @@ export class Controller implements Actions {
         checkAbort(signal);
         if (existing && session.vaultId !== existing)
           throw new Error("仓库标识不一致");
+        if (settings.provider === "oss") {
+          versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
+          if (versioning === "unknown") {
+            const ack = await this.state.getOssUnknownVersioningAck();
+            if (!ack || ack.target !== ossTargetKey(settings))
+              await this.confirmUnknownVersioning(settings, signal);
+            checkAbort(signal);
+          }
+        }
         if (
           settings.provider === "oss" &&
           (versioning === "enabled" || versioning === "suspended")
@@ -1532,6 +1541,10 @@ export class Controller implements Actions {
       new Notice("请先解锁");
       return;
     }
+    if (engine.writeBlockedReason) {
+      new Notice(engine.writeBlockedReason);
+      return;
+    }
     new Prompt(
       this.plugin.app,
       "修改同步口令",
@@ -1539,6 +1552,7 @@ export class Controller implements Actions {
       async ([old, next, again]) => {
         if (next !== again) throw new Error("两次口令不一致");
         if (engine !== this.engine) throw new Error("请重新解锁");
+        engine.assertWritable();
         await this.pause();
         try {
           await this.exclusive(async (signal) => {

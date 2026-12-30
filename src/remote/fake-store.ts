@@ -12,6 +12,7 @@ type Call = { method: keyof RemoteStore; key: string; startAfter?: string };
 export class FakeRemoteStore implements RemoteStore {
   private objects = new Map<string, Download>();
   private revision = 0;
+  supportsPutIfMatch?: boolean;
   readonly calls: Call[] = [];
   before?: (call: Call) => void;
   after?: (call: Call) => void;
