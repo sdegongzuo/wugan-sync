@@ -4,11 +4,11 @@ Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.6.6 and later. 
 
 ## Features
 
-- End-to-end encrypted file and folder sync across desktop and mobile devices.
+- End-to-end encrypted file sync across desktop and mobile devices. Empty folders are skipped.
 - S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV back ends.
 - Deterministic chunked uploads for large files, crash-safe outbox recovery, and line-level conflict merging.
 - Causal snapshots for fast catch-up, desktop-only cleanup dry-run preview, and cloud history browsing for the current note.
-- Credentials, device IDs, and non-extractable derived keys live in vault-isolated IndexedDB storage, never in `data.json`.
+- Credentials, device IDs, and derived keys stay out of the plugin's `data.json`. Encrypted configuration exports include storage credentials, so protect the export and its password.
 
 ## Local installation
 
@@ -23,7 +23,11 @@ Build the plugin and copy `main.js`, `manifest.json`, and `styles.css` into `<va
 
 Changing the passphrase requires both the old and new passphrases. It does not revoke access from already-unlocked devices.
 
-On desktop, **Manual cleanup (preview only)** (手动清理（仅预览）) runs a read-only dry run that reports stale objects and expired device records without deleting anything. Automatic remote deletion is not part of the 1.0 release. Daily sync never deletes remote objects.
+## Everyday sync and recovery
+
+- **Check a skipped file.** Open sync status and expand **未同步 / 已跳过**. Use **仅放行此文件** to override a custom ignore rule for one path. Size limits and protected paths still apply. Right-click a file to view its cloud history, ignore it, or prioritize it for the next sync.
+- **Review bulk changes.** A batch triggers review at 20 tracked edits or deletions, or at 5 or more if they exceed 20% of tracked files. New files and renames are excluded. Restoring replaces the listed local changes with the last synced versions. Closing the prompt pauses automatic sync for this session. Use **Sync now** to review again.
+- **Check storage on desktop.** Run **手动清理 Dry-run** to inspect encrypted object usage, the ten largest files by plaintext size, and cleanup candidates. This preview only reads remote data. Ordinary file deletions still propagate to other devices.
 
 All storage endpoints must use `https://` (plain `http://` is accepted only for `localhost`, `127.0.0.1`, and `[::1]` self-testing). The backend must support atomic conditional creation (`If-None-Match: *` for S3/R2/WebDAV, `x-oss-forbid-overwrite: true` for Aliyun OSS); otherwise initialization stops to avoid splitting the vault.
 
@@ -31,7 +35,7 @@ Passphrase changes use a conditional write (`If-Match` on the current `vault.jso
 
 ## Privacy and vault access
 
-Wugan Sync enumerates vault file paths (`vault.getFiles`) to detect local changes and synchronize files. This full enumeration is required for whole-vault sync. File contents are encrypted locally before upload and are sent only to the object storage or WebDAV endpoint you configure. The plugin does not collect telemetry and does not contact any other server.
+Wugan Sync enumerates vault paths through Obsidian's Vault API and uses the storage adapter for hidden files. Root-level dotfiles can sync. Add sensitive paths such as `.env` to the ignore list before connecting. Syncing selected Obsidian settings is opt-in. File contents are encrypted locally before upload and are sent only to the storage endpoint you configure. The plugin does not collect telemetry.
 
 ## Standalone read-only export
 
@@ -63,11 +67,21 @@ pnpm check            # Biome check
 
 无感同步是一个面向 Obsidian 1.6.6 及以上版本的端到端加密同步插件，支持 S3 兼容存储、Cloudflare R2、阿里云 OSS 和 WebDAV。它会枚举库内文件路径以完成整库同步，文件内容在本地加密后才上传到你配置的存储服务。建议先在独立测试库中验证并保留离线备份，完整说明请参见上方英文文档。
 
-## Design document
+### 常用操作
+
+- **迁移到新设备**　在「配置迁移」中加密导出，导入后输入同步口令。导出包含云存储凭据和同步范围规则，不包含同步口令或本机密钥。旧配置缺少的范围字段沿用本机设置。
+- **排查未同步文件**　打开「无感同步状态 → 未同步 / 已跳过」查看原因。自定义忽略规则可选「仅放行此文件」，体积上限和系统保护仍生效。文件右键菜单还可查看云端历史、加入同步忽略或优先同步。
+- **控制隐藏文件**　根目录点文件可能参与同步，连接前请把 `.env` 等敏感文件加入忽略列表。默认跳过 `.obsidian`，可在同步范围中开启白名单同步。
+- **处理批量变更**　已跟踪文件的修改和删除合计达到 20 个，或至少 5 个且超过已跟踪文件的 20%，会弹出清单。选择「从云端恢复」会丢弃清单中的本地修改，按本机上次同步的版本恢复。关闭弹窗会暂停本次会话的自动同步，点击「立即同步」可重新确认。云端批量删除默认也需确认，关闭该开关后仅提醒。
+- **查看云端占用**　桌面端打开「云端存储分析与清理预览」。孤立对象包含保护期内的对象，清理候选另列。预览不会删除远端对象，日常删除笔记仍会同步到其他设备。
+- **重置或换桶**　「高级 → 本地恢复」可解除隔离阻断、重置本机索引或解绑远端。重置会清空待同步队列、冲突记录和本机基线，解绑还会清除已存凭据和密钥。请先备份未同步内容。
+
+## Documentation
 
 - [Wugan Sync architecture design (v1)](docs/design.md)
 - [阿里云 OSS 配置引导](docs/aliyun-oss.md)
 - [本地端到端（E2E）实测指南](docs/e2e.md)
+- [开发进度与候选功能](docs/feature-backlog.md)
 
 ## License
 

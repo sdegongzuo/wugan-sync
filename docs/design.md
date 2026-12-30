@@ -4,7 +4,7 @@
 
 ## 1. 目标与边界
 
-面向个人 Obsidian 知识库（0–30,000+ 篇笔记，从空库起步到大型知识库，2–5 台设备），运行在桌面 Electron 与移动端 WebView（要求 `minAppVersion >= 1.5.0`，`manifest.json` 与 `versions.json` 保持同步）。
+面向个人 Obsidian 知识库（0–30,000+ 篇笔记，从空库起步到大型知识库，2–5 台设备），运行在桌面 Electron 与移动端 WebView。当前插件要求 Obsidian 1.6.6 及以上，最低版本由 `manifest.json` 和 `versions.json` 记录。
 
 | 场景               | 目标体验                          | 设计手段                                          |
 | :----------------- | :-------------------------------- | :------------------------------------------------ |
@@ -421,11 +421,12 @@ interface OutboxEntry {
 
 ### 6.7 保留与无锁安全 GC 规则
 
-- **v1 运行模式（只增不删优先）**：个人笔记库增量存储成本极低，而 GC 是唯一会删除云端数据的破坏性操作。因此 **v1 默认关闭自动后台 GC**，仅在桌面端设置页提供「手动清理（支持 Dry-run 预览）」命令；自动后台 GC 留待同步核心稳定运行后在 v2 开启。
+- **当前实现**仅在桌面端提供「云端存储分析与清理预览」。`manualGC` 扫描全部现存提交和快照，展开分片清单，计入本地 Outbox 引用。预览不写入 GC 状态，`execute: true` 会被拒绝。
+- **统计口径**以远端 `blobs/` 下的密文字节为准，每个对象只计一次。先计本机已同步文件引用的对象，再计其余历史、快照和待提交引用，余下为孤立对象。未追上云端时显示提示。大文件榜按本机同步记录的明文大小降序列出前 10 项。候选字节数包含符合条件的陈旧孤立对象与候选提交，不等于全部孤立对象的大小。
 - **保留门槛**：
   - Commit：每台设备至少保留最近 30 天且至少最近 1000 个 seq；只有该设备自己可以删除自己过期的 commit，并同步更新 `minRetainedSeq`。
   - Snapshot：至少保留最近 3 个有效快照或 30 天；快照引用的所有 blob/manifest/chunk 全部视为 pinned。
-- **无锁安全 GC 状态机（Mark → Recheck → Sweep）**：
+- **真实清扫的设计约束（后续版本）**。当前预览止于候选扫描。以下复核和删除步骤尚未开放。
   1. **`SnapshotHeadsT0`**：`List wugan/heads/`，记录所有设备的 `(deviceId, etag)` 映射 `headsAtT0`。
   2. **`BuildReachableSet`**：遍历 `wugan/snapshots/` 全部保留快照、**`wugan/commits/` 下全部现存 commit 对象**（不仅限于 `heads` 当前指向，防止漏掉已上传 commit 但尚未更新 head 的半提交对象）以及本地 `outbox`，收集可达引用集合 `ReachableSet`；遇到 `kind: "chunked"` 时必须展开 `manifestBlobId` 及其全部 `chunks[].blobId`。
   3. **`ScanCandidates`**：列举 `wugan/blobs/`，仅挑选 `blobId ∉ ReachableSet` 且对象年龄大于 **37 天**（`30 天保留期 + 7 天安全缓冲`）的候选对象。
@@ -468,7 +469,9 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
 ### 7.3 `.obsidian/` 同步边界与默认忽略规则
 
 - **永久强制忽略（不可关闭）**：`.git/**`、`.trash/**`、`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`、`*.tmp`、`.obsidian/plugins/wugan-sync/data.json`、`.obsidian/workspace.json`、`.obsidian/workspace-mobile.json`。
-- **v1 默认忽略 `.obsidian/**`**（仅同步笔记与附件）；后续若提供「同步配置」可选开关，采用**白名单优先**（仅同步 `app.json`、`appearance.json`、`hotkeys.json`、`snippets/**`、`themes/**` 及用户勾选的插件配置），避免双端同时打开 Obsidian 引发高频乒乓同步。
+- **配置目录默认忽略**。启用白名单后，当前配置目录仅允许 `app.json`、`appearance.json`、`hotkeys.json`、`community-plugins.json`、`core-plugins.json`、`snippets/**` 和 `themes/**`。社区插件各自的配置目录未开放。
+- **隐藏文件**通过 `vault.adapter` 读写。根目录点文件也会参与扫描。扫描失败时保留上次快照，阻止用不完整列表推断删除。入站写入只更新目标路径的快照，后续扫描仍会发现其他路径上的并发变更。
+- **范围规则**先检查系统保护和配置白名单。精确路径 `allowPaths` 可覆盖自定义忽略前缀和后缀，不能绕过系统保护、隔离或体积限制。配置迁移的可选 `scope` 块包含这些规则、桌面与移动大小限制及配置同步开关。缺失的字段沿用本机设置。
 
 ## 8. 加密设计（信封加密 + 标准 AEAD）
 
@@ -559,7 +562,9 @@ S3 / OSS 兼容适配器（v1 首选）：
 - 阿里云 OSS：默认 Virtual-Hosted Style；`createOnly` 映射为 `x-oss-forbid-overwrite: true`；`DeleteObjects` 必须带 `Content-MD5`；批量删除按 500–1000 个 key 分片。
 - 由于采用单写者 head + 不可变 blob，**日常同步不依赖 `If-Match` 条件写，也不需要 `CopyObject` 重命名**：OSS 原生可用，重命名零流量由内容寻址天然保证。
 - 对 `wugan/heads/`、`wugan/snapshots/`、`wugan/vault.json` 请求带 `Cache-Control: no-cache`，避免自定义域名/CDN 缓存陈旧 ETag。
-- 重试：对 429/503/网络超时做指数退避 + 抖动；上传并发双车道（小文件 16；大文件分片桌面 4 / 移动 2）。
+- 重试对 429、503 和网络超时做指数退避并加入抖动。
+- 小文件上传每批最多 16 个。入站仅对本地缺失、范围内的普通小文件预取，每组最多 16 个，明文总预算桌面 4 MiB、移动 2 MiB，仍按操作顺序落盘。
+- 分片上传和下载每批最多桌面 4 片、移动 2 片。按分片索引生成清单和目标 ID，上传完成后串行持久化排好序的断点。同批请求全部结束后才返回错误，防止重试与旧请求交错。
 
 WebDAV 实现同一 `RemoteStore` 接口。服务地址指向已有的 HTTPS 集合，使用 Basic 用户名与应用密码，远端前缀由 MKCOL 逐级创建。要求服务支持强 ETag、Last-Modified、条件读写和 Depth 1 PROPFIND。按层遍历后按键排序并应用 startAfter，共用同步引擎、冲突与加密逻辑。
 
@@ -601,4 +606,4 @@ WebDAV 实现同一 `RemoteStore` 接口。服务地址指向已有的 HTTPS 集
 5. 所有本地存储与锁均按 `app.appId` 隔离；`deviceId`、云存储密钥与不可导出子密钥严禁落入 Vault 目录的 `data.json`；v1 默认忽略 `.obsidian/**`。
 6. 加密模式不做跨设备内容去重，也不维护跨周期 `blobsMeta` 表；重命名/移动仍零正文流量。
 7. 并发删除与修改遵循 **Modify > Delete（编辑优先）**；中文长段落启用无 lookbehind 的 L2 句/词级二次合并与语法安全护栏。
-8. v1 保持只增不删（Append-only），仅提供桌面端手动清理（Dry-run + 扫描全量现存 commit + `PreSweepRecheck` 防竞态）。v2 实验构建在桌面端显式授权后，复用单库同步锁和全量扫描。授权、上次检查时间和候选摘要存入本机 meta。要求有效快照、存在 Head、无未发布提交和本地积压。两次相隔至少 24 小时的候选清单一致后重新生成计划，逐对象复查并带 If-Match 删除超过 37 天的孤立 blob。自动流程不清理 Head 或 commit。尚未发布且超过 30 天的 Outbox 恢复时重新上传分片，避免引用已被清理的对象。
+8. v1 保持只增不删（Append-only），仅提供桌面端只读存储分析与清理预览。以下为 v2 自动清理的独立实验设计，与 #03B 手动清扫分开。实验构建在桌面端显式授权后，复用单库同步锁和全量扫描。授权、上次检查时间和候选摘要存入本机 meta。要求有效快照、存在 Head、无未发布提交和本地积压。两次相隔至少 24 小时的候选清单一致后重新生成计划，逐对象复查并带 If-Match 删除超过 37 天的孤立 blob。自动流程不清理 Head 或 commit。尚未发布且超过 30 天的 Outbox 恢复时重新上传分片，避免引用已被清理的对象。

@@ -7,7 +7,7 @@
 ## 1. 项目概览
 
 - **项目**：`wugan-sync`（「无感同步」）——跨桌面 Electron 与移动端 WebView 的 Obsidian 端到端加密同步插件。
-- **运行环境**：Node.js 22+、`pnpm`；目标插件环境 Obsidian `>= 1.5.0`（`isDesktopOnly: false`）。
+- **运行环境**：Node.js 22+、`pnpm`；当前插件要求 Obsidian `>= 1.6.6`（`isDesktopOnly: false`）。
 - **技术栈**：TypeScript 7（`strict`）、esbuild 0.28（输出单文件 CJS `main.js`）、Biome 2、Vitest + `fake-indexeddb`。
 
 ## 2. 强制工程红线（不可违背）
@@ -135,6 +135,7 @@ pnpm build       # 生产构建输出 main.js
 ### v2.x 前置任务
 
 - [x] E01 隐藏文件扫描失败保护、写入版本校验及并发变更补扫。
+- [x] E02 本地索引重置、解绑远端及解除隔离阻断。
 - [x] E03 配置迁移兼容同步范围规则，清理入口明确仅预览。
 - [x] E04 实现分片和多文件有界并发，移动端实机验收仍见 M4.2。
 - [x] E05 协议演进与过渡版本规则见 `docs/design.md` 第 5 节。
@@ -144,3 +145,4 @@ pnpm build       # 生产构建输出 main.js
 - [x] #01 批量删除及修改确认、本地恢复、入站删除确认与提醒开关。
 - [x] #02 未同步与跳过诊断、单文件放行和文件右键快捷操作。
 - [x] #03 A 云端文件对象占用分析与大文件排名，仅预览。
+- [ ] #03 B 真实远端清理待决策，当前版本继续拒绝执行。后续规划见 [开发进度与候选功能](docs/feature-backlog.md)。
