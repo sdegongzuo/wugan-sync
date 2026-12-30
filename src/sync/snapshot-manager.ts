@@ -12,7 +12,9 @@ import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
 import { applyCommit } from "./apply";
 import { reviewBatch } from "./bulk-guard";
+import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
+import { archiveFloor, coversArchive } from "./gc-archive";
 import { commitKey, commits, headKey, required } from "./protocol";
 export const snapshots = "wugan/snapshots/";
 const id = DeviceHead.pipe[0].entries.deviceId;
@@ -75,6 +77,9 @@ export async function createSnapshot(
     snapshot
   );
   const name = key({ ...snapshot, contentHash: await sha256(bytes) });
+  const { sweep } = (await readGcState(e, signal)).state;
+  if (sweep && sweep.expiresAtMs > Date.now())
+    throw new Error("清理进行中，暂不能创建快照");
   checkAbort(signal);
   await remote.put(name, bytes.buffer, "application/octet-stream", { signal });
   checkAbort(signal);
@@ -207,7 +212,10 @@ export async function validSnapshots(
   signal?: AbortSignal
 ) {
   const sets = await commitSets(e, heads, signal);
-  return all.filter((s) => snapshotValid(s, heads, sets));
+  const floor = await archiveFloor(e, signal);
+  return all.filter(
+    (s) => coversArchive(s.seen, floor) && snapshotValid(s, heads, sets)
+  );
 }
 export async function catchup(
   e: SyncEngine,
@@ -219,6 +227,7 @@ export async function catchup(
   salvage?: { affected: string[]; oldSeqs: number[] }
 ) {
   const candidates = await e.remote.list(snapshots, { signal });
+  const floor = await archiveFloor(e, signal);
   const heads = await readHeads(e, list, signal);
   const sets = await commitSets(e, heads, signal);
   type Choice = Pick<
@@ -230,7 +239,11 @@ export async function catchup(
     checkAbort(signal);
     try {
       const snapshot = await loadSnapshot(e, obj, signal);
-      if (!snapshotValid(snapshot, heads, sets)) continue;
+      if (
+        !coversArchive(snapshot.seen, floor) ||
+        !snapshotValid(snapshot, heads, sets)
+      )
+        continue;
       valid.push({
         choice: {
           createdAtMs: snapshot.createdAtMs,
@@ -250,7 +263,11 @@ export async function catchup(
     ? valid.find((item) => item.choice === bestChoice)
     : undefined;
   if (!best) {
-    if (requiredSnapshot || (!list.length && candidates.length))
+    if (
+      requiredSnapshot ||
+      !coversArchive(seen, floor) ||
+      (!list.length && candidates.length)
+    )
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return;
   }

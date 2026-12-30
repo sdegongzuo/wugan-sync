@@ -1083,7 +1083,42 @@ export class Controller implements Actions {
     this.manualTask("正在扫描远端对象…", async (e, signal) => {
       const plan = await manualGC(e, { desktop: this.desktop, signal });
       if (signal.aborted || this.disposed) return;
-      showStorage(this.plugin.app, plan);
+      showStorage(this.plugin.app, plan, async (cancel, onProgress) => {
+        await this.runAction(async (current, lockSignal) => {
+          if (current !== e || !this.desktop || this.disposed)
+            throw new Error("同步仓库已切换");
+          if (this.cycle?.pending) throw new Error("存在待同步变更，请先同步");
+          const controller = new AbortController();
+          const abort = () => controller.abort();
+          if (cancel.aborted || lockSignal.aborted) abort();
+          cancel.addEventListener("abort", abort);
+          lockSignal.addEventListener("abort", abort);
+          try {
+            const signal = controller.signal;
+            const meta = await metadata(current.remote, signal);
+            if (meta.vaultId !== current.session.vaultId)
+              throw new Error("仓库标识不一致");
+            await verifyKeys(meta, current.session.keys);
+            await manualGC(current, {
+              desktop: this.desktop,
+              signal,
+              execute: true,
+              confirmation: plan.confirmation,
+              onProgress,
+            });
+            this.log.add({ level: "info", summary: "已完成手动远端清理" });
+          } catch (err) {
+            this.log.add({
+              level: "warn",
+              summary: "远端清理中止，请重新预览",
+            });
+            throw err;
+          } finally {
+            cancel.removeEventListener("abort", abort);
+            lockSignal.removeEventListener("abort", abort);
+          }
+        });
+      });
       const work =
         plan.blobs.length +
         plan.devices.length +

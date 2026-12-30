@@ -1,15 +1,25 @@
 import { parse } from "valibot";
-import { type BlobRef, ChunkManifest } from "../core/schema";
-import { decode, sha256 } from "../crypto/bytes";
+import { type BlobRef, ChunkManifest, type DeviceHead } from "../core/schema";
+import { decode, sha256, utf8 } from "../crypto/bytes";
 import { open } from "../crypto/envelope";
-import { listDevices, listRetirements, readGcState } from "./devices";
+import type { RemoteObject } from "../remote/store";
+import {
+  devicesRoot,
+  listRetirements,
+  readDeviceProfile,
+  readGcState,
+  retiredRoot,
+} from "./devices";
 import type { SyncEngine } from "./engine";
+import { archiveFloor, archives, coversArchive } from "./gc-archive";
+import { executeSweep, inventory } from "./gc-sweep";
 import { blobKey, headKey, heads, readCommit, required } from "./protocol";
 import {
   loadSnapshot,
   newest,
   readHeads,
   selectSnapshot,
+  snapshotBlockReason,
   snapshots,
   validSnapshots,
 } from "./snapshot-manager";
@@ -42,7 +52,10 @@ type CommitRow = {
   createdAtMs: number;
 };
 type PlanCommit = CommitRow & { kind: "device" | "prune" };
-type Plan = {
+export type Plan = {
+  owners: DeviceHead[];
+  inventory: Map<string, RemoteObject[]>;
+  blocked?: string;
   storage: {
     current: number;
     history: number;
@@ -65,6 +78,9 @@ async function collectPlan(
 ): Promise<Plan> {
   const { remote, state, session } = e;
   const list = (prefix: string) => remote.list(prefix, { signal });
+  const profiles = await list(devicesRoot);
+  const retired = await list(retiredRoot);
+  const archived = await list(archives);
   const headObjects = await list(heads);
   const owners = await readHeads(e, headObjects, signal);
   const snapshotList = await list(snapshots);
@@ -110,9 +126,13 @@ async function collectPlan(
       .sort((a, b) => b.size - a.size || a.path.localeCompare(b.path))
       .slice(0, 10),
   };
-  for (const draft of drafts)
-    for (const blob of draft.blobs)
+  for (const draft of drafts) {
+    for (const op of draft.ops ?? []) await mark(op.baseBlob);
+    for (const blob of draft.blobs) {
+      await mark(blob.baseBlob);
       for (const id of blob.targetBlobIds) marked.add(id);
+    }
+  }
   const loaded = [];
   for (const obj of snapshotList) {
     const snapshot = await loadSnapshot(e, obj, signal);
@@ -157,10 +177,7 @@ async function collectPlan(
   const retirementMap = new Map(
     retirements.map((item) => [item.deviceId, item])
   );
-  const profiles = await listDevices(e, signal);
-  const lastSeen = new Map(
-    profiles.map((item) => [item.deviceId, item.lastSeenAtMs ?? 0])
-  );
+  const floor = await archiveFloor(e, signal);
   const covered = (id: string, seq: number) =>
     !!cover && (cover.seen[id] ?? 0) >= seq;
   const eligible = new Set<string>();
@@ -173,7 +190,11 @@ async function collectPlan(
     } else if (
       recent.length === 3 &&
       recent.every((s) => (s.seen[h.deviceId] ?? 0) >= h.latestSeq) &&
-      now - Math.max(h.updatedAtMs, lastSeen.get(h.deviceId) ?? 0) >
+      now -
+        Math.max(
+          h.updatedAtMs,
+          (await readDeviceProfile(e, h.deviceId, signal))?.lastSeenAtMs ?? 0
+        ) >
         thresholds.zombieDays * day
     ) {
       eligible.add(h.deviceId);
@@ -186,7 +207,11 @@ async function collectPlan(
       now - retirement.retiredAtMs <= thresholds.retiredDays * day
     )
       continue;
-    if (commitRows.some((row) => row.deviceId === id)) eligible.add(id);
+    if (
+      commitRows.some((row) => row.deviceId === id) &&
+      (floor[id] ?? 0) >= (maxSeq.get(id) ?? 0)
+    )
+      eligible.add(id);
   }
   const removedDevices = new Set(
     [...eligible].filter((id) => covered(id, maxSeq.get(id) ?? 0))
@@ -197,7 +222,7 @@ async function collectPlan(
       planCommits.push({ ...row, kind: "device" });
   const headUpdates: { deviceId: string; minRetainedSeq: number }[] = [];
   for (const h of owners) {
-    if (removedDevices.has(h.deviceId)) continue;
+    if (h.deviceId !== e.deviceId || unannounced.has(h.deviceId)) continue;
     const rows = commitRows
       .filter((row) => row.deviceId === h.deviceId)
       .sort((a, b) => a.seq - b.seq);
@@ -209,13 +234,33 @@ async function collectPlan(
       if (row.createdAtMs > now - thresholds.commitDays * day) break;
       boundary = row.seq + 1;
     }
-    if (boundary <= h.minRetainedSeq) continue;
     if (!covered(h.deviceId, boundary - 1)) continue;
-    headUpdates.push({ deviceId: h.deviceId, minRetainedSeq: boundary });
+    if (boundary > h.minRetainedSeq)
+      headUpdates.push({ deviceId: h.deviceId, minRetainedSeq: boundary });
     for (const row of rows)
       if (row.seq < boundary) planCommits.push({ ...row, kind: "prune" });
   }
   const objects = await list("wugan/blobs/");
+  const missingHistory = owners.some(
+    (h) =>
+      commitRows.filter(
+        (row) =>
+          row.deviceId === h.deviceId &&
+          row.seq >= h.minRetainedSeq &&
+          row.seq <= h.latestSeq
+      ).length !==
+      h.latestSeq - h.minRetainedSeq + 1
+  );
+  const present = new Set(objects.map((o) => o.key));
+  const blocked = missingHistory
+    ? "提交历史不连续，已阻止清理"
+    : storage.behind || !coversArchive(seen, floor)
+      ? "本机尚未追上云端，请先同步"
+      : [...unannounced].some((id) => !removedDevices.has(id))
+        ? "存在尚未发布的提交，请先完成同步"
+        : [...marked].some((id) => !present.has(blobKey(id)))
+          ? "云端缺少已引用的文件对象，已阻止清理"
+          : await snapshotBlockReason(e);
   for (const obj of objects) {
     if (!blobPattern.test(obj.key)) continue;
     const id = obj.key.slice("wugan/blobs/".length);
@@ -238,6 +283,17 @@ async function collectPlan(
       .reduce((sum, row) => sum + row.size, 0);
   return {
     blobs: blobCandidates.map((o) => o.key),
+    owners,
+    blocked,
+    inventory: new Map([
+      [heads, headObjects],
+      [snapshots, snapshotList],
+      [commitsRoot, history],
+      ["wugan/blobs/", objects],
+      [devicesRoot, profiles],
+      [retiredRoot, retired],
+      [archives, archived],
+    ]),
     storage,
     devices: [...removedDevices],
     heads: [...removedDevices]
@@ -253,25 +309,46 @@ export async function manualGC(
   options: {
     desktop: boolean;
     execute?: boolean;
+    confirmation?: string;
+    onProgress?: (done: number, total: number) => void;
     signal?: AbortSignal;
     thresholds?: Partial<GcThresholds>;
   }
 ) {
   const { desktop, signal, execute } = options;
-  if (!desktop) throw new Error("Desktop only");
-  if (execute)
-    throw new Error("当前版本仅提供清理预览（Dry-run），真实远端删除尚未开放");
+  if (!desktop || e.mobile) throw new Error("Desktop only");
+  if (execute && !options.confirmation)
+    throw new Error("请先预览并确认清理清单");
   const thresholds = {
     ...defaultThresholds,
     ...(options.thresholds ?? {}),
   };
-  let epoch = 0;
-  try {
-    epoch = (await readGcState(e, signal)).state.epoch;
-  } catch (err) {
-    if (signal?.aborted) throw err;
-  }
+  const gc = await readGcState(e, signal);
+  let epoch = gc.state.epoch;
+  if (execute && gc.state.sweep && gc.state.sweep.expiresAtMs > Date.now())
+    throw new Error("其他设备正在清理");
   const plan = await collectPlan(e, thresholds, Date.now(), signal);
+  const confirmation = await sha256(
+    utf8(
+      JSON.stringify([
+        e.session.vaultId,
+        e.deviceId,
+        epoch,
+        [...plan.inventory.values()].map(inventory),
+        [...plan.blobs].sort(),
+        [...plan.heads].sort(),
+        plan.commits.map((row) => row.key).sort(),
+        plan.headUpdates,
+      ])
+    )
+  );
+  if (execute) {
+    if (options.confirmation !== confirmation)
+      throw new Error("清理清单已变化，请重新预览");
+    if (plan.blocked) throw new Error(plan.blocked);
+    if (options.thresholds) throw new Error("执行清理禁止覆盖保留期限");
+    epoch = await executeSweep(e, plan, epoch, signal, options.onProgress);
+  }
   return {
     blobs: plan.blobs,
     storage: plan.storage,
@@ -281,6 +358,8 @@ export async function manualGC(
     headUpdates: plan.headUpdates,
     bytes: plan.bytes,
     epoch,
-    executed: false,
+    confirmation,
+    blocked: plan.blocked,
+    executed: !!execute,
   };
 }

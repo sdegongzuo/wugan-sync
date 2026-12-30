@@ -875,7 +875,7 @@ export class SettingsTab extends PluginSettingTab {
     if (this.actions.desktop)
       items.push({
         name: "云端存储分析与清理预览",
-        desc: "仅 Dry-run 预览，不执行远端删除。",
+        desc: "预览只读。核对清单并输入「清理」确认后才会永久删除远端对象。",
         render: (setting) => {
           setting.addButton((b) =>
             b.setButtonText("预览清理").onClick(this.actions.clean)
@@ -1104,7 +1104,7 @@ export class SettingsTab extends PluginSettingTab {
     if (a.desktop)
       new Setting(el)
         .setName("云端存储分析与清理预览")
-        .setDesc("仅 Dry-run 预览，不执行远端删除。")
+        .setDesc("预览只读。核对清单并输入「清理」确认后才会永久删除远端对象。")
         .addButton((b) => b.setButtonText("预览清理").onClick(a.clean));
     this.renderAdvanced(el);
   }

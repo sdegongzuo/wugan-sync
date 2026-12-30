@@ -11,7 +11,7 @@ import {
 } from "./bytes";
 
 type Context =
-  | { type: 1 | 3 | 4 | 5 | 6 | 7 | 8 }
+  | { type: 1 | 3 | MetadataType }
   | { type: 2; manifestNonce: Bytes; index: number; total: number };
 const magic = utf8("WGN1");
 export async function nonce(
@@ -89,7 +89,7 @@ export async function open(key: CryptoKey, id: string, c: Context, b: Bytes) {
     )
   );
 }
-export type MetadataType = 4 | 5 | 6 | 7 | 8;
+export type MetadataType = 4 | 5 | 6 | 7 | 8 | 9;
 export async function encodeMetadata(
   key: CryptoKey,
   id: string,

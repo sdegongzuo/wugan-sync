@@ -28,6 +28,7 @@ export interface RemoteStore {
     options?: PutOptions
   ): Promise<RemoteObject>;
   delete(key: string, signal?: AbortSignal, etag?: string): Promise<void>;
+  deleteMany?(keys: string[], signal?: AbortSignal): Promise<void>;
 }
 export class RemoteError extends Error {
   constructor(

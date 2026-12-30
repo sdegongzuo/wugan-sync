@@ -30,7 +30,7 @@ function xml(response: Response): Record<string, unknown> {
   const parsed = parseXml(text, {
     parseTagValue: false,
     trimValues: false,
-    isArray: (k) => k === "Contents",
+    isArray: (k) => k === "Contents" || k === "Deleted",
   });
   if (!isRecord(parsed)) throw new Error("Invalid XML response");
   return parsed;
@@ -65,8 +65,8 @@ export class S3Store implements RemoteStore {
     if ((body?.byteLength ?? 0) > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
     if (
-      /^wugan\/(heads\/|snapshots\/|vault\.json$)/.test(key) ||
-      query.prefix?.startsWith(`${this.prefix}wugan/heads/`)
+      /^wugan\/(heads\/|snapshots\/|gc\/|retired\/|vault\.json$)/.test(key) ||
+      query.prefix?.startsWith(`${this.prefix}wugan/`)
     )
       headers["cache-control"] = "no-cache";
     return retry(async () => {
@@ -252,7 +252,22 @@ export class S3Store implements RemoteStore {
         })
       );
       const deleted = result.DeleteResult;
-      if (!isRecord(deleted) || deleted.Error)
+      if (
+        !isRecord(deleted) ||
+        deleted.Error ||
+        !Array.isArray(deleted.Deleted)
+      )
+        throw new Error("Batch delete incomplete");
+      const confirmed = new Set(
+        deleted.Deleted.map((item) =>
+          isRecord(item) ? xmlText(item.Key) : undefined
+        )
+      );
+      if (
+        keys
+          .slice(i, i + 500)
+          .some((key) => !confirmed.has(this.prefix + validPath(key)))
+      )
         throw new Error("Batch delete incomplete");
     }
   }

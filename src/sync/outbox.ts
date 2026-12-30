@@ -209,7 +209,7 @@ async function publishChunk(
   let gcEpoch = 0;
   if (!retirementFailure) {
     try {
-      gcEpoch = (await readGcState(engine, signal)).state.epoch;
+      gcEpoch = (await waitSweep(engine, signal)).epoch;
     } catch {
       checkAbort(signal);
     }
@@ -630,6 +630,7 @@ async function advance(
   if (!c || !bytes) throw new Error("Missing frozen commit");
   if (row.state === "BlobsUploaded") {
     checkAbort(signal);
+    await waitSweep(engine, signal);
     await assertActive(engine, signal);
     if (!row.commitSent) {
       row.commitSent = true;
@@ -659,6 +660,10 @@ async function advance(
   let etag = "";
   for (let attempt = 0; ; attempt++) {
     if (attempt >= 8) throw new Error("Remote head update conflict");
+    if (attempt > 0) {
+      await settleGcBarrier(engine, row, c, signal);
+      await assertActive(engine, signal);
+    }
     const existing = await remote.get(key, { signal });
     const head =
       existing &&

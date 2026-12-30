@@ -1147,7 +1147,7 @@ async function main() {
     await step(
       7,
       totalSteps,
-      "云端删除、历史版本、回收站、设备管理与 Dry-run 零删除验证",
+      "云端历史、回收站、设备管理、只读预览与确认清理孤立对象",
       async () => {
         await pageA.call(async () => {
           const target =
@@ -1212,6 +1212,17 @@ async function main() {
         );
         await closeAllModals(pageA);
 
+        const orphanKey = `desktop-e2e/wugan/blobs/${"f".repeat(64)}`;
+        const stale = new Date(Date.now() - 38 * 86400000);
+        const beforeKeys = [...s3.objects.keys()];
+        assert(!s3.objects.has(orphanKey), "isolated GC fixture collision");
+        s3.objects.set(orphanKey, {
+          body: Buffer.from("orphan"),
+          etag: '"stale"',
+          lastModified: stale.toUTCString(),
+          lastModifiedIso: stale.toISOString(),
+          contentType: "application/octet-stream",
+        });
         const objectsBeforeGc = s3.objects.size;
         await clearNotices(pageA);
         await pageA.call(() => {
@@ -1228,11 +1239,51 @@ async function main() {
           [],
           { timeoutMs: 15_000, label: "gc-preview response" }
         );
-        await closeAllModals(pageA);
         assert(
           s3.objects.size === objectsBeforeGc,
           `Dry-run GC must not delete remote objects (${objectsBeforeGc} -> ${s3.objects.size})`
         );
+        await pageA.call(() => {
+          const modal = [...document.querySelectorAll(".modal")].find((el) =>
+            el.textContent.includes("云端存储分析与清理预览")
+          );
+          const click = (text) =>
+            [...modal.querySelectorAll("button")]
+              .find((b) => b.textContent === text)
+              .click();
+          click("清理远端…");
+          click("确认永久删除");
+        });
+        assert(s3.objects.has(orphanKey), "missing phrase must block deletion");
+        await pageA.call(() => {
+          const field = document.querySelector(
+            '.modal input[placeholder="清理"]'
+          );
+          field.value = "清理";
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await sleep(600);
+        await pageA.call(() => {
+          [...document.querySelectorAll(".modal button")]
+            .find((b) => b.textContent === "确认永久删除")
+            .click();
+        });
+        await pageA.waitFor(
+          () =>
+            [...document.querySelectorAll(".modal")].some((el) => {
+              if (el.textContent.includes("已完成的删除无法撤销"))
+                throw new Error(el.textContent);
+              return el.textContent.includes("远端清理完成");
+            }),
+          [],
+          { timeoutMs: 20000, label: "manual cleanup" }
+        );
+        assert(
+          !s3.objects.has(orphanKey) &&
+            beforeKeys.every((key) => s3.objects.has(key)),
+          "only stale orphan removed"
+        );
+        await closeAllModals(pageA);
       }
     );
 

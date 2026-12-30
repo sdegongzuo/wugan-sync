@@ -2,6 +2,7 @@ import { parse } from "valibot";
 import { expect, test, vi } from "vitest";
 import { GcState } from "../src/core/schema";
 import { utf8 } from "../src/crypto/bytes";
+import { encodeMetadata } from "../src/crypto/envelope";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
@@ -14,12 +15,12 @@ import {
 } from "../src/sync/devices";
 import { SyncEngine } from "../src/sync/engine";
 import { manualGC } from "../src/sync/gc-manager";
-import { blobKey, commitKey, headKey } from "../src/sync/protocol";
+import { blobKey, commitKey, headKey, readCommit } from "../src/sync/protocol";
 import { createSnapshot } from "../src/sync/snapshot-manager";
 
 const day = 86400000;
 
-test("dry-run reports stale orphans and real execution stays disabled", async () => {
+test("dry-run is read-only, destructive execution requires a matching preview", async () => {
   const { keys, meta } = await createVault("pw");
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-dry");
@@ -46,7 +47,7 @@ test("dry-run reports stale orphans and real execution stays disabled", async ()
   await expect(manualGC(e, { desktop: false })).rejects.toThrow("Desktop");
   r.calls.length = 0;
   await expect(manualGC(e, { desktop: true, execute: true })).rejects.toThrow(
-    "当前版本仅提供清理预览（Dry-run），真实远端删除尚未开放"
+    "请先预览"
   );
   expect(
     r.calls.filter((c) => c.method === "put" || c.method === "delete")
@@ -56,6 +57,21 @@ test("dry-run reports stale orphans and real execution stays disabled", async ()
   const gc = await readGcState(e);
   expect(gc.state.epoch).toBe(0);
   expect(gc.state.sweep).toBeUndefined();
+  const execute = {
+    desktop: true,
+    execute: true,
+    confirmation: plan.confirmation,
+  };
+  await expect(manualGC(e, { ...execute, desktop: false })).rejects.toThrow(
+    "Desktop"
+  );
+  const finished = await manualGC(e, execute);
+  expect(finished.executed).toBe(true);
+  expect(finished.epoch).toBe(1);
+  expect(await r.head(orphan)).toBeNull();
+  expect(await r.head(fresh)).not.toBeNull();
+  expect((await readGcState(e)).state.sweep).toBeUndefined();
+  await expect(manualGC(e, execute)).rejects.toThrow("已变化");
   state.close();
 });
 
@@ -163,19 +179,22 @@ test("dry-run flags 90-day devices after three covering snapshots without cleani
   b.close();
 });
 
-test("dry-run reports retired device heads and commits without deleting", async () => {
+test("archive removes retired heads and commits while preserving snapshot catchup", async () => {
   const { keys, meta } = await createVault("pw");
   const session = { keys, vaultId: meta.vaultId };
   const r = new FakeRemoteStore();
   const a = await StateStore.open("retired-gc-a");
   const b = await StateStore.open("retired-gc-b");
+  const offline = await StateStore.open("archive-offline");
   const disk = { async apply() {} };
   const old = await SyncEngine.open(r, a, session, disk);
   const active = await SyncEngine.open(r, b, session, disk);
   const id = old.deviceId;
+  await active.push("keep.md", utf8("keep"), 1);
+  const sleeper = await SyncEngine.open(r, offline, session, disk);
+  await sleeper.pull();
   await old.push("note.md", utf8("body"), 1);
   await active.pull();
-  await active.push("keep.md", utf8("keep"), 1);
   await createSnapshot(active);
   await retireDevice(active, id);
   const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 8 * day);
@@ -185,15 +204,27 @@ test("dry-run reports retired device heads and commits without deleting", async 
     expect(plan.heads).toEqual([headKey(id)]);
     expect(plan.commits).toEqual([commitKey(id, 1)]);
     expect(plan.executed).toBe(false);
-    await expect(
-      manualGC(active, { desktop: true, execute: true })
-    ).rejects.toThrow("当前版本仅提供清理预览（Dry-run）");
+    expect(await r.head(headKey(id))).not.toBeNull();
+    await manualGC(active, {
+      desktop: true,
+      execute: true,
+      confirmation: plan.confirmation,
+    });
+    await sleeper.pull();
+    expect(offline.files.has("note.md")).toBe(true);
+    offline.close();
   } finally {
     clock.mockRestore();
   }
-  expect(await r.head(headKey(id))).not.toBeNull();
-  expect(await r.head(commitKey(id, 1))).not.toBeNull();
+  expect(await r.head(headKey(id))).toBeNull();
+  expect(await r.head(commitKey(id, 1))).toBeNull();
   expect(await r.head(headKey(active.deviceId))).not.toBeNull();
+  const fresh = await StateStore.open("archive-fresh");
+  await (await SyncEngine.open(r, fresh, session, disk)).pull();
+  expect([...fresh.files.keys()].sort()).toEqual(["keep.md", "note.md"]);
+  await old.pull();
+  expect(old.deviceId).not.toBe(id);
+  fresh.close();
   a.close();
   b.close();
 });
@@ -221,16 +252,20 @@ test("dry-run reports active device old commits without writing", async () => {
     desktop: true,
     thresholds,
   });
-  expect(plan.headUpdates).toEqual([{ deviceId: id, minRetainedSeq: 2 }]);
-  expect(plan.commits).toEqual([commitKey(id, 1)]);
+  expect(plan.headUpdates).toEqual([]);
+  expect(plan.commits).toEqual([]);
+  const own = await manualGC(old, { desktop: true, thresholds });
+  expect(own.headUpdates).toEqual([{ deviceId: id, minRetainedSeq: 2 }]);
+  expect(own.commits).toEqual([commitKey(id, 1)]);
   expect(plan.executed).toBe(false);
   await expect(
     manualGC(active, {
       desktop: true,
       thresholds,
       execute: true,
+      confirmation: plan.confirmation,
     })
-  ).rejects.toThrow("当前版本仅提供清理预览（Dry-run）");
+  ).rejects.toThrow("禁止覆盖");
   const head = await r.get(headKey(id));
   if (!head) throw new Error("missing head");
   const parsed = JSON.parse(new TextDecoder().decode(head.body)) as {
@@ -287,6 +322,222 @@ test("dry-run requires one covering snapshot for every removed device", async ()
   stateC.close();
 });
 
+test.each(["head", "abort", "lease", "stale", "busy", "unsupported", "mobile"])(
+  "GC fails closed on %s",
+  async (mode) => {
+    const { keys, meta } = await createVault("pw");
+    const r = new FakeRemoteStore();
+    const state = await StateStore.open(`guard-${mode}`);
+    const e = await SyncEngine.open(
+      r,
+      state,
+      { keys, vaultId: meta.vaultId },
+      { async apply() {} }
+    );
+    const key = blobKey("c".repeat(64));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 38 * day);
+    try {
+      await r.put(key, utf8("old").buffer, "binary");
+    } finally {
+      clock.mockRestore();
+    }
+    const controller = new AbortController();
+    const take = () =>
+      updateGcState(e, (g) => ({
+        ...g,
+        sweep: {
+          owner: "other",
+          token: "foreign",
+          startedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 600000,
+        },
+      }));
+    if (mode === "busy") await take();
+    const plan = await manualGC(e, { desktop: true });
+    if (mode === "stale") await r.put(key, utf8("fresh").buffer, "binary");
+    const put = r.put.bind(r);
+    let injected = false;
+    r.put = async (...args) => {
+      if (mode === "unsupported" && args[0].startsWith("wugan/gc/check-"))
+        return put(args[0], args[1], args[2]);
+      const result = await put(...args);
+      if (!injected && args[0] === gcStateKey) {
+        injected = true;
+        if (mode === "abort") controller.abort();
+        if (mode === "head")
+          await put(headKey("new"), utf8("{}").buffer, "application/json");
+        if (mode === "lease") await take();
+      }
+      return result;
+    };
+    await expect(
+      manualGC(
+        mode === "mobile"
+          ? await SyncEngine.open(r, state, e.session, e.disk, true)
+          : e,
+        {
+          desktop: true,
+          execute: true,
+          signal: controller.signal,
+          confirmation: plan.confirmation,
+        }
+      )
+    ).rejects.toThrow();
+    expect(await r.head(key)).not.toBeNull();
+    expect(
+      r.calls.filter(
+        (c) => c.method === "delete" && !c.key.startsWith("wugan/gc/check-")
+      )
+    ).toEqual([]);
+    if (mode === "unsupported" || mode === "mobile")
+      expect(await r.head(gcStateKey)).toBeNull();
+    expect((await readGcState(e)).state.sweep?.token).toBe(
+      mode === "lease" || mode === "busy" ? "foreign" : undefined
+    );
+    state.close();
+  }
+);
+
+test("owner advances its retained boundary via CAS before pruning and resumes a failed sweep", async () => {
+  const { keys, meta } = await createVault("pw");
+  const r = new FakeRemoteStore();
+  const state = await StateStore.open("gc-owner");
+  const session = { keys, vaultId: meta.vaultId };
+  const e = await SyncEngine.open(r, state, session, { async apply() {} });
+  const id = e.deviceId;
+  const now = Date.now();
+  await e.push("live.md", utf8("live"), now - 40 * day);
+  for (let seq = 2; seq <= 1002; seq++) {
+    const c = {
+      formatVersion: 1,
+      deviceId: id,
+      vaultId: meta.vaultId,
+      seq,
+      seen: { [id]: seq - 1 },
+      createdAtMs: now - 35 * day,
+      ops: [],
+    };
+    const bytes = await encodeMetadata(keys.metaKey, meta.vaultId, 4, c);
+    await r.put(commitKey(id, seq), bytes.buffer, "binary");
+  }
+  const first = await r.get(commitKey(id, 1));
+  if (!first) throw new Error("missing first commit");
+  const c = await readCommit(session, new Uint8Array(first.body), id, 1);
+  const bytes = await encodeMetadata(keys.metaKey, meta.vaultId, 4, {
+    ...c,
+    createdAtMs: now - 35 * day,
+  });
+  await r.put(commitKey(id, 1), bytes.buffer, "binary");
+  const head = {
+    deviceId: id,
+    formatVersion: 1,
+    latestSeq: 1002,
+    minRetainedSeq: 1,
+    updatedAtMs: now,
+  };
+  await r.put(
+    headKey(id),
+    utf8(JSON.stringify(head)).buffer,
+    "application/json"
+  );
+  await state.commit({ seen: { [id]: 1002 } });
+  await createSnapshot(e);
+  const plan = await manualGC(e, { desktop: true });
+  expect(plan.commits).toEqual([commitKey(id, 1), commitKey(id, 2)]);
+  const remove = r.delete.bind(r);
+  r.delete = async (key, ...args) => {
+    const obj = await r.get(headKey(id));
+    expect(JSON.parse(new TextDecoder().decode(obj?.body)).minRetainedSeq).toBe(
+      3
+    );
+    if (key === commitKey(id, 2)) throw new Error("interrupted");
+    await remove(key, ...args);
+  };
+  await expect(
+    manualGC(e, {
+      desktop: true,
+      execute: true,
+      confirmation: plan.confirmation,
+    })
+  ).rejects.toThrow("interrupted");
+  r.delete = remove;
+  const retry = await manualGC(e, { desktop: true });
+  expect(retry.commits).toEqual([commitKey(id, 2)]);
+  await manualGC(e, {
+    desktop: true,
+    execute: true,
+    confirmation: retry.confirmation,
+  });
+  expect(await r.list(`wugan/commits/${id}/`)).toHaveLength(1000);
+  const next = await StateStore.open("gc-after-prune");
+  await (await SyncEngine.open(r, next, session, { async apply() {} })).pull();
+  expect(next.files.has("live.md")).toBe(true);
+  next.close();
+  state.close();
+}, 30000);
+test("bulk delete stops after 500 on cancellation and rechecks the next batch", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("gc-batches");
+  const engine = await SyncEngine.open(
+    remote,
+    state,
+    { keys, vaultId: meta.vaultId },
+    { async apply() {} }
+  );
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 40 * day);
+  try {
+    for (let i = 0; i < 501; i++)
+      await remote.put(
+        blobKey(i.toString(16).padStart(64, "0")),
+        utf8("orphan").buffer,
+        "binary"
+      );
+  } finally {
+    now.mockRestore();
+  }
+  const controller = new AbortController();
+  const plan = await manualGC(engine, { desktop: true });
+  expect(plan.blobs).toHaveLength(501);
+  const batches: number[] = [];
+  Object.assign(remote, {
+    async deleteMany(batch: string[]) {
+      batches.push(batch.length);
+      for (const key of batch) await remote.delete(key);
+    },
+  });
+  await expect(
+    manualGC(engine, {
+      desktop: true,
+      execute: true,
+      signal: controller.signal,
+      confirmation: plan.confirmation,
+      onProgress(done) {
+        if (done === 500) controller.abort();
+      },
+    })
+  ).rejects.toThrow();
+  expect(batches).toEqual([500]);
+  expect((await readGcState(engine)).state.sweep).toBeUndefined();
+  const last = await manualGC(engine, { desktop: true });
+  expect(last.blobs).toHaveLength(1);
+  const original = remote.head.bind(remote);
+  remote.head = async (key, signal) => {
+    if (key === last.blobs[0])
+      await remote.put(key, utf8("changed").buffer, "binary");
+    return original(key, signal);
+  };
+  await expect(
+    manualGC(engine, {
+      desktop: true,
+      execute: true,
+      confirmation: last.confirmation,
+    })
+  ).rejects.toThrow("对象已变化");
+  expect(batches).toEqual([500]);
+  expect(await original(last.blobs[0])).not.toBeNull();
+  state.close();
+});
 test("publish waits for an active sweep before writing head", async () => {
   const { keys, meta } = await createVault("pw");
   const r = new FakeRemoteStore();

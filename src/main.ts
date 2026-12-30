@@ -92,7 +92,7 @@ export default class WuganSyncPlugin extends Plugin {
     if (controller.desktop) {
       this.addCommand({
         id: "gc-preview",
-        name: "手动清理 Dry-run",
+        name: "云端存储分析与手动清理（先预览）",
         callback: controller.clean,
       });
     }

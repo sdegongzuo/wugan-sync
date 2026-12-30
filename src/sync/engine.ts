@@ -19,6 +19,7 @@ import {
   writeOwnProfile,
 } from "./devices";
 import { foldCommits, orderCommits } from "./fold";
+import { archiveFloor, coversArchive } from "./gc-archive";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
   blobKey,
@@ -42,14 +43,19 @@ export class SyncEngine {
   bulkGuard?: BulkGuard;
   private busy = false;
   private checkedEmptyHeads = false;
+  private lastHeadKeys?: Set<string>;
+  private archiveCheckedAt = 0;
   private constructor(
     readonly remote: RemoteStore,
     readonly state: StateStore,
     readonly session: VaultSession,
     public deviceId: string,
     readonly disk: Disk,
-    readonly chunkWidth: 2 | 4
+    readonly mobile: boolean
   ) {}
+  get chunkWidth(): 2 | 4 {
+    return this.mobile ? 2 : 4;
+  }
   static async open(
     remote: RemoteStore,
     state: StateStore,
@@ -66,7 +72,7 @@ export class SyncEngine {
       session,
       await state.deviceId(),
       disk,
-      mobile ? 2 : 4
+      mobile
     );
   }
   private async exclusive<T>(run: () => Promise<T>) {
@@ -453,9 +459,19 @@ export class SyncEngine {
           (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
         );
         const fetched = await readHeads(this, changedHeads, signal);
-        const gap = fetched.some(
-          (h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1
-        );
+        const headKeys = new Set(listHeads.map((o) => o.key));
+        const checkArchives =
+          !this.lastHeadKeys ||
+          Math.abs(Date.now() - this.archiveCheckedAt) >= 86400000 ||
+          [...this.lastHeadKeys].some((key) => !headKeys.has(key));
+        const archivedGap =
+          checkArchives &&
+          !fresh &&
+          !retired &&
+          !coversArchive(seen, await archiveFloor(this, signal));
+        const gap =
+          archivedGap ||
+          fetched.some((h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1);
         if (retired) {
           const affected = this.affectedPaths(oldOutbox);
           await catchup(
@@ -488,6 +504,8 @@ export class SyncEngine {
             etags = (await state.getHeadEtags()) ?? {};
           }
         }
+        if (checkArchives) this.archiveCheckedAt = Date.now();
+        this.lastHeadKeys = headKeys;
         const queue: Commit[] = [];
         let changed = false;
         for (const obj of listHeads) {

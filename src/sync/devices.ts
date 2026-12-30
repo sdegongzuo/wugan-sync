@@ -209,6 +209,8 @@ export async function readGcState(
   signal?: AbortSignal
 ): Promise<GcStateRecord> {
   const obj = await e.remote.get(gcStateKey, { signal });
+  if (obj && (!obj.etag || obj.etag.startsWith("W/")))
+    throw new Error("清理状态缺少强 ETag");
   if (!obj)
     return {
       state: parse(GcState, {
