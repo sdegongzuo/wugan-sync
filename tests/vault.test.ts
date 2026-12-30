@@ -698,3 +698,297 @@ test("isolated collisions keep ignored source paths protected", async () => {
     "Protected local path"
   );
 });
+
+function folderVault(
+  initial: Record<string, string>,
+  extraFolders: string[] = [],
+  hiddenOnDisk: string[] = []
+) {
+  type FakeFile = {
+    path: string;
+    stat: { mtime: number; size: number };
+    data: Bytes;
+  };
+  type FakeFolder = { path: string; children: (FakeFile | FakeFolder)[] };
+  const files = new Map<string, FakeFile>();
+  const folders = new Set<string>();
+  const hidden = new Set<string>(hiddenOnDisk);
+  const ensureParents = (p: string) => {
+    const parts = p.split("/");
+    parts.pop();
+    let dir = "";
+    for (const part of parts) {
+      dir = dir ? `${dir}/${part}` : part;
+      folders.add(dir);
+    }
+  };
+  for (const dir of extraFolders) {
+    ensureParents(`${dir}/_`);
+    folders.add(dir);
+  }
+  for (const [path, text] of Object.entries(initial)) {
+    const data = utf8(text);
+    ensureParents(path);
+    files.set(path, { path, stat: { mtime: 1, size: data.length }, data });
+  }
+  for (const h of hidden) ensureParents(h);
+  const folderObj = (dir: string): FakeFolder => {
+    const prefix = `${dir}/`;
+    const children: (FakeFile | FakeFolder)[] = [];
+    for (const file of files.values()) {
+      if (
+        file.path.startsWith(prefix) &&
+        !file.path.slice(prefix.length).includes("/")
+      )
+        children.push(file);
+    }
+    for (const sub of folders) {
+      if (sub.startsWith(prefix) && !sub.slice(prefix.length).includes("/"))
+        children.push({ path: sub, children: [] });
+    }
+    return { path: dir, children };
+  };
+  const trashed: string[] = [];
+  const adapter = {
+    list: async (dir: string) => {
+      const prefix = dir ? `${dir}/` : "";
+      const outFiles: string[] = [];
+      const outFolders = new Set<string>();
+      for (const path of [...files.keys(), ...hidden]) {
+        if (dir === "" && !path.includes("/")) outFiles.push(path);
+        else if (dir && path.startsWith(prefix)) {
+          const rest = path.slice(prefix.length);
+          if (!rest.includes("/")) outFiles.push(path);
+          else outFolders.add(`${dir}/${rest.split("/")[0]}`);
+        }
+      }
+      for (const sub of folders) {
+        if (dir === "" && !sub.includes("/")) outFolders.add(sub);
+        else if (dir && sub.startsWith(prefix)) {
+          const rest = sub.slice(prefix.length);
+          if (!rest.includes("/")) outFolders.add(sub);
+          else outFolders.add(`${dir}/${rest.split("/")[0]}`);
+        }
+      }
+      return { files: outFiles, folders: [...outFolders] };
+    },
+    stat: async (p: string) => {
+      const f = files.get(p);
+      if (f)
+        return {
+          type: "file",
+          mtime: f.stat.mtime,
+          ctime: 0,
+          size: f.stat.size,
+        };
+      if (hidden.has(p)) return { type: "file", mtime: 1, ctime: 0, size: 1 };
+      if (p === "" || folders.has(p))
+        return { type: "folder", mtime: 0, ctime: 0, size: 0 };
+      return null;
+    },
+  };
+  const vault = {
+    configDir: ".obsidian",
+    adapter,
+    getFiles: () => [...files.values()],
+    getAbstractFileByPath: (p: string): FakeFile | FakeFolder | null =>
+      files.get(p) ?? (folders.has(p) ? folderObj(p) : null),
+    rename: async (item: FakeFile | FakeFolder, to: string) => {
+      if ("stat" in item) {
+        files.delete(item.path);
+        ensureParents(to);
+        item.path = to;
+        files.set(to, item);
+      }
+    },
+    readBinary: async (file: FakeFile) => file.data.slice().buffer,
+    createFolder: async (p: string) => {
+      folders.add(p);
+    },
+    createBinary: async (
+      p: string,
+      buffer: ArrayBuffer,
+      options?: { mtime?: number }
+    ) => {
+      const data = new Uint8Array(buffer);
+      ensureParents(p);
+      const file: FakeFile = {
+        path: p,
+        stat: { mtime: options?.mtime ?? 0, size: data.length },
+        data,
+      };
+      files.set(p, file);
+      return file;
+    },
+    modifyBinary: async (
+      file: FakeFile,
+      buffer: ArrayBuffer,
+      options?: { mtime?: number }
+    ) => {
+      file.data = new Uint8Array(buffer);
+      file.stat = { mtime: options?.mtime ?? 0, size: file.data.length };
+    },
+    process: async (
+      file: FakeFile,
+      fn: (text: string) => string,
+      options?: { mtime?: number }
+    ) => {
+      const next = utf8(fn(decode(file.data)));
+      file.data = next;
+      file.stat = { mtime: options?.mtime ?? 0, size: next.length };
+    },
+    on: () => ({}),
+  };
+  const app = {
+    vault,
+    workspace: { getActiveFile: () => null },
+    fileManager: {
+      trashFile: async (item: FakeFile | FakeFolder) => {
+        trashed.push(item.path);
+        if ("stat" in item) files.delete(item.path);
+        else folders.delete(item.path);
+      },
+    },
+  } as unknown as App;
+  return { app, files, folders, hidden, trashed };
+}
+
+test("delete and rename prune empty parent folders while preserving non-empty, hidden, ignored and unrelated folders", async () => {
+  const local = folderVault(
+    {
+      "a/b/c.md": "nested",
+      "keep/sub/only.md": "only",
+      "keep/stay.md": "stay",
+      "with-hidden/note.md": "note",
+      "old/deep/move.md": "move",
+      "dir/sub/case.md": "case",
+      "private/allowed.md": "allowed",
+    },
+    ["standalone-empty"],
+    ["with-hidden/.gitkeep"]
+  );
+  const d = new VaultAdapter(local.app);
+  d.setScope(
+    createScopePolicy({
+      ignorePrefixes: ["private"],
+      allowPaths: ["private/allowed.md"],
+    })
+  );
+  await d.scanHidden();
+
+  await d.apply({ kind: "delete", path: "a/b/c.md" });
+  expect(local.files.has("a/b/c.md")).toBe(false);
+  expect(local.folders.has("a/b")).toBe(false);
+  expect(local.folders.has("a")).toBe(false);
+  expect(local.folders.has("standalone-empty")).toBe(true);
+
+  await d.apply({ kind: "delete", path: "keep/sub/only.md" });
+  expect(local.folders.has("keep/sub")).toBe(false);
+  expect(local.folders.has("keep")).toBe(true);
+
+  await d.apply({ kind: "delete", path: "with-hidden/note.md" });
+  expect(local.files.has("with-hidden/note.md")).toBe(false);
+  expect(local.folders.has("with-hidden")).toBe(true);
+
+  await d.apply({
+    kind: "rename",
+    from: "old/deep/move.md",
+    to: "moved/move.md",
+  });
+  expect(local.files.has("moved/move.md")).toBe(true);
+  expect(local.folders.has("old/deep")).toBe(false);
+  expect(local.folders.has("old")).toBe(false);
+
+  await d.apply({
+    kind: "rename",
+    from: "dir/sub/case.md",
+    to: "Dir/case.md",
+  });
+  expect(local.files.has("Dir/case.md")).toBe(true);
+  expect(local.folders.has("dir/sub")).toBe(false);
+  expect(local.folders.has("dir")).toBe(true);
+
+  await d.apply({ kind: "delete", path: "private/allowed.md" });
+  expect(local.files.has("private/allowed.md")).toBe(false);
+  expect(local.folders.has("private")).toBe(true);
+});
+
+test("folder prune failure does not fail delete and isolated folders are never pruned", async () => {
+  const local = folderVault({
+    "faildir/a.md": "a",
+    "docs (冲突隔离)/sub/note.md": "note",
+  });
+  const store = await StateStore.open("vault-prune-safety");
+  await store.setIsolations({ "docs (冲突隔离)": "docs" });
+  const d = new VaultAdapter(local.app, store);
+  await d.load();
+  await d.scanHidden();
+
+  const origTrash = local.app.fileManager.trashFile;
+  local.app.fileManager.trashFile = async (item) => {
+    if (item.path === "faildir") throw new Error("EPERM");
+    return origTrash(item);
+  };
+  await expect(
+    d.apply({ kind: "delete", path: "faildir/a.md" })
+  ).resolves.toBeUndefined();
+  expect(local.files.has("faildir/a.md")).toBe(false);
+  expect(local.folders.has("faildir")).toBe(true);
+
+  await d.apply({ kind: "delete", path: "docs (冲突隔离)/sub/note.md" });
+  expect(local.files.has("docs (冲突隔离)/sub/note.md")).toBe(false);
+  expect(local.folders.has("docs (冲突隔离)/sub")).toBe(true);
+  expect(local.folders.has("docs (冲突隔离)")).toBe(true);
+  store.close();
+});
+
+test("deleting a folder on device A removes its files and empty folders on device B", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = () => new AbortController().signal;
+
+  const vaultA = folderVault({
+    "project/sub/one.md": "one",
+    "project/two.md": "two",
+    "keep.md": "keep",
+  });
+  const vaultB = folderVault({}, ["local-empty"]);
+  const storeA = await StateStore.open("prune-sync-a");
+  const storeB = await StateStore.open("prune-sync-b");
+  const diskA = new VaultAdapter(vaultA.app, storeA);
+  const diskB = new VaultAdapter(vaultB.app, storeB);
+  await diskA.scanHidden();
+  await diskB.scanHidden();
+  const engineA = await SyncEngine.open(remote, storeA, session, diskA);
+  const engineB = await SyncEngine.open(remote, storeB, session, diskB);
+  const cycleA = new Cycle(engineA, diskA);
+  const cycleB = new Cycle(engineB, diskB);
+
+  await cycleA.run(signal());
+  await cycleB.run(signal());
+  expect(vaultB.files.has("project/sub/one.md")).toBe(true);
+  expect(vaultB.folders.has("project/sub")).toBe(true);
+  expect(vaultB.folders.has("project")).toBe(true);
+
+  vaultA.files.delete("project/sub/one.md");
+  vaultA.files.delete("project/two.md");
+  vaultA.folders.delete("project/sub");
+  vaultA.folders.delete("project");
+  cycleA.notify("project/sub/one.md");
+  cycleA.notify("project/two.md");
+
+  expect((await cycleA.run(signal())).pushed).toBe(2);
+  const syncedB = await cycleB.run(signal());
+  expect(syncedB.pulled).toBe(1);
+  expect(syncedB.pushed).toBe(0);
+  expect(vaultB.files.has("project/sub/one.md")).toBe(false);
+  expect(vaultB.files.has("project/two.md")).toBe(false);
+  expect(vaultB.folders.has("project/sub")).toBe(false);
+  expect(vaultB.folders.has("project")).toBe(false);
+  expect(vaultB.folders.has("local-empty")).toBe(true);
+  expect(vaultB.files.has("keep.md")).toBe(true);
+  expect((await cycleB.run(signal())).pushed).toBe(0);
+  storeA.close();
+  storeB.close();
+});

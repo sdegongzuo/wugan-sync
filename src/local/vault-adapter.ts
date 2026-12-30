@@ -595,6 +595,65 @@ export class VaultAdapter implements Disk {
         await this.app.vault.createFolder(dir);
     }
   }
+  private async pruneEmptyParents(path: string, keepPath?: string) {
+    if (!this.app.fileManager?.trashFile) return;
+    const keep = keepPath?.toLowerCase();
+    const adapter = this.app.vault.adapter as unknown as
+      | {
+          list?: (
+            dir: string
+          ) => Promise<{ files?: string[]; folders?: string[] }>;
+        }
+      | undefined;
+    const parts = path.split("/");
+    parts.pop();
+    while (parts.length > 0) {
+      const dir = parts.join("/");
+      parts.pop();
+      if (
+        !dir ||
+        this.concealed(dir) ||
+        this.ignored(dir) ||
+        this.insideIsolation(dir) ||
+        [...this.isolations.keys()].some(
+          (key) => key === dir || key.startsWith(`${dir}/`)
+        ) ||
+        keep?.startsWith(`${dir.toLowerCase()}/`)
+      )
+        return;
+      const folder = this.app.vault.getAbstractFileByPath(dir);
+      if (!folder || "stat" in folder) return;
+      const typed = folder as TAbstractFile & {
+        children?: unknown[];
+        isRoot?: () => boolean;
+      };
+      if (typed.isRoot?.()) return;
+      const hasChildrenList = Array.isArray(typed.children);
+      const hasIndexedChildren = () =>
+        Array.isArray(typed.children) && typed.children.length > 0;
+      if (hasIndexedChildren()) return;
+      try {
+        if (typeof adapter?.list === "function") {
+          const listed = await adapter.list(folder.path);
+          if (
+            (listed.files?.length ?? 0) > 0 ||
+            (listed.folders?.length ?? 0) > 0
+          )
+            return;
+        } else if (!hasChildrenList) return;
+        if (
+          this.app.vault
+            .getFiles?.()
+            .some((f) => normalizeSyncPath(f.path).path.startsWith(`${dir}/`))
+        )
+          return;
+        if (hasIndexedChildren()) return;
+        await this.app.fileManager.trashFile(folder);
+      } catch {
+        return;
+      }
+    }
+  }
   private setHiddenSnapshotEntry(
     path: string,
     stat: { type: string; mtime: number; size: number } | null
@@ -666,6 +725,7 @@ export class VaultAdapter implements Disk {
         if (!this.concealed(path))
           await this.refreshHiddenSnapshotEntry(target);
       } else this.removeHiddenSnapshot(path);
+      if (!this.concealed(path)) await this.pruneEmptyParents(path, target);
       return;
     }
     if (!content) throw new Error("Missing content");
@@ -720,7 +780,10 @@ export class VaultAdapter implements Disk {
     )
       throw new Error("Local file changed");
     if (op.kind === "delete") {
-      if (file) await this.app.fileManager.trashFile(file);
+      if (file) {
+        await this.app.fileManager.trashFile(file);
+        await this.pruneEmptyParents(path);
+      }
       return;
     }
     if (op.kind === "rename") {
@@ -740,6 +803,7 @@ export class VaultAdapter implements Disk {
           await vault.rename(file, path);
         throw e;
       }
+      await this.pruneEmptyParents(path, target);
       return;
     }
     if (!content) throw new Error("Missing content");
