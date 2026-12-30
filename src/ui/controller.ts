@@ -1310,7 +1310,10 @@ export class Controller implements Actions {
         } finally {
           await this.restart(engine);
         }
-      }
+      },
+      this.settings.provider === "oss"
+        ? "请勿在多台设备上同时修改口令。使用阿里云 OSS 时，后一次修改可能覆盖前一次。"
+        : ""
     ).open();
   };
   private manualFail(progress: ProgressNotice, err: unknown) {
