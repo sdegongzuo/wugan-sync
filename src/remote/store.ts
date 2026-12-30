@@ -15,7 +15,7 @@ export interface RemoteStore {
   readonly supportsPutIfMatch?: boolean;
   list(
     prefix: string,
-    options?: Options & { startAfter?: string }
+    options?: Options & { startAfter?: string; maxKeys?: number }
   ): Promise<RemoteObject[]>;
   head(key: string, signal?: AbortSignal): Promise<RemoteObject | null>;
   get(

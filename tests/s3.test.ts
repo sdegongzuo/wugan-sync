@@ -186,3 +186,21 @@ test("queued cancellation releases capacity", async () => {
   await first;
   expect(await lane.run(async () => 3)).toBe(3);
 });
+
+test("connection inspection bounds OSS listing to one page and checks vault metadata", async () => {
+  const { inspectTarget } = await import("../src/sync/connectivity");
+  const calls: RequestUrlParam[] = [];
+  const remote = new S3Store({ ...config, provider: "oss" }, async (req) => {
+    calls.push(req);
+    if (req.method === "HEAD") return response();
+    return response(
+      200,
+      "<ListBucketResult><Contents><Key>wugan/a</Key><ETag>tag</ETag><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken></ListBucketResult>"
+    );
+  });
+  expect(await inspectTarget(remote)).toBe("existing");
+  expect(calls.map((r) => r.method)).toEqual(["GET", "HEAD"]);
+  const query = new URL(calls[0].url).searchParams;
+  expect(query.get("max-keys")).toBe("1");
+  expect(query.get("prefix")).toBe("wugan/");
+});

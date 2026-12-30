@@ -34,12 +34,17 @@ export class FakeRemoteStore implements RemoteStore {
   }
   list(
     key: string,
-    { signal, startAfter = "" }: Options & { startAfter?: string } = {}
+    {
+      signal,
+      startAfter = "",
+      maxKeys,
+    }: Options & { startAfter?: string; maxKeys?: number } = {}
   ) {
     return this.execute({ method: "list", key, startAfter }, signal, () =>
       [...this.objects.keys()]
         .filter((k) => k.startsWith(key) && k > startAfter)
         .sort()
+        .slice(0, maxKeys)
         .map((k) => this.info(k) as RemoteObject)
     );
   }

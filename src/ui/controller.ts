@@ -1097,7 +1097,10 @@ export class Controller implements Actions {
       };
     } catch (err) {
       if (controller.signal.aborted)
-        return { ok: false, message: "连接超时，请检查网络或服务地址" };
+        return {
+          ok: false,
+          message: "连接测试超时（15 秒），请检查网络或服务地址",
+        };
       return { ok: false, message: connectionError(err) };
     } finally {
       window.clearTimeout(timer);

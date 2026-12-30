@@ -119,7 +119,11 @@ export class WebDavStore implements RemoteStore {
   }
   async list(
     prefix: string,
-    { signal, startAfter = "" }: Options & { startAfter?: string } = {}
+    {
+      signal,
+      startAfter = "",
+      maxKeys,
+    }: Options & { startAfter?: string; maxKeys?: number } = {}
   ) {
     validPath(prefix);
     const todo = [prefix.slice(0, prefix.lastIndexOf("/") + 1)];
@@ -210,6 +214,8 @@ export class WebDavStore implements RemoteStore {
           );
       }
       if (!self) throw new Error("Incomplete WebDAV listing");
+      if (maxKeys !== undefined && out.length >= maxKeys)
+        return out.slice(0, maxKeys);
     }
     return out.sort((a, b) => (a.key < b.key ? -1 : 1));
   }

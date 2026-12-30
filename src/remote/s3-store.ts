@@ -123,13 +123,24 @@ export class S3Store implements RemoteStore {
   }
   async list(
     prefix: string,
-    { signal, startAfter }: Options & { startAfter?: string } = {}
+    {
+      signal,
+      startAfter,
+      maxKeys,
+    }: Options & { startAfter?: string; maxKeys?: number } = {}
   ) {
     const query: Fields = {
       "list-type": "2",
       prefix: this.prefix + validPath(prefix),
     };
-    if (this.config.provider === "oss") query["max-keys"] = "1000";
+    if (
+      maxKeys !== undefined &&
+      (!Number.isSafeInteger(maxKeys) || maxKeys < 1)
+    )
+      throw new RangeError("Invalid maxKeys");
+    if (maxKeys !== undefined)
+      query["max-keys"] = String(Math.min(maxKeys, 1000));
+    else if (this.config.provider === "oss") query["max-keys"] = "1000";
     if (startAfter) query["start-after"] = this.prefix + validPath(startAfter);
     const out: RemoteObject[] = [];
     const tokens = new Set<string>();
@@ -165,11 +176,15 @@ export class S3Store implements RemoteStore {
           modifiedAtMs: Date.parse(lastModified),
         });
       }
+      if (maxKeys !== undefined && out.length >= maxKeys)
+        return out.slice(0, maxKeys);
       if (truncated === "false") return out;
       const token = xmlText(page.NextContinuationToken);
       if (!token || tokens.has(token))
         throw new Error("Invalid continuation token");
       tokens.add(token);
+      if (maxKeys !== undefined)
+        query["max-keys"] = String(Math.min(maxKeys - out.length, 1000));
       delete query["start-after"];
       query["continuation-token"] = token;
     }
