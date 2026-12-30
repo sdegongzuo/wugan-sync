@@ -19,7 +19,9 @@
 | 存储类型     | 标准存储                                                                         |
 | 读写权限     | 私有                                                                             |
 | 阻止公共访问 | 开启                                                                             |
-| 版本控制     | 不需要，按需开启即可                                                             |
+| 版本控制     | 必须保持未开启，已暂停也不符合要求                                               |
+
+> **请在 OSS 控制台核对版本控制状态。** [阿里云 PutObject 文档](https://help.aliyun.com/zh/oss/developer-reference/putobject)说明，已开启或已暂停版本控制的桶会忽略 `x-oss-forbid-overwrite`，多设备同时初始化时可能互相覆盖。测试连接不会检测该设置。新建仓库请使用从未开启版本控制的桶。已有仓库请先备份，避免多端同时初始化，勿直接删除原桶或切换到空桶。
 
 创建完成后记录两项信息：
 
@@ -60,7 +62,7 @@
     },
     {
       "Effect": "Allow",
-      "Action": ["oss:GetObject", "oss:PutObject", "oss:DeleteObject"],
+      "Action": ["oss:GetObject", "oss:PutObject"],
       "Resource": ["acs:oss:*:*:my-wugan-sync/*"]
     }
   ]
@@ -72,7 +74,7 @@
 说明：
 
 - `oss:ListObjects` 用于列出远端对象，`oss:GetObject` 用于读取与 HEAD，`oss:PutObject` 用于上传与创建初始化文件。
-- `oss:DeleteObject` 仅用于桌面端手动清理或 v2 自动清理，日常同步不会删除远端对象；不需要清理时可以不授予。
+- 日常同步和当前版本的只读清理预览都不需要 `oss:DeleteObject`。
 - 如果把授权限定到某个目录前缀，需要同时覆盖该前缀下的对象路径。
 - 插件不使用 S3 Multipart Upload，无需额外授权分片相关接口。
 
@@ -80,17 +82,16 @@
 
 打开 Obsidian **设置 → Wugan Sync**，按下表填写：
 
-| 设置项                            | 填写内容                               | 说明                                                                            |
-| --------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------- |
-| 服务商                            | 阿里云 OSS                             | 使用阿里云 OSS V4 签名                                                          |
-| 服务地址（含 https://，不含桶名） | `https://oss-cn-hangzhou.aliyuncs.com` | 必须是 `https://`，不能带 Bucket 名、路径、查询参数                             |
-| 区域（OSS 示例 cn-hangzhou）      | `cn-hangzhou`                          | 填地域 ID，不是「华东1（杭州）」这样的显示名                                    |
-| 存储桶                            | `my-wugan-sync`                        | 只填 Bucket 名称                                                                |
-| 远端目录前缀（可选）              | 留空，或如 `wugan-sync`                | 留空时对象写到 `wugan/...`；填写后写到 `wugan-sync/wugan/...`                   |
-| Access Key ID                     | RAM 用户的 AccessKey ID                | 仅保存在当前设备                                                                |
-| Secret Access Key                 | RAM 用户的 AccessKey Secret            | 仅保存在当前设备                                                                |
-| 使用桶名子域名（OSS 强制开启）    | 保持关闭即可                           | 控制是否用 `bucket.endpoint` 方式访问；OSS 始终强制使用桶名子域名，与此开关无关 |
-| 定时检查远端                      | 按需开启                               | 关闭后仅手动或事件触发同步                                                      |
+| 设置项                            | 填写内容                               | 说明                                                          |
+| --------------------------------- | -------------------------------------- | ------------------------------------------------------------- |
+| 服务商                            | 阿里云 OSS                             | 使用阿里云 OSS V4 签名                                        |
+| 服务地址（含 https://，不含桶名） | `https://oss-cn-hangzhou.aliyuncs.com` | 必须是 `https://`，不能带 Bucket 名、路径、查询参数           |
+| 区域（OSS 示例 cn-hangzhou）      | `cn-hangzhou`                          | 填地域 ID，不是「华东1（杭州）」这样的显示名                  |
+| 存储桶                            | `my-wugan-sync`                        | 只填 Bucket 名称                                              |
+| 远端目录前缀（可选）              | 留空，或如 `wugan-sync`                | 留空时对象写到 `wugan/...`；填写后写到 `wugan-sync/wugan/...` |
+| Access Key ID                     | RAM 用户的 AccessKey ID                | 仅保存在当前设备                                              |
+| Secret Access Key                 | RAM 用户的 AccessKey Secret            | 仅保存在当前设备                                              |
+| 定时检查远端                      | 按需开启                               | 关闭后仅手动或事件触发同步                                    |
 
 填写后可以先点 **连接检查 → 测试连接**，确认服务地址、网络、AccessKey 权限以及远端是否已有仓库；检查只读取列表，不写入任何数据，会针对 Secret 错误、权限不足、桶不存在、区域不匹配等给出具体提示。
 

@@ -447,6 +447,10 @@ function scopePrefs(settings: Settings): Partial<Settings> {
     ...configSelection(settings),
   };
 }
+const connectionHint =
+  "只读检查网络、认证和远端状态。请使用 https://（本机自测可用 localhost http）。后端须支持条件创建。阿里云 OSS 请使用从未开启版本控制的桶，暂停版本控制也会使防覆盖保护失效。此检查不会检测版本控制状态。";
+const cleanupHint =
+  "仅分析云端占用并预览可清理的对象，当前版本不会删除远端数据。";
 const providerOptions: Record<string, string> = {
   s3: "S3 / MinIO",
   oss: "阿里云 OSS",
@@ -765,8 +769,9 @@ export class SettingsTab extends PluginSettingTab {
         control: { type: "secret", key: "secretAccessKey" },
       },
       {
-        name: "使用桶名子域名（OSS 强制开启）",
-        visible: () => this.draft.provider !== "webdav",
+        name: "使用桶名子域名",
+        visible: () =>
+          this.draft.provider !== "webdav" && this.draft.provider !== "oss",
         control: { type: "toggle", key: "virtualHost" },
       },
       {
@@ -874,7 +879,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "连接检查",
-        desc: "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。服务地址需为 https://（仅本机自测允许 localhost http），且后端需支持条件创建保护（If-None-Match / x-oss-forbid-overwrite）。",
+        desc: connectionHint,
         render: (setting) => {
           setting.addButton((b) =>
             b.setButtonText("测试连接").onClick(() => {
@@ -933,7 +938,7 @@ export class SettingsTab extends PluginSettingTab {
     if (this.actions.desktop)
       items.push({
         name: "云端存储分析与清理预览",
-        desc: "预览只读。核对清单并输入「清理」确认后才会永久删除远端对象。",
+        desc: cleanupHint,
         render: (setting) => {
           setting.addButton((b) =>
             b.setButtonText("预览清理").onClick(this.actions.clean)
@@ -1002,16 +1007,16 @@ export class SettingsTab extends PluginSettingTab {
             this.updateCredential(key, v);
           });
         });
-    const host = new Setting(el)
-      .setName("使用桶名子域名（OSS 强制开启）")
-      .addToggle((t) =>
-        t.setValue(!!config.virtualHost).onChange((v) => {
-          config.virtualHost = v;
-        })
-      );
-    bucketSettings.push(host.settingEl);
+    const host = new Setting(el).setName("使用桶名子域名").addToggle((t) =>
+      t.setValue(!!config.virtualHost).onChange((v) => {
+        config.virtualHost = v;
+      })
+    );
     function updateProvider() {
       for (const el of bucketSettings) el.toggle(config.provider !== "webdav");
+      host.settingEl.toggle(
+        config.provider !== "webdav" && config.provider !== "oss"
+      );
     }
     updateProvider();
     new Setting(el).setName("定时检查远端").addToggle((t) =>
@@ -1149,9 +1154,7 @@ export class SettingsTab extends PluginSettingTab {
       );
     new Setting(el)
       .setName("连接检查")
-      .setDesc(
-        "用当前填写的服务地址与凭据检查网络、认证和远端状态，不写入任何数据。服务地址需为 https://（仅本机自测允许 localhost http），且后端需支持条件创建保护。"
-      )
+      .setDesc(connectionHint)
       .addButton((b) =>
         b.setButtonText("测试连接").onClick(() => {
           void this.testConnection();
@@ -1196,7 +1199,7 @@ export class SettingsTab extends PluginSettingTab {
     if (a.desktop)
       new Setting(el)
         .setName("云端存储分析与清理预览")
-        .setDesc("预览只读。核对清单并输入「清理」确认后才会永久删除远端对象。")
+        .setDesc(cleanupHint)
         .addButton((b) => b.setButtonText("预览清理").onClick(a.clean));
     this.renderAdvanced(el);
   }
