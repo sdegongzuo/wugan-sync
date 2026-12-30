@@ -41,7 +41,7 @@ test("content addressed PUT retains timeout retries", async () => {
     response(++calls === 1 ? 408 : 200)
   );
   await remote.put(
-    "wugan/blobs/hash",
+    `wugan/blobs/${"a".repeat(64)}`,
     new ArrayBuffer(0),
     "application/octet-stream"
   );

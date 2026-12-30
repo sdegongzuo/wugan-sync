@@ -10,6 +10,7 @@ import {
   RemoteError,
   type RemoteObject,
   type RemoteStore,
+  requestRetryPolicy,
   retry,
   withTimeout,
 } from "./store";
@@ -119,7 +120,7 @@ export class WebDavStore implements RemoteStore {
       },
       signal,
       200,
-      method === "GET" || method === "HEAD" || method === "PROPFIND"
+      requestRetryPolicy(method, path.slice(this.root.length))
     );
   }
   async list(

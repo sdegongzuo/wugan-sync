@@ -89,12 +89,22 @@ export function delay(ms: number, signal?: AbortSignal) {
     signal?.addEventListener("abort", abort, { once: true });
   });
 }
+export type RetryPolicy = "read" | "content" | "write" | "legacy";
+export function requestRetryPolicy(method: string, key: string): RetryPolicy {
+  if (["GET", "HEAD", "PROPFIND"].includes(method)) return "read";
+  if (
+    method === "PUT" &&
+    (/^wugan\/blobs\/[a-f0-9]{64}$/.test(key) ||
+      /^wugan\/snapshots\/[^/]+-[a-f0-9]{64}\.json\.gz\.enc$/.test(key))
+  )
+    return "content";
+  return "write";
+}
 export async function retry<T>(
   run: () => Promise<T>,
   signal?: AbortSignal,
   base = 200,
-  readOnly = false,
-  retryTimeout = true
+  policy: RetryPolicy = "legacy"
 ) {
   for (let attempt = 0; ; attempt++) {
     checkAbort(signal);
@@ -106,10 +116,10 @@ export async function retry<T>(
       checkAbort(signal);
       const transient =
         e instanceof RemoteError
-          ? (retryTimeout && e.status === 408) ||
+          ? (policy !== "write" && e.status === 408) ||
             [429, 503].includes(e.status) ||
-            (readOnly && [500, 502, 504].includes(e.status))
-          : readOnly &&
+            (policy === "read" && [500, 502, 504].includes(e.status))
+          : policy === "read" &&
             e instanceof Error &&
             /^(Failed to fetch|fetch failed|NetworkError when attempting to fetch resource\.?|net::ERR_(CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_CHANGED|INTERNET_DISCONNECTED))$/i.test(
               e.message
