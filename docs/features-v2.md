@@ -116,7 +116,7 @@ v1 的 `PreSweepRecheck` 只检查 heads ETag，无法覆盖“blob 已上传、
   2. 上传完 blob/分片/manifest 与 commit 之后、写 head 之前调用 `settleGcBarrier`：若存在未过期 `sweep`，轮询等待（尊重 AbortSignal，到期视为失效）；随后读取状态；
   3. 若状态 `epoch > row.gcEpoch`（期间发生过清扫）或发现任一目标 blob 缺失：利用 `fileSeedBase64` 确定性重打包并仅补传缺失对象（所有 blob 必须与冻结 commit 引用严格一致）；必要时从磁盘读取内容并校验 `draft.plainSha256`；补传成功后持久化 `gcEpoch`；
   4. 完成后再写 head。此后新启动的清扫会从已存在的 commit 重建可达集，不会删除已引用对象。
-- **GC 端（桌面端手动执行）**：
+- **GC 端（桌面端手动执行；预留方案，0.2.1 不开放真实执行，仅 Dry-run 只读预览与存储分析，未来重开需重新安全审查）**：
   1. **执行范围**。预览只读。桌面端输入确认后重新扫描，绑定同一候选清单、仓库、设备和代次，获取远端租约并复核。移动端禁止执行。完整流程见 [设计文档](design.md#67-保留与无锁安全-gc-规则)。
   2. 扫描 `heads/`、`snapshots/`、`commits/`、`blobs/`、`retired/` 及本地 `outbox`，重建可达集；`chunked` 必须展开 manifest 与全部 chunk；
   3. 候选（Dry-run 预览）：
