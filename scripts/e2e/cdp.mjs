@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 
 export function sleep(ms) {
@@ -152,6 +153,49 @@ export class CdpPage {
           ? `; exceptions=${JSON.stringify(this.exceptions)}`
           : "")
     );
+  }
+
+  async emulateMobile() {
+    await this.call(async () => {
+      await window.app.emulateMobile(true);
+    });
+    await this.send("Emulation.setDeviceMetricsOverride", {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await this.waitFor(
+      () => document.body.classList.contains("is-mobile") && innerWidth === 390,
+      [],
+      { label: "mobile viewport" }
+    );
+  }
+
+  async screenshot(path, selector) {
+    const clip = await this.call(async (sel) => {
+      await document.fonts.ready;
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      );
+      if (!sel) return null;
+      const el = document.querySelector(sel);
+      const rect = el?.getBoundingClientRect();
+      if (!rect?.width || !rect.height)
+        throw new Error(`Invisible target: ${sel}`);
+      return {
+        x: rect.x + scrollX,
+        y: rect.y + scrollY,
+        width: rect.width,
+        height: rect.height,
+        scale: 1,
+      };
+    }, selector ?? null);
+    const { data } = await this.send("Page.captureScreenshot", {
+      format: "png",
+      ...(clip ? { clip, captureBeyondViewport: true } : {}),
+    });
+    await writeFile(path, Buffer.from(data, "base64"));
   }
 
   async bringToFront() {

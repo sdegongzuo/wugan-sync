@@ -67,9 +67,9 @@ async function resolveObsidianBin() {
   );
 }
 
-async function ensureBuilt() {
+async function ensureBuilt(scenario) {
   if (process.argv.includes("--skip-build")) return;
-  for (const script of ["build", "build:export"]) {
+  for (const script of scenario ? ["build"] : ["build", "build:export"]) {
     const res =
       process.platform === "win32"
         ? spawnSync("cmd.exe", ["/d", "/s", "/c", `pnpm run ${script}`], {
@@ -590,14 +590,16 @@ async function step(index, total, title, fn) {
   console.log(`PASS (${ms}ms)`);
 }
 
-async function main() {
-  const totalSteps = 12;
+export { clearNotices, closeAllModals, syncAndWait };
+
+export async function runObsidian({ scenario, settings = {} } = {}) {
+  const totalSteps = scenario ? 2 : 12;
   const startedAt = Date.now();
   const obsidianBin = await resolveObsidianBin();
-  await ensureBuilt();
+  await ensureBuilt(scenario);
 
   const s3 = await startLocalS3Server({ maxKeys: 3 });
-  const dav = await startLocalWebDavServer();
+  const dav = scenario ? null : await startLocalWebDavServer();
   const workDir = await mkdtemp(join(tmpdir(), "wugan-obsidian-e2e-"));
   const userDataDir = join(workDir, "userdata");
   const vaultADir = join(workDir, "vault-a");
@@ -685,6 +687,7 @@ async function main() {
             bucket: s3.bucket,
             region: s3.region,
             root: "desktop-e2e",
+            ...settings,
             background: true,
             virtualHost: false,
           },
@@ -803,6 +806,8 @@ async function main() {
         );
       }
     );
+
+    if (scenario) return await scenario(pageA, pageB);
 
     await step(
       3,
@@ -1664,16 +1669,17 @@ async function main() {
     terminateTree(mainChild?.pid);
     terminateTree(davChild?.pid);
     await s3.close().catch(() => {});
-    await dav.close().catch(() => {});
+    await dav?.close().catch(() => {});
     await sleep(800);
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-main().catch((err) => {
-  console.error(
-    "\nOBSIDIAN E2E FAILED:",
-    err instanceof Error ? err.stack : err
-  );
-  process.exitCode = 1;
-});
+if (resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+  runObsidian().catch((err) => {
+    console.error(
+      "\nOBSIDIAN E2E FAILED:",
+      err instanceof Error ? err.stack : err
+    );
+    process.exitCode = 1;
+  });
