@@ -147,6 +147,14 @@ function isAesKey(value: unknown): value is CryptoKey {
     key.algorithm?.name === "AES-GCM"
   );
 }
+function clearBlockReason(key: string, value: unknown): string | undefined {
+  if ((key === "resolution" || key === "salvage") && value != null)
+    return "存在未完成的冲突解决或数据恢复事务，请先完成同步恢复后再重置或解绑";
+  if (key === "bulkRestore" && Array.isArray(value) && value.length)
+    return "存在未完成的批量恢复，请先完成恢复后再重置或解绑";
+  if (key === "conflicts" && Array.isArray(value) && value.length)
+    return "存在未解决的冲突记录，可能保存着未上传的唯一版本；请先在冲突收件箱处理后再重置或解绑";
+}
 async function secretId(appId: string) {
   return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-creds`;
 }
@@ -448,7 +456,16 @@ export class StateStore {
     await this.writeIdbCredentials(pair);
   }
   private async clearLocalState(keepMeta: Set<string>) {
-    await write(this.db, stores, (tx) => {
+    await new Promise<void>((resolve, reject) => {
+      const tx = this.db.transaction(stores, "readwrite");
+      let failure: Error | undefined;
+      tx.oncomplete = () => {
+        this.rows.clear();
+        this.conflictRows.clear();
+        resolve();
+      };
+      tx.onabort = () =>
+        reject(failure ?? tx.error ?? new Error("Transaction aborted"));
       for (const name of [
         "files",
         "pending",
@@ -461,12 +478,31 @@ export class StateStore {
       cursor.onsuccess = () => {
         const current = cursor.result;
         if (!current) return;
-        if (!keepMeta.has(String(current.key))) current.delete();
+        const key = String(current.key);
+        if (!keepMeta.has(key)) {
+          const reason = clearBlockReason(key, current.value);
+          if (reason) {
+            failure = new Error(reason);
+            tx.abort();
+            return;
+          }
+          current.delete();
+        }
         current.continue();
       };
     });
-    this.rows.clear();
-    this.conflictRows.clear();
+  }
+  async assertResettable() {
+    const entries: [string, unknown][] = [
+      ["resolution", await this.getResolution()],
+      ["salvage", await this.getSalvage()],
+      ["bulkRestore", await this.getBulkRestore()],
+      ["conflicts", await this.meta<unknown>("conflicts")],
+    ];
+    for (const [key, value] of entries) {
+      const reason = clearBlockReason(key, value);
+      if (reason) throw new Error(reason);
+    }
   }
   async resetSyncIndex() {
     await this.clearLocalState(

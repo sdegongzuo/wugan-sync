@@ -48,6 +48,7 @@ import { connect, type VaultSession } from "../sync/vault";
 import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
+import { composeDiagnostics } from "./diagnostics";
 import { HistoryModal } from "./history-modal";
 import {
   ActivityLog,
@@ -668,51 +669,35 @@ export class Controller implements Actions {
     }
   }
   private async diagnostics() {
+    try {
+      await this.disk.refreshHidden();
+    } catch {}
+    const hiddenTrusted = this.disk.hiddenStatus().trusted;
     const [skipped, isolations, pending, outbox] = await Promise.all([
       this.state.getScopeSkipped(),
       this.state.getIsolations(),
       this.state.pending(),
       this.state.outbox(),
     ]);
-    const policy = this.scopePolicy();
-    const rows = new Map<
-      string,
-      { path: string; reason: string; allow: boolean; local: boolean }
-    >();
     const files = new Map<string, number>();
     for (const file of this.plugin.app.vault.getFiles())
       files.set(file.path, file.stat.size);
     for (const file of this.disk.hiddenFiles()) files.set(file.path, file.size);
-    const add = (path: string, reason: string, allow = false) => {
-      rows.set(path, { path, reason, allow, local: files.has(path) });
-    };
-    for (const path of this.cycle?.pendingPaths ?? []) add(path, "本地待推送");
-    for (const row of outbox) {
-      for (const draft of row.blobs) add(draft.path, "等待上传完成");
-      for (const op of row.ops ?? [])
-        for (const path of paths(op)) add(path, "等待提交确认");
-    }
-    for (const row of pending)
-      for (const path of paths(row.op)) add(path, "等待写入本地");
-    for (const path of Object.keys(skipped)) add(path, "云端变更待重新检查");
-    for (const path of new Set([...files.keys(), ...Object.keys(skipped)])) {
-      const size = files.get(path);
-      const remote = this.state.files.get(path)?.blob.plainSize;
-      const reason = policy.rule(path);
-      if (reason) add(path, reason, !policy.protectedPath(path));
-      else if (this.disk.ignored(path)) add(path, "隔离保护");
-      else if (policy.exceedsLimit(Math.max(size ?? 0, remote ?? 0), path))
-        add(path, `超过大小上限 · ${policy.effectiveLimit(path) / 1024} KiB`);
-      else if (
-        size !== undefined &&
-        !this.state.files.has(path) &&
-        !rows.has(path)
-      )
-        add(path, "尚未建立同步记录");
-    }
-    for (const [path, source] of Object.entries(isolations))
-      add(path, `隔离保护 · 原路径 ${source}`);
-    return [...rows.values()];
+    return composeDiagnostics({
+      files,
+      pendingPush: this.cycle?.pendingPaths ?? [],
+      waitUpload: outbox.flatMap((row) => row.blobs.map((draft) => draft.path)),
+      waitCommit: outbox.flatMap((row) =>
+        (row.ops ?? []).flatMap((op) => paths(op))
+      ),
+      waitLocal: pending.flatMap((row) => paths(row.op)),
+      skippedPaths: Object.keys(skipped),
+      isolations,
+      ignoredByDisk: (path) => this.disk.ignored(path),
+      policy: this.scopePolicy(),
+      trackedSize: (path) => this.state.files.get(path)?.blob.plainSize,
+      hiddenTrusted,
+    });
   }
   openStatus() {
     void this.refreshDevices();
@@ -830,6 +815,7 @@ export class Controller implements Actions {
   resetLocalIndex = async () => {
     try {
       if (this.manual) throw new Error("操作进行中，请稍后再试");
+      await this.state.assertResettable();
       const vaultId = await this.state.getVaultId();
       const keys = await this.state.getKeys();
       if (!vaultId || !keys) throw new Error("请先解锁同步仓库");
@@ -860,6 +846,7 @@ export class Controller implements Actions {
   unbindRemote = async () => {
     try {
       if (this.manual) throw new Error("操作进行中，请稍后再试");
+      await this.state.assertResettable();
       await this.pause();
       this.locked = true;
       this.renderStatus();
@@ -1082,42 +1069,7 @@ export class Controller implements Actions {
     this.manualTask("正在扫描远端对象…", async (e, signal) => {
       const plan = await manualGC(e, { desktop: this.desktop, signal });
       if (signal.aborted || this.disposed) return;
-      showStorage(this.plugin.app, plan, async (cancel, onProgress) => {
-        await this.runAction(async (current, lockSignal) => {
-          if (current !== e || !this.desktop || this.disposed)
-            throw new Error("同步仓库已切换");
-          if (this.cycle?.pending) throw new Error("存在待同步变更，请先同步");
-          const controller = new AbortController();
-          const abort = () => controller.abort();
-          if (cancel.aborted || lockSignal.aborted) abort();
-          cancel.addEventListener("abort", abort);
-          lockSignal.addEventListener("abort", abort);
-          try {
-            const signal = controller.signal;
-            const meta = await metadata(current.remote, signal);
-            if (meta.vaultId !== current.session.vaultId)
-              throw new Error("仓库标识不一致");
-            await verifyKeys(meta, current.session.keys);
-            await manualGC(current, {
-              desktop: this.desktop,
-              signal,
-              execute: true,
-              confirmation: plan.confirmation,
-              onProgress,
-            });
-            this.log.add({ level: "info", summary: "已完成手动远端清理" });
-          } catch (err) {
-            this.log.add({
-              level: "warn",
-              summary: "远端清理中止，请重新预览",
-            });
-            throw err;
-          } finally {
-            cancel.removeEventListener("abort", abort);
-            lockSignal.removeEventListener("abort", abort);
-          }
-        });
-      });
+      showStorage(this.plugin.app, plan);
       const work =
         plan.blobs.length +
         plan.devices.length +

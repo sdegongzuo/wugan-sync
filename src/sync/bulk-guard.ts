@@ -15,6 +15,32 @@ export type BulkGuard = (
   signal?: AbortSignal
 ) => Promise<BulkDecision>;
 
+function exceedsBulkThreshold(count: number, totalFiles: number) {
+  return count >= 20 || (count >= 5 && count * 5 > totalFiles);
+}
+
+export async function confirmInboundDeletes(
+  engine: SyncEngine,
+  paths: string[],
+  signal?: AbortSignal
+) {
+  const unique = [...new Set(paths)];
+  if (
+    !engine.bulkGuard ||
+    !unique.length ||
+    !exceedsBulkThreshold(unique.length, engine.state.files.size)
+  )
+    return;
+  checkAbort(signal);
+  const decision = await engine.bulkGuard(
+    { inbound: true, deleted: unique, modified: [] },
+    signal
+  );
+  checkAbort(signal);
+  if (decision !== "continue")
+    throw new Error("批量变更已暂停，请点击立即同步重新确认");
+}
+
 async function remainingRestore(
   engine: SyncEngine,
   pending: string[],
@@ -27,7 +53,19 @@ async function remainingRestore(
     checkAbort(signal);
     const base = state.files.get(path);
     if (affected.has(path) || !base) continue;
-    const actual = disk.ignored?.(path) ? null : await disk.read?.(path);
+    if (disk.ignored?.(path)) {
+      remaining.push(path);
+      continue;
+    }
+    const size = await disk.size?.(path);
+    if (
+      (size !== null && size !== undefined && size !== base.blob.plainSize) ||
+      (disk.exceedsLimit?.(size ?? base.blob.plainSize, path) ?? false)
+    ) {
+      remaining.push(path);
+      continue;
+    }
+    const actual = await disk.read?.(path);
     if (!actual || (await sha256(actual.data)) !== base.blob.plainSha256)
       remaining.push(path);
   }
@@ -73,7 +111,7 @@ export async function reviewBatch(
     JSON.stringify(pending.length ? pending : null);
   if (
     !count ||
-    (!interrupted && count < 20 && (count < 5 || count * 5 <= state.files.size))
+    (!interrupted && !exceedsBulkThreshold(count, state.files.size))
   ) {
     if (restoreChanged) await state.commit({ bulkRestore: nextRestore });
     return changes;

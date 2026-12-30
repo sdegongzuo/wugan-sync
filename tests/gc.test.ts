@@ -14,11 +14,32 @@ import {
   writeOwnProfile,
 } from "../src/sync/devices";
 import { SyncEngine } from "../src/sync/engine";
-import { manualGC } from "../src/sync/gc-manager";
+import { manualGC, prepareSweep } from "../src/sync/gc-manager";
+import { executeSweep } from "../src/sync/gc-sweep";
 import { blobKey, commitKey, headKey, readCommit } from "../src/sync/protocol";
 import { createSnapshot } from "../src/sync/snapshot-manager";
 
 const day = 86400000;
+
+async function runSweep(
+  e: SyncEngine,
+  opts: {
+    desktop?: boolean;
+    signal?: AbortSignal;
+    confirmation?: string;
+    onProgress?: (done: number, total: number) => void;
+  } = {}
+) {
+  const { plan, epoch, confirmation } = await prepareSweep(e, {
+    desktop: opts.desktop ?? true,
+    signal: opts.signal,
+  });
+  if (opts.confirmation !== undefined && opts.confirmation !== confirmation)
+    throw new Error("清理清单已变化，请重新预览");
+  if (plan.blocked) throw new Error(plan.blocked);
+  const next = await executeSweep(e, plan, epoch, opts.signal, opts.onProgress);
+  return { executed: true, epoch: next };
+}
 
 test("dry-run is read-only, destructive execution requires a matching preview", async () => {
   const { keys, meta } = await createVault("pw");
@@ -46,9 +67,11 @@ test("dry-run is read-only, destructive execution requires a matching preview", 
   expect(plan.executed).toBe(false);
   await expect(manualGC(e, { desktop: false })).rejects.toThrow("Desktop");
   r.calls.length = 0;
-  await expect(manualGC(e, { desktop: true, execute: true })).rejects.toThrow(
-    "请先预览"
-  );
+  const forced = await manualGC(e, {
+    desktop: true,
+    ...({ execute: true, confirmation: plan.confirmation } as object),
+  } as never);
+  expect(forced.executed).toBe(false);
   expect(
     r.calls.filter((c) => c.method === "put" || c.method === "delete")
   ).toEqual([]);
@@ -57,21 +80,18 @@ test("dry-run is read-only, destructive execution requires a matching preview", 
   const gc = await readGcState(e);
   expect(gc.state.epoch).toBe(0);
   expect(gc.state.sweep).toBeUndefined();
-  const execute = {
-    desktop: true,
-    execute: true,
+  await expect(runSweep(e, { desktop: false })).rejects.toThrow("Desktop");
+  const finished = await runSweep(e, {
     confirmation: plan.confirmation,
-  };
-  await expect(manualGC(e, { ...execute, desktop: false })).rejects.toThrow(
-    "Desktop"
-  );
-  const finished = await manualGC(e, execute);
+  });
   expect(finished.executed).toBe(true);
   expect(finished.epoch).toBe(1);
   expect(await r.head(orphan)).toBeNull();
   expect(await r.head(fresh)).not.toBeNull();
   expect((await readGcState(e)).state.sweep).toBeUndefined();
-  await expect(manualGC(e, execute)).rejects.toThrow("已变化");
+  await expect(
+    runSweep(e, { confirmation: plan.confirmation })
+  ).rejects.toThrow("已变化");
   state.close();
 });
 
@@ -205,11 +225,7 @@ test("archive removes retired heads and commits while preserving snapshot catchu
     expect(plan.commits).toEqual([commitKey(id, 1)]);
     expect(plan.executed).toBe(false);
     expect(await r.head(headKey(id))).not.toBeNull();
-    await manualGC(active, {
-      desktop: true,
-      execute: true,
-      confirmation: plan.confirmation,
-    });
+    await runSweep(active, { confirmation: plan.confirmation });
     await sleeper.pull();
     expect(offline.files.has("note.md")).toBe(true);
     offline.close();
@@ -258,14 +274,12 @@ test("dry-run reports active device old commits without writing", async () => {
   expect(own.headUpdates).toEqual([{ deviceId: id, minRetainedSeq: 2 }]);
   expect(own.commits).toEqual([commitKey(id, 1)]);
   expect(plan.executed).toBe(false);
-  await expect(
-    manualGC(active, {
-      desktop: true,
-      thresholds,
-      execute: true,
-      confirmation: plan.confirmation,
-    })
-  ).rejects.toThrow("禁止覆盖");
+  const forcedDry = await manualGC(active, {
+    desktop: true,
+    thresholds,
+  });
+  expect(forcedDry.executed).toBe(false);
+  expect(forcedDry.headUpdates).toEqual([]);
   const head = await r.get(headKey(id));
   if (!head) throw new Error("missing head");
   const parsed = JSON.parse(new TextDecoder().decode(head.body)) as {
@@ -370,18 +384,15 @@ test.each(["head", "abort", "lease", "stale", "busy", "unsupported", "mobile"])(
       }
       return result;
     };
+    const target =
+      mode === "mobile"
+        ? await SyncEngine.open(r, state, e.session, e.disk, true)
+        : e;
     await expect(
-      manualGC(
-        mode === "mobile"
-          ? await SyncEngine.open(r, state, e.session, e.disk, true)
-          : e,
-        {
-          desktop: true,
-          execute: true,
-          signal: controller.signal,
-          confirmation: plan.confirmation,
-        }
-      )
+      runSweep(target, {
+        signal: controller.signal,
+        confirmation: plan.confirmation,
+      })
     ).rejects.toThrow();
     expect(await r.head(key)).not.toBeNull();
     expect(
@@ -454,20 +465,12 @@ test("owner advances its retained boundary via CAS before pruning and resumes a 
     await remove(key, ...args);
   };
   await expect(
-    manualGC(e, {
-      desktop: true,
-      execute: true,
-      confirmation: plan.confirmation,
-    })
+    runSweep(e, { confirmation: plan.confirmation })
   ).rejects.toThrow("interrupted");
   r.delete = remove;
   const retry = await manualGC(e, { desktop: true });
   expect(retry.commits).toEqual([commitKey(id, 2)]);
-  await manualGC(e, {
-    desktop: true,
-    execute: true,
-    confirmation: retry.confirmation,
-  });
+  await runSweep(e, { confirmation: retry.confirmation });
   expect(await r.list(`wugan/commits/${id}/`)).toHaveLength(1000);
   const next = await StateStore.open("gc-after-prune");
   await (await SyncEngine.open(r, next, session, { async apply() {} })).pull();
@@ -507,9 +510,7 @@ test("bulk delete stops after 500 on cancellation and rechecks the next batch", 
     },
   });
   await expect(
-    manualGC(engine, {
-      desktop: true,
-      execute: true,
+    runSweep(engine, {
       signal: controller.signal,
       confirmation: plan.confirmation,
       onProgress(done) {
@@ -550,11 +551,7 @@ test("bulk delete stops after 500 on cancellation and rechecks the next batch", 
     return original(key, signal);
   };
   await expect(
-    manualGC(engine, {
-      desktop: true,
-      execute: true,
-      confirmation: last.confirmation,
-    })
+    runSweep(engine, { confirmation: last.confirmation })
   ).rejects.toThrow("对象已变化");
   expect(batches).toEqual([500]);
   expect(await original(last.blobs[0])).not.toBeNull();
@@ -598,9 +595,7 @@ test("stopped sweep reports deleted objects that remain listed", async () => {
     return result;
   };
   await expect(
-    manualGC(engine, {
-      desktop: true,
-      execute: true,
+    runSweep(engine, {
       confirmation: plan.confirmation,
       signal: controller.signal,
       onProgress(done) {

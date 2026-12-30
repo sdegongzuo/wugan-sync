@@ -129,3 +129,69 @@ test("explicit acknowledgement drops only broken isolation mappings and unblocks
   expect(() => again.list()).not.toThrow();
   reopened.close();
 });
+
+test("reset and unbind refuse to destroy sole conflict copies or pending recovery state", async () => {
+  const store = await StateStore.open("escape-conflict-guard");
+  const keys = await unlockable();
+  await store.setKeys(keys);
+  const soleCopy = {
+    id: "c-sole",
+    path: "note.md",
+    kind: "rename-target" as const,
+    mode: "converged" as const,
+    current: {
+      inlineBase64: btoa("only local unsynced copy"),
+      deviceId: "d-local",
+      createdAtMs: 1,
+      plainSha256: hash,
+      plainSize: 3,
+    },
+    other: {
+      blob: row.blob,
+      deviceId: "d-remote",
+      createdAtMs: 2,
+      plainSha256: hash,
+      plainSize: 3,
+    },
+    detectedAtMs: 3,
+  };
+  await store.commit({ vaultId: "vault", files: [row], conflicts: [soleCopy] });
+  await expect(store.assertResettable()).rejects.toThrow("未解决的冲突");
+  await expect(store.resetSyncIndex()).rejects.toThrow("未解决的冲突");
+  await expect(store.unbindRemote()).rejects.toThrow("未解决的冲突");
+  expect(store.getConflicts()).toHaveLength(1);
+  expect(store.files.has("note.md")).toBe(true);
+  expect(await store.getKeys()).toEqual(keys);
+
+  await store.commit({ removeConflicts: ["c-sole"] });
+  await expect(store.assertResettable()).resolves.toBeUndefined();
+  const blockers = [
+    {
+      resolution: {
+        entryId: "c-sole",
+        phase: "prepared" as const,
+        path: "note.md",
+        nextBytes: new Uint8Array([1]),
+        diskSha256: null,
+        mainSha256: hash,
+        now: 1,
+      },
+    },
+    { salvage: { affected: ["note.md"], oldSeqs: [1] } },
+    { bulkRestore: ["note.md"] },
+  ];
+  for (const blocker of blockers) {
+    await store.commit(blocker);
+    await expect(store.resetSyncIndex()).rejects.toThrow("未完成");
+    await expect(store.unbindRemote()).rejects.toThrow("未完成");
+    expect(store.files.has("note.md")).toBe(true);
+    await store.commit({
+      resolution: null,
+      salvage: null,
+      bulkRestore: null,
+    });
+  }
+  await store.resetSyncIndex();
+  expect(store.files.size).toBe(0);
+  store.close();
+});

@@ -422,6 +422,57 @@ test("scope re-enable republishes local edits to remotely deleted paths", async 
   stateB.close();
 });
 
+test("re-enabled scope runs inbound batch delete guard before deleting local files and keeps skip marks on pause", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const names = Array.from({ length: 30 }, (_, i) => `archive/n-${i}.md`);
+  const filesA = new Map(names.map((p) => [p, "body"]));
+  const diskA = scopedDisk(filesA, createScopePolicy());
+  const stateA = await StateStore.open("scope-guard-a");
+  const engA = await SyncEngine.open(remote, stateA, session, diskA.disk);
+  const cycleA = new Cycle(engA, diskA.disk);
+  await cycleA.run(signal);
+
+  const filesB = new Map<string, string>();
+  const diskB = scopedDisk(filesB, createScopePolicy());
+  const stateB = await StateStore.open("scope-guard-b");
+  const engB = await SyncEngine.open(remote, stateB, session, diskB.disk);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(filesB.size).toBe(30);
+
+  diskB.setPolicy(createScopePolicy({ ignorePrefixes: ["archive"] }));
+  for (const p of names) {
+    filesA.delete(p);
+    cycleA.notify(p);
+  }
+  await cycleA.run(signal);
+  await new Cycle(engB, diskB.disk).run(signal);
+  expect(Object.keys(await stateB.getScopeSkipped()).length).toBe(30);
+  expect(filesB.size).toBe(30);
+
+  const reviews: { inbound: boolean; deleted: string[] }[] = [];
+  engB.bulkGuard = async (review) => {
+    reviews.push(review);
+    return "pause";
+  };
+  diskB.setPolicy(createScopePolicy());
+  await expect(engB.reconcileScope()).rejects.toThrow("已暂停");
+  expect(reviews).toHaveLength(1);
+  expect(reviews[0].inbound).toBe(true);
+  expect(reviews[0].deleted).toHaveLength(30);
+  expect(filesB.size).toBe(30);
+  expect(Object.keys(await stateB.getScopeSkipped())).toHaveLength(30);
+
+  engB.bulkGuard = async () => "continue";
+  await engB.reconcileScope();
+  expect(filesB.size).toBe(0);
+  expect(await stateB.getScopeSkipped()).toEqual({});
+  stateA.close();
+  stateB.close();
+});
+
 test("scope re-enable materializes skipped renames without resurrecting old paths", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();

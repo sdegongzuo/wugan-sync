@@ -5,7 +5,8 @@ import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { WebDavStore } from "../src/remote/webdav-store";
 import { SyncEngine } from "../src/sync/engine";
-import { manualGC } from "../src/sync/gc-manager";
+import { manualGC, prepareSweep } from "../src/sync/gc-manager";
+import { executeSweep } from "../src/sync/gc-sweep";
 import { connect } from "../src/sync/vault";
 
 const config = {
@@ -144,11 +145,9 @@ test("WebDAV encrypted two-device sync", async () => {
           ).toUTCString();
       const plan = await manualGC(x, { desktop: true });
       expect(plan.blobs).toEqual([key]);
-      await manualGC(x, {
-        desktop: true,
-        execute: true,
-        confirmation: plan.confirmation,
-      });
+      expect((await manualGC(x, { desktop: true })).executed).toBe(false);
+      const prepared = await prepareSweep(x, { desktop: true });
+      await executeSweep(x, prepared.plan, prepared.epoch);
       expect(await remote.head(key)).toBeNull();
       expect(await remote.list("wugan/commits/")).toHaveLength(2);
     }

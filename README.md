@@ -27,7 +27,7 @@ Changing the passphrase requires both the old and new passphrases. It does not r
 
 - **Check a skipped file.** Open sync status and expand **未同步 / 已跳过**. Use **仅放行此文件** to override a custom ignore rule for one path. Size limits and protected paths still apply. Right-click a file to view its cloud history, ignore it, or prioritize it for the next sync.
 - **Review bulk changes.** A batch triggers review at 20 tracked edits or deletions, or at 5 or more if they exceed 20% of tracked files. New files and renames are excluded. Restoring replaces the listed local changes with the last synced versions. Closing the prompt pauses automatic sync for this session. Use **Sync now** to review again.
-- **Manual remote cleanup (desktop only).** Back up your vault and upgrade all devices first. Run **云端存储分析与手动清理（先预览）** to inspect storage and review the exact candidates. The preview is read-only. To permanently remove the listed objects, choose **清理远端…**, type **清理**, and select **确认永久删除**. Stopping prevents further batches. It cannot undo completed deletions. Older versions may become unavailable.
+- **Cloud storage analysis & cleanup preview (desktop only).** Run **云端存储分析与手动清理（先预览）** to inspect storage and review cleanup candidates and retention boundaries. This release is strictly read-only: it never deletes remote objects. Back up your vault and upgrade all devices before any future release that enables cleanup execution.
 
 All storage endpoints must use `https://` (plain `http://` is accepted only for `localhost`, `127.0.0.1`, and `[::1]` self-testing). The backend must support atomic conditional creation (`If-None-Match: *` for S3/R2/WebDAV, `x-oss-forbid-overwrite: true` for Aliyun OSS); otherwise initialization stops to avoid splitting the vault.
 
@@ -73,8 +73,8 @@ pnpm check            # Biome check
 - **排查未同步文件**　打开「无感同步状态 → 未同步 / 已跳过」查看原因。自定义忽略规则可选「仅放行此文件」，体积上限和系统保护仍生效。文件右键菜单还可查看云端历史、加入同步忽略或优先同步。
 - **控制隐藏文件**　根目录点文件可能参与同步，连接前请把 `.env` 等敏感文件加入忽略列表。默认跳过 `.obsidian`，可在同步范围中开启白名单同步。
 - **处理批量变更**　已跟踪文件的修改和删除合计达到 20 个，或至少 5 个且超过已跟踪文件的 20%，会弹出清单。选择「从云端恢复」会丢弃清单中的本地修改，按本机上次同步的版本恢复。关闭弹窗会暂停本次会话的自动同步，点击「立即同步」可重新确认。云端批量删除默认也需确认，关闭该开关后仅提醒。
-- **手动清理远端（仅桌面）**　先备份并升级所有设备，再运行「云端存储分析与手动清理（先预览）」。展开清单核对路径与保留边界。预览只读，点击「清理远端…」并输入「清理」后才能确认永久删除。停止只阻止后续批次，已删除的历史版本无法撤销。
-- **保留规则**　仅清理超过 37 天且无引用的文件对象。本机提交至少保留最近 30 天和最近 1000 条，裁剪必须有快照覆盖。长期离线或已退休设备另按[归档规则](docs/design.md#67-保留与无锁安全-gc-规则)处理。普通同步不会自动清扫。
+- **云端存储分析与清理预览（仅桌面）**　运行「云端存储分析与手动清理（先预览）」查看空间占用、最大文件与候选清理清单。当前版本严格只读，不删除任何远端对象。
+- **保留规则**　候选清单仅统计超过 37 天且无引用的文件对象，以及满足保留期（最近 30 天或至少 1000 条提交，且需快照覆盖）的候选历史与僵尸设备。普通同步不会自动清扫。
 - **重置或换桶**　「高级 → 本地恢复」可解除隔离阻断、重置本机索引或解绑远端。重置会清空待同步队列、冲突记录和本机基线，解绑还会清除已存凭据和密钥。请先备份未同步内容。
 
 ## Documentation

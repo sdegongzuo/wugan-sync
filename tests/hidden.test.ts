@@ -721,4 +721,15 @@ test("hidden snapshot exposes ignored concealed files for diagnostics", async ()
   const events: string[] = [];
   await disk.scanHidden((path) => events.push(path));
   expect(events).toEqual([]);
+  expect(disk.hiddenStatus().trusted).toBe(true);
+  const adapter = app.vault.adapter as unknown as LowAdapter;
+  const list = adapter.list;
+  adapter.list = async () => {
+    throw new Error("EACCES");
+  };
+  await expect(disk.refreshHidden()).rejects.toThrow("EACCES");
+  expect(disk.hiddenStatus().trusted).toBe(false);
+  adapter.list = list;
+  await disk.refreshHidden();
+  expect(disk.hiddenStatus().trusted).toBe(true);
 });

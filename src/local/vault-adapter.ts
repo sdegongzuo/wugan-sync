@@ -462,6 +462,11 @@ export class VaultAdapter implements Disk {
       size: stat.size,
     }));
   }
+  hiddenStatus() {
+    return {
+      trusted: !this.hasHiddenAdapter() || this.hiddenTrusted,
+    };
+  }
   private file(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
       throw new Error("Protected local path");

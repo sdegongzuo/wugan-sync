@@ -12,7 +12,7 @@ import {
 } from "./devices";
 import type { SyncEngine } from "./engine";
 import { archiveFloor, archives, coversArchive } from "./gc-archive";
-import { executeSweep, inventory } from "./gc-sweep";
+import { inventory } from "./gc-sweep";
 import { blobKey, headKey, heads, readCommit, required } from "./protocol";
 import {
   loadSnapshot,
@@ -304,31 +304,8 @@ async function collectPlan(
     bytes,
   };
 }
-export async function manualGC(
-  e: SyncEngine,
-  options: {
-    desktop: boolean;
-    execute?: boolean;
-    confirmation?: string;
-    onProgress?: (done: number, total: number) => void;
-    signal?: AbortSignal;
-    thresholds?: Partial<GcThresholds>;
-  }
-) {
-  const { desktop, signal, execute } = options;
-  if (!desktop || e.mobile) throw new Error("Desktop only");
-  if (execute && !options.confirmation)
-    throw new Error("请先预览并确认清理清单");
-  const thresholds = {
-    ...defaultThresholds,
-    ...(options.thresholds ?? {}),
-  };
-  const gc = await readGcState(e, signal);
-  let epoch = gc.state.epoch;
-  if (execute && gc.state.sweep && gc.state.sweep.expiresAtMs > Date.now())
-    throw new Error("其他设备正在清理");
-  const plan = await collectPlan(e, thresholds, Date.now(), signal);
-  const confirmation = await sha256(
+async function confirmationFor(e: SyncEngine, epoch: number, plan: Plan) {
+  return sha256(
     utf8(
       JSON.stringify([
         e.session.vaultId,
@@ -342,13 +319,38 @@ export async function manualGC(
       ])
     )
   );
-  if (execute) {
-    if (options.confirmation !== confirmation)
-      throw new Error("清理清单已变化，请重新预览");
-    if (plan.blocked) throw new Error(plan.blocked);
-    if (options.thresholds) throw new Error("执行清理禁止覆盖保留期限");
-    epoch = await executeSweep(e, plan, epoch, signal, options.onProgress);
+}
+export async function prepareSweep(
+  e: SyncEngine,
+  options: { desktop: boolean; signal?: AbortSignal }
+) {
+  const { desktop, signal } = options;
+  if (!desktop || e.mobile) throw new Error("Desktop only");
+  const gc = await readGcState(e, signal);
+  if (gc.state.sweep && gc.state.sweep.expiresAtMs > Date.now())
+    throw new Error("其他设备正在清理");
+  const plan = await collectPlan(e, defaultThresholds, Date.now(), signal);
+  const confirmation = await confirmationFor(e, gc.state.epoch, plan);
+  return { plan, epoch: gc.state.epoch, confirmation };
+}
+export async function manualGC(
+  e: SyncEngine,
+  options: {
+    desktop: boolean;
+    signal?: AbortSignal;
+    thresholds?: Partial<GcThresholds>;
   }
+) {
+  const { desktop, signal } = options;
+  if (!desktop || e.mobile) throw new Error("Desktop only");
+  const thresholds = {
+    ...defaultThresholds,
+    ...(options.thresholds ?? {}),
+  };
+  const gc = await readGcState(e, signal);
+  const epoch = gc.state.epoch;
+  const plan = await collectPlan(e, thresholds, Date.now(), signal);
+  const confirmation = await confirmationFor(e, epoch, plan);
   return {
     blobs: plan.blobs,
     storage: plan.storage,
@@ -360,6 +362,6 @@ export async function manualGC(
     epoch,
     confirmation,
     blocked: plan.blocked,
-    executed: !!execute,
+    executed: false,
   };
 }

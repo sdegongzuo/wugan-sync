@@ -11,7 +11,11 @@ import { type Bytes, sha256 } from "../crypto/bytes";
 import type { ScopeSkipped, StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
-import { type BulkGuard, reviewBatch } from "./bulk-guard";
+import {
+  type BulkGuard,
+  confirmInboundDeletes,
+  reviewBatch,
+} from "./bulk-guard";
 import { conflictId, encodeBytesBase64 } from "./conflicts";
 import {
   readDeviceProfile,
@@ -263,6 +267,7 @@ export class SyncEngine {
       );
       const conflicts: ConflictEntry[] = [];
       const local: { path: string; mtimeMs: number; size: number }[] = [];
+      const toDelete: { path: string; expected: string | null }[] = [];
       let skippedDirty = false;
       let restored = 0;
       const clearSkip = (path: string) => {
@@ -345,9 +350,8 @@ export class SyncEngine {
             clearSkip(path);
             queueLocal(path, actual.data, actual.mtimeMs);
           } else {
-            if (actual)
-              await disk.apply?.({ kind: "delete", path }, undefined, digest);
-            clearSkip(path);
+            if (actual) toDelete.push({ path, expected: digest });
+            else clearSkip(path);
           }
           continue;
         }
@@ -407,14 +411,40 @@ export class SyncEngine {
           entry.materializedSha256 !== null &&
           digest === entry.materializedSha256
         ) {
-          await disk.apply?.({ kind: "delete", path }, undefined, digest);
-          clearSkip(path);
+          toDelete.push({ path, expected: digest });
           continue;
         }
         clearSkip(path);
         queueLocal(path, actual.data, actual.mtimeMs);
       }
-      if (skippedDirty || conflicts.length)
+      if (toDelete.length) {
+        await confirmInboundDeletes(
+          this,
+          toDelete.map((item) => item.path),
+          signal
+        );
+        try {
+          for (const item of toDelete) {
+            checkAbort(signal);
+            if (disk.ignored?.(item.path)) continue;
+            const current = await disk.read?.(item.path);
+            const currentHash = current ? await sha256(current.data) : null;
+            if (currentHash !== item.expected) continue;
+            await disk.apply?.(
+              { kind: "delete", path: item.path },
+              undefined,
+              item.expected
+            );
+            clearSkip(item.path);
+          }
+        } finally {
+          if (skippedDirty || conflicts.length)
+            await state.commit({
+              ...(skippedDirty ? { scopeSkipped: skipped } : {}),
+              ...(conflicts.length ? { conflicts } : {}),
+            });
+        }
+      } else if (skippedDirty || conflicts.length)
         await state.commit({
           ...(skippedDirty ? { scopeSkipped: skipped } : {}),
           ...(conflicts.length ? { conflicts } : {}),

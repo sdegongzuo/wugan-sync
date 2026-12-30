@@ -3,6 +3,7 @@ import { sha256, utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { reviewBatch } from "../src/sync/bulk-guard";
 import { loadConflict, resolveConflict } from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
@@ -107,6 +108,59 @@ test("bulk guard restores local edits without publishing and blocks inbound dele
   expect(b.files.size).toBe(0);
   a.state.close();
   b.state.close();
+});
+
+test("remaining restore recheck skips reading oversized or size-changed files", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("bulk-size-precheck");
+  const files = new Map([
+    ["a.md", utf8("aaa")],
+    ["b.md", utf8("bbb")],
+    ["c.md", utf8("ccc")],
+    ["d.md", utf8("ddd")],
+  ]);
+  const reads: string[] = [];
+  const disk = {
+    list: () =>
+      [...files].map(([path, data]) => ({
+        path,
+        size: data.length,
+        mtimeMs: 1,
+      })),
+    size: (path: string) => files.get(path)?.length ?? null,
+    exceedsLimit: (size: number) => size > 100,
+    async read(path: string) {
+      reads.push(path);
+      const data = files.get(path);
+      return data ? { data, mtimeMs: 1 } : null;
+    },
+    async apply(
+      op: import("../src/core/schema").Op,
+      data?: Uint8Array<ArrayBuffer>
+    ) {
+      if (op.kind === "rename") return;
+      if (data) files.set(op.path, data);
+      else files.delete(op.path);
+    },
+  };
+  const engine = await SyncEngine.open(
+    remote,
+    state,
+    { keys, vaultId: meta.vaultId },
+    disk
+  );
+  for (const [p, data] of files) await engine.push(p, data, 1);
+  reads.length = 0;
+  files.set("a.md", utf8("longer local content"));
+  files.set("b.md", utf8("x".repeat(500)));
+  files.set("c.md", utf8("zzz"));
+  await state.commit({ bulkRestore: ["a.md", "b.md", "c.md", "d.md"] });
+  engine.bulkGuard = async () => "continue";
+  await reviewBatch(engine, [], false);
+  expect(reads).toEqual(["c.md", "d.md"]);
+  expect(await state.getBulkRestore()).toEqual(["a.md", "b.md", "c.md"]);
+  state.close();
 });
 
 test("stale bulk restore markers clear without prompting", async () => {

@@ -1147,7 +1147,7 @@ async function main() {
     await step(
       7,
       totalSteps,
-      "云端历史、回收站、设备管理、只读预览与确认清理孤立对象",
+      "云端历史、回收站、设备管理与只读清理预览（禁用真实删除）",
       async () => {
         await pageA.call(async () => {
           const target =
@@ -1243,45 +1243,24 @@ async function main() {
           s3.objects.size === objectsBeforeGc,
           `Dry-run GC must not delete remote objects (${objectsBeforeGc} -> ${s3.objects.size})`
         );
-        await pageA.call(() => {
+        const deleteButtons = await pageA.call(() => {
           const modal = [...document.querySelectorAll(".modal")].find((el) =>
             el.textContent.includes("云端存储分析与清理预览")
           );
-          const click = (text) =>
-            [...modal.querySelectorAll("button")]
-              .find((b) => b.textContent === text)
-              .click();
-          click("清理远端…");
-          click("确认永久删除");
+          return [...modal.querySelectorAll("button")]
+            .map((b) => b.textContent)
+            .filter((t) => /清理远端|确认永久删除/.test(t ?? ""));
         });
-        assert(s3.objects.has(orphanKey), "missing phrase must block deletion");
-        await pageA.call(() => {
-          const field = document.querySelector(
-            '.modal input[placeholder="清理"]'
-          );
-          field.value = "清理";
-          field.dispatchEvent(new Event("input", { bubbles: true }));
-        });
-        await sleep(600);
-        await pageA.call(() => {
-          [...document.querySelectorAll(".modal button")]
-            .find((b) => b.textContent === "确认永久删除")
-            .click();
-        });
-        await pageA.waitFor(
-          () =>
-            [...document.querySelectorAll(".modal")].some((el) => {
-              if (el.textContent.includes("已完成的删除无法撤销"))
-                throw new Error(el.textContent);
-              return el.textContent.includes("远端清理完成");
-            }),
-          [],
-          { timeoutMs: 20000, label: "manual cleanup" }
-        );
         assert(
-          !s3.objects.has(orphanKey) &&
-            beforeKeys.every((key) => s3.objects.has(key)),
-          "only stale orphan removed"
+          deleteButtons.length === 0,
+          `Real remote deletion entry must be disabled: ${deleteButtons}`
+        );
+        await sleep(600);
+        assert(
+          s3.objects.has(orphanKey) &&
+            beforeKeys.every((key) => s3.objects.has(key)) &&
+            s3.objects.size === objectsBeforeGc,
+          "read-only preview must not remove any remote object"
         );
         await closeAllModals(pageA);
       }
