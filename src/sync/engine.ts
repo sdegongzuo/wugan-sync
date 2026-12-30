@@ -2,6 +2,7 @@ import {
   compactActivityChanges,
   type SyncActivityChange,
 } from "../core/activity";
+import { runBatch } from "../core/concurrency";
 import { normalizeSyncPath } from "../core/path";
 import type {
   BlobRef,
@@ -565,18 +566,36 @@ export class SyncEngine {
               signal,
               startAfter: commitKey(id, current),
             });
-            for (let i = current + 1; i <= h.latestSeq; i++) {
-              const entry = list[i - current - 1];
-              if (entry?.key !== commitKey(id, i))
-                throw new Error("Missing commit in sequence");
+            for (
+              let start = current + 1;
+              start <= h.latestSeq;
+              start += this.chunkWidth
+            ) {
+              checkAbort(signal);
+              const batch = [];
+              for (
+                let i = start;
+                i <= h.latestSeq && i < start + this.chunkWidth;
+                i++
+              ) {
+                const entry = list[i - current - 1];
+                if (entry?.key !== commitKey(id, i))
+                  throw new Error("Missing commit in sequence");
+                batch.push({ entry, seq: i });
+              }
               queue.push(
-                await readCommit(
-                  session,
-                  await required(remote, entry.key, signal, entry.etag),
-                  id,
-                  i
-                )
+                ...(await runBatch(
+                  batch.map(async ({ entry, seq }) =>
+                    readCommit(
+                      session,
+                      await required(remote, entry.key, signal, entry.etag),
+                      id,
+                      seq
+                    )
+                  )
+                ))
               );
+              checkAbort(signal);
             }
           }
           etags[id] = obj.etag;
