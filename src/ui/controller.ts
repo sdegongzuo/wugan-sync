@@ -1593,12 +1593,15 @@ export class Controller implements Actions {
         this.devices = new Map(devices.map((item) => [item.deviceId, item]));
         progress.close();
         new RecycleModal(this.plugin.app, {
-          query: (query) => {
+          query: (query, signal) => {
             const current = this.engine;
             if (!current) throw new Error("请先解锁");
             const s = this.scheduler;
             if (!s) throw new Error("同步尚未就绪");
-            return s.task((signal) => deletedHistory(current, query, signal));
+            return s.task(
+              (taskSignal) => deletedHistory(current, query, taskSignal),
+              signal
+            );
           },
           preview: (record) => this.previewHistory(record),
           restore: (record, mode) =>

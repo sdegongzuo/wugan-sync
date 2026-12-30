@@ -2,6 +2,93 @@ import { expect, test, vi } from "vitest";
 import { StateStore } from "../src/local/state-store";
 import { Scheduler, withLock } from "../src/sync/scheduler";
 
+test("cancelled queued task never starts and leaves other tasks running", async () => {
+  const state = await StateStore.open("cancel-queued");
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: async (
+        _name: string,
+        _options: unknown,
+        fn: (lock: object) => Promise<void>
+      ) => fn({}),
+    },
+  });
+  const scheduler = new Scheduler(
+    "cancel-queued",
+    state,
+    async () => {},
+    () => false
+  );
+  let release!: () => void;
+  let firstSignal: AbortSignal | undefined;
+  let started = false;
+  try {
+    const first = scheduler.task(async (signal) => {
+      firstSignal = signal;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const controller = new AbortController();
+    const second = scheduler.task(async () => {
+      started = true;
+    }, controller.signal);
+    const rejected = expect(second).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    controller.abort();
+    expect(firstSignal?.aborted).toBe(false);
+    release();
+    await first;
+    await rejected;
+    expect(started).toBe(false);
+    await scheduler.task(async () => {});
+  } finally {
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+
+test("task cancellation propagates only to its own signal and removes listener", async () => {
+  const state = await StateStore.open("cancel-active");
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: async (
+        _name: string,
+        _options: unknown,
+        fn: (lock: object) => Promise<void>
+      ) => fn({}),
+    },
+  });
+  const scheduler = new Scheduler(
+    "cancel-active",
+    state,
+    async () => {},
+    () => false
+  );
+  const controller = new AbortController();
+  const remove = vi.spyOn(controller.signal, "removeEventListener");
+  let signal: AbortSignal | undefined;
+  try {
+    const task = scheduler.task(async (s) => {
+      signal = s;
+      await new Promise<void>((resolve) =>
+        s.addEventListener("abort", () => resolve(), { once: true })
+      );
+    }, controller.signal);
+    const rejected = expect(task).rejects.toMatchObject({ name: "AbortError" });
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    controller.abort();
+    await rejected;
+    expect(signal?.aborted).toBe(true);
+    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+  } finally {
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+
 test("manual sync waits for one shared replay during a probe", async () => {
   const state = await StateStore.open("manual");
   vi.stubGlobal("navigator", {});

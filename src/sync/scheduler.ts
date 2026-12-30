@@ -200,13 +200,19 @@ export class Scheduler {
     if (!this.background || this.hidden || this.stopped) return;
     this.schedule(this.focused ? 10000 : [60000, 180000, 600000][this.backoff]);
   }
-  task<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  task<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    externalSignal?: AbortSignal
+  ): Promise<T> {
     if (this.stopped) return Promise.reject(new Error("同步已停止"));
     const execute = async (): Promise<T> => {
       while (this.running) await this.running.catch(() => undefined);
+      checkAbort(externalSignal);
       if (this.stopped) throw new Error("同步已停止");
       if (!this.hidden) this.clear();
       const controller = new AbortController();
+      const abort = () => controller.abort();
+      externalSignal?.addEventListener("abort", abort, { once: true });
       this.controller = controller;
       let value!: T;
       let failure: unknown;
@@ -216,7 +222,9 @@ export class Scheduler {
         this.state,
         controller,
         async (signal) => {
+          checkAbort(signal);
           value = await fn(signal);
+          checkAbort(externalSignal);
         }
       ).then(
         () => undefined,
@@ -229,6 +237,7 @@ export class Scheduler {
       try {
         await run;
       } finally {
+        externalSignal?.removeEventListener("abort", abort);
         if (this.running === run) {
           this.running = undefined;
           this.controller = undefined;

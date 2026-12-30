@@ -5,7 +5,7 @@ import type { DeletedQuery, DeletedRecord } from "../sync/history";
 import { message } from "./settings";
 
 export type RecycleActions = {
-  query: (query: DeletedQuery) => Promise<DeletedRecord[]>;
+  query: (query: DeletedQuery, signal: AbortSignal) => Promise<DeletedRecord[]>;
   preview: (record: DeletedRecord) => Promise<Uint8Array<ArrayBuffer>>;
   restore: (record: DeletedRecord, mode: "overwrite" | "copy") => Promise<void>;
   exists: (path: string) => Promise<boolean>;
@@ -47,6 +47,7 @@ export class RecycleModal extends Modal {
   private records: DeletedRecord[] = [];
   private selected?: DeletedRecord;
   private loading = false;
+  private searchController?: AbortController;
   constructor(
     app: App,
     private actions: RecycleActions
@@ -63,6 +64,8 @@ export class RecycleModal extends Modal {
   private async search() {
     if (this.loading) return;
     this.loading = true;
+    const controller = new AbortController();
+    this.searchController = controller;
     this.detailEl?.empty();
     this.selected = undefined;
     this.listEl?.empty();
@@ -75,8 +78,11 @@ export class RecycleModal extends Modal {
     if (fromMs !== undefined) query.fromMs = fromMs;
     if (toMs !== undefined) query.toMs = toMs;
     try {
-      this.records = await this.actions.query(query);
+      const records = await this.actions.query(query, controller.signal);
+      if (controller.signal.aborted) return;
+      this.records = records;
     } catch (err) {
+      if (controller.signal.aborted) return;
       this.records = [];
       if (this.listEl) {
         this.listEl.empty();
@@ -87,6 +93,9 @@ export class RecycleModal extends Modal {
       }
       this.loading = false;
       return;
+    } finally {
+      if (this.searchController === controller)
+        this.searchController = undefined;
     }
     this.loading = false;
     if (this.infoEl)
@@ -197,6 +206,7 @@ export class RecycleModal extends Modal {
     }
   }
   onOpen() {
+    this.loading = false;
     this.setTitle("云端已删除文件");
     const root = this.contentEl;
     const filters = root.createDiv({ cls: "wugan-recycle-filters" });
@@ -233,6 +243,8 @@ export class RecycleModal extends Modal {
     void this.search();
   }
   onClose() {
+    this.searchController?.abort();
+    this.selected = undefined;
     this.contentEl.empty();
   }
 }
