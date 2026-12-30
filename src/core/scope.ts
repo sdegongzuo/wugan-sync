@@ -1,6 +1,62 @@
 import { normalizeSyncPath } from "./path";
 
+export const configGroups = [
+  "app.json",
+  "appearance.json",
+  "hotkeys.json",
+  "core-plugins.json",
+  "community-plugins.json",
+  "snippets",
+  "themes",
+] as const;
+export type ConfigGroup = (typeof configGroups)[number];
+export type PlatformLists<T> = { desktop: T[]; mobile: T[] };
+
+export function validPluginId(id: string) {
+  if (
+    typeof id !== "string" ||
+    !/^[a-z0-9_-][a-z0-9_.-]*$/i.test(id) ||
+    id.toLowerCase() === "wugan-sync"
+  )
+    return false;
+  try {
+    return normalizeSyncPath(id).path === id;
+  } catch {
+    return false;
+  }
+}
+
+export function configSelection(settings: ScopeSettings) {
+  function groups(values?: ConfigGroup[]) {
+    return configGroups.filter(
+      (key) =>
+        values === undefined || (Array.isArray(values) && values.includes(key))
+    );
+  }
+  function plugins(values?: string[]) {
+    return Array.isArray(values)
+      ? [
+          ...new Set(
+            values.filter(validPluginId).map((id) => id.toLowerCase())
+          ),
+        ].sort()
+      : [];
+  }
+  return {
+    configGroups: {
+      desktop: groups(settings.configGroups?.desktop),
+      mobile: groups(settings.configGroups?.mobile),
+    },
+    pluginIds: {
+      desktop: plugins(settings.pluginIds?.desktop),
+      mobile: plugins(settings.pluginIds?.mobile),
+    },
+  };
+}
+
 export type ScopeSettings = {
+  configGroups?: PlatformLists<ConfigGroup>;
+  pluginIds?: PlatformLists<string>;
   ignorePrefixes?: string[];
   allowPaths?: string[];
   ignoreSuffixes?: string[];
@@ -18,13 +74,7 @@ const defaults = {
   mobileMaxAttachmentMb: 5,
 };
 const fixedNames = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
-const obsidianFiles = new Set([
-  "app.json",
-  "appearance.json",
-  "hotkeys.json",
-  "community-plugins.json",
-  "core-plugins.json",
-]);
+
 const textExtensions = new Set([
   ".md",
   ".markdown",
@@ -82,6 +132,10 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       .replace(/^\/+|\/+$/g, "")
       .normalize("NFC")
       .toLowerCase() || ".obsidian";
+  const selection = configSelection(settings);
+  const platform = settings.mobile ? "mobile" : "desktop";
+  const groups = new Set<string>(selection.configGroups[platform]);
+  const plugins = new Set(selection.pluginIds[platform]);
   const prefixes = normalizeIgnoreList(
     settings.ignorePrefixes,
     normalizeIgnorePrefix
@@ -142,9 +196,13 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       if (!rel.includes("/") && /^workspace.*\.json$/.test(rel)) return true;
       if (!settings.syncObsidianConfig) return true;
       const allowed =
-        obsidianFiles.has(rel) ||
-        rel.startsWith("snippets/") ||
-        rel.startsWith("themes/");
+        (!rel.includes("/") && rel.endsWith(".json") && groups.has(rel)) ||
+        (groups.has("snippets") && rel.startsWith("snippets/")) ||
+        (groups.has("themes") && rel.startsWith("themes/")) ||
+        (segments.length === 4 &&
+          segments[1] === "plugins" &&
+          plugins.has(segments[2]) &&
+          segments[3] === "data.json");
       if (!allowed) return true;
     }
     if (protectedOnly || allowedPaths.has(foldPath)) return false;
@@ -182,6 +240,12 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
   }
   return {
     ignored: (path: string) => ignored(path),
+    mayDescend(dir: string) {
+      const path = fold(dir);
+      if (settings.syncObsidianConfig && path === `${configDir}/plugins`)
+        return plugins.size > 0;
+      return !ignored(`${path}/data.json`, true);
+    },
     protectedPath: (path: string) => ignored(path, true),
     rule,
     effectiveLimit,

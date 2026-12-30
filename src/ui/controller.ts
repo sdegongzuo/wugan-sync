@@ -1091,22 +1091,14 @@ export class Controller implements Actions {
       confirmIncomingDeletes: input.confirmIncomingDeletes !== false,
     });
     const updated = scopeSettings(next);
-    const changed =
-      previous.allowPaths.join("\n") !== updated.allowPaths.join("\n") ||
-      previous.ignorePrefixes.join("\n") !==
-        updated.ignorePrefixes.join("\n") ||
-      previous.ignoreSuffixes.join("\n") !==
-        updated.ignoreSuffixes.join("\n") ||
-      previous.maxFileSizeMb !== updated.maxFileSizeMb ||
-      previous.mobileMaxTextKb !== updated.mobileMaxTextKb ||
-      previous.mobileMaxAttachmentMb !== updated.mobileMaxAttachmentMb ||
-      previous.syncObsidianConfig !== updated.syncObsidianConfig;
+    const changed = JSON.stringify(previous) !== JSON.stringify(updated);
     const engine = this.engine;
     const scheduler = this.scheduler;
     const apply = async (signal?: AbortSignal) => {
       this.settings = next;
       await this.plugin.saveData(this.settings);
       this.applyDiskScope(next);
+      if (changed) this.cycle?.rescan();
       this.renderStatus();
       return engine ? engine.reconcileScope(signal) : 0;
     };

@@ -472,7 +472,8 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
 ### 7.3 `.obsidian/` 同步边界与默认忽略规则
 
 - **永久强制忽略（不可关闭）**：`.git/**`、`.trash/**`、`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`、`*.tmp`、`.obsidian/plugins/wugan-sync/data.json`、`.obsidian/workspace.json`、`.obsidian/workspace-mobile.json`。
-- **配置目录默认忽略**。启用白名单后，当前配置目录仅允许 `app.json`、`appearance.json`、`hotkeys.json`、`community-plugins.json`、`core-plugins.json`、`snippets/**` 和 `themes/**`。社区插件各自的配置目录未开放。
+- **配置目录默认忽略**。桌面和移动端可分别勾选 `app.json`、`appearance.json`、`hotkeys.json`、`community-plugins.json`、`core-plugins.json`、`snippets/**` 和 `themes/**`。旧设置保留这七项。配置迁移携带两组基础选项。
+- **社区插件**仅允许当前配置目录下本机所选的 `plugins/<id>/data.json`。插件 ID 授权默认空，按平台保存在本机，导入配置不变更已有授权。工作区布局、无感同步自身和插件程序始终排除。同步完整文件，冲突沿用非 Markdown 双保留。
 - **隐藏文件**通过 `vault.adapter` 读写。根目录点文件也会参与扫描。扫描失败时保留上次快照，阻止用不完整列表推断删除。入站写入只更新目标路径的快照，后续扫描仍会发现其他路径上的并发变更。
 - **范围规则**先检查系统保护和配置白名单。精确路径 `allowPaths` 可覆盖自定义忽略前缀和后缀，不能绕过系统保护、隔离或体积限制。配置迁移的可选 `scope` 块包含这些规则、桌面与移动大小限制及配置同步开关。缺失的字段沿用本机设置。
 
@@ -492,12 +493,14 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
    - blob / 分片：正文加密；
    - commit / snapshot / ChunkManifest：文件名、路径、元数据加密；
    - `head` 与 `vault.json`：仅含设备 id、序号、KDF 参数与加密后的 `wrappedMasterKey`/`keyCheck`，不含路径/正文。
+   - **安全边界诚实声明**：对象存储服务端仍可观察到对象密文大小、对象数量、上传时间以及 `heads` 中的设备 id 与序号；同一已解锁 Obsidian 实例内的其他第三方插件可读取本库与插件本地状态，E2EE 不构成对同机插件的隔离。
 5. **完整性与密钥驻留（含旧 WebView 降级）**：
    - 解密后校验内容 hash 与 `plainSha256` / `blobId` 对应关系；损坏对象拒绝覆盖本地文件并标记为待恢复；
    - 日常仅将 `extractable: false` 的 `contentKey` / `metaKey` 存入当前 Vault 的 IndexedDB；若老版本 WebView 不支持向 IndexedDB 结构化克隆 `CryptoKey`，则降级为仅内存驻留（重启插件后重新输入口令解锁），锁定/卸载时立即清除。
 6. **零迁移修改密码（自洽无冲突）**：
    - 修改口令时**强制要求用户输入「旧口令 + 新口令」**：用旧口令临时派生 `oldKek` 解包 `vault.json` 中的 `wrappedMasterKey` 还原内存中的 32B 原始 `vaultMasterKey`，立即用新口令派生的 `newKek` 重新加密包裹写回 `vault.json`，随后立即 `fill(0)` 清零内存中的原始字节；
-   - 整个过程 **< 100ms 完成，无需重传任何历史 blob 或 commit**，且与日常仅存 `extractable: false` 子密钥完全自洽。
+   - 整个过程 **< 100ms 完成，无需重传任何历史 blob 或 commit**，且与日常仅存 `extractable: false` 子密钥完全自洽；
+   - **改密边界**：改密只重新包裹 `vaultMasterKey`，不撤销已解锁并持有派生子密钥的其他在线设备（彻底撤销需轮换仓库密钥并重建仓库，暂列为后续加固项）。
 7. **密码丢失不可恢复**：明确提示用户保存恢复密码；不提供后门密钥托管。
 
 ## 9. 调度与无感体验

@@ -255,6 +255,50 @@ test("inbound scope skips disk writes and reconcileScope materializes after wide
   stateB.close();
 });
 
+test("platform config choices cannot grant plugin code, workspace or self", () => {
+  const root = ".obsidian-mobile";
+  const options = {
+    configDir: root,
+    syncObsidianConfig: true,
+    configGroups: {
+      desktop: ["app.json" as const],
+      mobile: ["themes" as const],
+    },
+    pluginIds: {
+      desktop: ["Example", "wugan-sync", "../other", "bad/foo"],
+      mobile: [],
+    },
+    allowPaths: [
+      "plugins/example/main.js",
+      "workspace.json",
+      "plugins/wugan-sync/data.json",
+      "hotkeys.json",
+    ].map((p) => `${root}/${p}`),
+  };
+  const desktop = createScopePolicy(options);
+  const mobile = createScopePolicy({ ...options, mobile: true });
+  for (const relative of ["app.json", "plugins/example/data.json"]) {
+    const path = `${root}/${relative}`;
+    expect(desktop.ignored(path)).toBe(false);
+    expect(mobile.ignored(path)).toBe(true);
+    expect(
+      createScopePolicy({ ...options, syncObsidianConfig: false }).ignored(path)
+    ).toBe(true);
+  }
+  expect(mobile.ignored(`${root}/themes/a/theme.css`)).toBe(false);
+  expect(desktop.ignored(`${root}/themes/a/theme.css`)).toBe(true);
+  for (const p of [
+    "plugins/wugan-sync/data.json",
+    "plugins/example/main.js",
+    "plugins/example/manifest.json",
+    "plugins/example/cache/data.json",
+    "plugins/other/data.json",
+    "workspace.json",
+    "hotkeys.json",
+  ])
+    expect(desktop.ignored(`${root}/${p}`)).toBe(true);
+});
+
 test("scope permanently protects obsidian roots, plugin secrets and custom config privacy", () => {
   const custom = createScopePolicy({
     configDir: ".obsidian-mobile",

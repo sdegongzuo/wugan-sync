@@ -194,8 +194,14 @@ test("scope survives encrypted transfer and excludes unrelated fields", async ()
     mobileMaxTextKb: 32,
     mobileMaxAttachmentMb: 2,
     syncObsidianConfig: false,
+    configGroups: { desktop: ["appearance.json" as const], mobile: [] },
   };
-  const source = { ...settings, ...scope, deviceId: "private-id" };
+  const source = {
+    ...settings,
+    ...scope,
+    pluginIds: { desktop: ["private-plugin"], mobile: [] },
+    deviceId: "private-id",
+  };
   const plain = exportConfig(source, credentials);
   expect(JSON.parse(plain).scope).toEqual(scope);
   expect(
@@ -212,6 +218,7 @@ test("scope survives encrypted transfer and excludes unrelated fields", async ()
     { maxFileSizeMb: 0 },
     { ignorePrefixes: [42] },
     { syncObsidianConfig: "true" },
+    { configGroups: { desktop: ["plugins"], mobile: [] } },
   ])
     expect(() =>
       importConfig(JSON.stringify({ ...legacy, scope: invalid }))

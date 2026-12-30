@@ -210,7 +210,7 @@ export class VaultAdapter implements Disk {
     if (!this.scope) return false;
     if ([...this.isolations.keys()].some((key) => key.startsWith(`${dir}/`)))
       return true;
-    return !this.scope.protectedPath(`${dir}/__wugan_scope_probe__.md`);
+    return this.scope.mayDescend(dir);
   }
   private insideIsolation(path: string) {
     for (const key of this.isolations.keys())

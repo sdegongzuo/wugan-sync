@@ -1,0 +1,152 @@
+import { type App, Modal, Setting } from "obsidian";
+import {
+  type ConfigGroup,
+  configGroups,
+  configSelection,
+  type ScopeSettings,
+  validPluginId,
+} from "../core/scope";
+
+const labels: Record<ConfigGroup, string> = {
+  "app.json": "基础设置",
+  "appearance.json": "外观",
+  "hotkeys.json": "快捷键",
+  "core-plugins.json": "核心插件启用列表",
+  "community-plugins.json": "社区插件启用列表",
+  snippets: "CSS 片段",
+  themes: "主题文件",
+};
+type Selection = ReturnType<typeof configSelection>;
+type Target = keyof Selection["pluginIds"];
+
+function update<T>(items: T[], value: T, enabled: boolean) {
+  const next = items.filter((item) => item !== value);
+  if (enabled) next.push(value);
+  return next;
+}
+
+export class ConfigSelectionModal extends Modal {
+  private scopeDraft: Selection;
+  private target: Target;
+  private installed = new Map<string, string>();
+  private status = "正在读取插件列表…";
+
+  constructor(
+    app: App,
+    settings: ScopeSettings,
+    private current: Target,
+    private submit: (selection: Selection) => void
+  ) {
+    super(app);
+    this.target = current;
+    this.scopeDraft = configSelection(settings);
+  }
+  onOpen() {
+    this.setTitle("选择同步配置");
+    this.contentEl.addClass("wugan-config-picker");
+    this.render();
+    void this.loadPlugins();
+  }
+  private async loadPlugins() {
+    const { adapter, configDir } = this.app.vault;
+    const root = `${configDir}/plugins`;
+    try {
+      const { folders } = await adapter.list(root);
+      for (const folder of folders) {
+        const id = folder.slice(root.length + 1);
+        if (folder.startsWith(`${root}/`) && validPluginId(id))
+          this.installed.set(id.toLowerCase(), id);
+      }
+      this.status = this.installed.size ? "" : "没有发现其他社区插件。";
+    } catch {
+      this.status = "无法读取插件目录，已保留原来的选择。";
+    }
+    if (this.contentEl.isConnected) this.render();
+  }
+  private render() {
+    const el = this.contentEl;
+    el.empty();
+    const target = this.target;
+    const { configGroups: groups, pluginIds } = this.scopeDraft;
+    new Setting(el)
+      .setName("编辑平台")
+      .setDesc(
+        "两组规则独立保存。迁移配置时仅携带基础选项，插件需在每台设备重新勾选。"
+      )
+      .addDropdown((d) => {
+        for (const key of ["desktop", "mobile"] as const)
+          d.addOption(
+            key,
+            (key === "desktop" ? "桌面端" : "移动端") +
+              (key === this.current ? "（本机）" : "")
+          );
+        d.setValue(target).onChange((value) => {
+          this.target = value === "mobile" ? "mobile" : "desktop";
+          this.render();
+        });
+      });
+    for (const key of configGroups) {
+      new Setting(el)
+        .setName(labels[key])
+        .setDesc(key.endsWith(".json") ? key : `${key}/`)
+        .addToggle((t) =>
+          t.setValue(groups[target].includes(key)).onChange((on) => {
+            groups[target] = update(groups[target], key, on);
+          })
+        );
+    }
+    el.createEl("h3", { text: "社区插件配置" });
+    el.createEl("p", {
+      text: "仅同步所选插件的完整 data.json，可能包含密钥、令牌或本地路径。请先检查内容，只勾选信任的插件。插件本体需另行安装，接收后可能需要重启 Obsidian。",
+    });
+    if (this.status) el.createEl("p", { text: this.status });
+    const ids = [
+      ...new Set([...pluginIds[target], ...this.installed.keys()]),
+    ].sort();
+    const search = el.createEl("input", {
+      type: "search",
+      placeholder: "按插件 ID 搜索",
+    });
+    search.hidden = ids.length === 0;
+    const list = el.createDiv();
+    const show = () => {
+      list.empty();
+      const query = search.value.trim().toLowerCase();
+      for (const id of ids) {
+        if (!id.includes(query)) continue;
+        const row = new Setting(list).setName(this.installed.get(id) ?? id);
+        const warnings = [];
+        if (!this.installed.has(id))
+          warnings.push("本机未发现该目录，取消勾选可停止同步");
+        if (
+          /ai|gpt|copilot|gemini|llm|sync|publish|git|cloud|s3|webdav|translate|notion|telegram|proxy|auth|token|backup/i.test(
+            id
+          )
+        )
+          warnings.push("可能含服务凭据，请特别留意");
+        if (warnings.length) row.setDesc(warnings.join("。"));
+        row.addToggle((t) =>
+          t.setValue(pluginIds[target].includes(id)).onChange((on) => {
+            pluginIds[target] = update(pluginIds[target], id, on);
+          })
+        );
+      }
+      if (query && !list.childElementCount)
+        list.createEl("p", { text: "没有匹配的插件。" });
+    };
+    search.oninput = show;
+    show();
+    new Setting(el)
+      .setDesc("返回后请开启配置同步并保存范围设置。")
+      .addButton((b) => b.setButtonText("取消").onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText("应用选择")
+          .setCta()
+          .onClick(() => {
+            this.submit(this.scopeDraft);
+            this.close();
+          })
+      );
+  }
+}

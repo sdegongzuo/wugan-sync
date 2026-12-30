@@ -42,6 +42,9 @@ export class Cycle {
   get pendingPaths() {
     return [...this.dirty];
   }
+  rescan() {
+    this.initial = true;
+  }
   prioritize(path: string) {
     this.dirty = new Set([path, ...this.dirty]);
   }

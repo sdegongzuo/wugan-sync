@@ -591,7 +591,7 @@ async function step(index, total, title, fn) {
 }
 
 async function main() {
-  const totalSteps = 11;
+  const totalSteps = 12;
   const startedAt = Date.now();
   const obsidianBin = await resolveObsidianBin();
   await ensureBuilt();
@@ -1466,6 +1466,83 @@ async function main() {
     );
     await step(
       11,
+      totalSteps,
+      "社区插件设置按本机勾选同步，仅传 data.json",
+      async () => {
+        const dir = ".obsidian/plugins/example-sync";
+        const value = '{"color":"teal"}';
+        for (const vault of [vaultADir, vaultBDir])
+          await mkdir(join(vault, dir), { recursive: true });
+        await writeFile(join(vaultADir, dir, "data.json"), value);
+        await writeFile(join(vaultADir, dir, "styles.css"), "body {}");
+        for (const page of [pageA, pageB]) {
+          await openSettingsTab(page);
+          await page.call(() => {
+            const el = window.app.setting.activeTab.containerEl;
+            const row = [...el.querySelectorAll(".setting-item")].find((item) =>
+              item.textContent.includes("白名单同步")
+            );
+            row.querySelector(".checkbox-container").click();
+          });
+          await clickButton(page, "选择同步配置");
+          const findPicker = () =>
+            [
+              document,
+              window.app.setting.activeTab.containerEl.ownerDocument,
+              window.activeDocument,
+            ].findIndex((doc) =>
+              doc
+                ?.querySelector(".wugan-config-picker")
+                ?.textContent.includes("example-sync")
+            ) + 1;
+          const index = await page.waitFor(findPicker, [], {
+            timeoutMs: 5000,
+            label: "plugin selection",
+          });
+          await page.call((index) => {
+            const modal = [
+              document,
+              window.app.setting.activeTab.containerEl.ownerDocument,
+              window.activeDocument,
+            ][index - 1].querySelector(".wugan-config-picker");
+            if (!modal.textContent.includes("可能含服务凭据"))
+              throw Error("missing warning");
+            for (const row of modal.querySelectorAll(".setting-item")) {
+              const toggle = row.querySelector(".checkbox-container");
+              if (
+                toggle &&
+                (toggle.classList.contains("is-enabled") ||
+                  row.textContent.includes("example-sync"))
+              )
+                toggle.click();
+            }
+          }, index);
+          await clickButton(page, "应用选择");
+          await clearNotices(page);
+          await clickButton(page, "保存范围设置");
+          await waitNoticeContains(page, "同步范围设置已保存", 10000);
+          await closeAllModals(page);
+          await syncAndWait(page);
+          if (page === pageA) {
+            await syncAndWait(pageB);
+            assert(
+              !(await exists(join(vaultBDir, dir, "data.json"))),
+              "unselected plugin received"
+            );
+          }
+        }
+        assert(
+          (await readFile(join(vaultBDir, dir, "data.json"), "utf8")) === value,
+          "plugin data mismatch"
+        );
+        assert(
+          !(await exists(join(vaultBDir, dir, "styles.css"))),
+          "plugin css copied"
+        );
+      }
+    );
+    await step(
+      12,
       totalSteps,
       "真实 Obsidian WebDAV 后端双库同步与零未捕获异常校验",
       async () => {

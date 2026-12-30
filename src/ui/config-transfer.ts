@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { configGroups } from "../core/scope";
 import { utf8 } from "../crypto/bytes";
 import type { Credentials, Settings } from "./settings";
 
@@ -148,6 +149,12 @@ const scopeSchema = v.object({
   mobileMaxTextKb: limit(16, 10240),
   mobileMaxAttachmentMb: limit(1, 2048),
   syncObsidianConfig: v.optional(v.boolean()),
+  configGroups: v.optional(
+    v.object({
+      desktop: v.array(v.picklist(configGroups)),
+      mobile: v.array(v.picklist(configGroups)),
+    })
+  ),
 });
 
 const bundleSchema = v.object({

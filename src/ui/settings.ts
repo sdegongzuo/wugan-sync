@@ -10,11 +10,14 @@ import {
   type SettingDefinitionItem,
 } from "obsidian";
 import {
+  configSelection,
   normalizeIgnoreList,
   normalizeIgnorePrefix,
   normalizeIgnoreSuffix,
+  type ScopeSettings,
 } from "../core/scope";
 import type { Config } from "../remote/sign";
+import { ConfigSelectionModal } from "./config-selection";
 import {
   type ConfigBundle,
   configFileName,
@@ -42,18 +45,19 @@ export { message } from "./messages";
 export type Settings = Omit<
   Config,
   "accessKeyId" | "secretAccessKey" | "mobile" | "provider"
-> & {
-  background: boolean;
-  confirmIncomingDeletes?: boolean;
-  provider: Config["provider"] | "webdav";
-  ignorePrefixes?: string[];
-  allowPaths?: string[];
-  ignoreSuffixes?: string[];
-  maxFileSizeMb?: number;
-  mobileMaxTextKb?: number;
-  mobileMaxAttachmentMb?: number;
-  syncObsidianConfig?: boolean;
-};
+> &
+  Pick<ScopeSettings, "configGroups" | "pluginIds"> & {
+    background: boolean;
+    confirmIncomingDeletes?: boolean;
+    provider: Config["provider"] | "webdav";
+    ignorePrefixes?: string[];
+    allowPaths?: string[];
+    ignoreSuffixes?: string[];
+    maxFileSizeMb?: number;
+    mobileMaxTextKb?: number;
+    mobileMaxAttachmentMb?: number;
+    syncObsidianConfig?: boolean;
+  };
 const scopeDefaults = {
   maxFileSizeMb: 100,
   mobileMaxTextKb: 512,
@@ -94,6 +98,7 @@ export function scopeSettings(c: Partial<Settings>) {
       scopeDefaults.mobileMaxAttachmentMb
     ),
     syncObsidianConfig: c.syncObsidianConfig === true,
+    ...configSelection(c),
   };
 }
 export function publicSettings(c: Partial<Settings>): Settings {
@@ -429,6 +434,7 @@ function scopePrefs(settings: Settings): Partial<Settings> {
     mobileMaxTextKb: settings.mobileMaxTextKb,
     mobileMaxAttachmentMb: settings.mobileMaxAttachmentMb,
     syncObsidianConfig: settings.syncObsidianConfig,
+    ...configSelection(settings),
   };
 }
 const providerOptions: Record<string, string> = {
@@ -672,6 +678,22 @@ export class SettingsTab extends PluginSettingTab {
     this.resetDraft();
     this.refresh();
   }
+  private configPicker(setting: Setting) {
+    const target = this.actions.desktop ? "desktop" : "mobile";
+    const selection = configSelection(this.draft);
+    setting
+      .setDesc(
+        `${this.actions.desktop ? "桌面端" : "移动端"}已选 ${selection.configGroups[target].length} 项基础设置、${selection.pluginIds[target].length} 个插件配置。插件可能包含凭据，需在本机勾选。`
+      )
+      .addButton((b) =>
+        b.setButtonText("选择同步配置").onClick(() => {
+          new ConfigSelectionModal(this.app, this.draft, target, (selected) => {
+            Object.assign(this.draft, selected);
+            this.refresh();
+          }).open();
+        })
+      );
+  }
   private saveScope() {
     this.actions
       .applyScope({ ...this.draft })
@@ -802,8 +824,12 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "同步范围 · 白名单同步 .obsidian 配置",
-        desc: "默认关闭。开启后仅同步 app/appearance/hotkeys/community-plugins/core-plugins.json、snippets/** 与 themes/**；始终排除 workspace*.json 与 plugins/wugan-sync/**。",
+        desc: "默认关闭。开启后按本机平台的选择同步。工作区布局和无感同步自身始终排除。",
         control: { type: "toggle", key: "syncObsidianConfig" },
+      },
+      {
+        name: "配置分组与社区插件",
+        render: (setting) => this.configPicker(setting),
       },
       {
         name: "同步范围 · 应用",
@@ -1042,13 +1068,14 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(el)
       .setName("同步范围 · 白名单同步 .obsidian 配置")
       .setDesc(
-        "默认关闭。开启后仅同步 app/appearance/hotkeys/community-plugins/core-plugins.json、snippets/** 与 themes/**；始终排除 workspace*.json 与 plugins/wugan-sync/**。"
+        "默认关闭。开启后按本机平台的选择同步。工作区布局和无感同步自身始终排除。"
       )
       .addToggle((t) =>
         t.setValue(!!config.syncObsidianConfig).onChange((v) => {
           config.syncObsidianConfig = v;
         })
       );
+    this.configPicker(new Setting(el).setName("配置分组与社区插件"));
     new Setting(el)
       .setName("同步范围 · 应用")
       .setDesc("保存后立即生效，并把云端已存在且重新放行的文件补回本机。")
