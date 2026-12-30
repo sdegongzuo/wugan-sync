@@ -129,6 +129,7 @@ export class S3Store implements RemoteStore {
       "list-type": "2",
       prefix: this.prefix + validPath(prefix),
     };
+    if (this.config.provider === "oss") query["max-keys"] = "1000";
     if (startAfter) query["start-after"] = this.prefix + validPath(startAfter);
     const out: RemoteObject[] = [];
     const tokens = new Set<string>();

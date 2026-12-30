@@ -143,21 +143,32 @@ test("OSS host, overwrite protection and batch error in HTTP 200", async () => {
   await expect(r.deleteMany(["a&b"])).rejects.toThrow("incomplete");
   expect(calls[1].headers?.["content-md5"]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
 });
-test("listing follows continuation token under a root", async () => {
-  const urls: string[] = [];
-  const r = new S3Store({ ...config, root: "my data" }, async (req) => {
-    urls.push(req.url);
-    return response(
-      200,
-      `<ListBucketResult><Contents><Key>my data/a/${urls.length}</Key><ETag>&quot;tag&quot;</ETag><Size>5</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents><IsTruncated>${urls.length === 1}</IsTruncated><NextContinuationToken>A+/</NextContinuationToken></ListBucketResult>`
+test.each(["s3", "oss"] as const)(
+  "%s listing follows continuation token under a root",
+  async (provider) => {
+    const urls: string[] = [];
+    const r = new S3Store(
+      { ...config, provider, root: "my data" },
+      async (req) => {
+        urls.push(req.url);
+        return response(
+          200,
+          `<ListBucketResult><Contents><Key>my data/a/${urls.length}</Key><ETag>&quot;tag&quot;</ETag><Size>5</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents><IsTruncated>${urls.length === 1}</IsTruncated><NextContinuationToken>A+/</NextContinuationToken></ListBucketResult>`
+        );
+      }
     );
-  });
-  expect((await r.list("a/", { startAfter: "a/0" })).map((o) => o.key)).toEqual(
-    ["a/1", "a/2"]
-  );
-  expect(urls[0]).toContain("start-after=my%20data%2Fa%2F0");
-  expect(urls[1]).toContain("continuation-token=A%2B%2F");
-});
+    expect(
+      (await r.list("a/", { startAfter: "a/0" })).map((o) => o.key)
+    ).toEqual(["a/1", "a/2"]);
+    expect(urls[0]).toContain("start-after=my%20data%2Fa%2F0");
+    expect(urls[1]).toContain("continuation-token=A%2B%2F");
+    expect(urls[1]).not.toContain("start-after");
+    for (const url of urls)
+      expect(new URL(url).searchParams.get("max-keys")).toBe(
+        provider === "oss" ? "1000" : null
+      );
+  }
+);
 test("queued cancellation releases capacity", async () => {
   const lane = new Lane(1);
   const controller = new AbortController();
