@@ -123,7 +123,8 @@ export class S3Store implements RemoteStore {
       },
       signal,
       200,
-      method === "GET" || method === "HEAD"
+      method === "GET" || method === "HEAD",
+      method !== "PUT" || /^wugan\/(blobs|commits|snapshots)\//.test(key)
     );
   }
   async list(

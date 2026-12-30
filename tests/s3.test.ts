@@ -18,6 +18,35 @@ const response = (status = 200, text = "") => ({
   headers: { ETag: '"abc"' },
   arrayBuffer: utf8(text).buffer,
 });
+
+test("OSS mutable metadata PUT does not replay on timeout", async () => {
+  for (const key of ["wugan/vault.json", "wugan/heads/device.json"]) {
+    let calls = 0;
+    const remote = new S3Store({ ...config, provider: "oss" }, async () => {
+      calls++;
+      return response(408);
+    });
+    await expect(
+      remote.put(key, new ArrayBuffer(0), "application/json", {
+        ifMatch: "tag",
+      })
+    ).rejects.toMatchObject({ status: 408 });
+    expect(calls).toBe(1);
+  }
+});
+
+test("content addressed PUT retains timeout retries", async () => {
+  let calls = 0;
+  const remote = new S3Store({ ...config, provider: "oss" }, async () =>
+    response(++calls === 1 ? 408 : 200)
+  );
+  await remote.put(
+    "wugan/blobs/hash",
+    new ArrayBuffer(0),
+    "application/octet-stream"
+  );
+  expect(calls).toBe(2);
+});
 test("AWS GET range signing example", async () => {
   const req = await sign(
     { ...config, virtualHost: true },

@@ -93,7 +93,8 @@ export async function retry<T>(
   run: () => Promise<T>,
   signal?: AbortSignal,
   base = 200,
-  readOnly = false
+  readOnly = false,
+  retryTimeout = true
 ) {
   for (let attempt = 0; ; attempt++) {
     checkAbort(signal);
@@ -105,7 +106,8 @@ export async function retry<T>(
       checkAbort(signal);
       const transient =
         e instanceof RemoteError
-          ? [408, 429, 503].includes(e.status) ||
+          ? (retryTimeout && e.status === 408) ||
+            [429, 503].includes(e.status) ||
             (readOnly && [500, 502, 504].includes(e.status))
           : readOnly &&
             e instanceof Error &&
