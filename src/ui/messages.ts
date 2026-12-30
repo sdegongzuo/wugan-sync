@@ -63,6 +63,16 @@ export function connectionError(err: unknown) {
     return "本机时间与服务器偏差过大，请校准系统时间";
   if (code === "NoSuchBucket")
     return "存储桶不存在，或服务地址与存储桶所在地域不匹配";
+  if (code === "InvalidBucketName")
+    return "存储桶名称无效，请检查桶名与服务地址是否分开填写";
+  if (code === "SecondLevelDomainForbidden")
+    return "OSS 拒绝当前域名，请核对桶所在地域的服务地址与访问域名配置";
+  if (code === "SecurityTokenExpired")
+    return "临时安全令牌已过期，请更新存储服务凭据";
+  if (code === "FileAlreadyExists")
+    return "远端对象已存在，请刷新远端状态后重试";
+  if (code === "AuthorizationHeaderMalformed" || code === "PermanentRedirect")
+    return "服务地址或签名区域不匹配，请核对存储桶所在地域的 Endpoint 和区域";
   if (status === 401 || status === 403)
     return `认证或权限失败${code ? `（${code}）` : ""}，请检查 Access Key、存储桶权限与区域配置`;
   if (status === 404)

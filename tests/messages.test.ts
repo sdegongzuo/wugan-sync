@@ -133,6 +133,21 @@ test("classifyError maps auth, network and fatal errors", () => {
 });
 
 test("connectionError gives actionable causes for remote failures", () => {
+  expect(
+    connectionError(new RemoteError(403, "SecondLevelDomainForbidden"))
+  ).toContain("域名");
+  expect(
+    connectionError(new RemoteError(403, "SecurityTokenExpired"))
+  ).toContain("过期");
+  expect(connectionError(new RemoteError(409, "FileAlreadyExists"))).toContain(
+    "已存在"
+  );
+  expect(connectionError(new RemoteError(400, "InvalidBucketName"))).toContain(
+    "桶名"
+  );
+  expect(
+    connectionError(new RemoteError(403, "AuthorizationHeaderMalformed"))
+  ).toContain("区域");
   expect(connectionError(new Error("Invalid storage configuration"))).toContain(
     "服务地址"
   );

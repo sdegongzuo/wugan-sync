@@ -749,6 +749,10 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "服务地址（含 https://，不含桶名）",
+        desc:
+          this.draft.provider === "oss"
+            ? "阿里云 OSS 自动使用桶名子域名。例如地域 cn-hangzhou 的服务地址为 https://oss-cn-hangzhou.aliyuncs.com。"
+            : undefined,
         control: { type: "text", key: "endpoint" },
       },
       {
@@ -985,6 +989,7 @@ export class SettingsTab extends PluginSettingTab {
         })
     );
     let region: HTMLInputElement;
+    let endpointRow: Setting | undefined;
     const bucketSettings: HTMLElement[] = [];
     for (const [key, name] of [
       ["endpoint", "服务地址（含 https://，不含桶名）"],
@@ -1000,6 +1005,7 @@ export class SettingsTab extends PluginSettingTab {
       });
       if (key === "region" || key === "bucket")
         bucketSettings.push(row.settingEl);
+      if (key === "endpoint") endpointRow = row;
     }
     for (const [key, name] of [
       ["accessKeyId", "Access Key ID / WebDAV 用户名"],
@@ -1020,6 +1026,11 @@ export class SettingsTab extends PluginSettingTab {
       })
     );
     function updateProvider() {
+      endpointRow?.setDesc(
+        config.provider === "oss"
+          ? "阿里云 OSS 自动使用桶名子域名。例如地域 cn-hangzhou 的服务地址为 https://oss-cn-hangzhou.aliyuncs.com。"
+          : ""
+      );
       for (const el of bucketSettings) el.toggle(config.provider !== "webdav");
       host.settingEl.toggle(
         config.provider !== "webdav" && config.provider !== "oss"
