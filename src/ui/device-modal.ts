@@ -106,6 +106,7 @@ export class DeviceModal extends Modal {
       const row = new Setting(list).setName(label).setDesc(desc);
       if (self || device.status === "retired") continue;
       let armed = false;
+      let timer: number | undefined;
       row.addButton((b) => {
         b.setButtonText("标记遗失/淘汰")
           .setWarning()
@@ -113,8 +114,13 @@ export class DeviceModal extends Modal {
             if (!armed) {
               armed = true;
               b.setButtonText("再次点击确认淘汰");
+              timer = window.setTimeout(() => {
+                armed = false;
+                b.setButtonText("标记遗失/淘汰");
+              }, 4000);
               return;
             }
+            window.clearTimeout(timer);
             b.setDisabled(true);
             try {
               await this.actions.retire(device.deviceId);

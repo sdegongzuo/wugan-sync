@@ -1216,6 +1216,22 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
           [],
           { timeoutMs: 15_000, label: "device modal lists 2 devices" }
         );
+        await clickButton(pageA, "标记遗失/淘汰", ".modal .wugan-device-list");
+        assert(
+          await pageA.call(() =>
+            document
+              .querySelector(".modal .wugan-device-list")
+              .textContent.includes("再次点击确认淘汰")
+          )
+        );
+        await pageA.waitFor(
+          () =>
+            document
+              .querySelector(".modal .wugan-device-list")
+              ?.textContent.includes("标记遗失/淘汰"),
+          [],
+          { timeoutMs: 8_000, label: "device retirement confirmation expired" }
+        );
         await closeAllModals(pageA);
 
         const orphanKey = `desktop-e2e/wugan/blobs/${"f".repeat(64)}`;
