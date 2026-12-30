@@ -72,54 +72,59 @@ export class S3Store implements RemoteStore {
       query.prefix?.startsWith(`${this.prefix}wugan/`)
     )
       headers["cache-control"] = "no-cache";
-    return retry(async () => {
-      let unsigned = this.unsigned;
-      for (;;) {
-        const payload = unsigned
-          ? "UNSIGNED-PAYLOAD"
-          : await sha256(new Uint8Array(body ?? new ArrayBuffer(0)));
-        const signed = await sign(
-          this.config,
-          method,
-          key ? this.prefix + validPath(key) : "",
-          query,
-          headers,
-          payload
-        );
-        checkAbort(signal);
-        let response: Response;
-        try {
-          response = await withTimeout(
-            () => this.send({ ...signed, method, body, throw: false }),
-            undefined,
-            signal
+    return retry(
+      async () => {
+        let unsigned = this.unsigned;
+        for (;;) {
+          const payload = unsigned
+            ? "UNSIGNED-PAYLOAD"
+            : await sha256(new Uint8Array(body ?? new ArrayBuffer(0)));
+          const signed = await sign(
+            this.config,
+            method,
+            key ? this.prefix + validPath(key) : "",
+            query,
+            headers,
+            payload
           );
-        } catch (e) {
+          checkAbort(signal);
+          let response: Response;
+          try {
+            response = await withTimeout(
+              () => this.send({ ...signed, method, body, throw: false }),
+              undefined,
+              signal
+            );
+          } catch (e) {
+            if (
+              e instanceof Error &&
+              /timed?\s*out|timeout/i.test(e.name + e.message)
+            )
+              throw new RemoteError(408);
+            throw e;
+          }
+          checkAbort(signal);
+          const status = response.status;
+          if (status >= 200 && status < 300) return response;
           if (
-            e instanceof Error &&
-            /timed?\s*out|timeout/i.test(e.name + e.message)
-          )
-            throw new RemoteError(408);
-          throw e;
+            unsigned &&
+            this.config.provider !== "oss" &&
+            (status === 400 || status === 403)
+          ) {
+            unsigned = false;
+            this.unsigned = false;
+            continue;
+          }
+          const code = /<Code>([\w.-]+)<\/Code>/.exec(
+            new TextDecoder().decode(response.arrayBuffer)
+          )?.[1];
+          throw new RemoteError(status, code);
         }
-        checkAbort(signal);
-        const status = response.status;
-        if (status >= 200 && status < 300) return response;
-        if (
-          unsigned &&
-          this.config.provider !== "oss" &&
-          (status === 400 || status === 403)
-        ) {
-          unsigned = false;
-          this.unsigned = false;
-          continue;
-        }
-        const code = /<Code>([\w.-]+)<\/Code>/.exec(
-          new TextDecoder().decode(response.arrayBuffer)
-        )?.[1];
-        throw new RemoteError(status, code);
-      }
-    }, signal);
+      },
+      signal,
+      200,
+      method === "GET" || method === "HEAD"
+    );
   }
   async list(
     prefix: string,

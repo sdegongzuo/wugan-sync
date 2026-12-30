@@ -92,7 +92,8 @@ export function delay(ms: number, signal?: AbortSignal) {
 export async function retry<T>(
   run: () => Promise<T>,
   signal?: AbortSignal,
-  base = 200
+  base = 200,
+  readOnly = false
 ) {
   for (let attempt = 0; ; attempt++) {
     checkAbort(signal);
@@ -102,11 +103,16 @@ export async function retry<T>(
       return result;
     } catch (e) {
       checkAbort(signal);
-      if (
-        attempt >= 3 ||
-        !(e instanceof RemoteError && [408, 429, 503].includes(e.status))
-      )
-        throw e;
+      const transient =
+        e instanceof RemoteError
+          ? [408, 429, 503].includes(e.status) ||
+            (readOnly && [500, 502, 504].includes(e.status))
+          : readOnly &&
+            e instanceof Error &&
+            /^(Failed to fetch|fetch failed|NetworkError when attempting to fetch resource\.?|net::ERR_(CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_CHANGED|INTERNET_DISCONNECTED))$/i.test(
+              e.message
+            );
+      if (attempt >= 3 || !transient) throw e;
       await delay(base * 2 ** attempt * (0.5 + Math.random()), signal);
     }
   }

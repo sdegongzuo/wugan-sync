@@ -88,34 +88,39 @@ export class WebDavStore implements RemoteStore {
     headers: Record<string, string> = {},
     body?: ArrayBuffer
   ) {
-    return retry(async () => {
-      const r = await withTimeout(
-        () =>
-          this.send({
-            url: this.base + encode(path),
-            method,
-            headers: {
-              authorization: this.auth,
-              "cache-control": "no-cache",
-              ...headers,
-            },
-            body,
-            throw: false,
-          }),
-        undefined,
-        signal
-      );
-      checkAbort(signal);
-      if (r.status === 404) return null;
-      if (method === "MKCOL" && r.status === 405) return r;
-      if (
-        r.status < 200 ||
-        r.status >= 300 ||
-        (r.status === 207 && method !== "PROPFIND")
-      )
-        throw new RemoteError(r.status);
-      return r;
-    }, signal);
+    return retry(
+      async () => {
+        const r = await withTimeout(
+          () =>
+            this.send({
+              url: this.base + encode(path),
+              method,
+              headers: {
+                authorization: this.auth,
+                "cache-control": "no-cache",
+                ...headers,
+              },
+              body,
+              throw: false,
+            }),
+          undefined,
+          signal
+        );
+        checkAbort(signal);
+        if (r.status === 404) return null;
+        if (method === "MKCOL" && r.status === 405) return r;
+        if (
+          r.status < 200 ||
+          r.status >= 300 ||
+          (r.status === 207 && method !== "PROPFIND")
+        )
+          throw new RemoteError(r.status);
+        return r;
+      },
+      signal,
+      200,
+      method === "GET" || method === "HEAD" || method === "PROPFIND"
+    );
   }
   async list(
     prefix: string,
