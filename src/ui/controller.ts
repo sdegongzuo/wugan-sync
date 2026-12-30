@@ -236,18 +236,30 @@ export class Controller implements Actions {
       this.engine?.deviceId
     );
   }
+  private deviceRefresh?: { engine: SyncEngine; promise: Promise<boolean> };
   private async refreshDevices() {
     const engine = this.engine;
     if (!engine) return;
+    if (this.deviceRefresh?.engine === engine)
+      return this.deviceRefresh.promise;
+    const request = { engine, promise: Promise.resolve(false) };
+    this.deviceRefresh = request;
+    request.promise = (async () => {
+      try {
+        const list = await listDevices(engine);
+        if (this.engine === engine && this.deviceRefresh === request) {
+          this.devices = new Map(list.map((item) => [item.deviceId, item]));
+          this.notifyStatus();
+          return true;
+        }
+      } catch {}
+      return false;
+    })();
     try {
-      const list = await listDevices(engine);
-      if (this.engine === engine) {
-        this.devices = new Map(list.map((item) => [item.deviceId, item]));
-        this.notifyStatus();
-        return true;
-      }
-    } catch {}
-    return false;
+      return await request.promise;
+    } finally {
+      if (this.deviceRefresh === request) this.deviceRefresh = undefined;
+    }
   }
   constructor(
     private plugin: Plugin,
@@ -1674,11 +1686,13 @@ export class Controller implements Actions {
           renameSelf: (name) =>
             this.runAction(async (current, signal) => {
               await updateOwnName(current, name, signal);
+              this.deviceRefresh = undefined;
               remember(await listDevices(current, signal));
             }),
           retire: (deviceId) =>
             this.runAction(async (current, signal) => {
               await retireDevice(current, deviceId, signal);
+              this.deviceRefresh = undefined;
               remember(await listDevices(current, signal));
             }),
         }).open();
