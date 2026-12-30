@@ -188,13 +188,13 @@ async function scenario(a, b) {
     const el = document.querySelector(s);
     return el.scrollWidth > el.clientWidth + 1;
   }, `${pane} .wugan-log-change-path`);
-  if (overflow) console.warn("手机长路径超出可用宽度，请查看第 8 张截图");
   await shot(
     "08-mobile-log",
-    overflow ? "手机最近动态 · 长路径溢出，请复核" : "手机最近动态与长路径",
+    "手机最近动态与长路径",
     undefined,
     `${pane} .wugan-log-change-path`
   );
+  assert(!overflow, "手机长路径超出可用宽度，请查看第 8 张截图");
   await click(`${pane} .wugan-log-clear`);
   await check(pane, "暂无同步记录");
   await shot("09-clear", "清空记录", undefined, `${pane} .wugan-log-header`);

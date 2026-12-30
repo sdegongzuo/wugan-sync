@@ -93,6 +93,8 @@
   color: var(--text-normal);
 }
 button.wugan-log-change-path {
+  display: block;
+  white-space: normal;
   background: transparent;
   border: 0;
   box-shadow: none;
