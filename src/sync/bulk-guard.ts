@@ -15,6 +15,37 @@ export type BulkGuard = (
   signal?: AbortSignal
 ) => Promise<BulkDecision>;
 
+async function remainingRestore(
+  engine: SyncEngine,
+  pending: string[],
+  affected: Set<string>,
+  signal?: AbortSignal
+) {
+  const { state, disk } = engine;
+  const remaining: string[] = [];
+  for (const path of pending) {
+    checkAbort(signal);
+    const base = state.files.get(path);
+    if (affected.has(path) || !base) continue;
+    const actual = disk.ignored?.(path) ? null : await disk.read?.(path);
+    if (!actual || (await sha256(actual.data)) !== base.blob.plainSha256)
+      remaining.push(path);
+  }
+  return remaining;
+}
+
+export async function settleBulkRestore(
+  engine: SyncEngine,
+  signal?: AbortSignal
+) {
+  const pending = (await engine.state.getBulkRestore()) ?? [];
+  if (!pending.length) return;
+  const remaining = await remainingRestore(engine, pending, new Set(), signal);
+  const next = remaining.length ? remaining : null;
+  if (JSON.stringify(next) !== JSON.stringify(pending))
+    await engine.state.commit({ bulkRestore: next });
+}
+
 export async function reviewBatch(
   engine: SyncEngine,
   changes: Change[],
@@ -32,31 +63,27 @@ export async function reviewBatch(
     else if (!inbound) modified.push(change.path);
   }
   const count = deleted.length + modified.length;
-  if (!count) return changes;
   const affected = new Set([...deleted, ...modified]);
   const pending = inbound ? [] : ((await state.getBulkRestore()) ?? []);
   const interrupted = pending.some((path) => affected.has(path));
+  const remaining = await remainingRestore(engine, pending, affected, signal);
+  const nextRestore = remaining.length ? remaining : null;
+  const restoreChanged =
+    JSON.stringify(nextRestore) !==
+    JSON.stringify(pending.length ? pending : null);
   if (
-    !interrupted &&
-    count < 20 &&
-    (count < 5 || count * 5 <= state.files.size)
-  )
+    !count ||
+    (!interrupted && count < 20 && (count < 5 || count * 5 <= state.files.size))
+  ) {
+    if (restoreChanged) await state.commit({ bulkRestore: nextRestore });
     return changes;
+  }
   checkAbort(signal);
   const decision = await bulkGuard({ inbound, deleted, modified }, signal);
   checkAbort(signal);
-  const remaining: string[] = [];
-  for (const path of pending) {
-    checkAbort(signal);
-    const base = state.files.get(path);
-    if (affected.has(path) || !base) continue;
-    const actual = disk.ignored?.(path) ? null : await disk.read?.(path);
-    if (!actual || (await sha256(actual.data)) !== base.blob.plainSha256)
-      remaining.push(path);
-  }
   if (decision === "continue") {
-    if (interrupted)
-      await state.commit({ bulkRestore: remaining.length ? remaining : null });
+    if (interrupted || restoreChanged)
+      await state.commit({ bulkRestore: nextRestore });
     return changes;
   }
   if (inbound || decision !== "restore")

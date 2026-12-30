@@ -109,6 +109,62 @@ test("bulk guard restores local edits without publishing and blocks inbound dele
   b.state.close();
 });
 
+test("stale bulk restore markers clear without prompting", async () => {
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("bulk-settled");
+  const files = new Map<string, Uint8Array<ArrayBuffer>>();
+  const disk = {
+    list: () =>
+      [...files].map(([path, data]) => ({
+        path,
+        size: data.length,
+        mtimeMs: 1,
+      })),
+    async read(path: string) {
+      const data = files.get(path);
+      return data ? { data, mtimeMs: 1 } : null;
+    },
+    async apply(
+      op: import("../src/core/schema").Op,
+      data?: Uint8Array<ArrayBuffer>,
+      expected?: string | null
+    ) {
+      if (op.kind === "rename") throw new Error("unexpected");
+      const actual = files.get(op.path);
+      if (
+        expected !== undefined &&
+        (actual ? await sha256(actual) : null) !== expected
+      )
+        throw new Error("Local file changed");
+      if (data) files.set(op.path, data);
+      else files.delete(op.path);
+    },
+  };
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  const cycle = new Cycle(engine, disk);
+  const paths = Array.from({ length: 20 }, (_, i) => `note-${i}.md`);
+  for (const p of paths) files.set(p, utf8(p));
+  await cycle.run(new AbortController().signal);
+  let prompts = 0;
+  engine.bulkGuard = async () => {
+    prompts++;
+    return "continue";
+  };
+  await state.commit({ bulkRestore: paths });
+  expect((await cycle.run(new AbortController().signal)).pushed).toBe(0);
+  expect(await state.getBulkRestore()).toBeUndefined();
+  expect(prompts).toBe(0);
+  await state.commit({ bulkRestore: [paths[0]] });
+  files.set(paths[1], utf8("edited"));
+  cycle.notify(paths[1]);
+  expect((await cycle.run(new AbortController().signal)).pushed).toBe(1);
+  expect(await state.getBulkRestore()).toBeUndefined();
+  expect(prompts).toBe(0);
+  state.close();
+});
+
 test("initial scan, no-op cycle, offline retry, rename and deletion", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();

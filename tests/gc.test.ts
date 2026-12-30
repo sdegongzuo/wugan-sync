@@ -1,6 +1,6 @@
 import { parse } from "valibot";
 import { expect, test, vi } from "vitest";
-import { GcState } from "../src/core/schema";
+import { CHUNK_SIZE, GcState } from "../src/core/schema";
 import { utf8 } from "../src/crypto/bytes";
 import { encodeMetadata } from "../src/crypto/envelope";
 import { createVault } from "../src/crypto/keys";
@@ -518,6 +518,28 @@ test("bulk delete stops after 500 on cancellation and rechecks the next batch", 
     })
   ).rejects.toThrow();
   expect(batches).toEqual([500]);
+  const lastDelete = remote.calls.reduce(
+    (last, call, index) => (call.method === "delete" ? index : last),
+    -1
+  );
+  const confirmKeys = remote.calls
+    .slice(lastDelete + 1)
+    .filter((call) => call.method === "list")
+    .map((call) => call.key);
+  expect(confirmKeys).toContain("wugan/heads/");
+  expect(confirmKeys).toContain("wugan/commits/");
+  expect(confirmKeys).toContain("wugan/blobs/");
+  const confirmIndex = remote.calls.findIndex(
+    (call, index) =>
+      index > lastDelete &&
+      call.method === "list" &&
+      call.key === "wugan/blobs/"
+  );
+  const releaseIndex = remote.calls.findLastIndex(
+    (call) => call.method === "put" && call.key === gcStateKey
+  );
+  expect(confirmIndex).toBeGreaterThan(lastDelete);
+  expect(confirmIndex).toBeLessThan(releaseIndex);
   expect((await readGcState(engine)).state.sweep).toBeUndefined();
   const last = await manualGC(engine, { desktop: true });
   expect(last.blobs).toHaveLength(1);
@@ -536,6 +558,56 @@ test("bulk delete stops after 500 on cancellation and rechecks the next batch", 
   ).rejects.toThrow("对象已变化");
   expect(batches).toEqual([500]);
   expect(await original(last.blobs[0])).not.toBeNull();
+  state.close();
+});
+
+test("stopped sweep reports deleted objects that remain listed", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("gc-confirm-lingering");
+  const engine = await SyncEngine.open(
+    remote,
+    state,
+    { keys, vaultId: meta.vaultId },
+    { async apply() {} }
+  );
+  const orphan = blobKey("d".repeat(64));
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 40 * day);
+  try {
+    await remote.put(orphan, utf8("old").buffer, "binary");
+  } finally {
+    clock.mockRestore();
+  }
+  const plan = await manualGC(engine, { desktop: true });
+  expect(plan.blobs).toEqual([orphan]);
+  const controller = new AbortController();
+  const list = remote.list.bind(remote);
+  const remove = remote.delete.bind(remote);
+  let deleted = false;
+  remote.delete = async (key, signal, etag) => {
+    await remove(key, signal, etag);
+    deleted = true;
+  };
+  remote.list = async (key, options) => {
+    const result = await list(key, options);
+    if (deleted && key === "wugan/blobs/")
+      return [
+        ...result,
+        { key: orphan, etag: '"x"', size: 1, modifiedAtMs: 0 },
+      ];
+    return result;
+  };
+  await expect(
+    manualGC(engine, {
+      desktop: true,
+      execute: true,
+      confirmation: plan.confirmation,
+      signal: controller.signal,
+      onProgress(done) {
+        if (done === 1) controller.abort();
+      },
+    })
+  ).rejects.toThrow("清理停止后仍存在已删除对象");
   state.close();
 });
 test("publish waits for an active sweep before writing head", async () => {
@@ -618,6 +690,47 @@ test("publish repacks blobs when GC epoch advances during commit upload", async 
   expect(row).toBeUndefined();
   expect((await state.getSeen())?.[e.deviceId]).toBe(1);
   expect(await r.head(gcStateKey)).not.toBeNull();
+  state.close();
+});
+
+test("publish repacks a missing chunk without a GC epoch change", async () => {
+  const { keys, meta } = await createVault("pw");
+  const r = new FakeRemoteStore();
+  const state = await StateStore.open("gc-barrier-chunk");
+  const data = new Uint8Array(CHUNK_SIZE + 1);
+  const e = await SyncEngine.open(
+    r,
+    state,
+    { keys, vaultId: meta.vaultId },
+    {
+      async apply() {},
+      async read() {
+        return { data, mtimeMs: 1 };
+      },
+    }
+  );
+  const blobKeys: string[] = [];
+  r.before = (c) => {
+    if (c.method === "put" && c.key.startsWith("wugan/blobs/"))
+      blobKeys.push(c.key);
+  };
+  const originalPut = r.put.bind(r);
+  let injected = false;
+  r.put = async (key, body, contentType, options) => {
+    const result = await originalPut(key, body, contentType, options);
+    if (!injected && key.includes("/commits/")) {
+      injected = true;
+      expect(blobKeys).toHaveLength(3);
+      await r.delete(blobKeys[0]);
+    }
+    return result;
+  };
+  await e.push("large.md", data, 1);
+  expect(injected).toBe(true);
+  expect(new Set(blobKeys).size).toBe(3);
+  for (const key of new Set(blobKeys)) expect(await r.head(key)).not.toBeNull();
+  expect(await state.outbox()).toEqual([]);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(1);
   state.close();
 });
 

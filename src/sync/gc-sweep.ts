@@ -117,6 +117,9 @@ export async function executeSweep(
       );
     }
   }
+  const deleted = new Set<string>();
+  let failure: unknown;
+  let result = 0;
   try {
     await updateGcState(
       e,
@@ -160,6 +163,7 @@ export async function executeSweep(
       await retireDevice(e, h.deviceId, signal);
       await guard();
       await remote.delete(key, undefined, original(key));
+      deleted.add(key);
       headList.splice(
         headList.findIndex((obj) => obj.key === key),
         1
@@ -176,6 +180,7 @@ export async function executeSweep(
         await runBatch(
           batch.map((key) => remote.delete(key, undefined, original(key)))
         );
+      for (const key of batch) deleted.add(key);
       done += batch.length;
       onProgress?.(done, total);
     }
@@ -187,12 +192,39 @@ export async function executeSweep(
       )
         throw new Error("部分对象未删除，请重新预览");
     }
-    return epoch + 1;
-  } finally {
+    result = epoch + 1;
+  } catch (err) {
+    failure = err;
+  }
+  let confirmError: unknown;
+  try {
+    if (failure && deleted.size) {
+      const listed = new Set<string>();
+      for (const prefix of ["wugan/heads/", "wugan/commits/", "wugan/blobs/"])
+        for (const obj of await remote.list(prefix)) listed.add(obj.key);
+      if ([...deleted].some((key) => listed.has(key)))
+        throw new Error("清理停止后仍存在已删除对象");
+    }
+  } catch (err) {
+    confirmError = err;
+  }
+  try {
     await updateGcState(e, (state) => {
       if (state.sweep?.token !== token) return state;
       const { sweep: _, ...rest } = state;
       return rest;
     });
+  } catch (releaseError) {
+    if (!failure) throw releaseError;
   }
+  if (confirmError) {
+    const first = failure instanceof Error ? failure.message : String(failure);
+    const second =
+      confirmError instanceof Error
+        ? confirmError.message
+        : String(confirmError);
+    failure = new Error(`${first}；${second}`);
+  }
+  if (failure) throw failure;
+  return result;
 }

@@ -493,11 +493,16 @@ async function settleGcBarrier(
 ) {
   const gc = await waitSweep(engine, signal);
   const previous = row.gcEpoch ?? 0;
-  let missing = false;
+  const targets = new Set<string>();
+  for (const draft of row.blobs)
+    for (const id of draft.targetBlobIds) targets.add(id);
   for (const op of c.ops) {
     if (op.kind !== "put") continue;
     const id = blobId(op.blob);
-    if (!id) continue;
+    if (id) targets.add(id);
+  }
+  let missing = false;
+  for (const id of targets) {
     checkAbort(signal);
     if (!(await engine.remote.head(blobKey(id), signal))) {
       missing = true;
@@ -506,12 +511,10 @@ async function settleGcBarrier(
   }
   const epochChanged = gc.epoch > previous;
   if (!missing && !epochChanged) return;
-  if (missing || epochChanged) {
-    if (row.blobs.length) await repackMissing(engine, row, c, signal);
-    else if (missing) throw new Error("Missing frozen object");
-    row.gcEpoch = gc.epoch;
-    await engine.state.commit({ outbox: [row] });
-  }
+  if (row.blobs.length) await repackMissing(engine, row, c, signal);
+  else if (missing) throw new Error("Missing frozen object");
+  row.gcEpoch = gc.epoch;
+  await engine.state.commit({ outbox: [row] });
 }
 async function advance(
   engine: SyncEngine,

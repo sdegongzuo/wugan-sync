@@ -1,6 +1,7 @@
 import type { ConflictEntry } from "../core/schema";
 import { type Bytes, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
+import { settleBulkRestore } from "./bulk-guard";
 import { resumePendingResolution } from "./conflicts";
 import type { SyncEngine } from "./engine";
 import type { Change } from "./outbox";
@@ -350,6 +351,7 @@ export class Cycle {
         }
       }
       onProgress?.({ phase: "push", done: 0, total: changes.length });
+      if (!changes.length) await settleBulkRestore(e, signal);
       const published = changes.length
         ? await e.applyBatch(changes, signal)
         : [];

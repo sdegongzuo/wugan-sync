@@ -692,3 +692,33 @@ test("cycle catches hidden changes made by another writer during inbound apply",
   storeA.close();
   storeB.close();
 });
+
+test("hidden snapshot exposes ignored concealed files for diagnostics", async () => {
+  const { app, files, touch } = lowLevelApp({
+    ".obsidian/app.json": "{}",
+    ".obsidian/workspace.json": "{}",
+    ".env": "secret",
+  });
+  const disk = new VaultAdapter(app);
+  disk.setScope(createScopePolicy({ syncObsidianConfig: true }));
+  await disk.scanHidden();
+  expect(
+    disk
+      .hiddenFiles()
+      .map((file) => file.path)
+      .sort()
+  ).toEqual([".env", ".obsidian/app.json", ".obsidian/workspace.json"]);
+  expect(
+    disk
+      .list()
+      .map((file) => file.path)
+      .sort()
+  ).toEqual([".env", ".obsidian/app.json"]);
+  files.set(".obsidian/workspace.json", {
+    data: utf8("changed"),
+    mtime: touch(),
+  });
+  const events: string[] = [];
+  await disk.scanHidden((path) => events.push(path));
+  expect(events).toEqual([]);
+});

@@ -679,11 +679,10 @@ export class Controller implements Actions {
       string,
       { path: string; reason: string; allow: boolean; local: boolean }
     >();
-    const files = new Map(
-      this.plugin.app.vault
-        .getFiles()
-        .map((file) => [file.path, file.stat.size])
-    );
+    const files = new Map<string, number>();
+    for (const file of this.plugin.app.vault.getFiles())
+      files.set(file.path, file.stat.size);
+    for (const file of this.disk.hiddenFiles()) files.set(file.path, file.size);
     const add = (path: string, reason: string, allow = false) => {
       rows.set(path, { path, reason, allow, local: files.has(path) });
     };

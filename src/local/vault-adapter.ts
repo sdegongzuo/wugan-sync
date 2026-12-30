@@ -224,11 +224,7 @@ export class VaultAdapter implements Disk {
     if (!adapter?.list || !adapter.stat) return;
     const addFile = async (path: string) => {
       const normalized = normalizeSyncPath(path).path;
-      if (
-        !this.concealed(normalized) ||
-        (!this.insideIsolation(normalized) && this.ignored(normalized))
-      )
-        return;
+      if (!this.concealed(normalized)) return;
       const isolated = this.insideIsolation(normalized);
       let stat: { type: string; mtime: number; size: number } | null;
       try {
@@ -319,13 +315,19 @@ export class VaultAdapter implements Disk {
         this.hiddenTrusted = true;
         if (!previous || !notify) return;
         for (const [path, stat] of next) {
+          if (!this.insideIsolation(path) && this.ignored(path)) continue;
           const old = previous.get(path);
           if (!old) notify(path, true, undefined, stat.size);
           else if (old.mtimeMs !== stat.mtimeMs || old.size !== stat.size)
             notify(path, false, undefined, stat.size);
         }
         for (const path of previous.keys())
-          if (!next.has(path) && !this.isolations.has(path)) notify(path, true);
+          if (
+            !next.has(path) &&
+            !this.isolations.has(path) &&
+            !this.ignored(path)
+          )
+            notify(path, true);
       } catch (err) {
         this.hiddenTrusted = false;
         throw err;
@@ -453,6 +455,12 @@ export class VaultAdapter implements Disk {
     for (const [path, stat] of this.hiddenSnapshot ?? [])
       if (!this.ignored(path)) listed.push({ path, ...stat });
     return listed;
+  }
+  hiddenFiles() {
+    return [...(this.hiddenSnapshot ?? [])].map(([path, stat]) => ({
+      path,
+      size: stat.size,
+    }));
   }
   private file(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
