@@ -3,7 +3,14 @@ import { decode, sha256, utf8 } from "../src/crypto/bytes";
 import { createVault, type Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { loadConflict, resolveConflict } from "../src/sync/conflicts";
+import {
+  loadConflict,
+  overwriteFileFromRemote,
+  remoteOverwritePlan,
+  resolveAllConflictsWithRemote,
+  resolveConflict,
+  resolveConflictWithRemote,
+} from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
@@ -666,6 +673,228 @@ test("incoming case collision loser is stored and renamed remotely", async () =>
   expect(commit.ops).toMatchObject([
     { kind: "rename", from: "Note.md", to: conflict },
   ]);
+  a.state.close();
+  b.state.close();
+});
+
+test("remoteOverwritePlan picks remote version without reverting converged remote winners", () => {
+  const hash = "0".repeat(64);
+  const localVersion = {
+    deviceId: "self",
+    createdAtMs: 1000,
+    plainSha256: hash,
+    plainSize: 4,
+  };
+  const remoteVersion = {
+    deviceId: "other",
+    createdAtMs: 2000,
+    plainSha256: "1".repeat(64),
+    plainSize: 6,
+  };
+  expect(
+    remoteOverwritePlan(
+      {
+        id: "1",
+        path: "a.md",
+        kind: "edit",
+        mode: "local-held",
+        current: localVersion,
+        other: remoteVersion,
+        detectedAtMs: 3000,
+      },
+      "self"
+    )
+  ).toEqual({
+    action: "take-other",
+    version: remoteVersion,
+    changesDisk: true,
+  });
+  expect(
+    remoteOverwritePlan(
+      {
+        id: "2",
+        path: "b.md",
+        kind: "edit",
+        mode: "converged",
+        current: remoteVersion,
+        other: localVersion,
+        detectedAtMs: 3000,
+      },
+      "self"
+    )
+  ).toEqual({
+    action: "keep-current",
+    version: remoteVersion,
+    changesDisk: false,
+  });
+  expect(
+    remoteOverwritePlan(
+      {
+        id: "3",
+        path: "c.md",
+        kind: "edit",
+        mode: "converged",
+        current: localVersion,
+        other: remoteVersion,
+        detectedAtMs: 3000,
+      },
+      "self"
+    )
+  ).toEqual({
+    action: "take-other",
+    version: remoteVersion,
+    changesDisk: true,
+  });
+});
+
+test("batch remote overwrite resolves all local-held and converged conflicts and keeps partial progress on failure", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(
+    remote,
+    session,
+    new Map([
+      ["a.bin", "\0base-a"],
+      ["b.bin", "\0base-b"],
+      ["c.bin", "\0base-c"],
+    ])
+  );
+  const b = await device(remote, session);
+  await a.engine.push("a.bin", utf8("\0base-a"), 1);
+  await a.engine.push("b.bin", utf8("\0base-b"), 1);
+  await a.engine.push("c.bin", utf8("\0base-c"), 1);
+  await b.engine.pull();
+
+  b.files.set("a.bin", "\0local-a");
+  b.files.set("b.bin", "\0local-b");
+  b.files.set("c.bin", "\0local-c");
+  a.files.set("a.bin", "\0remote-a");
+  a.files.set("b.bin", "\0remote-b");
+  a.files.set("c.bin", "\0remote-c");
+  await a.engine.push("a.bin", utf8("\0remote-a"), 2);
+  await a.engine.push("b.bin", utf8("\0remote-b"), 2);
+  await a.engine.push("c.bin", utf8("\0remote-c"), 2);
+  await b.engine.pull();
+
+  const conflicts = b.state.getConflicts();
+  expect(conflicts).toHaveLength(3);
+
+  const single = conflicts.find((c) => c.path === "a.bin");
+  if (!single) throw new Error("missing a.bin conflict");
+  await resolveConflictWithRemote(b.engine, single.id);
+  expect(b.files.get("a.bin")).toBe("\0remote-a");
+  expect(b.state.getConflicts()).toHaveLength(2);
+
+  const remaining = b.state.getConflicts();
+  const progress: string[] = [];
+  const batch = await resolveAllConflictsWithRemote(
+    b.engine,
+    remaining.map((c) => c.id),
+    undefined,
+    (done, total, path) => {
+      if (path) progress.push(`${done}/${total}:${path}`);
+    }
+  );
+  expect(batch.failed).toBeUndefined();
+  expect(batch.resolved.sort()).toEqual(["b.bin", "c.bin"]);
+  expect(progress).toHaveLength(2);
+  expect(b.files.get("b.bin")).toBe("\0remote-b");
+  expect(b.files.get("c.bin")).toBe("\0remote-c");
+  expect(b.state.getConflicts()).toEqual([]);
+
+  await a.engine.pull();
+  expect(a.state.getConflicts()).toEqual([]);
+  expect(a.files.get("a.bin")).toBe("\0remote-a");
+  expect(a.files.get("b.bin")).toBe("\0remote-b");
+  expect(a.files.get("c.bin")).toBe("\0remote-c");
+
+  b.files.set("b.bin", "\0local-b-2");
+  b.files.set("c.bin", "\0local-c-2");
+  a.files.set("b.bin", "\0remote-b-2");
+  a.files.set("c.bin", "\0remote-c-2");
+  await a.engine.push("b.bin", utf8("\0remote-b-2"), 3);
+  await a.engine.push("c.bin", utf8("\0remote-c-2"), 3);
+  await b.engine.pull();
+  const secondRound = b.state
+    .getConflicts()
+    .sort((x, y) => (x.path < y.path ? -1 : 1));
+  expect(secondRound.map((c) => c.path)).toEqual(["b.bin", "c.bin"]);
+  const origApply = b.disk.apply.bind(b.disk);
+  const applySpy = vi
+    .spyOn(b.disk, "apply")
+    .mockImplementation(async (op, content, expected) => {
+      if (op.kind === "put" && op.path === "c.bin")
+        throw new Error("simulated disk failure");
+      return origApply(op, content, expected);
+    });
+  try {
+    const partial = await resolveAllConflictsWithRemote(
+      b.engine,
+      secondRound.map((c) => c.id)
+    );
+    expect(partial.resolved).toEqual(["b.bin"]);
+    expect(partial.failed?.path).toBe("c.bin");
+  } finally {
+    applySpy.mockRestore();
+  }
+  expect(b.files.get("b.bin")).toBe("\0remote-b-2");
+  expect(b.files.get("c.bin")).toBe("\0local-c-2");
+  expect(b.state.getConflicts().map((c) => c.path)).toEqual(["c.bin"]);
+
+  const resumed = await resolveAllConflictsWithRemote(
+    b.engine,
+    b.state.getConflicts().map((c) => c.id)
+  );
+  expect(resumed.failed).toBeUndefined();
+  expect(resumed.resolved).toEqual(["c.bin"]);
+  expect(b.files.get("c.bin")).toBe("\0remote-c-2");
+  expect(b.state.getConflicts()).toEqual([]);
+  a.state.close();
+  b.state.close();
+});
+
+test("overwriteFileFromRemote pulls latest remote content, resolves active conflicts, and protects untracked local files", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session, new Map([["note.md", "v1"]]));
+  const b = await device(remote, session);
+  await a.engine.push("note.md", utf8("v1"), 1);
+  await b.engine.pull();
+
+  b.files.set("note.md", "dirty local edit");
+  const commitsBefore = await remote.list(
+    `wugan/commits/${b.engine.deviceId}/`
+  );
+  const overwritten = await overwriteFileFromRemote(b.engine, "note.md");
+  expect(overwritten).toEqual({
+    path: "note.md",
+    status: "overwritten",
+    deviceId: a.engine.deviceId,
+  });
+  expect(b.files.get("note.md")).toBe("v1");
+  expect(await remote.list(`wugan/commits/${b.engine.deviceId}/`)).toEqual(
+    commitsBefore
+  );
+
+  const unchanged = await overwriteFileFromRemote(b.engine, "note.md");
+  expect(unchanged.status).toBe("unchanged");
+
+  a.files.set("note.md", "v2 from A");
+  await a.engine.push("note.md", utf8("v2 from A"), 2);
+  b.files.set("note.md", "dirty v2 from B");
+  const resolved = await overwriteFileFromRemote(b.engine, "note.md");
+  expect(resolved.status).toBe("resolved-conflict");
+  expect(resolved.deviceId).toBe(a.engine.deviceId);
+  expect(b.files.get("note.md")).toBe("v2 from A");
+  expect(b.state.getConflicts()).toEqual([]);
+
+  b.files.set("only-local.md", "do not delete me");
+  await expect(
+    overwriteFileFromRemote(b.engine, "only-local.md")
+  ).rejects.toThrow("云端暂无此文件");
+  expect(b.files.get("only-local.md")).toBe("do not delete me");
   a.state.close();
   b.state.close();
 });

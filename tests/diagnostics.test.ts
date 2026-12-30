@@ -54,3 +54,44 @@ test("diagnostics list hidden ignored/oversized paths and flag untrusted scans w
   });
   expect(untrusted[0].reason).toContain("扫描未完成");
 });
+
+test("diagnostics enable remote overwrite only for tracked non-ignored pending or skipped files within limits", () => {
+  const policy = createScopePolicy({
+    ignorePrefixes: ["private"],
+    maxFileSizeMb: 1,
+  });
+  const files = new Map([
+    ["tracked.md", 120],
+    ["new-local.md", 80],
+    ["uploading.md", 90],
+    ["private/ignored.md", 50],
+    ["oversized-remote.bin", 200],
+  ]);
+  const tracked = new Map<string, number>([
+    ["tracked.md", 100],
+    ["uploading.md", 90],
+    ["private/ignored.md", 50],
+    ["oversized-remote.bin", 2 * 1024 * 1024],
+    ["skipped-remote.md", 128],
+  ]);
+  const rows = composeDiagnostics({
+    files,
+    pendingPush: ["tracked.md", "new-local.md", "uploading.md"],
+    waitUpload: ["uploading.md"],
+    waitCommit: [],
+    waitLocal: [],
+    skippedPaths: ["skipped-remote.md"],
+    isolations: {},
+    ignoredByDisk: (p) => policy.ignored(p),
+    policy,
+    trackedSize: (p) => tracked.get(p),
+    hiddenTrusted: true,
+  });
+  const byPath = new Map(rows.map((r) => [r.path, r]));
+  expect(byPath.get("tracked.md")?.overwrite).toBe(true);
+  expect(byPath.get("skipped-remote.md")?.overwrite).toBe(true);
+  expect(byPath.get("new-local.md")?.overwrite).toBe(false);
+  expect(byPath.get("uploading.md")?.overwrite).toBe(false);
+  expect(byPath.get("private/ignored.md")?.overwrite).toBe(false);
+  expect(byPath.get("oversized-remote.bin")?.overwrite).toBe(false);
+});

@@ -12,8 +12,12 @@ import { RemoteError, type RemoteStore } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
 import {
   loadConflict,
+  overwriteFileFromRemote,
   type ResolveAction,
+  remoteOverwritePlan,
+  resolveAllConflictsWithRemote,
   resolveConflict,
+  resolveConflictWithRemote,
 } from "../sync/conflicts";
 import { inspectTarget } from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
@@ -69,7 +73,11 @@ import {
   type Settings,
   scopeSettings,
 } from "./settings";
-import { StatusModal, type StatusSnapshot } from "./status-modal";
+import {
+  ConfirmOverwriteModal,
+  StatusModal,
+  type StatusSnapshot,
+} from "./status-modal";
 import { showStorage } from "./storage-modal";
 
 const path = "wugan/vault.json";
@@ -705,6 +713,7 @@ export class Controller implements Actions {
       diagnostics: () => this.diagnostics(),
       allowFile: (path) => this.changeFileRule(path, true),
       prioritize: (path) => this.prioritize(path),
+      overwriteFile: (path) => this.overwriteFromRemote(path),
       sync: () => this.sync(),
       openSettings: () => this.openSettings(),
       lock: () => {
@@ -715,8 +724,187 @@ export class Controller implements Actions {
         void this.plugin.app.workspace.openLinkText(target, "", false);
       },
       resolveConflict: (entryId) => this.openConflict(entryId),
+      overwriteConflict: (entryId) => this.overwriteConflictWithRemote(entryId),
+      overwriteAllConflicts: (entryIds) =>
+        this.overwriteAllConflictsWithRemote(entryIds),
       openDevices: () => this.openDevices(),
     }).open();
+  }
+  async overwriteConflictWithRemote(entryId: string) {
+    await this.runAction(async (current, signal) => {
+      const done = await resolveConflictWithRemote(current, entryId, signal);
+      this.cycle?.clearDirty(done.path);
+      this.renderStatus();
+      const summary = `已用云端版本解决「${done.path}」的冲突并同步`;
+      this.log.add({ level: "info", summary, paths: [done.path] });
+      new Notice(summary);
+    });
+  }
+  overwriteAllConflictsWithRemote(entryIds: string[]) {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    const scheduler = this.scheduler;
+    if (!scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    const controller = new AbortController();
+    this.manual = controller;
+    const progress = new ProgressNotice("正在用云端版本覆盖冲突文件…");
+    void scheduler
+      .task((signal) =>
+        resolveAllConflictsWithRemote(
+          engine,
+          entryIds,
+          signal,
+          (done, total, p) => {
+            if (p) progress.update(`正在用云端覆盖 ${done + 1}/${total}：${p}`);
+          }
+        )
+      )
+      .then(
+        (result) => {
+          for (const p of result.resolved) this.cycle?.clearDirty(p);
+          this.renderStatus();
+          if (result.failed) {
+            const reason = actionError(result.failed.error);
+            const text = result.resolved.length
+              ? `已完成 ${result.resolved.length} 篇，处理「${result.failed.path}」失败：${reason}`
+              : `处理「${result.failed.path}」失败：${reason}`;
+            progress.fail(text);
+            this.log.add({
+              level: "warn",
+              summary: text,
+              paths: [result.failed.path],
+            });
+            return;
+          }
+          const summary = result.resolved.length
+            ? `已用云端版本覆盖 ${result.resolved.length} 篇冲突并同步`
+            : "当前没有待处理的冲突";
+          progress.done(summary);
+          if (result.resolved.length)
+            this.log.add({
+              level: "info",
+              summary,
+              paths: result.resolved,
+            });
+        },
+        (err) => {
+          this.renderStatus();
+          if (controller.signal.aborted) progress.close();
+          else this.manualFail(progress, err);
+        }
+      )
+      .finally(() => {
+        if (this.manual === controller) this.manual = undefined;
+      });
+  }
+  confirmOverwriteFromRemote(path: string) {
+    if (!this.engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    if (!this.scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      return;
+    }
+    let target: string;
+    try {
+      target = normalizeSyncPath(path).path;
+    } catch (err) {
+      new Notice(message(err));
+      return;
+    }
+    if (this.disk.ignored(target)) {
+      new Notice("当前文件不在同步范围");
+      return;
+    }
+    const row = this.state.files.get(target);
+    const conflict = this.state
+      .getConflicts()
+      .find((entry) => entry.path === target);
+    const sourceId = conflict
+      ? remoteOverwritePlan(conflict, this.engine.deviceId).version.deviceId
+      : row?.lastCommit.deviceId;
+    const sources = sourceId ? [this.deviceLabel(sourceId)] : undefined;
+    new ConfirmOverwriteModal(this.plugin.app, {
+      title: "用云端最新覆盖",
+      description: `确认用云端最新版本覆盖「${target}」？本机尚未同步的改动将被直接替换，无法撤销。`,
+      sources,
+      paths: [],
+      confirmText: "确认覆盖",
+      onConfirm: () => {
+        void this.overwriteFromRemote(target).catch(() => {});
+      },
+    }).open();
+  }
+  async overwriteFromRemote(path: string) {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      throw new Error("请先解锁");
+    }
+    const scheduler = this.scheduler;
+    if (!scheduler) {
+      new Notice("同步尚未就绪，请稍后再试");
+      throw new Error("同步尚未就绪，请稍后再试");
+    }
+    if (this.manual) {
+      new Notice("操作进行中");
+      throw new Error("操作进行中");
+    }
+    let target: string;
+    try {
+      target = normalizeSyncPath(path).path;
+    } catch (err) {
+      new Notice(message(err));
+      throw err;
+    }
+    if (this.disk.ignored(target)) {
+      new Notice("当前文件不在同步范围");
+      throw new Error("当前文件不在同步范围");
+    }
+    const controller = new AbortController();
+    this.manual = controller;
+    const progress = new ProgressNotice(`正在拉取「${target}」的云端最新版…`);
+    try {
+      const result = await scheduler.task((signal) =>
+        overwriteFileFromRemote(engine, target, signal)
+      );
+      this.cycle?.clearDirty(result.path);
+      this.renderStatus();
+      const from = result.deviceId
+        ? `（来自 ${this.deviceLabel(result.deviceId)}）`
+        : "";
+      const summary =
+        result.status === "unchanged"
+          ? `「${result.path}」已是云端最新版本，无需覆盖`
+          : result.status === "resolved-conflict"
+            ? `已用云端版本覆盖「${result.path}」并解决冲突${from}`
+            : `已用云端最新版本覆盖「${result.path}」${from}`;
+      progress.done(summary);
+      if (result.status !== "unchanged")
+        this.log.add({ level: "info", summary, paths: [result.path] });
+    } catch (err) {
+      this.renderStatus();
+      if (controller.signal.aborted) progress.close();
+      else this.manualFail(progress, err);
+      throw err;
+    } finally {
+      if (this.manual === controller) this.manual = undefined;
+    }
   }
   private async pause() {
     const scheduler = this.scheduler;

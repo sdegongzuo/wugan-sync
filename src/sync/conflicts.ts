@@ -30,6 +30,37 @@ export interface LoadedConflict {
   isText: boolean;
 }
 
+export interface RemoteOverwritePlan {
+  action: "take-other" | "keep-current";
+  version: ConflictVersion;
+  changesDisk: boolean;
+}
+
+export interface BatchOverwriteResult {
+  resolved: string[];
+  failed?: { entryId: string; path: string; error: unknown };
+}
+
+export interface FileOverwriteResult {
+  path: string;
+  status: "overwritten" | "unchanged" | "resolved-conflict";
+  deviceId?: string;
+}
+
+export function remoteOverwritePlan(
+  entry: ConflictEntry,
+  selfDeviceId: string
+): RemoteOverwritePlan {
+  if (entry.mode === "local-held")
+    return { action: "take-other", version: entry.other, changesDisk: true };
+  if (
+    entry.current.deviceId === selfDeviceId &&
+    entry.other.deviceId !== selfDeviceId
+  )
+    return { action: "take-other", version: entry.other, changesDisk: true };
+  return { action: "keep-current", version: entry.current, changesDisk: false };
+}
+
 export function encodeBytesBase64(data: Bytes) {
   let out = "";
   for (let i = 0; i < data.length; i += 0x8000) {
@@ -485,4 +516,135 @@ export async function resolveConflict(
   checkAbort(signal);
   await engine.state.commit({ resolution });
   return resumeResolution(engine, resolution, signal);
+}
+
+export async function resolveConflictWithRemote(
+  engine: SyncEngine,
+  entryId: string,
+  signal?: AbortSignal
+): Promise<{ path: string; copyPath?: string }> {
+  const pending = await engine.state.getResolution();
+  if (pending) {
+    if (pending.entryId !== entryId)
+      throw new Error("有未完成的冲突解决操作，请先重试原冲突");
+    return resumeResolution(engine, pending, signal);
+  }
+  const entry = engine.state.conflicts.get(entryId);
+  if (!entry) throw new Error("冲突记录已不存在");
+  const plan = remoteOverwritePlan(entry, engine.deviceId);
+  return resolveConflict(engine, entryId, { kind: plan.action }, signal);
+}
+
+export async function resolveAllConflictsWithRemote(
+  engine: SyncEngine,
+  entryIds: string[],
+  signal?: AbortSignal,
+  onProgress?: (done: number, total: number, path: string) => void
+): Promise<BatchOverwriteResult> {
+  const uniqueIds = [...new Set(entryIds)].filter((id) =>
+    engine.state.conflicts.has(id)
+  );
+  if (!uniqueIds.length) return { resolved: [] };
+  const pending = await engine.state.getResolution();
+  if (pending) {
+    const idx = uniqueIds.indexOf(pending.entryId);
+    if (idx < 0) throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
+    if (idx > 0) {
+      uniqueIds.splice(idx, 1);
+      uniqueIds.unshift(pending.entryId);
+    }
+  }
+  const total = uniqueIds.length;
+  const resolved: string[] = [];
+  for (const id of uniqueIds) {
+    checkAbort(signal);
+    const entry = engine.state.conflicts.get(id);
+    if (!entry) continue;
+    onProgress?.(resolved.length, total, entry.path);
+    try {
+      await resolveConflictWithRemote(engine, id, signal);
+      resolved.push(entry.path);
+    } catch (error) {
+      return { resolved, failed: { entryId: id, path: entry.path, error } };
+    }
+  }
+  onProgress?.(resolved.length, total, "");
+  return { resolved };
+}
+
+export async function overwriteFileFromRemote(
+  engine: SyncEngine,
+  input: string,
+  signal?: AbortSignal
+): Promise<FileOverwriteResult> {
+  const target = normalizeSyncPath(input).path;
+  if (await engine.state.getResolution())
+    throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
+  if (engine.disk.ignored?.(target)) throw new Error("当前文件不在同步范围");
+  checkAbort(signal);
+  await engine.pull(signal);
+  checkAbort(signal);
+  const matching = [...engine.state.conflicts.values()].filter(
+    (entry) => entry.path === target
+  );
+  if (matching.length) {
+    const firstPlan = remoteOverwritePlan(matching[0], engine.deviceId);
+    const batch = await resolveAllConflictsWithRemote(
+      engine,
+      matching.map((entry) => entry.id),
+      signal
+    );
+    if (batch.failed) throw batch.failed.error;
+    return {
+      path: target,
+      status: "resolved-conflict",
+      deviceId: firstPlan.version.deviceId,
+    };
+  }
+  const row = engine.state.files.get(target);
+  if (!row) throw new Error("云端暂无此文件，无法覆盖本地");
+  if (engine.disk.exceedsLimit?.(row.blob.plainSize, target))
+    throw new Error("云端文件超过当前同步大小上限");
+  const local = engine.disk.read ? await engine.disk.read(target) : null;
+  const expected = local ? await sha256(local.data) : null;
+  const skipped = await engine.state.getScopeSkipped();
+  const clearSkip = async (mtimeMs: number) => {
+    const hasSkip = target in skipped;
+    if (!hasSkip && mtimeMs === row.mtimeMs) return;
+    const nextSkipped = hasSkip ? { ...skipped } : undefined;
+    if (nextSkipped) delete nextSkipped[target];
+    await engine.state.commit({
+      files: [{ ...row, mtimeMs }],
+      ...(nextSkipped ? { scopeSkipped: nextSkipped } : {}),
+    });
+  };
+  if (local && expected === row.blob.plainSha256) {
+    await clearSkip(local.mtimeMs);
+    return {
+      path: target,
+      status: "unchanged",
+      deviceId: row.lastCommit.deviceId,
+    };
+  }
+  checkAbort(signal);
+  const bytes = await loadBlob(engine, row.blob, signal);
+  if ((await sha256(bytes)) !== row.blob.plainSha256)
+    throw new Error("云端文件内容校验失败");
+  checkAbort(signal);
+  const live = engine.disk.read ? await engine.disk.read(target) : null;
+  const liveHash = live ? await sha256(live.data) : null;
+  if (liveHash !== expected)
+    throw new Error("拉取云端版本期间文件已被修改，已取消覆盖");
+  await engine.disk.apply(
+    { kind: "put", path: target, blob: row.blob, mtimeMs: row.mtimeMs },
+    bytes,
+    expected
+  );
+  const after = engine.disk.read ? await engine.disk.read(target) : null;
+  await clearSkip(after?.mtimeMs ?? row.mtimeMs);
+  return {
+    path: target,
+    status: "overwritten",
+    deviceId: row.lastCommit.deviceId,
+  };
 }

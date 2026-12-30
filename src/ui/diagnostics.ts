@@ -3,6 +3,7 @@ export type DiagnosticRow = {
   reason: string;
   allow: boolean;
   local: boolean;
+  overwrite: boolean;
 };
 
 export type DiagnosticInput = {
@@ -27,8 +28,22 @@ export type DiagnosticInput = {
 export function composeDiagnostics(input: DiagnosticInput): DiagnosticRow[] {
   const { policy } = input;
   const rows = new Map<string, DiagnosticRow>();
+  const canOverwrite = (path: string, reason: string) => {
+    if (reason !== "本地待推送" && reason !== "云端变更待重新检查")
+      return false;
+    const remote = input.trackedSize(path);
+    if (remote === undefined) return false;
+    if (policy.rule(path) || input.ignoredByDisk(path)) return false;
+    return !policy.exceedsLimit(remote, path);
+  };
   const add = (path: string, reason: string, allow = false) => {
-    rows.set(path, { path, reason, allow, local: input.files.has(path) });
+    rows.set(path, {
+      path,
+      reason,
+      allow,
+      local: input.files.has(path),
+      overwrite: canOverwrite(path, reason),
+    });
   };
   for (const path of input.pendingPush) add(path, "本地待推送");
   for (const path of input.waitUpload) add(path, "等待上传完成");
@@ -57,6 +72,7 @@ export function composeDiagnostics(input: DiagnosticInput): DiagnosticRow[] {
         "隐藏文件扫描未完成或不完整，以下隐藏路径可能缺失或不是最新（.git、插件自身目录等永久保护子树不遍历）",
       allow: false,
       local: false,
+      overwrite: false,
     });
   return result;
 }

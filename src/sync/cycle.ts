@@ -48,6 +48,12 @@ export class Cycle {
   prioritize(path: string) {
     this.dirty = new Set([path, ...this.dirty]);
   }
+  clearDirty(path: string) {
+    this.dirty.delete(path);
+    this.renames.delete(path);
+    for (const [from, to] of this.renames)
+      if (to === path) this.renames.delete(from);
+  }
   constructor(
     private e: SyncEngine,
     private disk: CycleDisk

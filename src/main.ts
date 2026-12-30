@@ -51,6 +51,12 @@ export default class WuganSyncPlugin extends Plugin {
         );
         menu.addItem((item) =>
           item
+            .setTitle("用云端最新覆盖")
+            .setIcon("cloud-download")
+            .onClick(() => controller.confirmOverwriteFromRemote(path))
+        );
+        menu.addItem((item) =>
+          item
             .setTitle("加入同步忽略")
             .setIcon("cloud-off")
             .onClick(() => controller.changeFileRule(path, false))

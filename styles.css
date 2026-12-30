@@ -156,6 +156,15 @@
   max-height: 35vh;
   overflow: auto;
 }
+.wugan-overwrite-preview-list {
+  max-height: 30vh;
+  overflow: auto;
+  padding-left: 18px;
+}
+.wugan-conflict-item .setting-item-control {
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .wugan-storage-preview-list {
   max-height: 25vh;
   overflow: auto;
