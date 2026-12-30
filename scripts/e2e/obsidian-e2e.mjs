@@ -1201,6 +1201,27 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
           [],
           { timeoutMs: 15_000, label: "recycle bin shows deleted note" }
         );
+        await pageA.call(() => {
+          const filters = document.querySelector(
+            ".modal .wugan-recycle-filters"
+          );
+          filters.querySelector("input[type=search]").value =
+            "missing-e2e-note";
+          for (const input of filters.querySelectorAll("input[type=date]"))
+            input.value = "2000-01-01";
+        });
+        await clickButton(pageA, "重置筛选", ".modal .wugan-recycle-filters");
+        await pageA.waitFor(
+          () =>
+            Array.from(
+              document.querySelectorAll(".modal .wugan-recycle-filters input")
+            ).every((input) => !input.value) &&
+            document
+              .querySelector(".modal .wugan-recycle-body .wugan-history-list")
+              ?.textContent.includes("归档/待删除.md"),
+          [],
+          { timeoutMs: 15_000, label: "recycle reset restores deleted note" }
+        );
         await closeAllModals(pageA);
 
         await pageA.call(() => {

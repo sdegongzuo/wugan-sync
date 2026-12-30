@@ -214,6 +214,14 @@ export class RecycleModal extends Modal {
       cls: "mod-cta",
     });
     searchBtn.onclick = () => void this.search();
+    const reset = filters.createEl("button", { text: "重置筛选" });
+    reset.onclick = () => {
+      if (this.loading) return;
+      if (this.pathInput) this.pathInput.value = "";
+      if (this.fromInput) this.fromInput.value = "";
+      if (this.toInput) this.toInput.value = "";
+      void this.search();
+    };
     for (const input of [this.pathInput, this.fromInput, this.toInput])
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.isComposing) void this.search();
