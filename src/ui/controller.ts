@@ -398,6 +398,7 @@ export class Controller implements Actions {
     });
     if (c.notifyInBackground && !manual && this.deduper.shouldNotify(c.code))
       this.notifyIssue(c);
+    return c.kind === "offline" || c.code === "vault-busy";
   }
   private notifyIssue(c: ClassifiedError) {
     const action = c.action;

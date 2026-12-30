@@ -132,8 +132,84 @@ test("mobile hidden aborts in-flight sync while desktop hidden keeps flushing", 
     expect(mobileSignals).toHaveLength(1);
     mobile.visible(false);
     expect(mobileSignals[0].aborted).toBe(true);
+    mobile.edit(true);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(mobileSignals).toHaveLength(1);
     await mobile.stop();
   } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+
+test("hidden desktop batches events, caps continuous writes and never polls", async () => {
+  const state = await StateStore.open("hidden-edits");
+  vi.useFakeTimers();
+  vi.stubGlobal("navigator", {});
+  vi.spyOn(state, "lease").mockResolvedValue(true);
+  const run = vi.fn(async () => {});
+  const scheduler = new Scheduler("hidden-edits", state, run, () => false);
+  try {
+    scheduler.visible(false);
+    scheduler.edit(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    scheduler.edit(false);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(run).toHaveBeenCalledTimes(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 15; i++) {
+      scheduler.edit(i % 2 === 0);
+      expect(run).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(run).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1200000);
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    await scheduler.stop();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    state.close();
+  }
+});
+
+test("hidden retry backs off across edits and stops on success or permanent errors", async () => {
+  const state = await StateStore.open("hidden-retry");
+  vi.useFakeTimers();
+  vi.stubGlobal("navigator", {});
+  vi.spyOn(state, "lease").mockResolvedValue(true);
+  const run = vi
+    .fn(async () => {})
+    .mockRejectedValueOnce("offline")
+    .mockRejectedValueOnce("offline");
+  const scheduler = new Scheduler(
+    "hidden-retry",
+    state,
+    run,
+    (e) => e === "offline",
+    false
+  );
+  try {
+    scheduler.visible(false);
+    scheduler.edit(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    scheduler.edit(true);
+    for (const [i, delay] of [60000, 120000].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(run).toHaveBeenCalledTimes(i + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run).toHaveBeenCalledTimes(i + 2);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    run.mockRejectedValueOnce("auth");
+    scheduler.edit(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(run).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await scheduler.stop();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     state.close();

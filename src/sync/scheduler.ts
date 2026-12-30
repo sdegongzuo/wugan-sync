@@ -64,6 +64,7 @@ export class Scheduler {
   private blurredSinceFocus = false;
   private last = -Infinity;
   private backoff = 0;
+  private retryDelay = 0;
   private cleanup: (() => void)[] = [];
   private running?: Promise<void>;
   private taskQueue: Promise<void> = Promise.resolve();
@@ -73,7 +74,7 @@ export class Scheduler {
     private appId: string,
     private state: StateStore,
     private run: Run,
-    private failure: (e: unknown, hooks?: RunHooks) => void,
+    private failure: (e: unknown, hooks?: RunHooks) => boolean | undefined,
     private background = true,
     private mobile = false
   ) {}
@@ -122,6 +123,7 @@ export class Scheduler {
     } else this.idle();
   }
   visible(show: boolean) {
+    const wasHidden = this.hidden;
     this.hidden = !show;
     if (!show) {
       this.focused = false;
@@ -129,6 +131,8 @@ export class Scheduler {
       if (this.mobile) {
         this.controller?.abort();
         this.clear();
+      } else if (wasHidden) {
+        return;
       } else if (this.pending) {
         this.flush();
       } else {
@@ -165,6 +169,14 @@ export class Scheduler {
     this.pending = true;
     this.backoff = 0;
     this.first ??= Date.now();
+    if (this.hidden && !this.mobile) {
+      if (this.retryDelay) return;
+      this.clear();
+      this.schedule(
+        Math.max(0, Math.min(3000, this.first + 15000 - Date.now()))
+      );
+      return;
+    }
     this.structural ||= structural;
     if (!this.structural) this.clear();
     this.schedule(
@@ -174,7 +186,7 @@ export class Scheduler {
     );
   }
   private schedule(ms: number) {
-    if (this.hidden || this.stopped) return;
+    if (this.stopped || (this.hidden && (this.mobile || !this.pending))) return;
     const deadline = Date.now() + ms;
     if (this.due <= deadline) return;
     this.clear();
@@ -193,7 +205,7 @@ export class Scheduler {
     const execute = async (): Promise<T> => {
       while (this.running) await this.running.catch(() => undefined);
       if (this.stopped) throw new Error("同步已停止");
-      this.clear();
+      if (!this.hidden) this.clear();
       const controller = new AbortController();
       this.controller = controller;
       let value!: T;
@@ -232,7 +244,7 @@ export class Scheduler {
     );
     return queued.finally(() => {
       if (this.stopped) return;
-      if (this.pending) this.schedule(400);
+      if (this.pending && !this.hidden) this.schedule(400);
       else this.idle();
       if (this.replay) {
         this.replay = false;
@@ -252,6 +264,9 @@ export class Scheduler {
       return this.running;
     }
     this.clear();
+    const hadEdits = this.pending;
+    const previousDelay = this.retryDelay;
+    this.retryDelay = 0;
     this.pending = false;
     this.first = undefined;
     this.structural = false;
@@ -265,7 +280,13 @@ export class Scheduler {
       .catch((error) => {
         if (!controller.signal.aborted) {
           hooks?.onFailure?.(error);
-          this.failure(error, hooks);
+          const retry = this.failure(error, hooks);
+          if (retry && hadEdits && this.hidden && !this.mobile) {
+            this.pending = true;
+            this.retryDelay = Math.min(600000, previousDelay * 2 || 60000);
+            this.clear();
+            this.schedule(this.retryDelay);
+          }
         }
       })
       .finally(() => {

@@ -110,7 +110,8 @@ pnpm build       # 生产构建输出 main.js
 ### M4：调度器、UI 与完整交付
 
 - [x] **M4.1 单机互斥调度与移动端生命周期（`src/sync/scheduler.ts`）**
-  - 实现 `navigator.locks?.request("wugan-sync:" + app.appId, ...)` + 不支持时的 IndexedDB/`localStorage` TTL 租约锁降级；实现 `modify` 1.2s（最长 15s）与结构变更 500ms 防抖。
+  - 实现 `navigator.locks?.request("wugan-sync:" + app.appId, ...)` + 不支持时的 IndexedDB/`localStorage` TTL 租约锁降级；可见时 `modify` 600ms（最长 10s）与结构变更 400ms 防抖。
+  - [x] 桌面窗口隐藏后本地变更触发同步，防抖 3s（最长 15s），网络故障或锁忙退避重试，无变更不轮询。
   - 实现前台墙钟差探针（3s 冷却）、移动端 `visibilitychange(hidden)`/`pagehide` 触发 `AbortController` 温和中止、`online` 延迟 1s 重放与后台指数退避（60s → 3m → 10m）。
 - [x] **M4.2 设置页、状态栏与改密流程（`src/ui/` & `src/main.ts`）**
   - 实现 S3/OSS 配置页（含 provider 选项与本地隔离凭据存储）、密码解锁与「旧口令 + 新口令」信封改密弹窗、状态栏（`✓ 已同步` / `☁ 待同步 N` / `⟳ 同步中` / `⚠ 需处理`）及命令面板（立即同步、全量校验快照、手动清理 Dry-run）。
