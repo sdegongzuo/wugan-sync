@@ -243,8 +243,10 @@ export class Controller implements Actions {
       if (this.engine === engine) {
         this.devices = new Map(list.map((item) => [item.deviceId, item]));
         this.notifyStatus();
+        return true;
       }
     } catch {}
+    return false;
   }
   constructor(
     private plugin: Plugin,
@@ -427,7 +429,7 @@ export class Controller implements Actions {
       await ensureOwnProfile(engine, this.platformName());
       this.lastProfileAt = Date.now();
     } catch {}
-    await this.refreshDevices();
+    const refreshed = await this.refreshDevices();
     if (this.engine !== engine || !this.scheduler) return;
     try {
       const restored = await this.scheduler.task((signal) =>
@@ -441,7 +443,7 @@ export class Controller implements Actions {
         this.renderStatus();
       }
     } catch {}
-    await this.refreshDevices();
+    if (!refreshed && this.engine === engine) await this.refreshDevices();
   }
   private failed(e: unknown, manual = false) {
     const c = classifyError(e);
