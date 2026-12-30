@@ -26,9 +26,7 @@ export function confirmBulk(
         ? `云端删除涉及 ${review.deleted.length} 个本地文件。`
         : `将向其他设备同步 ${review.deleted.length} 项删除、${review.modified.length} 项修改。恢复会丢弃下列本地变更，其他新增和重命名仍会同步。`,
     });
-    const list = el.createEl("pre");
-    list.style.maxHeight = "35vh";
-    list.style.overflow = "auto";
+    const list = el.createEl("pre", { cls: "wugan-bulk-preview-list" });
     list.setText(
       [
         ...review.deleted.map((p) => `删除  ${p}`),

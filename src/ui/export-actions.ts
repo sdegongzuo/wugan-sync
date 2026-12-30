@@ -18,8 +18,7 @@ function legacyCopy(text: string): boolean {
     const area = doc.createElement("textarea");
     area.value = text;
     area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
+    area.className = "wugan-clipboard-helper";
     doc.body.appendChild(area);
     area.select();
     const ok = doc.execCommand("copy");
@@ -72,7 +71,7 @@ export async function exportText(
     const link = document.createElement("a");
     link.href = url;
     link.download = filename;
-    link.style.display = "none";
+    link.className = "is-hidden";
     document.body.appendChild(link);
     link.click();
     link.remove();

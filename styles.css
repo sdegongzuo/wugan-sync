@@ -152,6 +152,18 @@
 .is-hidden {
   display: none;
 }
+.wugan-bulk-preview-list {
+  max-height: 35vh;
+  overflow: auto;
+}
+.wugan-storage-preview-list {
+  max-height: 25vh;
+  overflow: auto;
+}
+.wugan-clipboard-helper {
+  position: fixed;
+  opacity: 0;
+}
 
 .wugan-config-text {
   width: 100%;

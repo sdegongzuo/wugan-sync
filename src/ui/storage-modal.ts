@@ -53,9 +53,9 @@ export function showStorage(
       ...plan.commits,
       ...plan.blobs,
     ];
-    const list = detail.createEl("pre");
-    list.style.maxHeight = "25vh";
-    list.style.overflow = "auto";
+    const list = detail.createEl("pre", {
+      cls: "wugan-storage-preview-list",
+    });
     list.setText(items.join("\n"));
   }
   if (largest.length)
