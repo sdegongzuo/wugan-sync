@@ -38,6 +38,7 @@ import {
   message,
   ProgressNotice,
 } from "./messages";
+import { ConfirmOverwriteModal } from "./status-modal";
 
 export type { Credentials } from "./credentials";
 export { message } from "./messages";
@@ -1237,8 +1238,14 @@ export class SettingsTab extends PluginSettingTab {
       details
         .createEl("button", { text, cls: "mod-warning" })
         .addEventListener("click", () => {
-          if (!window.confirm(confirmText)) return;
-          void run();
+          new ConfirmOverwriteModal(this.app, {
+            title: text,
+            description: confirmText,
+            paths: [],
+            confirmText: "确认",
+            onConfirm: () =>
+              void run().catch((err: unknown) => new Notice(message(err))),
+          }).open();
         });
     };
     button(
