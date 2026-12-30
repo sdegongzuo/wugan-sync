@@ -493,6 +493,24 @@ async function repackMissing(
       throw new Error("Non-deterministic object");
   }
 }
+export async function hasMissingTargets(
+  engine: Pick<SyncEngine, "remote" | "chunkWidth">,
+  targets: Set<string>,
+  signal?: AbortSignal
+) {
+  const ids = [...targets];
+  for (let start = 0; start < ids.length; start += engine.chunkWidth) {
+    checkAbort(signal);
+    const results = await runBatch(
+      ids
+        .slice(start, start + engine.chunkWidth)
+        .map((id) => engine.remote.head(blobKey(id), signal))
+    );
+    checkAbort(signal);
+    if (results.some((result) => !result)) return true;
+  }
+  return false;
+}
 async function settleGcBarrier(
   engine: SyncEngine,
   row: OutboxEntry,
@@ -509,14 +527,7 @@ async function settleGcBarrier(
     const id = blobId(op.blob);
     if (id) targets.add(id);
   }
-  let missing = false;
-  for (const id of targets) {
-    checkAbort(signal);
-    if (!(await engine.remote.head(blobKey(id), signal))) {
-      missing = true;
-      break;
-    }
-  }
+  const missing = await hasMissingTargets(engine, targets, signal);
   const epochChanged = gc.epoch > previous;
   if (!missing && !epochChanged) return;
   if (row.blobs.length) await repackMissing(engine, row, c, signal);
