@@ -18,6 +18,7 @@ import {
   message,
   type SyncActivityChange,
 } from "./messages";
+import type { StatusViewHost } from "./status-view";
 
 export type StatusTone =
   "ok" | "syncing" | "pending" | "warn" | "error" | "muted";
@@ -732,10 +733,10 @@ export class StatusPanel {
 
 export class StatusModal extends Modal {
   private panel?: StatusPanel;
+  private unsubscribe?: () => void;
   constructor(
     app: App,
-    private snapshot: StatusSnapshot,
-    private actions: StatusActions
+    private host: StatusViewHost
   ) {
     super(app);
   }
@@ -744,12 +745,18 @@ export class StatusModal extends Modal {
     this.panel = new StatusPanel(
       this.app,
       this.contentEl,
-      this.snapshot,
-      this.actions,
+      this.host.snapshot(),
+      this.host.actions(),
       { onDismiss: () => this.close() }
     );
+    this.unsubscribe = this.host.subscribe(() =>
+      this.panel?.update(this.host.snapshot())
+    );
+    this.host.refreshDevices();
   }
   onClose() {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     this.panel?.destroy();
     this.panel = undefined;
     this.contentEl.empty();

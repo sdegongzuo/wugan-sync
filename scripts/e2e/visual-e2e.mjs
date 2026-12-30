@@ -32,8 +32,8 @@ async function scenario(a, b) {
     deviceScaleFactor: 2,
     mobile: false,
   });
-  const command = async (id) => {
-    await a.call((id) => {
+  const command = async (id, page = a) => {
+    await page.call((id) => {
       window.app.commands.executeCommandById(`wugan-sync:${id}`);
     }, id);
     await sleep(350);
@@ -91,6 +91,20 @@ async function scenario(a, b) {
     await window.app.vault.create("来自另一台设备.md", "远端");
   });
   await syncAndWait(b);
+  await command("open-status-pane", b);
+  await command("open-sync-status", b);
+  await b.call(() => {
+    document.querySelector(".modal .wugan-log-clear").click();
+  });
+  await b.waitFor(
+    () =>
+      [".modal", ".wugan-status-view"].every((s) =>
+        document.querySelector(s)?.textContent.includes("暂无同步记录")
+      ),
+    [],
+    { label: "desktop modal and sidebar log clear" }
+  );
+  await closeAllModals(b);
   await a.call(async () => {
     const v = window.app.vault;
     await v.modify(v.getAbstractFileByPath("周报.md"), "更新周报");

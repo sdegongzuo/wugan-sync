@@ -869,12 +869,7 @@ export class Controller implements Actions {
     return true;
   }
   private openStatusModal() {
-    void this.refreshDevices();
-    new StatusModal(
-      this.plugin.app,
-      this.statusSnapshot(),
-      this.statusActions()
-    ).open();
+    new StatusModal(this.plugin.app, this.statusViewHost()).open();
   }
   openStatus() {
     if (Platform.isMobile) {
