@@ -101,6 +101,16 @@ export function scopeSettings(c: Partial<Settings>) {
     ...configSelection(c),
   };
 }
+export function scopeRulesSummary(settings: Partial<Settings>) {
+  const scope = scopeSettings(settings);
+  const ignored = scope.ignorePrefixes.length + scope.ignoreSuffixes.length;
+  const allowed = scope.allowPaths.length;
+  const rules: string[] = [];
+  if (ignored > 0) rules.push(`${ignored} 条忽略`);
+  if (allowed > 0) rules.push(`${allowed} 条放行`);
+  const ruleText = rules.length ? `已设 ${rules.join("、")}` : "未设自定义忽略";
+  return `${ruleText}；本机上限 ${scope.maxFileSizeMb} MB，移动端文本 ${scope.mobileMaxTextKb} KB / 附件 ${scope.mobileMaxAttachmentMb} MB`;
+}
 export function publicSettings(c: Partial<Settings>): Settings {
   return {
     provider:
@@ -485,6 +495,7 @@ export class SettingsTab extends PluginSettingTab {
     this.credentials = this.resolvedCredentials();
   }
   private testing = false;
+  private scopeRulesOpen = false;
   private syncSecrets() {
     const store = keychain(this.app);
     if (!store) return;
@@ -768,8 +779,24 @@ export class SettingsTab extends PluginSettingTab {
         control: { type: "toggle", key: "confirmIncomingDeletes" },
       },
       {
+        id: "scope-rules-toggle",
+        name: "同步范围 · 忽略规则与体积上限",
+        desc: scopeRulesSummary(this.draft),
+        render: (setting) => {
+          setting.addButton((b) =>
+            b
+              .setButtonText(this.scopeRulesOpen ? "收起" : "展开")
+              .onClick(() => {
+                this.scopeRulesOpen = !this.scopeRulesOpen;
+                this.refresh();
+              })
+          );
+        },
+      },
+      {
         name: "同步范围 · 忽略目录前缀（每行一个）",
         desc: "按目录前缀忽略本机与远端路径，例如 archive 或 附件/旧资料；留空表示不额外忽略。",
+        visible: () => this.scopeRulesOpen,
         control: {
           type: "textarea",
           key: "ignorePrefixes",
@@ -780,6 +807,7 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "同步范围 · 忽略后缀（每行一个）",
         desc: "按文件名后缀忽略路径，例如 .log 或 .bak；不区分大小写。",
+        visible: () => this.scopeRulesOpen,
         control: {
           type: "textarea",
           key: "ignoreSuffixes",
@@ -790,6 +818,7 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "同步范围 · 单文件放行（每行一个）",
         desc: "完整路径优先于自定义忽略规则，仍受系统保护和大小限制。",
+        visible: () => this.scopeRulesOpen,
         control: {
           type: "textarea",
           key: "allowPaths",
@@ -800,11 +829,13 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "同步范围 · 本机单文件体积上限（MB）",
         desc: "超过上限的文件不会上传，也不会因本地缺失而误删云端版本。",
+        visible: () => this.scopeRulesOpen,
         control: { type: "number", key: "maxFileSizeMb", min: 1, max: 4096 },
       },
       {
         name: "同步范围 · 移动端文本文件上限（KB）",
         desc: "仅移动端生效：文本类文件超过上限时跳过入站写盘。",
+        visible: () => this.scopeRulesOpen,
         control: {
           type: "number",
           key: "mobileMaxTextKb",
@@ -815,6 +846,7 @@ export class SettingsTab extends PluginSettingTab {
       {
         name: "同步范围 · 移动端附件上限（MB）",
         desc: "仅移动端生效：非文本附件超过上限时跳过入站写盘。",
+        visible: () => this.scopeRulesOpen,
         control: {
           type: "number",
           key: "mobileMaxAttachmentMb",
@@ -911,8 +943,13 @@ export class SettingsTab extends PluginSettingTab {
     return items;
   }
   display() {
+    this.scopeRulesOpen = false;
     this.resetDraft();
     this.renderLegacy();
+  }
+  hide() {
+    this.scopeRulesOpen = false;
+    super.hide();
   }
   private renderLegacy() {
     const el = this.containerEl;
@@ -991,46 +1028,72 @@ export class SettingsTab extends PluginSettingTab {
         })
       );
     const scope = scopeSettings(config);
-    new Setting(el)
-      .setName("同步范围 · 单文件放行（每行一个）")
-      .setDesc("完整路径优先于自定义忽略规则，仍受系统保护和大小限制。")
-      .addTextArea((t) =>
-        t.setValue(scope.allowPaths.join("\n")).onChange((v) => {
-          config.allowPaths = normalizeIgnoreList(
-            v.split(/\r?\n/),
-            normalizeIgnorePrefix
-          );
-        })
-      );
-    new Setting(el)
+    let toggleButton: ButtonComponent | undefined;
+    const scopeToggle = new Setting(el)
+      .setName("同步范围 · 忽略规则与体积上限")
+      .setDesc(scopeRulesSummary(config))
+      .addButton((b) => {
+        toggleButton = b;
+        b.setButtonText(this.scopeRulesOpen ? "收起" : "展开").onClick(() => {
+          this.scopeRulesOpen = !this.scopeRulesOpen;
+          syncScopeToggle();
+        });
+      });
+    const scopeRulesEl = el.createDiv();
+    const syncScopeToggle = () => {
+      scopeToggle.setDesc(scopeRulesSummary(config));
+      toggleButton?.setButtonText(this.scopeRulesOpen ? "收起" : "展开");
+      scopeRulesEl.toggleClass("is-hidden", !this.scopeRulesOpen);
+    };
+    new Setting(scopeRulesEl)
       .setName("同步范围 · 忽略目录前缀（每行一个）")
+      .setDesc(
+        "按目录前缀忽略本机与远端路径，例如 archive 或 附件/旧资料；留空表示不额外忽略。"
+      )
       .addTextArea((t) => {
-        t.inputEl.placeholder = "例如 archive 或 附件/旧资料";
+        t.inputEl.placeholder = "archive\n附件/旧资料";
         t.inputEl.rows = 3;
         t.setValue(scope.ignorePrefixes.join("\n")).onChange((v) => {
           config.ignorePrefixes = normalizeIgnoreList(
             v.split(/\r?\n/),
             normalizeIgnorePrefix
           );
+          scopeToggle.setDesc(scopeRulesSummary(config));
         });
       });
-    new Setting(el)
+    new Setting(scopeRulesEl)
       .setName("同步范围 · 忽略后缀（每行一个）")
+      .setDesc("按文件名后缀忽略路径，例如 .log 或 .bak；不区分大小写。")
       .addTextArea((t) => {
-        t.inputEl.placeholder = "例如 .log 或 .bak（不区分大小写）";
+        t.inputEl.placeholder = ".log\n.bak";
         t.inputEl.rows = 3;
         t.setValue(scope.ignoreSuffixes.join("\n")).onChange((v) => {
           config.ignoreSuffixes = normalizeIgnoreList(
             v.split(/\r?\n/),
             normalizeIgnoreSuffix
           );
+          scopeToggle.setDesc(scopeRulesSummary(config));
+        });
+      });
+    new Setting(scopeRulesEl)
+      .setName("同步范围 · 单文件放行（每行一个）")
+      .setDesc("完整路径优先于自定义忽略规则，仍受系统保护和大小限制。")
+      .addTextArea((t) => {
+        t.inputEl.placeholder = "archive/note.md";
+        t.inputEl.rows = 2;
+        t.setValue(scope.allowPaths.join("\n")).onChange((v) => {
+          config.allowPaths = normalizeIgnoreList(
+            v.split(/\r?\n/),
+            normalizeIgnorePrefix
+          );
+          scopeToggle.setDesc(scopeRulesSummary(config));
         });
       });
     const numberFields = [
       [
         "maxFileSizeMb",
         "同步范围 · 本机单文件体积上限（MB）",
-        "超过上限的文件不会上传，也不会误删云端版本",
+        "超过上限的文件不会上传，也不会因本地缺失而误删云端版本。",
         1,
         4096,
         scopeDefaults.maxFileSizeMb,
@@ -1038,7 +1101,7 @@ export class SettingsTab extends PluginSettingTab {
       [
         "mobileMaxTextKb",
         "同步范围 · 移动端文本文件上限（KB）",
-        "仅移动端生效",
+        "仅移动端生效：文本类文件超过上限时跳过入站写盘。",
         16,
         10240,
         scopeDefaults.mobileMaxTextKb,
@@ -1046,14 +1109,14 @@ export class SettingsTab extends PluginSettingTab {
       [
         "mobileMaxAttachmentMb",
         "同步范围 · 移动端附件上限（MB）",
-        "仅移动端生效",
+        "仅移动端生效：非文本附件超过上限时跳过入站写盘。",
         1,
         2048,
         scopeDefaults.mobileMaxAttachmentMb,
       ],
     ] as const;
     for (const [key, name, desc, min, max, fallback] of numberFields) {
-      new Setting(el)
+      new Setting(scopeRulesEl)
         .setName(name)
         .setDesc(desc)
         .addText((t) => {
@@ -1062,9 +1125,11 @@ export class SettingsTab extends PluginSettingTab {
           t.inputEl.max = String(max);
           t.setValue(String(scope[key])).onChange((v) => {
             config[key] = clamped(Number(v), min, max, fallback);
+            scopeToggle.setDesc(scopeRulesSummary(config));
           });
         });
     }
+    syncScopeToggle();
     new Setting(el)
       .setName("同步范围 · 白名单同步 .obsidian 配置")
       .setDesc(
