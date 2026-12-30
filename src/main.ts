@@ -2,6 +2,7 @@ import { Plugin, TFile } from "obsidian";
 import { type SecretStore, StateStore } from "./local/state-store";
 import { Controller } from "./ui/controller";
 import { SettingsTab } from "./ui/settings";
+import { StatusView, VIEW_TYPE_STATUS } from "./ui/status-view";
 
 function secretStorage(app: unknown): SecretStore | undefined {
   const candidate: unknown =
@@ -32,6 +33,10 @@ export default class WuganSyncPlugin extends Plugin {
     this.register(() => {
       void controller.dispose();
     });
+    this.registerView(
+      VIEW_TYPE_STATUS,
+      (leaf) => new StatusView(leaf, controller.statusViewHost())
+    );
     await controller.init();
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
@@ -74,6 +79,13 @@ export default class WuganSyncPlugin extends Plugin {
       id: "open-sync-status",
       name: "查看同步状态与日志",
       callback: () => controller.openStatus(),
+    });
+    this.addCommand({
+      id: "open-status-pane",
+      name: "在侧边栏打开同步状态",
+      callback: () => {
+        void controller.openStatusView(true);
+      },
     });
     this.addCommand({
       id: "verify-snapshots",

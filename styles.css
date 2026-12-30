@@ -216,3 +216,73 @@
     grid-template-columns: 1fr;
   }
 }
+.wugan-status-view {
+  padding: 12px 14px;
+  overflow-y: auto;
+}
+.wugan-pane-section {
+  margin-bottom: 12px;
+}
+.wugan-pane-card {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  margin-bottom: 10px;
+}
+.wugan-pane-badge {
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.wugan-tone-ok {
+  color: var(--text-success);
+}
+.wugan-tone-syncing {
+  color: var(--interactive-accent);
+}
+.wugan-tone-pending {
+  color: var(--text-accent);
+}
+.wugan-tone-warn {
+  color: var(--text-warning);
+}
+.wugan-tone-error {
+  color: var(--text-error);
+}
+.wugan-tone-muted {
+  color: var(--text-muted);
+}
+.wugan-pane-meta {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.wugan-pane-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.wugan-pane-actions button {
+  min-height: 36px;
+  width: 100%;
+}
+.wugan-pane-issue {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+.wugan-pane-issue p {
+  margin: 0 0 8px;
+}
+.wugan-pane-issue .setting-item {
+  border-top: 0;
+  padding: 0;
+}
+.wugan-pane-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 6px 0;
+}

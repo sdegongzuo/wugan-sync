@@ -55,6 +55,7 @@ import { DeviceModal } from "./device-modal";
 import { composeDiagnostics } from "./diagnostics";
 import { HistoryModal } from "./history-modal";
 import {
+  type ActivityEntry,
   ActivityLog,
   type ClassifiedError,
   classifyError,
@@ -75,9 +76,12 @@ import {
 } from "./settings";
 import {
   ConfirmOverwriteModal,
+  type StatusActions,
   StatusModal,
   type StatusSnapshot,
+  type StatusTone,
 } from "./status-modal";
+import { type StatusViewHost, VIEW_TYPE_STATUS } from "./status-view";
 import { showStorage } from "./storage-modal";
 
 const path = "wugan/vault.json";
@@ -158,8 +162,26 @@ export class Controller implements Actions {
   private log = new ActivityLog(30);
   private deduper = new NoticeDeduper(60_000);
   private devices = new Map<string, DeviceInfo>();
+  private statusListeners = new Set<() => void>();
   private preparedEngine?: SyncEngine;
   private lastProfileAt = 0;
+  private notifyStatus() {
+    for (const listener of this.statusListeners) {
+      try {
+        listener();
+      } catch {}
+    }
+  }
+  private recordLog(entry: Omit<ActivityEntry, "atMs">) {
+    this.log.add(entry);
+    this.notifyStatus();
+  }
+  subscribeStatus(listener: () => void) {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
   private platformName() {
     if (Platform.isWin) return "windows";
     if (Platform.isMacOS) return "macos";
@@ -190,8 +212,10 @@ export class Controller implements Actions {
     if (!engine) return;
     try {
       const list = await listDevices(engine);
-      if (this.engine === engine)
+      if (this.engine === engine) {
         this.devices = new Map(list.map((item) => [item.deviceId, item]));
+        this.notifyStatus();
+      }
     } catch {}
   }
   constructor(
@@ -208,7 +232,7 @@ export class Controller implements Actions {
     this.disk = new VaultAdapter(plugin.app, state);
     this.disk.onIsolation = (from, to) => {
       const summary = `本地与远端存在文件/文件夹同名冲突，已隔离「${from}」为「${to}」`;
-      this.log.add({ level: "warn", summary, paths: [from, to] });
+      this.recordLog({ level: "warn", summary, paths: [from, to] });
       new Notice(summary, 8000);
     };
     this.disk.onIsolationPaths = (pairs) => {
@@ -239,6 +263,7 @@ export class Controller implements Actions {
     this.plugin.app.workspace.onLayoutReady(() => {
       this.ready = true;
       if (this.disposed) return;
+      if (Platform.isMobile) this.ensureMobileStatusTab();
       if (this.scheduler) {
         this.scheduler.start();
         const engine = this.engine;
@@ -327,13 +352,13 @@ export class Controller implements Actions {
           pulled: summary.pulled,
         };
         if (summary.merged.length)
-          this.log.add({
+          this.recordLog({
             level: "info",
             summary: `自动合并 ${summary.merged.length} 篇`,
             paths: summary.merged,
           });
         if (summary.pushed > 0 || summary.pulled > 0)
-          this.log.add({
+          this.recordLog({
             level: "info",
             summary: `同步完成：推送 ${summary.pushed}，拉取 ${summary.pulled}`,
           });
@@ -371,7 +396,7 @@ export class Controller implements Actions {
         engine.reconcileScope(signal)
       );
       if (restored > 0) {
-        this.log.add({
+        this.recordLog({
           level: "info",
           summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
         });
@@ -399,12 +424,12 @@ export class Controller implements Actions {
       return;
     }
     this.issue = c;
-    this.renderStatus();
-    this.log.add({
+    this.recordLog({
       level: c.kind === "offline" || c.kind === "busy" ? "warn" : "error",
       summary: c.userMessage,
       detail: message(e),
     });
+    this.renderStatus();
     if (c.notifyInBackground && !manual && this.deduper.shouldNotify(c.code))
       this.notifyIssue(c);
     return c.kind === "offline" || c.code === "vault-busy";
@@ -438,7 +463,7 @@ export class Controller implements Actions {
     );
   }
   private notifyConflicts(items: ConflictEntry[]) {
-    this.log.add({
+    this.recordLog({
       level: "warn",
       summary: `发现 ${items.length} 篇冲突（已收入收件箱）`,
       paths: items.map((c) => c.path),
@@ -476,51 +501,73 @@ export class Controller implements Actions {
       8000
     );
   }
-  private statusInfo() {
+  private statusInfo(): { text: string; title: string; tone: StatusTone } {
     if (this.locked)
-      return { text: "🔒 同步已锁定", title: "点击解锁或打开设置" };
+      return {
+        text: "🔒 同步已锁定",
+        title: "点击解锁或打开设置",
+        tone: "muted",
+      };
     if (this.syncingText)
-      return { text: this.syncingText, title: "正在同步，点击查看详情" };
+      return {
+        text: this.syncingText,
+        title: "正在同步，点击查看详情",
+        tone: "syncing",
+      };
     if (this.issue) {
       if (this.issue.kind === "offline") {
         const pending = this.cycle?.pending ?? 0;
         return {
           text: pending > 0 ? `⊘ 离线（待同步 ${pending}）` : "⊘ 离线",
           title: this.issue.userMessage,
+          tone: "warn",
         };
       }
       if (this.issue.kind === "busy")
-        return { text: "☁ 稍后重试", title: this.issue.userMessage };
-      return { text: "⚠ 需处理", title: this.issue.userMessage };
+        return {
+          text: "☁ 稍后重试",
+          title: this.issue.userMessage,
+          tone: "warn",
+        };
+      return { text: "⚠ 需处理", title: this.issue.userMessage, tone: "error" };
     }
     if (this.waiting)
       return {
         text: "☁ 等待停笔",
         title: "正在编辑，停笔后自动继续同步",
+        tone: "pending",
       };
     const conflicts = this.state.getConflicts();
     if (conflicts.length)
       return {
         text: `⚠ ${conflicts.length} 个冲突`,
         title: "存在待处理冲突，点击打开冲突收件箱",
+        tone: "warn",
       };
     const pending = this.cycle?.pending ?? 0;
     if (pending > 0)
-      return { text: `☁ 待同步 ${pending}`, title: "有本地变更等待同步" };
+      return {
+        text: `☁ 待同步 ${pending}`,
+        title: "有本地变更等待同步",
+        tone: "pending",
+      };
     const last = this.lastSync;
     return {
       text: "✓ 已同步",
       title: last
         ? `上次同步 ${formatClock(last.atMs)} · 推送 ${last.pushed} / 拉取 ${last.pulled}`
         : "点击查看同步状态与日志",
+      tone: "ok",
     };
   }
   private renderStatus() {
-    if (!this.status) return;
-    const { text, title } = this.statusInfo();
-    this.status.setText(text);
-    this.status.title = title;
-    this.status.setAttr("aria-label", title);
+    if (this.status) {
+      const { text, title } = this.statusInfo();
+      this.status.setText(text);
+      this.status.title = title;
+      this.status.setAttr("aria-label", title);
+    }
+    this.notifyStatus();
   }
   statusSummary = () => {
     const info = this.statusInfo();
@@ -537,6 +584,8 @@ export class Controller implements Actions {
         : undefined;
     return {
       locked: this.locked,
+      syncing: !!this.syncingText,
+      tone: info.tone,
       stateText: info.text,
       stateTitle: info.title,
       provider: providerNames[this.settings.provider],
@@ -612,7 +661,7 @@ export class Controller implements Actions {
           const summary = done.copyPath
             ? `已解决「${done.path}」冲突并另存副本：${done.copyPath}`
             : `已解决「${done.path}」冲突并同步`;
-          this.log.add({
+          this.recordLog({
             level: "info",
             summary,
             paths: done.copyPath ? [done.path, done.copyPath] : [done.path],
@@ -707,9 +756,8 @@ export class Controller implements Actions {
       hiddenTrusted,
     });
   }
-  openStatus() {
-    void this.refreshDevices();
-    new StatusModal(this.plugin.app, this.statusSnapshot(), {
+  private statusActions(): StatusActions {
+    return {
       diagnostics: () => this.diagnostics(),
       allowFile: (path) => this.changeFileRule(path, true),
       prioritize: (path) => this.prioritize(path),
@@ -728,7 +776,67 @@ export class Controller implements Actions {
       overwriteAllConflicts: (entryIds) =>
         this.overwriteAllConflictsWithRemote(entryIds),
       openDevices: () => this.openDevices(),
-    }).open();
+    };
+  }
+  statusViewHost(): StatusViewHost {
+    return {
+      snapshot: () => this.statusSnapshot(),
+      actions: () => this.statusActions(),
+      subscribe: (listener) => this.subscribeStatus(listener),
+      refreshDevices: () => {
+        void this.refreshDevices();
+      },
+    };
+  }
+  private mobileTabKey() {
+    return `wugan-sync:${this.appId}:mobile-status-tab`;
+  }
+  private ensureMobileStatusTab() {
+    const workspace = this.plugin.app.workspace;
+    const key = this.mobileTabKey();
+    const markInitialized = () => {
+      try {
+        window.localStorage?.setItem(key, "1");
+      } catch {}
+    };
+    if (workspace.getLeavesOfType(VIEW_TYPE_STATUS).length > 0) {
+      markInitialized();
+      return;
+    }
+    try {
+      if (window.localStorage?.getItem(key) === "1") return;
+    } catch {}
+    void this.openStatusView(false).then((ok) => {
+      if (ok) markInitialized();
+    });
+  }
+  async openStatusView(reveal = true) {
+    if (this.disposed) return false;
+    const workspace = this.plugin.app.workspace;
+    const existing = workspace.getLeavesOfType(VIEW_TYPE_STATUS)[0];
+    const leaf = existing ?? workspace.getRightLeaf(false);
+    if (!leaf) return false;
+    if (!existing)
+      await leaf.setViewState({ type: VIEW_TYPE_STATUS, active: reveal });
+    if (reveal && !this.disposed) await workspace.revealLeaf(leaf);
+    return true;
+  }
+  private openStatusModal() {
+    void this.refreshDevices();
+    new StatusModal(
+      this.plugin.app,
+      this.statusSnapshot(),
+      this.statusActions()
+    ).open();
+  }
+  openStatus() {
+    if (Platform.isMobile) {
+      void this.openStatusView(true).then((ok) => {
+        if (!ok && !this.disposed) this.openStatusModal();
+      });
+      return;
+    }
+    this.openStatusModal();
   }
   async overwriteConflictWithRemote(entryId: string) {
     await this.runAction(async (current, signal) => {
@@ -736,7 +844,7 @@ export class Controller implements Actions {
       this.cycle?.clearDirty(done.path);
       this.renderStatus();
       const summary = `已用云端版本解决「${done.path}」的冲突并同步`;
-      this.log.add({ level: "info", summary, paths: [done.path] });
+      this.recordLog({ level: "info", summary, paths: [done.path] });
       new Notice(summary);
     });
   }
@@ -779,7 +887,7 @@ export class Controller implements Actions {
               ? `已完成 ${result.resolved.length} 篇，处理「${result.failed.path}」失败：${reason}`
               : `处理「${result.failed.path}」失败：${reason}`;
             progress.fail(text);
-            this.log.add({
+            this.recordLog({
               level: "warn",
               summary: text,
               paths: [result.failed.path],
@@ -791,7 +899,7 @@ export class Controller implements Actions {
             : "当前没有待处理的冲突";
           progress.done(summary);
           if (result.resolved.length)
-            this.log.add({
+            this.recordLog({
               level: "info",
               summary,
               paths: result.resolved,
@@ -896,7 +1004,7 @@ export class Controller implements Actions {
             : `已用云端最新版本覆盖「${result.path}」${from}`;
       progress.done(summary);
       if (result.status !== "unchanged")
-        this.log.add({ level: "info", summary, paths: [result.path] });
+        this.recordLog({ level: "info", summary, paths: [result.path] });
     } catch (err) {
       this.renderStatus();
       if (controller.signal.aborted) progress.close();
@@ -992,7 +1100,7 @@ export class Controller implements Actions {
   clearIsolationBlock = async () => {
     try {
       await this.disk.clearIsolationBlock();
-      this.log.add({ level: "info", summary: "已确认并解除隔离保护阻断" });
+      this.recordLog({ level: "info", summary: "已确认并解除隔离保护阻断" });
       this.issue = undefined;
       this.renderStatus();
       new Notice("已解除隔离保护阻断，本地笔记和云端数据未改动");
@@ -1020,7 +1128,7 @@ export class Controller implements Actions {
       this.lastProfileAt = 0;
       this.issue = undefined;
       await this.start(remote, { vaultId, keys });
-      this.log.add({
+      this.recordLog({
         level: "warn",
         summary: "已重置本机同步索引并重新对齐远端",
       });
@@ -1060,6 +1168,7 @@ export class Controller implements Actions {
   };
   async dispose() {
     this.disposed = true;
+    this.statusListeners.clear();
     this.manual?.abort();
     await this.pause();
     this.state.close();
@@ -1146,7 +1255,7 @@ export class Controller implements Actions {
               updated.crypto?.wrappedMasterKey
             )
               throw new Error("改密未确认");
-            this.log.add({ level: "info", summary: "同步口令已修改" });
+            this.recordLog({ level: "info", summary: "同步口令已修改" });
             new Notice("同步口令已修改");
           });
         } finally {
@@ -1158,7 +1267,7 @@ export class Controller implements Actions {
   private manualFail(progress: ProgressNotice, err: unknown) {
     const text = actionError(err);
     progress.fail(text);
-    this.log.add({ level: "warn", summary: text, detail: message(err) });
+    this.recordLog({ level: "warn", summary: text, detail: message(err) });
   }
   private manualTask(
     startText: string,
@@ -1187,7 +1296,7 @@ export class Controller implements Actions {
         (doneText) => {
           if (doneText) {
             progress.done(doneText);
-            this.log.add({ level: "info", summary: doneText });
+            this.recordLog({ level: "info", summary: doneText });
           } else progress.close();
         },
         (err) => {
@@ -1295,7 +1404,7 @@ export class Controller implements Actions {
         ? await scheduler.task((signal) => apply(signal))
         : await apply();
     if (restored > 0) {
-      this.log.add({
+      this.recordLog({
         level: "info",
         summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
       });
