@@ -21,7 +21,7 @@
 | 阻止公共访问 | 开启                                                                             |
 | 版本控制     | 必须保持未开启，已暂停也不符合要求                                               |
 
-> **请在 OSS 控制台核对版本控制状态。** [阿里云 PutObject 文档](https://help.aliyun.com/zh/oss/developer-reference/putobject)说明，已开启或已暂停版本控制的桶会忽略 `x-oss-forbid-overwrite`，多设备同时初始化时可能互相覆盖。测试连接不会检测该设置。新建仓库请使用从未开启版本控制的桶。已有仓库请先备份，避免多端同时初始化，勿直接删除原桶或切换到空桶。
+> **请在 OSS 控制台核对版本控制状态。** [阿里云 PutObject 文档](https://help.aliyun.com/zh/oss/developer-reference/putobject)说明，已开启或已暂停版本控制的桶会忽略 `x-oss-forbid-overwrite`，多设备同时初始化时可能互相覆盖。测试连接会尝试检测，查询失败时需手动核实。新建仓库请使用从未开启版本控制的桶。已有仓库请先备份，避免多端同时初始化，勿直接删除原桶或切换到空桶。
 
 创建完成后记录两项信息：
 
@@ -93,7 +93,9 @@
 | Secret Access Key                 | RAM 用户的 AccessKey Secret            | 仅保存在当前设备                                              |
 | 定时检查远端                      | 按需开启                               | 关闭后仅手动或事件触发同步                                    |
 
-填写后可以先点 **连接检查 → 测试连接**，确认服务地址、网络、AccessKey 权限以及远端是否已有仓库；检查只读取列表，不写入任何数据，会针对 Secret 错误、权限不足、桶不存在、区域不匹配等给出具体提示。
+填写后可以先点 **连接检查 → 测试连接**。插件会尝试列出一项对象，必要时再读取仓库元数据的响应头。整个检查只读，不验证上传权限。
+
+测试连接还会调用 [GetBucketVersioning](https://help.aliyun.com/zh/oss/developer-reference/getbucketversioning) 查询版本控制。已开启或已暂停时，测试会提示防覆盖保护无效。没有 `oss:GetBucketVersioning` 权限时，插件会提示尚未核实，请在 OSS 控制台确认。日常同步不会发起这项查询，也无需为此增加权限。
 
 确认无误后点击 **保存并解锁**，输入同步口令：
 

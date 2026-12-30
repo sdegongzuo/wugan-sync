@@ -1094,10 +1094,23 @@ export class Controller implements Actions {
     const timer = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const state = await inspectTarget(remote, controller.signal);
+      const versioning =
+        remote instanceof S3Store
+          ? await remote.bucketVersioning(controller.signal)
+          : undefined;
+      const versionNotice =
+        versioning === "unknown"
+          ? " 未能核实 OSS 版本控制状态，请在控制台核实。"
+          : "";
+      if (versioning === "enabled" || versioning === "suspended")
+        return {
+          ok: false,
+          message: `已连接到 OSS，但桶的版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，防覆盖保护无效。请先备份并核实现有仓库，勿直接切换到空桶。`,
+        };
       if (state === "existing")
         return {
           ok: true,
-          message: "连接成功：已找到现有仓库，输入同步口令即可解锁",
+          message: `连接成功：已找到现有仓库，输入同步口令即可解锁${versionNotice}`,
         };
       if (state === "unrelated")
         return {
@@ -1108,7 +1121,8 @@ export class Controller implements Actions {
       return {
         ok: true,
         message:
-          "连接成功：远端为空，首次解锁将创建新仓库（需后端支持条件创建 If-None-Match / x-oss-forbid-overwrite）",
+          "连接成功：远端为空，首次解锁将创建新仓库（需后端支持条件创建 If-None-Match / x-oss-forbid-overwrite）" +
+          versionNotice,
       };
     } catch (err) {
       if (controller.signal.aborted)

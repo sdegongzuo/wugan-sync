@@ -456,7 +456,7 @@ function scopePrefs(settings: Settings): Partial<Settings> {
   };
 }
 const connectionHint =
-  "只读检查网络、认证和远端状态。请使用 https://（本机自测可用 localhost http）。后端须支持条件创建。阿里云 OSS 请使用从未开启版本控制的桶，暂停版本控制也会使防覆盖保护失效。此检查不会检测版本控制状态。";
+  "只读检查网络、认证和远端状态。请使用 https://（本机自测可用 localhost http）。后端须支持条件创建。OSS 测试连接会尝试查询版本控制状态。请使用从未开启版本控制的桶，暂停版本控制也会使防覆盖保护失效。";
 const cleanupHint =
   "仅分析云端占用并预览可清理的对象，当前版本不会删除远端数据。";
 const providerOptions: Record<string, string> = {

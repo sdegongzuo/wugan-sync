@@ -47,6 +47,118 @@ test("content addressed PUT retains timeout retries", async () => {
   );
   expect(calls).toBe(2);
 });
+
+test.each([
+  [
+    '<VersioningConfiguration xmlns="http://doc.oss-cn-hangzhou.aliyuncs.com"/>',
+    200,
+    "disabled",
+  ],
+  [
+    "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+    200,
+    "enabled",
+  ],
+  [
+    "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+    200,
+    "suspended",
+  ],
+  [
+    "<VersioningConfiguration><Status>Other</Status></VersioningConfiguration>",
+    200,
+    "unknown",
+  ],
+  ["<VersioningConfiguration> \n  </VersioningConfiguration>", 200, "disabled"],
+  [
+    "<VersioningConfiguration>\n <Status>\n Enabled \n</Status>\n</VersioningConfiguration>",
+    200,
+    "enabled",
+  ],
+  [
+    "<VersioningConfiguration><Status>\n Suspended \n</Status></VersioningConfiguration>",
+    200,
+    "suspended",
+  ],
+  [
+    "<VersioningConfiguration><Other/></VersioningConfiguration>",
+    200,
+    "unknown",
+  ],
+  [
+    "<VersioningConfiguration>unexpected</VersioningConfiguration>",
+    200,
+    "unknown",
+  ],
+  [
+    "<VersioningConfiguration><Status/></VersioningConfiguration>",
+    200,
+    "unknown",
+  ],
+  ["<Other/>", 200, "unknown"],
+  ["invalid", 200, "unknown"],
+  ["<Error><Code>AccessDenied</Code></Error>", 403, "unknown"],
+  ["<Error><Code>NotImplemented</Code></Error>", 501, "unknown"],
+] as const)("OSS versioning probe %s", async (body, status, expected) => {
+  const calls: RequestUrlParam[] = [];
+  const oss = { ...config, provider: "oss" as const, root: "nested/prefix" };
+  const store = new S3Store(oss, async (req) => {
+    calls.push(req);
+    return response(status, body);
+  });
+  expect(await store.bucketVersioning()).toBe(expected);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).toBe(
+    "https://examplebucket.s3.amazonaws.com/?versioning"
+  );
+  expect(calls[0].method).toBe("GET");
+  const date = calls[0].headers?.["x-oss-date"] ?? "";
+  const iso = date.replace(
+    /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/,
+    "$1-$2-$3T$4:$5:$6Z"
+  );
+  const signed = await sign(
+    oss,
+    "GET",
+    "",
+    { versioning: "" },
+    { "cache-control": "no-cache" },
+    "UNSIGNED-PAYLOAD",
+    new Date(iso)
+  );
+  expect(calls[0].headers?.authorization).toBe(signed.headers.authorization);
+});
+
+test("versioning probe is OSS only and tolerates transport failures", async () => {
+  let calls = 0;
+  const transport = async () => {
+    calls++;
+    throw new Error("offline");
+  };
+  expect(
+    await new S3Store(config, transport).bucketVersioning()
+  ).toBeUndefined();
+  expect(calls).toBe(0);
+  expect(
+    await new S3Store(
+      { ...config, provider: "oss" },
+      transport
+    ).bucketVersioning()
+  ).toBe("unknown");
+});
+
+test("versioning probe propagates cancellation", async () => {
+  const controller = new AbortController();
+  const store = new S3Store({ ...config, provider: "oss" }, async () => {
+    controller.abort();
+    return response(200, "<VersioningConfiguration/>");
+  });
+  await expect(store.bucketVersioning(controller.signal)).rejects.toMatchObject(
+    {
+      name: "AbortError",
+    }
+  );
+});
 test("AWS GET range signing example", async () => {
   const req = await sign(
     { ...config, virtualHost: true },

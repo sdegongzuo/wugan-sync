@@ -19,6 +19,7 @@ import { isRecord, parseXml, xmlText } from "./xml";
 
 type Response = Pick<RequestUrlResponse, "status" | "headers" | "arrayBuffer">;
 export type Transport = (req: RequestUrlParam) => Promise<Response>;
+export type BucketVersioning = "enabled" | "suspended" | "disabled" | "unknown";
 type Fields = Record<string, string>;
 type Request = Options & {
   query?: Fields;
@@ -47,6 +48,46 @@ function info(key: string, response: Response, size?: number): RemoteObject {
   };
 }
 export class S3Store implements RemoteStore {
+  async bucketVersioning(
+    signal?: AbortSignal
+  ): Promise<BucketVersioning | undefined> {
+    if (this.config.provider !== "oss") return;
+    try {
+      const response = await this.request("GET", "", {
+        query: { versioning: "" },
+        headers: { "cache-control": "no-cache" },
+        signal,
+      });
+      const root = xml(response).VersioningConfiguration;
+      if (!isRecord(root))
+        return typeof root === "string" && !root.trim()
+          ? "disabled"
+          : "unknown";
+      if (
+        Object.keys(root).some(
+          (key) =>
+            key !== "Status" &&
+            !(
+              key === "#text" &&
+              typeof root[key] === "string" &&
+              !root[key].trim()
+            )
+        )
+      )
+        return "unknown";
+      if (!("Status" in root))
+        return Object.keys(root).length ? "unknown" : "disabled";
+      const status = xmlText(root.Status)?.trim();
+      return status === "Enabled"
+        ? "enabled"
+        : status === "Suspended"
+          ? "suspended"
+          : "unknown";
+    } catch {
+      checkAbort(signal);
+      return "unknown";
+    }
+  }
   get supportsPutIfMatch() {
     return this.config.provider !== "oss";
   }
