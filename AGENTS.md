@@ -7,7 +7,7 @@
 ## 1. 项目概览
 
 - **项目**：`wugan-sync`（「无感同步」）——跨桌面 Electron 与移动端 WebView 的 Obsidian 端到端加密同步插件。
-- **运行环境**：Node.js 22+、`pnpm`；当前插件要求 Obsidian `>= 1.6.6`（`isDesktopOnly: false`）。
+- **运行环境**：Node.js 22+、`pnpm`；当前插件要求 Obsidian `>= 1.7.2`（`isDesktopOnly: false`）。
 - **技术栈**：TypeScript 7（`strict`）、esbuild 0.28（输出单文件 CJS `main.js`）、Biome 2、Vitest + `fake-indexeddb`。
 
 ## 2. 强制工程红线（不可违背）

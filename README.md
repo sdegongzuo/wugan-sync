@@ -1,6 +1,6 @@
 # Wugan Sync
 
-Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.6.6 and later. It supports S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV. It uses a Web Crypto binary envelope and per-vault IndexedDB state. Try it in a separate test vault first and keep an offline backup.
+Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.7.2 and later. It supports S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV. It uses a Web Crypto binary envelope and per-vault IndexedDB state. Try it in a separate test vault first and keep an offline backup.
 
 ## Features
 
@@ -67,7 +67,7 @@ pnpm check            # Biome check
 
 ## 中文简介
 
-无感同步是一个面向 Obsidian 1.6.6 及以上版本的端到端加密同步插件，支持 S3 兼容存储、Cloudflare R2、阿里云 OSS 和 WebDAV。它会枚举库内文件路径以完成整库同步，文件内容在本地加密后才上传到你配置的存储服务。建议先在独立测试库中验证并保留离线备份，完整说明请参见上方英文文档。
+无感同步是一个面向 Obsidian 1.7.2 及以上版本的端到端加密同步插件，支持 S3 兼容存储、Cloudflare R2、阿里云 OSS 和 WebDAV。它会枚举库内文件路径以完成整库同步，文件内容在本地加密后才上传到你配置的存储服务。建议先在独立测试库中验证并保留离线备份，完整说明请参见上方英文文档。
 
 ### 常用操作
 
