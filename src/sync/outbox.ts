@@ -199,7 +199,10 @@ async function publishChunk(
     checkAbort(signal);
     retirementFailure = err;
   }
-  if (tombstoned) await engine.rotateIfRetired(signal);
+  if (tombstoned) {
+    await engine.precheckHeadRollbacks(signal);
+    await engine.rotateIfRetired(signal);
+  }
   const deviceId = engine.deviceId;
   if ((await state.outbox()).length)
     throw new Error("Recover outbox before pushing");

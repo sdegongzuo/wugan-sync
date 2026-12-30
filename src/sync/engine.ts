@@ -169,6 +169,7 @@ export class SyncEngine {
     return this.exclusive(async () => {
       this.assertWritable();
       if (!resolutionRecovery) await this.requireNoResolution();
+      await this.precheckHeadRollbacks(signal);
       await this.rotateIfRetired(signal);
       if (await this.state.getSalvage()) {
         await this.completeSalvage(signal, resolutionRecovery);
@@ -504,10 +505,10 @@ export class SyncEngine {
     return this.exclusive(async () => {
       const readOnly = !!this.writeBlockedReason;
       if (!readOnly) await this.requireNoResolution();
-      if (!readOnly) await this.rotateIfRetired(signal);
       const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
+      let rotated = readOnly;
       let retriedCatchup = false;
       const catchupChanges: SyncActivityChange[] = [];
       for (;;) {
@@ -520,6 +521,14 @@ export class SyncEngine {
           await this.checkHeadRollbacks(listHeads, fetched, seen, etags, signal)
         )
           continue;
+        if (!rotated) {
+          rotated = true;
+          if (await this.rotateIfRetired(signal)) {
+            seen = (await state.getSeen()) ?? {};
+            etags = (await state.getHeadEtags()) ?? {};
+            continue;
+          }
+        }
         if (!readOnly && (await state.getSalvage())) {
           await this.completeSalvage(signal);
           seen = (await state.getSeen()) ?? {};
@@ -777,6 +786,27 @@ export class SyncEngine {
       );
       checkAbort(signal);
     }
+  }
+  async precheckHeadRollbacks(signal?: AbortSignal) {
+    const { remote, state } = this;
+    let seen = (await state.getSeen()) ?? {};
+    let etags = (await state.getHeadEtags()) ?? {};
+    for (let round = 0; round < 4; round++) {
+      const listHeads = await remote.list(heads, { signal });
+      const changedHeads = listHeads.filter(
+        (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
+      );
+      const fetched = await readHeads(this, changedHeads, signal);
+      if (
+        await this.checkHeadRollbacks(listHeads, fetched, seen, etags, signal)
+      ) {
+        seen = (await state.getSeen()) ?? {};
+        etags = (await state.getHeadEtags()) ?? {};
+        continue;
+      }
+      return;
+    }
+    throw new Error("同步游标回退：远端 Head 持续变化，稍后自动重试");
   }
   private async checkHeadRollbacks(
     listHeads: Awaited<ReturnType<RemoteStore["list"]>>,

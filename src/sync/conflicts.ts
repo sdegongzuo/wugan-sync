@@ -340,6 +340,7 @@ async function resumeResolution(
   signal?: AbortSignal
 ): Promise<{ path: string; copyPath?: string }> {
   engine.assertWritable();
+  await engine.precheckHeadRollbacks(signal);
   const { state } = engine;
   if ((await state.outbox()).length) await engine.recover(signal, true);
   let res = initial;

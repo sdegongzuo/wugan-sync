@@ -4,14 +4,22 @@ import { DeviceHead } from "../src/core/schema";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { resolveConflict } from "../src/sync/conflicts";
+import { Cycle, type CycleDisk } from "../src/sync/cycle";
 import { retireDevice } from "../src/sync/devices";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { archiveHead } from "../src/sync/gc-archive";
 import { commitKey, headKey } from "../src/sync/protocol";
 import { connect } from "../src/sync/vault";
 
-function makeDisk(content: Map<string, Bytes>): Disk {
+function makeDisk(content: Map<string, Bytes>): Disk & CycleDisk {
   return {
+    list: () =>
+      [...content].map(([path, data]) => ({
+        path,
+        size: data.length,
+        mtimeMs: 1,
+      })),
     async apply(op, data) {
       if (op.kind === "put" && data) {
         content.set(op.path, data);
@@ -342,6 +350,73 @@ test("receiver with pending outbox rejects rollback before resuming or mutating 
   expect(await sb.outbox()).toHaveLength(0);
   expect((await readHead(remote, bHeadKey)).latestSeq).toBe(1);
   for (const s of states) s.close();
+}, 20000);
+
+test("cycle detects head rollback before resuming pending resolution", async () => {
+  const { remote, states, content, engines } = await setup(
+    ["cycle-rb-a", "cycle-rb-b"],
+    true
+  );
+  const [a, b] = engines;
+  const [sa, sb] = states;
+  await a.push("x.md", utf8("base"), 1);
+  await b.pull();
+  content[1].set("x.md", utf8("local"));
+  const aHeadKey = headKey(a.deviceId);
+  await a.push("x.md", utf8("remote"), 2);
+  const head2 = await remote.get(aHeadKey);
+  await a.push("y.md", utf8("y"), 3);
+  const head3 = await remote.get(aHeadKey);
+  if (!head2 || !head3) throw new Error("Missing heads");
+  await b.pull();
+  expect(sb.getConflicts()).toHaveLength(1);
+  const [entry] = sb.getConflicts();
+  if (!entry) throw new Error("Missing conflict entry");
+  remote.before = (call) => {
+    if (call.method === "put") throw new Error("offline");
+  };
+  await expect(
+    resolveConflict(b, entry.id, { kind: "concat" })
+  ).rejects.toThrow("offline");
+  remote.before = undefined;
+  const resolutionBefore = await sb.getResolution();
+  const outboxBefore = await sb.outbox();
+  const seenBefore = await sb.getSeen();
+  expect(resolutionBefore).toBeDefined();
+  expect(outboxBefore.length).toBeGreaterThan(0);
+  const filesBefore = [...content[1]].map(([path, data]) => [
+    path,
+    data.slice(0),
+  ]);
+  const put = remote.put.bind(remote);
+  await put(aHeadKey, head2.body.slice(0), "application/json", {});
+  const puts: string[] = [];
+  const spy = vi.spyOn(remote, "put").mockImplementation(async (key) => {
+    puts.push(key);
+    throw new Error("unexpected remote put");
+  });
+  await expect(
+    new Cycle(b, makeDisk(content[1])).run(new AbortController().signal)
+  ).rejects.toMatchObject({ code: "head-rollback" });
+  spy.mockRestore();
+  expect(puts).toEqual([]);
+  expect(await sb.getSeen()).toEqual(seenBefore);
+  expect(await sb.getResolution()).toEqual(resolutionBefore);
+  expect(await sb.outbox()).toEqual(outboxBefore);
+  expect([...content[1]].map(([path, data]) => [path, data.slice(0)])).toEqual(
+    filesBefore
+  );
+
+  await put(aHeadKey, head3.body.slice(0), "application/json", {});
+  await new Cycle(b, makeDisk(content[1])).run(new AbortController().signal);
+  expect(await sb.getResolution()).toBeUndefined();
+  expect(sb.getConflicts()).toHaveLength(0);
+  expect(await sb.outbox()).toHaveLength(0);
+  expect(
+    (await readHead(remote, headKey(b.deviceId))).latestSeq
+  ).toBeGreaterThan(0);
+  sa.close();
+  sb.close();
 }, 20000);
 
 test("heal rechecks head after verifying chain and stops when remote already advanced", async () => {
