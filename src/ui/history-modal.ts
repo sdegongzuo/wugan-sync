@@ -1,8 +1,8 @@
 import { type App, Modal, Notice } from "obsidian";
 import { decode } from "../crypto/bytes";
-import { diffLines } from "../sync/conflict-resolver";
 import { formatDeviceLabel } from "../sync/devices";
 import type { HistoryVersion } from "../sync/history";
+import { diffPreview } from "./diff-preview";
 import { message } from "./settings";
 
 export type HistoryActions = {
@@ -16,7 +16,6 @@ export type HistoryActions = {
 };
 const maxRows = 200;
 const maxPreview = 50000;
-const maxDiffLines = 800;
 const kindLabel: Record<HistoryVersion["kind"], string> = {
   put: "保存",
   rename: "重命名",
@@ -95,9 +94,14 @@ export class HistoryModal extends Modal {
     ) => {
       panel.empty();
       if (hint) panel.createEl("p", { text: hint });
-      const lines = diffLines(older, newer);
-      const shown = lines.slice(0, maxDiffLines);
-      for (const line of shown) {
+      const preview = diffPreview(older, newer);
+      if (!preview.lines.length) panel.createEl("p", { text: "没有差异" });
+      if (preview.coarse)
+        panel.createDiv({
+          text: "内容过长，差异区域按整段删除和新增展示。",
+          cls: "wugan-diff-truncated",
+        });
+      for (const line of preview.lines) {
         const row = panel.createDiv({
           cls: `wugan-diff-line wugan-diff-${line.kind}`,
         });
@@ -118,9 +122,9 @@ export class HistoryModal extends Modal {
           content.setText(line.text || " ");
         }
       }
-      if (lines.length > maxDiffLines) {
+      if (preview.omitted) {
         panel.createDiv({
-          text: `… 其余 ${lines.length - maxDiffLines} 行已省略`,
+          text: `已省略 ${preview.omitted} 行。`,
           cls: "wugan-diff-truncated",
         });
       }

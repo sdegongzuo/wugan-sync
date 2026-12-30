@@ -1,8 +1,8 @@
 import { type App, Modal, Notice } from "obsidian";
 import type { ConflictEntry, ConflictVersion } from "../core/schema";
-import { diffLines } from "../sync/conflict-resolver";
 import type { LoadedConflict, ResolveAction } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
+import { diffPreview } from "./diff-preview";
 import { message } from "./messages";
 
 export interface ConflictModalActions {
@@ -11,8 +11,6 @@ export interface ConflictModalActions {
   openFile: (path: string) => void;
   label?: (deviceId: string) => string;
 }
-
-const maxDiffLines = 800;
 
 function formatDateTime(ms: number) {
   const d = new Date(ms);
@@ -139,9 +137,14 @@ export class ConflictModal extends Modal {
       };
 
       const diffPanel = body.createDiv({ cls: "wugan-diff-panel" });
-      const lines = diffLines(otherText, currentText);
-      const shown = lines.slice(0, maxDiffLines);
-      for (const line of shown) {
+      const preview = diffPreview(otherText, currentText);
+      if (!preview.lines.length) diffPanel.createEl("p", { text: "没有差异" });
+      if (preview.coarse)
+        diffPanel.createDiv({
+          text: "内容过长，差异区域按整段删除和新增展示。",
+          cls: "wugan-diff-truncated",
+        });
+      for (const line of preview.lines) {
         const row = diffPanel.createDiv({
           cls: `wugan-diff-line wugan-diff-${line.kind}`,
         });
@@ -162,9 +165,9 @@ export class ConflictModal extends Modal {
           content.setText(line.text || " ");
         }
       }
-      if (lines.length > maxDiffLines) {
+      if (preview.omitted) {
         diffPanel.createDiv({
-          text: `… 其余 ${lines.length - maxDiffLines} 行已省略`,
+          text: `已省略 ${preview.omitted} 行。`,
           cls: "wugan-diff-truncated",
         });
       }
