@@ -45,6 +45,7 @@ test("cancelled queued task never starts and leaves other tasks running", async 
     expect(started).toBe(false);
     await scheduler.task(async () => {});
   } finally {
+    await scheduler.stop();
     vi.unstubAllGlobals();
     state.close();
   }
@@ -84,8 +85,39 @@ test("task cancellation propagates only to its own signal and removes listener",
     expect(signal?.aborted).toBe(true);
     expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
   } finally {
+    await scheduler.stop();
     vi.unstubAllGlobals();
     state.close();
+  }
+});
+
+test("background preference preserves edits and resumes idle polling", async () => {
+  const state = await StateStore.open("background-preference");
+  vi.useFakeTimers();
+  vi.stubGlobal("navigator", {});
+  vi.spyOn(state, "lease").mockResolvedValue(true);
+  const run = vi.fn(async () => {});
+  const scheduler = new Scheduler(
+    "background-preference",
+    state,
+    run,
+    () => false
+  );
+  try {
+    scheduler.edit(false);
+    scheduler.setBackground(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(run).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(run).toHaveBeenCalledTimes(1);
+    scheduler.setBackground(true);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    await scheduler.stop();
+    state.close();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   }
 });
 

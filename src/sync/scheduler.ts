@@ -78,6 +78,14 @@ export class Scheduler {
     private background = true,
     private mobile = false
   ) {}
+  setBackground(enabled: boolean) {
+    if (this.background === enabled) return;
+    this.background = enabled;
+    if (!this.pending && !this.running) {
+      this.clear();
+      this.idle();
+    }
+  }
   start() {
     const listen = (target: EventTarget, event: string, fn: () => void) => {
       target.addEventListener(event, fn);

@@ -1465,6 +1465,7 @@ export class Controller implements Actions {
       ...this.settings,
       ...scopeSettings(input),
       confirmIncomingDeletes: input.confirmIncomingDeletes !== false,
+      background: input.background,
     });
     const updated = scopeSettings(next);
     const changed = JSON.stringify(previous) !== JSON.stringify(updated);
@@ -1473,13 +1474,14 @@ export class Controller implements Actions {
     const apply = async (signal?: AbortSignal) => {
       this.settings = next;
       await this.plugin.saveData(this.settings);
-      this.applyDiskScope(next);
+      scheduler?.setBackground(next.background);
+      if (changed) this.applyDiskScope(next);
       if (changed) this.cycle?.rescan();
       this.renderStatus();
-      return engine ? engine.reconcileScope(signal) : 0;
+      return changed && engine ? engine.reconcileScope(signal) : 0;
     };
     const restored =
-      engine && scheduler
+      changed && engine && scheduler
         ? await scheduler.task((signal) => apply(signal))
         : await apply();
     if (restored > 0) {

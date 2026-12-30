@@ -788,6 +788,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "定时检查远端",
+        desc: "保存范围设置后生效。",
         control: { type: "toggle", key: "background" },
       },
       {
@@ -1038,11 +1039,14 @@ export class SettingsTab extends PluginSettingTab {
       );
     }
     updateProvider();
-    new Setting(el).setName("定时检查远端").addToggle((t) =>
-      t.setValue(config.background).onChange((v) => {
-        config.background = v;
-      })
-    );
+    new Setting(el)
+      .setName("定时检查远端")
+      .setDesc("保存范围设置后生效。")
+      .addToggle((t) =>
+        t.setValue(config.background).onChange((v) => {
+          config.background = v;
+        })
+      );
     new Setting(el)
       .setName("确认云端批量删除")
       .setDesc("关闭后仅提醒。保存同步范围后生效。")
