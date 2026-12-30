@@ -341,6 +341,7 @@ class ExportConfigModal extends Modal {
 class ImportConfigModal extends Modal {
   private password = "";
   private busy = false;
+  private buttons: ButtonComponent[] = [];
   constructor(
     app: App,
     private submit: (bundle: ConfigBundle) => void
@@ -350,6 +351,8 @@ class ImportConfigModal extends Modal {
   private async attempt(text: string) {
     if (this.busy) return;
     this.busy = true;
+    for (const button of this.buttons) button.setDisabled(true);
+    this.buttons[0]?.setButtonText("解密中…");
     try {
       const bundle = await importConfigText(text, this.password);
       this.submit(bundle);
@@ -358,6 +361,8 @@ class ImportConfigModal extends Modal {
       new Notice(message(err));
     } finally {
       this.busy = false;
+      for (const button of this.buttons) button.setDisabled(false);
+      this.buttons[0]?.setButtonText("导入");
     }
   }
   onOpen() {
@@ -381,15 +386,16 @@ class ImportConfigModal extends Modal {
         });
       });
     new Setting(this.contentEl)
-      .addButton((b) =>
-        b
-          .setButtonText("导入")
+      .addButton((b) => {
+        this.buttons.push(b);
+        b.setButtonText("导入")
           .setCta()
           .onClick(() => {
             void this.attempt(area.value);
-          })
-      )
-      .addButton((b) =>
+          });
+      })
+      .addButton((b) => {
+        this.buttons.push(b);
         b.setButtonText("选择 JSON 文件").onClick(() => {
           const input = document.createElement("input");
           input.type = "file";
@@ -405,8 +411,8 @@ class ImportConfigModal extends Modal {
             );
           });
           input.click();
-        })
-      );
+        });
+      });
     area.focus();
   }
   onClose() {

@@ -430,6 +430,8 @@ async function importConfigViaUI(
       if (!btn || typeof btn.click !== "function")
         throw new Error("Import submit button missing");
       btn.click();
+      if (pass && (!btn.disabled || !btn.textContent.includes("解密中")))
+        throw new Error("Encrypted import did not enter busy state");
     },
     configText,
     encryptPassword ?? ""
