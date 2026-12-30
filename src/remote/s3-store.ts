@@ -47,6 +47,9 @@ function info(key: string, response: Response, size?: number): RemoteObject {
   };
 }
 export class S3Store implements RemoteStore {
+  get supportsPutIfMatch() {
+    return this.config.provider !== "oss";
+  }
   private readonly small = new Lane(16);
   private readonly chunks: Lane;
   private readonly prefix: string;

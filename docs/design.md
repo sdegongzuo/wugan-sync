@@ -567,7 +567,7 @@ S3 / OSS 兼容适配器（v1 首选）：
 - 大文件已拆分为独立 4 MiB 分片对象，无需 S3 Multipart Upload（避开 5 MiB 分片下限与 `requestUrl` OOM）。
 - 支持 SigV4 签名；HTTPS 下可选 `UNSIGNED-PAYLOAD` 减少移动端上传前 SHA-256 计算，网关拒绝时自动回退。
 - 阿里云 OSS：默认 Virtual-Hosted Style；`createOnly` 映射为 `x-oss-forbid-overwrite: true`；`DeleteObjects` 必须带 `Content-MD5`；批量删除按 500–1000 个 key 分片。
-- 由于采用单写者 head + 不可变 blob，**日常同步不依赖 `If-Match` 条件写，也不需要 `CopyObject` 重命名**：OSS 原生可用，重命名零流量由内容寻址天然保证。
+- 每台设备只发布自己的 head。首次发布使用条件创建，更新前检查设备、序号并保留清理边界。支持条件更新的后端使用 `If-Match`。OSS 的 PutObject 不支持该请求头，日常更新依赖单写者约束，写后回读核对 ETag 再确认 Outbox。回读无法提供原子条件更新，清理操作不得使用此降级路径。重命名由内容寻址保证，无需 `CopyObject`。
 - 对 `wugan/heads/`、`wugan/snapshots/`、`wugan/gc/`、`wugan/retired/`、`wugan/vault.json` 请求以及 `wugan/` 前缀 LIST 带 `Cache-Control: no-cache`，避免自定义域名/CDN 缓存陈旧 ETag 或清单。
 - 重试对 429、503 和网络超时做指数退避并加入抖动。
 - 小文件上传每批最多 16 个。入站仅对本地缺失、范围内的普通小文件预取，每组最多 16 个，明文总预算桌面 4 MiB、移动 2 MiB，仍按操作顺序落盘。

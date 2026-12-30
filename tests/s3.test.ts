@@ -131,6 +131,7 @@ test("OSS host, overwrite protection and batch error in HTTP 200", async () => {
       );
     }
   );
+  expect(r.supportsPutIfMatch).toBe(false);
   await r.put("wugan/vault.json", new ArrayBuffer(1), "application/json", {
     createOnly: true,
   });

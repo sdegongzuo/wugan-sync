@@ -12,6 +12,7 @@ export type PutOptions = Options & {
   chunk?: boolean;
 };
 export interface RemoteStore {
+  readonly supportsPutIfMatch?: boolean;
   list(
     prefix: string,
     options?: Options & { startAfter?: string }

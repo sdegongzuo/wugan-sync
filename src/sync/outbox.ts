@@ -679,6 +679,7 @@ async function advance(
       etag = existing.etag;
       break;
     }
+    const verifyWrite = existing && remote.supportsPutIfMatch === false;
     try {
       etag = (
         await remote.put(
@@ -687,10 +688,16 @@ async function advance(
           "application/json",
           {
             signal,
-            ...(existing ? { ifMatch: existing.etag } : { createOnly: true }),
+            ...(!existing
+              ? { createOnly: true }
+              : verifyWrite
+                ? {}
+                : { ifMatch: existing.etag }),
           }
         )
       ).etag;
+      if (verifyWrite && (await remote.get(key, { signal }))?.etag !== etag)
+        throw new Error("Remote head changed after publication");
       break;
     } catch (err) {
       if (err instanceof RemoteError && [409, 412].includes(err.status))

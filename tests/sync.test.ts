@@ -6,10 +6,48 @@ import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError } from "../src/remote/store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
-import { commitKey } from "../src/sync/protocol";
+import { commitKey, headKey } from "../src/sync/protocol";
 import { connect } from "../src/sync/vault";
 
 const disk: Disk = { async apply() {} };
+test("OSS resumes a committed update without conditional PUT on an existing head", async () => {
+  const remote = Object.assign(new FakeRemoteStore(), {
+    supportsPutIfMatch: true,
+  });
+  const state = await StateStore.open("oss-head");
+  const engine = await SyncEngine.open(
+    remote,
+    state,
+    await connect(remote, "pw"),
+    disk
+  );
+  const key = headKey(engine.deviceId);
+  const put = remote.put.bind(remote);
+  const writes = vi
+    .spyOn(remote, "put")
+    .mockImplementation(async (path, body, type, options) => {
+      if (path === key && options?.ifMatch)
+        throw new RemoteError(400, "NotImplemented");
+      return put(path, body, type, options);
+    });
+  await engine.push("a.md", utf8("one"), 1);
+  expect(
+    writes.mock.calls.find(([path]) => path === key)?.[3]?.createOnly
+  ).toBe(true);
+  await expect(engine.push("a.md", utf8("two"), 2)).rejects.toThrow(
+    "NotImplemented"
+  );
+  expect(await state.outbox()).toMatchObject([
+    { state: "CommitUploaded", seq: 2 },
+  ]);
+  remote.supportsPutIfMatch = false;
+  writes.mockClear();
+  await engine.pull();
+  expect(writes.mock.calls.map(([path]) => path)).toEqual([key]);
+  expect(await state.outbox()).toHaveLength(0);
+  expect((await state.getSeen())?.[engine.deviceId]).toBe(2);
+  state.close();
+});
 test("simultaneous empty initialization converges and wrong password never overwrites", async () => {
   const remote = new FakeRemoteStore();
   const [a, b] = await Promise.all([

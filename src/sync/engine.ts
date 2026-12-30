@@ -524,9 +524,11 @@ export class SyncEngine {
             etags = (await state.getHeadEtags()) ?? {};
           }
         } else {
+          const beforeResume = seen[this.deviceId];
           await resume(this, signal);
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
+          if (seen[this.deviceId] !== beforeResume) continue;
           if (gap || fresh) {
             await catchup(this, listHeads, seen, false, gap, signal);
             this.checkedEmptyHeads = listHeads.length === 0;
