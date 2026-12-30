@@ -22,7 +22,8 @@ export async function connect(
   });
   const existing = await read();
   if (existing) return use(existing);
-  if ((await remote.list("wugan/", { signal })).length) {
+  const listOptions = { signal, maxKeys: 1 };
+  if ((await remote.list("wugan/", listOptions)).length) {
     const winner = await read();
     if (winner) return use(winner);
     throw new Error("Missing vault metadata in non-empty repository");
