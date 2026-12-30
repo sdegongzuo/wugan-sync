@@ -70,6 +70,29 @@ test("provider without conditional create refuses initialization", async () => {
   ).toHaveLength(1);
   expect(await r.head("wugan/vault.json")).toBeNull();
 });
+test("OSS initialization refuses versioned or unverified buckets", async () => {
+  for (const [versioning, pattern] of [
+    ["enabled", /已开启/],
+    ["suspended", /已暂停/],
+    ["unknown", /无法核实/],
+  ] as const) {
+    const remote = Object.assign(new FakeRemoteStore(), {
+      bucketVersioning: async () => versioning,
+    });
+    await expect(connect(remote, "pw")).rejects.toThrow(pattern);
+    expect(await remote.get("wugan/vault.json")).toBeNull();
+  }
+  const disabled = Object.assign(new FakeRemoteStore(), {
+    bucketVersioning: async () => "disabled" as const,
+  });
+  const session = await connect(disabled, "pw");
+  const versioned = Object.assign(disabled, {
+    bucketVersioning: async () => "enabled" as const,
+  });
+  await expect(connect(versioned, "pw")).resolves.toMatchObject({
+    vaultId: session.vaultId,
+  });
+});
 test("two vaults exchange encrypted notes and chunks, no-change probe only lists", async () => {
   const r = new FakeRemoteStore();
   const session = await connect(r, "pw");

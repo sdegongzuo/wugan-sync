@@ -111,6 +111,7 @@ function logSignature(entries: ActivityEntry[], limit: number) {
 
 export class ConfirmOverwriteModal extends Modal {
   private confirmed = false;
+  private cancelled = false;
   constructor(
     app: App,
     private config: {
@@ -120,6 +121,7 @@ export class ConfirmOverwriteModal extends Modal {
       paths: string[];
       confirmText: string;
       onConfirm: () => void;
+      onCancel?: () => void;
     }
   ) {
     super(app);
@@ -162,6 +164,10 @@ export class ConfirmOverwriteModal extends Modal {
   }
   onClose() {
     this.contentEl.empty();
+    if (!this.confirmed && !this.cancelled) {
+      this.cancelled = true;
+      this.config.onCancel?.();
+    }
   }
 }
 

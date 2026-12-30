@@ -404,3 +404,36 @@ test("activity log persists bounded entries per vault and respects reset/unbind"
   expect(await withLast.getLastSync()).toBeUndefined();
   withLast.close();
 });
+
+test("OSS risk and unknown versioning acknowledgements survive reset and clear on unbind", async () => {
+  const a = await StateStore.open("oss-ack-a");
+  const b = await StateStore.open("oss-ack-b");
+  expect(await a.getOssRiskAck()).toBeUndefined();
+  expect(await a.getOssUnknownVersioningAck()).toBeUndefined();
+  await a.setOssRiskAck();
+  await a.setOssUnknownVersioningAck("oss|endpoint|bucket|region|root");
+  const risk = await a.getOssRiskAck();
+  const unknown = await a.getOssUnknownVersioningAck();
+  expect(risk?.version).toBe(1);
+  expect(unknown?.target).toBe("oss|endpoint|bucket|region|root");
+  expect(await b.getOssRiskAck()).toBeUndefined();
+  expect(await b.getOssUnknownVersioningAck()).toBeUndefined();
+  a.close();
+
+  const reset = await StateStore.open("oss-ack-a");
+  expect((await reset.getOssRiskAck())?.atMs).toBe(risk?.atMs);
+  expect((await reset.getOssUnknownVersioningAck())?.target).toBe(
+    unknown?.target
+  );
+  await reset.commit({ vaultId: "vault-1" });
+  await reset.resetSyncIndex();
+  expect(await reset.getOssRiskAck()).toBeDefined();
+  expect(await reset.getOssUnknownVersioningAck()).toBeDefined();
+  expect(await reset.getVaultId()).toBe("vault-1");
+  await reset.unbindRemote();
+  expect(await reset.getVaultId()).toBeUndefined();
+  expect(await reset.getOssRiskAck()).toBeUndefined();
+  expect(await reset.getOssUnknownVersioningAck()).toBeUndefined();
+  reset.close();
+  b.close();
+});

@@ -3,12 +3,16 @@ import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
 import { type ConflictEntry, VaultMeta } from "../core/schema";
 import { createScopePolicy } from "../core/scope";
-import { decode, sha256, utf8 } from "../crypto/bytes";
-import { rekeyMasterKey, verifyKeys } from "../crypto/keys";
+import { decode, sha256 } from "../crypto/bytes";
+import { verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
-import { checkAbort, RemoteError, type RemoteStore } from "../remote/store";
+import {
+  type BucketVersioning,
+  checkAbort,
+  type RemoteStore,
+} from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
 import {
   loadConflict,
@@ -49,6 +53,7 @@ import {
   snapshots,
 } from "../sync/snapshot-manager";
 import {
+  changeVaultPassword,
   connect,
   type VaultSession,
   verifyRunningPassword,
@@ -69,6 +74,14 @@ import {
   NoticeDeduper,
   ProgressNotice,
 } from "./messages";
+import {
+  OSS_RISK_DESCRIPTION,
+  OSS_RISK_TITLE,
+  OSS_UNKNOWN_VERSIONING_DESCRIPTION,
+  OSS_UNKNOWN_VERSIONING_TITLE,
+  ossReadOnlyReason,
+  ossTargetKey,
+} from "./oss-gate";
 import { RecycleModal } from "./recycle-modal";
 import { sameTarget } from "./same-target";
 import {
@@ -93,7 +106,7 @@ const path = "wugan/vault.json";
 
 const providerNames: Record<Settings["provider"], string> = {
   s3: "S3 / MinIO",
-  oss: "阿里云 OSS",
+  oss: "阿里云 OSS（实验性）",
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
@@ -161,6 +174,15 @@ export class Controller implements Actions {
   private ready = false;
   private locked = true;
   isLocked = () => this.locked;
+  private writeBlockReason?: string;
+  private ossPending?: "risk" | "unknown";
+  private loggedWriteBlock?: string;
+  ossRiskAcknowledged = async () => !!(await this.state.getOssRiskAck());
+  acknowledgeOssRisk = async () => {
+    await this.state.setOssRiskAck();
+    if (this.ossPending === "risk") this.ossPending = undefined;
+    this.renderStatus();
+  };
   private syncingText?: string;
   private waiting = false;
   private issue?: ClassifiedError;
@@ -345,13 +367,45 @@ export class Controller implements Actions {
     const keys = await this.state.getKeys();
     const vaultId = await this.state.getVaultId();
     if (!keys || !vaultId || !this.settings.endpoint || this.disposed) return;
-    const remote = this.store();
+    const remote: RemoteStore = this.store();
+    this.writeBlockReason = undefined;
+    this.ossPending = undefined;
+    if (this.settings.provider === "oss") {
+      if (!(await this.state.getOssRiskAck())) {
+        this.ossPending = "risk";
+        this.renderStatus();
+        new Notice(
+          "阿里云 OSS（实验性）需确认风险后才能恢复同步，请打开无感同步设置解锁并确认"
+        );
+        return;
+      }
+      let versioning: BucketVersioning | undefined;
+      try {
+        versioning = (await remote.bucketVersioning?.()) ?? "unknown";
+      } catch {
+        versioning = "unknown";
+      }
+      if (versioning === "enabled" || versioning === "suspended")
+        this.writeBlockReason = ossReadOnlyReason(versioning);
+      else if (versioning === "unknown") {
+        const ack = await this.state.getOssUnknownVersioningAck();
+        if (!ack || ack.target !== ossTargetKey(this.settings)) {
+          this.ossPending = "unknown";
+          this.renderStatus();
+          new Notice(
+            "无法核实 OSS 桶版本控制状态，已暂停同步；请在无感同步设置中解锁并确认"
+          );
+          return;
+        }
+      }
+    }
     await this.start(remote, { keys, vaultId });
   }
   private async start(
     remote: RemoteStore,
     session: VaultSession,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    writeBlockReason = this.writeBlockReason
   ) {
     const engine = await SyncEngine.open(
       remote,
@@ -360,11 +414,18 @@ export class Controller implements Actions {
       this.disk,
       Platform.isMobile
     );
+    engine.writeBlockedReason = writeBlockReason;
     checkAbort(signal);
     if (this.disposed) return;
     this.engine = engine;
     this.applyDiskScope();
     this.locked = false;
+    if (writeBlockReason) {
+      if (this.loggedWriteBlock !== writeBlockReason) {
+        this.loggedWriteBlock = writeBlockReason;
+        this.recordLog({ level: "warn", summary: writeBlockReason });
+      }
+    } else this.loggedWriteBlock = undefined;
     engine.bulkGuard = async (review, signal) => {
       if (this.bulkPaused) return "pause";
       if (review.inbound && this.settings.confirmIncomingDeletes === false) {
@@ -426,7 +487,10 @@ export class Controller implements Actions {
             ...(summary.changes.length ? { changes: summary.changes } : {}),
           });
         if (summary.conflicts.length) this.notifyConflicts(summary.conflicts);
-        if (Date.now() - this.lastProfileAt >= 300000) {
+        if (
+          !engine.writeBlockedReason &&
+          Date.now() - this.lastProfileAt >= 300000
+        ) {
           try {
             await ensureOwnProfile(engine, this.platformName(), signal);
             this.lastProfileAt = Date.now();
@@ -448,24 +512,28 @@ export class Controller implements Actions {
   private async prepareSession(engine: SyncEngine) {
     if (this.preparedEngine === engine || this.engine !== engine) return;
     this.preparedEngine = engine;
-    try {
-      await ensureOwnProfile(engine, this.platformName());
-      this.lastProfileAt = Date.now();
-    } catch {}
+    if (!engine.writeBlockedReason) {
+      try {
+        await ensureOwnProfile(engine, this.platformName());
+        this.lastProfileAt = Date.now();
+      } catch {}
+    }
     const refreshed = await this.refreshDevices();
     if (this.engine !== engine || !this.scheduler) return;
-    try {
-      const restored = await this.scheduler.task((signal) =>
-        engine.reconcileScope(signal)
-      );
-      if (restored > 0) {
-        this.recordLog({
-          level: "info",
-          summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
-        });
-        this.renderStatus();
-      }
-    } catch {}
+    if (!engine.writeBlockedReason) {
+      try {
+        const restored = await this.scheduler.task((signal) =>
+          engine.reconcileScope(signal)
+        );
+        if (restored > 0) {
+          this.recordLog({
+            level: "info",
+            summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
+          });
+          this.renderStatus();
+        }
+      } catch {}
+    }
     if (!refreshed && this.engine === engine) await this.refreshDevices();
   }
   private failed(e: unknown, manual = false) {
@@ -495,7 +563,11 @@ export class Controller implements Actions {
     this.renderStatus();
     if (c.notifyInBackground && !manual && this.deduper.shouldNotify(c.code))
       this.notifyIssue(c);
-    return c.kind === "offline" || c.code === "vault-busy";
+    return (
+      c.kind === "offline" ||
+      c.code === "vault-busy" ||
+      c.code === "head-rollback"
+    );
   }
   private notifyIssue(c: ClassifiedError) {
     const action = c.action;
@@ -565,12 +637,25 @@ export class Controller implements Actions {
     );
   }
   private statusInfo(): { text: string; title: string; tone: StatusTone } {
-    if (this.locked)
+    if (this.locked) {
+      if (this.ossPending === "risk")
+        return {
+          text: "⚠ 需确认 OSS 风险",
+          title: "阿里云 OSS（实验性）需确认风险后才能继续同步",
+          tone: "warn",
+        };
+      if (this.ossPending === "unknown")
+        return {
+          text: "⚠ 需确认 OSS 版本控制",
+          title: "无法核实 OSS 桶版本控制，已暂停同步写入",
+          tone: "warn",
+        };
       return {
         text: "🔒 同步已锁定",
         title: "点击解锁或打开设置",
         tone: "muted",
       };
+    }
     if (this.syncingText)
       return {
         text: this.syncingText,
@@ -594,6 +679,12 @@ export class Controller implements Actions {
         };
       return { text: "⚠ 需处理", title: this.issue.userMessage, tone: "error" };
     }
+    if (this.engine?.writeBlockedReason)
+      return {
+        text: "☁ OSS 只读（暂停写入）",
+        title: this.engine.writeBlockedReason,
+        tone: "warn",
+      };
     if (this.waiting)
       return {
         text: "☁ 等待停笔",
@@ -637,9 +728,12 @@ export class Controller implements Actions {
   }
   statusSummary = () => {
     const info = this.statusInfo();
-    if (this.locked) return "状态：🔒 已锁定";
+    if (this.locked && !this.ossPending) return "状态：🔒 已锁定";
     const time = this.lastSync ? formatClock(this.lastSync.atMs) : "";
-    return `状态：${info.text}${time ? ` · 上次同步 ${time}` : ""}`;
+    const suffix = this.engine?.writeBlockedReason
+      ? "（只读，已暂停云端写入）"
+      : "";
+    return `状态：${info.text}${suffix}${time ? ` · 上次同步 ${time}` : ""}`;
   };
   private statusSnapshot(): StatusSnapshot {
     const info = this.statusInfo();
@@ -684,23 +778,81 @@ export class Controller implements Actions {
     setting.openTabById(this.plugin.manifest.id);
   }
   private unlockPrompt() {
-    new Prompt(
-      this.plugin.app,
-      "解锁同步",
-      ["同步口令"],
-      async ([password]) => {
-        const progress = new ProgressNotice("正在验证连接与口令…");
-        try {
-          await this.enable(this.settings, this.credentials, password);
-          progress.done("已解锁并开始同步");
-        } catch (err) {
-          const text = classifyError(err).userMessage;
-          progress.fail(text);
-          throw new Error(text);
-        }
-      },
-      "使用本设备已保存的云存储凭据解锁同步仓库"
-    ).open();
+    const open = () =>
+      new Prompt(
+        this.plugin.app,
+        "解锁同步",
+        ["同步口令"],
+        async ([password]) => {
+          const progress = new ProgressNotice("正在验证连接与口令…");
+          try {
+            await this.enable(this.settings, this.credentials, password);
+            progress.done("已解锁并开始同步");
+          } catch (err) {
+            const text = classifyError(err).userMessage;
+            progress.fail(text);
+            throw new Error(text);
+          }
+        },
+        "使用本设备已保存的云存储凭据解锁同步仓库"
+      ).open();
+    if (this.settings.provider === "oss")
+      void this.ensureOssRiskAck()
+        .then(open)
+        .catch((err) => new Notice(message(err)));
+    else open();
+  }
+  private async ensureOssRiskAck() {
+    if (await this.state.getOssRiskAck()) return;
+    await new Promise<void>((resolve, reject) => {
+      new ConfirmOverwriteModal(this.plugin.app, {
+        title: OSS_RISK_TITLE,
+        description: OSS_RISK_DESCRIPTION,
+        paths: [],
+        confirmText: "我已了解风险并继续",
+        onConfirm: () => {
+          this.state.setOssRiskAck().then(() => {
+            if (this.ossPending === "risk") this.ossPending = undefined;
+            this.renderStatus();
+            resolve();
+          }, reject);
+        },
+        onCancel: () =>
+          reject(new Error("未确认 OSS 实验性风险，已保持同步暂停")),
+      }).open();
+    });
+  }
+  private async confirmUnknownVersioning(
+    settings: Settings,
+    signal?: AbortSignal
+  ) {
+    const target = ossTargetKey(settings);
+    await new Promise<void>((resolve, reject) => {
+      const modal = new ConfirmOverwriteModal(this.plugin.app, {
+        title: OSS_UNKNOWN_VERSIONING_TITLE,
+        description: OSS_UNKNOWN_VERSIONING_DESCRIPTION,
+        paths: [],
+        confirmText: "了解风险并继续使用",
+        onConfirm: () => {
+          this.state.setOssUnknownVersioningAck(target).then(() => {
+            if (this.ossPending === "unknown") this.ossPending = undefined;
+            this.renderStatus();
+            resolve();
+          }, reject);
+        },
+        onCancel: () =>
+          reject(new Error("未确认 OSS 版本控制状态，已取消解锁且未保存配置")),
+      });
+      signal?.addEventListener(
+        "abort",
+        () => {
+          modal.close();
+          reject(new DOMException("Aborted", "AbortError"));
+        },
+        { once: true }
+      );
+      modal.open();
+    });
   }
   openConflict(entryId: string) {
     const engine = this.engine;
@@ -1132,6 +1284,12 @@ export class Controller implements Actions {
           message:
             "远端前缀下已有无关对象但缺少仓库文件，请更换前缀或清空后重试",
         };
+      if (versioning === "unknown")
+        return {
+          ok: false,
+          message:
+            "已连接到 OSS，但未能核实桶版本控制状态，无法确认防覆盖保护有效。首次创建仓库需要 oss:GetBucketVersioning 权限，或在 OSS 控制台确认版本控制未开启后重试",
+        };
       return {
         ok: true,
         message:
@@ -1171,22 +1329,45 @@ export class Controller implements Actions {
         if (this.engine !== running || this.locked || this.disposed)
           throw new Error("同步会话已变更");
       }
+      if (settings.provider === "oss" && !(await this.state.getOssRiskAck()))
+        throw new Error(
+          "启用阿里云 OSS（实验性）前需先确认实验性风险，请打开无感同步设置解锁并确认"
+        );
       checkAbort(owner.signal);
       await this.pause();
       checkAbort(owner.signal);
       this.locked = true;
       this.renderStatus();
-      const remote = this.store(settings, credentials);
+      const remote: RemoteStore = this.store(settings, credentials);
       let unlocked: VaultSession | undefined;
+      let writeBlock: string | undefined;
       await this.exclusive(async (signal) => {
         checkAbort(signal);
         const existing = await this.state.getVaultId();
         if (existing && (await metadata(remote, signal)).vaultId !== existing)
           throw new Error("仓库标识不一致");
+        let versioning: BucketVersioning | undefined;
+        if (settings.provider === "oss") {
+          versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
+          if (versioning === "unknown") {
+            const target = await inspectTarget(remote, signal);
+            if (target === "existing") {
+              const ack = await this.state.getOssUnknownVersioningAck();
+              if (!ack || ack.target !== ossTargetKey(settings))
+                await this.confirmUnknownVersioning(settings, signal);
+            }
+          }
+        }
+        checkAbort(signal);
         const session = await connect(remote, password, signal);
         checkAbort(signal);
         if (existing && session.vaultId !== existing)
           throw new Error("仓库标识不一致");
+        if (
+          settings.provider === "oss" &&
+          (versioning === "enabled" || versioning === "suspended")
+        )
+          writeBlock = ossReadOnlyReason(versioning);
         this.settings = publicSettings(settings);
         this.credentials = { ...credentials };
         this.applyDiskScope();
@@ -1205,7 +1386,10 @@ export class Controller implements Actions {
         unlocked = session;
       }, owner);
       checkAbort(owner.signal);
-      if (unlocked) await this.start(remote, unlocked, owner.signal);
+      this.writeBlockReason = writeBlock;
+      this.ossPending = undefined;
+      if (unlocked)
+        await this.start(remote, unlocked, owner.signal, writeBlock);
     } finally {
       if (this.manual === owner) this.manual = undefined;
     }
@@ -1215,6 +1399,8 @@ export class Controller implements Actions {
     this.manual?.abort();
     await this.pause();
     await this.state.lock();
+    this.writeBlockReason = undefined;
+    this.loggedWriteBlock = undefined;
     this.syncingText = undefined;
     this.waiting = false;
     this.issue = undefined;
@@ -1250,7 +1436,12 @@ export class Controller implements Actions {
       this.lastSync = undefined;
       this.lastProfileAt = 0;
       this.issue = undefined;
-      await this.start(remote, { vaultId, keys });
+      await this.start(
+        remote,
+        { vaultId, keys },
+        undefined,
+        this.writeBlockReason
+      );
       this.recordLog({
         level: "warn",
         summary: "已重置本机同步索引并重新对齐远端",
@@ -1283,6 +1474,9 @@ export class Controller implements Actions {
       this.lastSync = undefined;
       this.lastProfileAt = 0;
       this.issue = undefined;
+      this.writeBlockReason = undefined;
+      this.ossPending = undefined;
+      this.loggedWriteBlock = undefined;
       this.renderStatus();
       new Notice("已解绑当前远端仓库；本地笔记与云端数据均未删除");
     } catch (err) {
@@ -1348,38 +1542,13 @@ export class Controller implements Actions {
         await this.pause();
         try {
           await this.exclusive(async (signal) => {
-            const current = await engine.remote.get(path, { signal });
-            if (!current) throw new Error("缺少仓库元数据");
-            const previous = parse(
-              VaultMeta,
-              JSON.parse(decode(new Uint8Array(current.body)))
+            await changeVaultPassword(
+              engine.remote,
+              engine.session,
+              old,
+              next,
+              signal
             );
-            if (previous.vaultId !== engine.session.vaultId)
-              throw new Error("仓库标识不一致");
-            const updated = await rekeyMasterKey(previous, old, next);
-            try {
-              await engine.remote.put(
-                path,
-                utf8(JSON.stringify(updated)).buffer,
-                "application/json",
-                { signal, ifMatch: current.etag }
-              );
-            } catch (err) {
-              if (
-                err instanceof RemoteError &&
-                (err.status === 412 || err.status === 409)
-              )
-                throw new Error(
-                  "检测到其他设备刚修改了口令，请重新拉取并输入最新口令后重试"
-                );
-              throw err;
-            }
-            const saved = await metadata(engine.remote, signal);
-            if (
-              saved.crypto?.wrappedMasterKey !==
-              updated.crypto?.wrappedMasterKey
-            )
-              throw new Error("改密未确认");
             this.recordLog({ level: "info", summary: "同步口令已修改" });
             new Notice("同步口令已修改");
           });
@@ -1527,7 +1696,9 @@ export class Controller implements Actions {
       if (changed) this.applyDiskScope(next);
       if (changed) this.cycle?.rescan();
       this.renderStatus();
-      return changed && engine ? engine.reconcileScope(signal) : 0;
+      return changed && engine && !engine.writeBlockedReason
+        ? engine.reconcileScope(signal)
+        : 0;
     };
     const restored =
       changed && engine && scheduler
@@ -1540,7 +1711,8 @@ export class Controller implements Actions {
       });
       this.renderStatus();
     }
-    if (changed && scheduler && engine) scheduler.edit(true);
+    if (changed && scheduler && engine && !engine.writeBlockedReason)
+      scheduler.edit(true);
     new Notice("同步范围设置已保存");
   };
   private async runAction(

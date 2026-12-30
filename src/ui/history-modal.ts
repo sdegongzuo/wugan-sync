@@ -101,6 +101,11 @@ export class HistoryModal extends Modal {
           text: "内容过长，差异区域按整段删除和新增展示。",
           cls: "wugan-diff-truncated",
         });
+      if (preview.truncated)
+        panel.createDiv({
+          text: "超长行或预览内容过大，已截断显示局部内容。",
+          cls: "wugan-diff-truncated",
+        });
       for (const line of preview.lines) {
         const row = panel.createDiv({
           cls: `wugan-diff-line wugan-diff-${line.kind}`,

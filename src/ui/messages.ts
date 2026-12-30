@@ -124,6 +124,14 @@ export function classifyError(err: unknown): ClassifiedError {
       userMessage: "同步已暂停",
       notifyInBackground: false,
     };
+  if (raw.includes("同步游标回退"))
+    return {
+      kind: "busy",
+      code: "head-rollback",
+      userMessage: raw,
+      action: "retry",
+      notifyInBackground: true,
+    };
   if (status === 401 || status === 403)
     return {
       kind: "auth",

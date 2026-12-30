@@ -1,20 +1,23 @@
+import { parse } from "valibot";
 import {
   compactActivityChanges,
   type SyncActivityChange,
 } from "../core/activity";
 import { runBatch } from "../core/concurrency";
 import { normalizeSyncPath } from "../core/path";
-import type {
-  BlobRef,
-  Commit,
-  ConflictEntry,
-  Op,
-  OutboxEntry,
+import {
+  type BlobRef,
+  type Commit,
+  type ConflictEntry,
+  DeviceHead,
+  type Op,
+  type OutboxEntry,
+  VaultMeta,
 } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
-import { type Bytes, sha256 } from "../crypto/bytes";
+import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import type { ScopeSkipped, StateStore } from "../local/state-store";
-import { checkAbort, type RemoteStore } from "../remote/store";
+import { checkAbort, RemoteError, type RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
 import {
   type BulkGuard,
@@ -34,6 +37,7 @@ import {
   blobKey,
   commitKey,
   commits,
+  headBytes,
   headKey,
   heads,
   readCommit,
@@ -48,8 +52,27 @@ export interface Disk {
   exceedsLimit?(size: number, path?: string): boolean;
   size?(path: string): Promise<number | null> | number | null;
 }
+export class RemoteHeadRollback extends Error {
+  readonly code = "head-rollback";
+  constructor(
+    readonly deviceId: string,
+    readonly localSeq: number,
+    readonly remoteSeq: number,
+    readonly isOwn: boolean
+  ) {
+    super(
+      `同步游标回退：设备 ${deviceId} 的远端进度（${remoteSeq}）低于本机已确认进度（${localSeq}）${
+        isOwn
+          ? "，本机自动修复未能完成，已保留本地状态并稍后重试"
+          : "，等待该设备修复后再同步，请稍后重试"
+      }`
+    );
+    this.name = "RemoteHeadRollback";
+  }
+}
 export class SyncEngine {
   bulkGuard?: BulkGuard;
+  writeBlockedReason?: string;
   private busy = false;
   private checkedEmptyHeads = false;
   private lastHeadKeys?: Set<string>;
@@ -97,8 +120,12 @@ export class SyncEngine {
     if (await this.state.getResolution())
       throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
   }
+  assertWritable() {
+    if (this.writeBlockedReason) throw new Error(this.writeBlockedReason);
+  }
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
+      this.assertWritable();
       await this.requireNoResolution();
       return publish(
         this,
@@ -113,23 +140,26 @@ export class SyncEngine {
     mtimeMs: number,
     signal?: AbortSignal
   ) {
-    return this.exclusive(() =>
-      publish(
+    return this.exclusive(() => {
+      this.assertWritable();
+      return publish(
         this,
         { path: normalizeSyncPath(path).path, data, mtimeMs },
         signal,
         true
-      )
-    );
+      );
+    });
   }
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
     return this.exclusive(async () => {
+      this.assertWritable();
       await this.requireNoResolution();
       return publish(this, op, signal);
     });
   }
   applyBatch(changes: Change[], signal?: AbortSignal, onFileDone?: () => void) {
     return this.exclusive(async () => {
+      this.assertWritable();
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
       return publishMany(this, approved, signal, false, onFileDone);
@@ -137,6 +167,7 @@ export class SyncEngine {
   }
   recover(signal?: AbortSignal, resolutionRecovery = false) {
     return this.exclusive(async () => {
+      this.assertWritable();
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.rotateIfRetired(signal);
       if (await this.state.getSalvage()) {
@@ -260,6 +291,7 @@ export class SyncEngine {
   }
   reconcileScope(signal?: AbortSignal) {
     return this.exclusive(async () => {
+      this.assertWritable();
       const { disk, state, remote, session } = this;
       if (!disk.read || !disk.ignored || !disk.exceedsLimit) return 0;
       const skipped: ScopeSkipped = {
@@ -471,20 +503,22 @@ export class SyncEngine {
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
       await this.requireNoResolution();
-      await this.rotateIfRetired(signal);
+      const readOnly = !!this.writeBlockedReason;
+      if (!readOnly) await this.rotateIfRetired(signal);
       const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
       let retriedCatchup = false;
       const catchupChanges: SyncActivityChange[] = [];
       for (;;) {
-        if (await state.getSalvage()) {
+        if (!readOnly && (await state.getSalvage())) {
           await this.completeSalvage(signal);
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
         }
         const listHeads = await remote.list(heads, { signal });
         const retired =
+          !readOnly &&
           !!seen[this.deviceId] &&
           !listHeads.some((o) => o.key === headKey(this.deviceId));
         const oldOutbox = retired ? await state.outbox() : [];
@@ -526,14 +560,14 @@ export class SyncEngine {
           this.checkedEmptyHeads = listHeads.length === 0;
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
-          if (await state.getSalvage()) {
+          if (!readOnly && (await state.getSalvage())) {
             await this.completeSalvage(signal);
             seen = (await state.getSeen()) ?? {};
             etags = (await state.getHeadEtags()) ?? {};
           }
         } else {
           const beforeResume = seen[this.deviceId];
-          await resume(this, signal);
+          if (!readOnly) await resume(this, signal);
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
           if (seen[this.deviceId] !== beforeResume) continue;
@@ -550,6 +584,7 @@ export class SyncEngine {
         this.lastHeadKeys = headKeys;
         const queue: Commit[] = [];
         let changed = false;
+        let restartPull = false;
         for (const obj of listHeads) {
           const id = obj.key.slice(heads.length, -5);
           if (etags[id] === obj.etag) continue;
@@ -559,8 +594,25 @@ export class SyncEngine {
           if (obj.key !== headKey(h.deviceId))
             throw new Error("Invalid head identity");
           const current = seen[id] ?? 0;
-          if (current < h.minRetainedSeq - 1 || current > h.latestSeq)
+          if (current < h.minRetainedSeq - 1)
             throw new Error("SNAPSHOT_CATCHUP");
+          if (current > h.latestSeq) {
+            const rollback = new RemoteHeadRollback(
+              id,
+              current,
+              h.latestSeq,
+              id === this.deviceId
+            );
+            if (id !== this.deviceId) throw rollback;
+            const healed = await this.healOwnHeadRollback(h, current, signal);
+            if (healed.restart) {
+              restartPull = true;
+              break;
+            }
+            etags[id] = healed.etag;
+            changed = true;
+            continue;
+          }
           if (current < h.latestSeq) {
             const list = await remote.list(commits(id), {
               signal,
@@ -601,6 +653,7 @@ export class SyncEngine {
           etags[id] = obj.etag;
           changed = true;
         }
+        if (restartPull) continue;
         if (!retriedCatchup && this.missingDependency(queue, seen)) {
           retriedCatchup = true;
           catchupChanges.push(
@@ -680,6 +733,157 @@ export class SyncEngine {
         };
       }
     });
+  }
+  private async verifyCommitChain(
+    startSeq: number,
+    endSeq: number,
+    signal?: AbortSignal
+  ) {
+    if (endSeq <= startSeq) return;
+    const { remote, session } = this;
+    const id = this.deviceId;
+    const list = await remote.list(commits(id), {
+      signal,
+      startAfter: commitKey(id, startSeq),
+    });
+    if (list.length < endSeq - startSeq) throw new Error("远端提交序列不完整");
+    for (let start = startSeq + 1; start <= endSeq; start += this.chunkWidth) {
+      checkAbort(signal);
+      const batch: { entry: (typeof list)[number]; seq: number }[] = [];
+      for (
+        let seq = start;
+        seq <= endSeq && seq < start + this.chunkWidth;
+        seq++
+      ) {
+        const entry = list[seq - startSeq - 1];
+        if (entry?.key !== commitKey(id, seq))
+          throw new Error("远端提交序列不连续");
+        batch.push({ entry, seq });
+      }
+      await runBatch(
+        batch.map(async ({ entry, seq }) =>
+          readCommit(
+            session,
+            await required(remote, entry.key, signal, entry.etag),
+            id,
+            seq
+          )
+        )
+      );
+      checkAbort(signal);
+    }
+  }
+  private async healOwnHeadRollback(
+    observed: DeviceHead,
+    targetSeq: number,
+    signal?: AbortSignal
+  ): Promise<{ restart: true } | { restart: false; etag: string }> {
+    if (this.writeBlockedReason)
+      throw new Error(
+        `同步游标回退：当前为只读模式，无法自动修复本机 Head（${this.writeBlockedReason}）`
+      );
+    const { remote, state, session } = this;
+    try {
+      const persisted = await state.deviceId();
+      if (persisted !== this.deviceId)
+        throw new Error("本机设备身份与持久化记录不一致，拒绝自动修复");
+      const meta = parse(
+        VaultMeta,
+        JSON.parse(decode(await required(remote, "wugan/vault.json", signal)))
+      );
+      if (meta.vaultId !== session.vaultId)
+        throw new Error("仓库标识不一致，拒绝自动修复");
+      if (await readDeviceRetirement(this, this.deviceId, signal))
+        throw new Error("本机设备已被标记遗失或淘汰，拒绝自动重建旧身份");
+      const floor = await archiveFloor(this, signal);
+      if ((floor[this.deviceId] ?? 0) > 0)
+        throw new Error("本机设备记录已归档，拒绝自动重建旧身份");
+      const key = headKey(this.deviceId);
+      const readFresh = async () => {
+        const obj = await remote.get(key, { signal });
+        if (!obj) return null;
+        const head = parse(
+          DeviceHead,
+          JSON.parse(decode(new Uint8Array(obj.body)))
+        );
+        if (head.deviceId !== this.deviceId)
+          throw new Error("远端 Head 身份不一致，拒绝自动修复");
+        if (head.status === "retired")
+          throw new Error("本机设备已被标记遗失或淘汰，拒绝自动重建旧身份");
+        return { head, etag: obj.etag };
+      };
+      const first = await readFresh();
+      if (!first) throw new Error("本机远端 Head 已缺失，拒绝自动重建旧身份");
+      if (
+        first.head.latestSeq >= targetSeq ||
+        first.head.latestSeq > observed.latestSeq
+      )
+        return { restart: true };
+      await this.verifyCommitChain(first.head.latestSeq, targetSeq, signal);
+      let fresh = first;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          const again = await readFresh();
+          if (!again)
+            throw new Error("本机远端 Head 已缺失，拒绝自动重建旧身份");
+          if (
+            again.head.latestSeq >= targetSeq ||
+            again.head.latestSeq > observed.latestSeq
+          )
+            return { restart: true };
+          await this.verifyCommitChain(again.head.latestSeq, targetSeq, signal);
+          fresh = again;
+        }
+        const minRetainedSeq = Math.max(
+          fresh.head.minRetainedSeq,
+          observed.minRetainedSeq
+        );
+        let writtenEtag: string;
+        try {
+          const written = await remote.put(
+            key,
+            headBytes(this.deviceId, targetSeq, minRetainedSeq),
+            "application/json",
+            {
+              signal,
+              ...(remote.supportsPutIfMatch === false
+                ? {}
+                : { ifMatch: fresh.etag }),
+            }
+          );
+          writtenEtag = written.etag;
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          if (err instanceof RemoteError && [409, 412].includes(err.status))
+            continue;
+          throw err;
+        }
+        const confirmed = await remote.get(key, { signal });
+        if (!confirmed) throw new Error("修复后回读 Head 失败");
+        const head = parse(
+          DeviceHead,
+          JSON.parse(decode(new Uint8Array(confirmed.body)))
+        );
+        if (
+          head.deviceId !== this.deviceId ||
+          head.latestSeq < targetSeq ||
+          head.minRetainedSeq < minRetainedSeq
+        )
+          throw new Error("修复后回读校验失败");
+        if (
+          remote.supportsPutIfMatch === false &&
+          confirmed.etag !== writtenEtag
+        )
+          throw new Error("修复后回读校验失败（Head 已被其他请求改写）");
+        return { restart: false, etag: confirmed.etag };
+      }
+      throw new Error("修复请求冲突，稍后自动重试");
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const raw = err instanceof Error ? err.message : String(err);
+      if (raw.startsWith("同步游标回退：")) throw err;
+      throw new Error(`同步游标回退：无法验证或写入修复链路（${raw}）`);
+    }
   }
   private missingDependency(queue: Commit[], seen: Record<string, number>) {
     const have = new Map<string, Set<number>>();

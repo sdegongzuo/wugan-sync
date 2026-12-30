@@ -14,6 +14,7 @@ export async function archiveHead(
   h: DeviceHead,
   signal?: AbortSignal
 ) {
+  e.assertWritable();
   const { keys, vaultId } = e.session;
   const key = archiveKey(h);
   if (await e.remote.head(key, signal)) return;

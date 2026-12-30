@@ -57,6 +57,7 @@ export async function createSnapshot(
   signal?: AbortSignal,
   pending = 0
 ) {
+  e.assertWritable();
   const blocked = await snapshotBlockReason(e, pending);
   if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
   const { state, deviceId, session, remote } = e;

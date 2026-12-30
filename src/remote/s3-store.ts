@@ -6,6 +6,7 @@ import { base64 } from "../crypto/keys";
 import { Lane } from "./lane";
 import { type Config, sign, validPath } from "./sign";
 import {
+  type BucketVersioning,
   checkAbort,
   type Options,
   type PutOptions,
@@ -20,7 +21,6 @@ import { isRecord, parseXml, xmlText } from "./xml";
 
 type Response = Pick<RequestUrlResponse, "status" | "headers" | "arrayBuffer">;
 export type Transport = (req: RequestUrlParam) => Promise<Response>;
-export type BucketVersioning = "enabled" | "suspended" | "disabled" | "unknown";
 type Fields = Record<string, string>;
 type Request = Options & {
   query?: Fields;
@@ -165,7 +165,7 @@ export class S3Store implements RemoteStore {
       },
       signal,
       200,
-      requestRetryPolicy(method, key)
+      requestRetryPolicy(method, key, this.config.provider === "oss")
     );
   }
   async list(
@@ -259,9 +259,10 @@ export class S3Store implements RemoteStore {
       signal,
       headers: etag ? { "if-match": etag } : {},
     });
-    return (
-      r && { ...info(key, r, r.arrayBuffer.byteLength), body: r.arrayBuffer }
-    );
+    if (!r) return null;
+    const obj = info(key, r, r.arrayBuffer.byteLength);
+    if (etag && obj.etag !== etag) throw new RemoteError(412);
+    return { ...obj, body: r.arrayBuffer };
   }
   put(
     key: string,

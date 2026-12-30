@@ -35,6 +35,59 @@ test("OSS mutable metadata PUT does not replay on timeout", async () => {
   }
 });
 
+test("S3 get rejects a changed ETag response despite If-Match", async () => {
+  const store = new S3Store(config, async () => ({
+    status: 200,
+    headers: { ETag: '"new"' },
+    arrayBuffer: utf8("data").buffer,
+  }));
+  await expect(store.get("k", { etag: '"old"' })).rejects.toMatchObject({
+    status: 412,
+  });
+  const match = new S3Store(config, async () => ({
+    status: 200,
+    headers: { ETag: '"old"' },
+    arrayBuffer: utf8("data").buffer,
+  }));
+  expect(await match.get("k", { etag: '"old"' })).toMatchObject({
+    etag: '"old"',
+  });
+});
+test("OSS non-content writes do not replay 429/503", async () => {
+  for (const status of [429, 503]) {
+    for (const key of ["wugan/vault.json", "wugan/heads/device.json"]) {
+      let calls = 0;
+      const remote = new S3Store({ ...config, provider: "oss" }, async () => {
+        calls++;
+        return response(status);
+      });
+      await expect(
+        remote.put(key, new ArrayBuffer(0), "application/json")
+      ).rejects.toMatchObject({ status });
+      expect(calls).toBe(1);
+    }
+  }
+});
+
+test("S3 mutable writes keep 429/503 retries while OSS content writes still retry", async () => {
+  let s3Calls = 0;
+  const s3 = new S3Store(config, async () =>
+    response(++s3Calls === 1 ? 503 : 200)
+  );
+  await s3.put("wugan/vault.json", new ArrayBuffer(0), "application/json");
+  expect(s3Calls).toBe(2);
+  let ossCalls = 0;
+  const oss = new S3Store({ ...config, provider: "oss" }, async () =>
+    response(++ossCalls === 1 ? 503 : 200)
+  );
+  await oss.put(
+    `wugan/blobs/${"a".repeat(64)}`,
+    new ArrayBuffer(0),
+    "application/octet-stream"
+  );
+  expect(ossCalls).toBe(2);
+});
+
 test("content addressed PUT retains timeout retries", async () => {
   let calls = 0;
   const remote = new S3Store({ ...config, provider: "oss" }, async () =>

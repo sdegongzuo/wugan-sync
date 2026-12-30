@@ -190,6 +190,19 @@ export class Cycle {
     for (const id of report.resolvedConflicts) this.carriedConflicts.delete(id);
     for (const record of report.conflicts)
       this.carriedConflicts.set(record.id, record);
+    if (e.writeBlockedReason) {
+      const summary: CycleSummary = {
+        pushed: 0,
+        pulled: report.changes.length || report.commits,
+        changes: report.changes,
+        merged: [...this.carriedMerged],
+        conflicts: [...this.carriedConflicts.values()],
+        durationMs: Date.now() - startedAt,
+      };
+      this.carriedMerged.clear();
+      this.carriedConflicts.clear();
+      return summary;
+    }
     if (Object.keys(await e.state.getScopeSkipped()).length)
       await e.reconcileScope(signal);
     const skipped = new Set(Object.keys(await e.state.getScopeSkipped()));

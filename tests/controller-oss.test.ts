@@ -1,0 +1,406 @@
+import type { Plugin } from "obsidian";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { utf8 } from "../src/crypto/bytes";
+import { createVault } from "../src/crypto/keys";
+import { StateStore } from "../src/local/state-store";
+import { ossTargetKey } from "../src/ui/oss-gate";
+import { publicSettings, type Settings } from "../src/ui/settings";
+
+const h = vi.hoisted(() => ({
+  buttons: new Map<string, () => void>(),
+  notices: [] as string[],
+  calls: [] as { url: string; method?: string }[],
+  request: null as
+    | null
+    | ((req: {
+        url: string;
+        method?: string;
+        headers?: unknown;
+        body?: unknown;
+      }) => Promise<unknown>),
+}));
+
+vi.mock("obsidian", () => ({
+  ItemView: class {},
+  Modal: class {
+    contentEl = { createEl: () => ({}), empty: () => {} };
+    setTitle() {}
+    open() {
+      (this as { onOpen?: () => void }).onOpen?.();
+    }
+    close() {
+      (this as { onClose?: () => void }).onClose?.();
+    }
+  },
+  Notice: class {
+    constructor(message?: unknown) {
+      h.notices.push(String(message ?? ""));
+    }
+  },
+  Platform: {
+    isDesktop: false,
+    isMobile: false,
+    isWin: true,
+    isMacOS: false,
+    isLinux: false,
+    isIosApp: false,
+    isAndroidApp: false,
+  },
+  PluginSettingTab: class {},
+  Setting: class {
+    addButton(fn: (button: unknown) => void) {
+      let label = "";
+      const button = {
+        setButtonText(value: string) {
+          label = value;
+          return button;
+        },
+        setWarning() {
+          return button;
+        },
+        onClick(callback: () => void) {
+          h.buttons.set(label, callback);
+          return button;
+        },
+      };
+      fn(button);
+      return this;
+    }
+  },
+  requestUrl: async (req: {
+    url: string;
+    method?: string;
+    headers?: unknown;
+    body?: unknown;
+  }) => {
+    h.calls.push({ url: req.url, method: req.method });
+    if (!h.request) throw new Error("Unexpected request");
+    return h.request(req);
+  },
+}));
+
+import { Controller } from "../src/ui/controller";
+
+function response(
+  status: number,
+  body: string | ArrayBuffer,
+  headers: Record<string, string> = {}
+) {
+  const buffer =
+    typeof body === "string" ? utf8(body).buffer.slice(0) : body.slice(0);
+  return { status, headers, arrayBuffer: buffer };
+}
+
+const ossSettings: Settings = publicSettings({
+  provider: "oss",
+  endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+  bucket: "test-bucket",
+  region: "cn-hangzhou",
+});
+
+const credentials = { accessKeyId: "ak-test", secretAccessKey: "sk-test" };
+
+function versioningXml(status: "Enabled" | "Suspended" | "Disabled") {
+  return `<VersioningConfiguration><Status>${status}</Status></VersioningConfiguration>`;
+}
+
+function listXml(key: string, size: number) {
+  return `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>${key}</Key><ETag>"vault-etag"</ETag><Size>${size}</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents></ListBucketResult>`;
+}
+
+function makeController(
+  state: StateStore,
+  appId: string,
+  settings: Partial<Settings> = ossSettings
+) {
+  const app = {
+    appId,
+    vault: {
+      configDir: ".obsidian",
+      adapter: {},
+      getFiles: () => [],
+      getAbstractFileByPath: () => null,
+    },
+  };
+  const plugin = {
+    app,
+    loadData: vi.fn(async () => publicSettings(settings)),
+    saveData: vi.fn(async () => {}),
+  } as unknown as Plugin;
+  const controller = new Controller(plugin, appId, state);
+  const internal = controller as unknown as {
+    settings: Settings;
+    credentials: { accessKeyId: string; secretAccessKey: string };
+    restore: () => Promise<void>;
+    engine?: { writeBlockedReason?: string };
+    rawSettings: Settings;
+  };
+  internal.settings = publicSettings(settings);
+  internal.credentials = { ...credentials };
+  return { controller, plugin, internal };
+}
+
+async function seedSession(state: StateStore) {
+  const { meta, keys } = await createVault("pw");
+  await state.commit({ vaultId: meta.vaultId });
+  await state.setKeys(keys);
+  await state.setCredentials(credentials);
+  return { meta, keys };
+}
+
+async function waitForButton(label: string) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const button = h.buttons.get(label);
+    if (button) return button;
+    if (Date.now() > deadline)
+      throw new Error(`Missing modal button: ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+beforeEach(() => {
+  h.buttons.clear();
+  h.notices.length = 0;
+  h.calls.length = 0;
+  h.request = null;
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+test("unacknowledged OSS restore pauses without touching remote data or local credentials", async () => {
+  const state = await StateStore.open(`ctrl-oss-risk-${crypto.randomUUID()}`);
+  const { meta } = await seedSession(state);
+  const { controller, internal } = makeController(
+    state,
+    "ctrl-oss-risk",
+    ossSettings
+  );
+  await internal.restore();
+  expect(h.calls).toEqual([]);
+  expect(await state.getKeys()).toBeDefined();
+  expect(await state.getCredentials()).toEqual(credentials);
+  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(controller.statusSummary()).toContain("需确认 OSS 风险");
+  expect(internal.engine).toBeUndefined();
+  state.close();
+}, 15000);
+
+test("OSS unknown versioning restore waits for confirmation and preserves state", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-unknown-${crypto.randomUUID()}`
+  );
+  await seedSession(state);
+  await state.setOssRiskAck();
+  h.request = async (req) => {
+    if (req.method === "GET" && req.url.includes("versioning"))
+      return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, internal } = makeController(
+    state,
+    "ctrl-oss-unknown",
+    ossSettings
+  );
+  await internal.restore();
+  expect(h.calls).toHaveLength(1);
+  expect(h.calls[0].url).toContain("versioning");
+  expect(controller.statusSummary()).toContain("需确认 OSS 版本控制");
+  expect(internal.engine).toBeUndefined();
+  expect(await state.getKeys()).toBeDefined();
+  expect(await state.getCredentials()).toEqual(credentials);
+  state.close();
+}, 15000);
+
+test("OSS unknown versioning with matching target acknowledgement resumes experimental sync", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-unknown-ack-${crypto.randomUUID()}`
+  );
+  await seedSession(state);
+  await state.setOssRiskAck();
+  await state.setOssUnknownVersioningAck(
+    ossTargetKey(publicSettings(ossSettings))
+  );
+  h.request = async (req) => {
+    if (req.method === "GET" && req.url.includes("versioning"))
+      return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, internal } = makeController(
+    state,
+    "ctrl-oss-unknown-ack",
+    ossSettings
+  );
+  await internal.restore();
+  expect(internal.engine).toBeDefined();
+  expect(internal.engine?.writeBlockedReason).toBeUndefined();
+  expect(controller.statusSummary()).not.toContain("OSS 只读");
+  state.close();
+}, 15000);
+
+test("OSS enabled and suspended buckets unlock read-only and expose no write path", async () => {
+  for (const status of ["Enabled", "Suspended"] as const) {
+    const state = await StateStore.open(
+      `ctrl-oss-v-${status}-${crypto.randomUUID()}`
+    );
+    await seedSession(state);
+    await state.setOssRiskAck();
+    h.calls.length = 0;
+    h.request = async (req) => {
+      if (req.method === "GET" && req.url.includes("versioning"))
+        return response(200, versioningXml(status));
+      throw new Error(`Unexpected request ${req.url}`);
+    };
+    const { controller, internal } = makeController(
+      state,
+      `ctrl-oss-v-${status}`,
+      ossSettings
+    );
+    await internal.restore();
+    expect(internal.engine?.writeBlockedReason).toContain(
+      status === "Enabled" ? "已开启" : "已暂停"
+    );
+    expect(controller.statusSummary()).toContain("OSS 只读（暂停写入）");
+    expect(controller.statusSummary()).toContain("只读，已暂停云端写入");
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0].url).toContain("versioning");
+    state.close();
+  }
+}, 15000);
+
+test("enable rejects unacknowledged OSS before any remote request or credential save", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-enable-risk-${crypto.randomUUID()}`
+  );
+  const { controller, plugin } = makeController(
+    state,
+    "ctrl-oss-enable-risk",
+    ossSettings
+  );
+  await expect(
+    controller.enable(publicSettings(ossSettings), credentials, "pw")
+  ).rejects.toThrow("需先确认实验性风险");
+  expect(h.calls).toEqual([]);
+  expect(plugin.saveData).not.toHaveBeenCalled();
+  expect(await state.getKeys()).toBeUndefined();
+  expect(await state.getCredentials()).toBeUndefined();
+  state.close();
+}, 15000);
+
+test("enable existing OSS repository in versioned bucket unlocks read-only", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-enable-ro-${crypto.randomUUID()}`
+  );
+  await state.setOssRiskAck();
+  const { meta } = await createVault("pw");
+  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
+  h.request = async (req) => {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.searchParams.has("versioning"))
+      return response(200, versioningXml("Enabled"));
+    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
+      return response(200, metaBytes, {
+        ETag: '"vault-etag"',
+        "Last-Modified": "2026-01-01T00:00:00.000Z",
+      });
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, internal, plugin } = makeController(
+    state,
+    "ctrl-oss-enable-ro",
+    ossSettings
+  );
+  await controller.enable(publicSettings(ossSettings), credentials, "pw");
+  expect(internal.engine?.writeBlockedReason).toContain("已开启");
+  expect(controller.statusSummary()).toContain("只读");
+  expect(plugin.saveData).toHaveBeenCalledTimes(1);
+  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getKeys()).toBeDefined();
+  state.close();
+}, 15000);
+
+test("enable existing OSS repository with unknown versioning requires explicit confirmation", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-enable-unknown-${crypto.randomUUID()}`
+  );
+  await state.setOssRiskAck();
+  const { meta } = await createVault("pw");
+  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
+  const size = metaBytes.byteLength;
+  h.request = async (req) => {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.searchParams.has("versioning"))
+      return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    if (req.method === "GET" && url.searchParams.get("list-type") === "2")
+      return response(200, listXml("wugan/vault.json", size));
+    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
+      return response(200, metaBytes, {
+        ETag: '"vault-etag"',
+        "Last-Modified": "2026-01-01T00:00:00.000Z",
+      });
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, internal } = makeController(
+    state,
+    "ctrl-oss-enable-unknown",
+    ossSettings
+  );
+  const enabling = controller.enable(
+    publicSettings(ossSettings),
+    credentials,
+    "pw"
+  );
+  const confirm = await waitForButton("了解风险并继续使用");
+  confirm();
+  await enabling;
+  const ack = await state.getOssUnknownVersioningAck();
+  expect(ack?.target).toBe(ossTargetKey(publicSettings(ossSettings)));
+  expect(internal.engine?.writeBlockedReason).toBeUndefined();
+  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getKeys()).toBeDefined();
+  state.close();
+}, 15000);
+
+test("cancel unknown versioning confirmation rejects enable without saving state", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-enable-cancel-${crypto.randomUUID()}`
+  );
+  await state.setOssRiskAck();
+  const { meta } = await createVault("pw");
+  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
+  const size = metaBytes.byteLength;
+  h.request = async (req) => {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.searchParams.has("versioning"))
+      return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    if (req.method === "GET" && url.searchParams.get("list-type") === "2")
+      return response(200, listXml("wugan/vault.json", size));
+    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
+      return response(200, metaBytes, {
+        ETag: '"vault-etag"',
+        "Last-Modified": "2026-01-01T00:00:00.000Z",
+      });
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, plugin } = makeController(
+    state,
+    "ctrl-oss-enable-cancel",
+    ossSettings
+  );
+  const enabling = controller.enable(
+    publicSettings(ossSettings),
+    credentials,
+    "pw"
+  );
+  const cancel = await waitForButton("取消");
+  cancel();
+  await expect(enabling).rejects.toThrow("未确认 OSS 版本控制状态");
+  expect(await state.getOssUnknownVersioningAck()).toBeUndefined();
+  expect(await state.getKeys()).toBeUndefined();
+  expect(await state.getCredentials()).toBeUndefined();
+  expect(await state.getVaultId()).toBeUndefined();
+  expect(plugin.saveData).not.toHaveBeenCalled();
+  state.close();
+}, 15000);

@@ -183,6 +183,7 @@ async function publishChunk(
   allowPendingResolution = false,
   onFileDone?: () => void
 ) {
+  engine.assertWritable();
   const { state, disk } = engine;
   if (!allowPendingResolution && (await state.getResolution()))
     throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
@@ -338,6 +339,7 @@ export async function resume(
   signal?: AbortSignal,
   resolutionRecovery = false
 ): Promise<void> {
+  engine.assertWritable();
   const { state, session, disk } = engine;
   for (const item of await state.outbox()) {
     const row = parse(OutboxEntry, item);
@@ -542,6 +544,7 @@ async function advance(
   signal?: AbortSignal,
   onFileDone?: () => void
 ) {
+  engine.assertWritable();
   const {
     state,
     deviceId,

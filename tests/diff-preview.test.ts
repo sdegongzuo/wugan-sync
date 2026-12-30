@@ -21,6 +21,31 @@ test("marks large changed regions as coarse and bounds rendering", () => {
   expect(result.omitted).toBeGreaterThan(0);
 });
 
+test("clips extremely long lines and bounds total preview size", () => {
+  const long = "x".repeat(100000);
+  const single = diffPreview(`${long}a`, `${long}b`);
+  expect(single.truncated).toBe(true);
+  expect(single.lines.every((line) => line.text.length < 500)).toBe(true);
+  expect(
+    single.lines.some(
+      (line) =>
+        (line.kind === "add" || line.kind === "del") && line.text.includes("#")
+    )
+  ).toBe(true);
+  const oldLines = Array.from(
+    { length: 800 },
+    (_, i) => `old${i}${"y".repeat(400)}`
+  );
+  const newLines = Array.from(
+    { length: 800 },
+    (_, i) => `new${i}${"y".repeat(400)}`
+  );
+  const many = diffPreview(oldLines.join("\n"), newLines.join("\n"));
+  expect(many.truncated).toBe(true);
+  expect(
+    many.lines.reduce((sum, line) => sum + line.text.length, 0)
+  ).toBeLessThanOrEqual(160000 + 100);
+});
 test("identical text has no changes", () => {
   expect(diffPreview("same", "same").lines).toEqual([]);
 });

@@ -4,6 +4,7 @@ export type RemoteObject = {
   size: number;
   modifiedAtMs: number;
 };
+export type BucketVersioning = "enabled" | "suspended" | "disabled" | "unknown";
 export type Download = RemoteObject & { body: ArrayBuffer };
 export type Options = { signal?: AbortSignal };
 export type PutOptions = Options & {
@@ -13,6 +14,9 @@ export type PutOptions = Options & {
 };
 export interface RemoteStore {
   readonly supportsPutIfMatch?: boolean;
+  bucketVersioning?(
+    signal?: AbortSignal
+  ): Promise<BucketVersioning | undefined>;
   list(
     prefix: string,
     options?: Options & { startAfter?: string; maxKeys?: number }
@@ -89,8 +93,13 @@ export function delay(ms: number, signal?: AbortSignal) {
     signal?.addEventListener("abort", abort, { once: true });
   });
 }
-export type RetryPolicy = "read" | "content" | "write" | "legacy";
-export function requestRetryPolicy(method: string, key: string): RetryPolicy {
+export type RetryPolicy =
+  "read" | "content" | "write" | "unsafe-write" | "legacy";
+export function requestRetryPolicy(
+  method: string,
+  key: string,
+  unsafeWrite = false
+): RetryPolicy {
   if (["GET", "HEAD", "PROPFIND"].includes(method)) return "read";
   if (
     method === "PUT" &&
@@ -98,6 +107,7 @@ export function requestRetryPolicy(method: string, key: string): RetryPolicy {
       /^wugan\/snapshots\/[^/]+-[a-f0-9]{64}\.json\.gz\.enc$/.test(key))
   )
     return "content";
+  if (unsafeWrite) return "unsafe-write";
   return "write";
 }
 export async function retry<T>(
@@ -116,8 +126,10 @@ export async function retry<T>(
       checkAbort(signal);
       const transient =
         e instanceof RemoteError
-          ? (policy !== "write" && e.status === 408) ||
-            [429, 503].includes(e.status) ||
+          ? (policy !== "write" &&
+              policy !== "unsafe-write" &&
+              e.status === 408) ||
+            (policy !== "unsafe-write" && [429, 503].includes(e.status)) ||
             (policy === "read" && [500, 502, 504].includes(e.status))
           : policy === "read" &&
             e instanceof Error &&

@@ -3,16 +3,56 @@ import { type DiffLine, diffLines } from "../sync/conflict-resolver";
 type PreviewLine =
   DiffLine | { kind: "gap"; text: string; segments?: undefined };
 
+const maxLineChars = 400;
+const maxChangedChars = 200000;
+const maxTotalChars = 160000;
+function hashLine(text: string) {
+  const sample = `${text.slice(0, 1000)}\0${text.slice(-1000)}\0${text.length}`;
+  let hash = 2166136261;
+  for (let i = 0; i < sample.length; i++) {
+    hash ^= sample.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+function clipLine(text: string) {
+  if (text.length <= maxLineChars) return { text, clipped: false };
+  return {
+    text: `${text.slice(0, maxLineChars)}…[已截断 ${
+      text.length - maxLineChars
+    } 字符 #${hashLine(text)}]`,
+    clipped: true,
+  };
+}
+
 export function diffPreview(older: string, newer: string) {
-  const a = older.replace(/\r\n/g, "\n").split("\n");
-  const b = newer.replace(/\r\n/g, "\n").split("\n");
-  if (a.length === b.length && a.every((line, i) => line === b[i]))
-    return { lines: [] as PreviewLine[], omitted: 0, coarse: false };
-  if (a.length + b.length <= 800)
+  let truncated = false;
+  const clip = (text: string) =>
+    text
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => {
+        const result = clipLine(line);
+        if (result.clipped) truncated = true;
+        return result.text;
+      });
+  const rawA = older.replace(/\r\n/g, "\n").split("\n");
+  const rawB = newer.replace(/\r\n/g, "\n").split("\n");
+  if (rawA.length === rawB.length && rawA.every((line, i) => line === rawB[i]))
     return {
-      lines: diffLines(older, newer) as PreviewLine[],
+      lines: [] as PreviewLine[],
       omitted: 0,
       coarse: false,
+      truncated: false,
+    };
+  const a = clip(older);
+  const b = clip(newer);
+  if (a.length + b.length <= 800)
+    return {
+      lines: diffLines(a.join("\n"), b.join("\n")) as PreviewLine[],
+      omitted: 0,
+      coarse: false,
+      truncated,
     };
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
@@ -25,7 +65,11 @@ export function diffPreview(older: string, newer: string) {
     end++;
   const left = a.slice(start, a.length - end);
   const right = b.slice(start, b.length - end);
-  const coarse = left.length + right.length > 4000;
+  const leftChars = left.reduce((sum, line) => sum + line.length, 0);
+  const rightChars = right.reduce((sum, line) => sum + line.length, 0);
+  const coarse =
+    left.length + right.length > 4000 ||
+    leftChars + rightChars > maxChangedChars;
   const leftLimit = Math.min(left.length, Math.max(400, 800 - right.length));
   const middle: DiffLine[] = coarse
     ? [
@@ -70,5 +114,18 @@ export function diffPreview(older: string, newer: string) {
     omitted += lines.slice(800).filter((x) => x.kind !== "gap").length;
     lines.length = 800;
   }
-  return { lines, omitted, coarse };
+  let used = 0;
+  const bounded: PreviewLine[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (used + line.text.length > maxTotalChars) {
+      omitted += lines.slice(i).filter((x) => x.kind !== "gap").length;
+      bounded.push({ kind: "gap", text: "… 其余内容过长已截断 …" });
+      truncated = true;
+      break;
+    }
+    used += line.text.length;
+    bounded.push(line);
+  }
+  return { lines: bounded, omitted, coarse, truncated };
 }

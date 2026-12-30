@@ -463,6 +463,7 @@ export async function restoreVersion(
     data,
     expected
   );
-  await engine.push(target, data, mtimeMs, signal);
+  if (!engine.writeBlockedReason)
+    await engine.push(target, data, mtimeMs, signal);
   return target;
 }

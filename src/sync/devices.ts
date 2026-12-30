@@ -129,6 +129,7 @@ export async function writeOwnProfile(
   input: { name?: string; platform?: string; lastSeenAtMs?: number },
   signal?: AbortSignal
 ) {
+  e.assertWritable();
   const name = input.name?.trim().slice(0, 64) || undefined;
   const platform = input.platform?.trim().slice(0, 32) || undefined;
   const now = Date.now();
@@ -173,6 +174,7 @@ export async function retireDevice(
   targetId: string,
   signal?: AbortSignal
 ) {
+  e.assertWritable();
   if (targetId === e.deviceId) throw new Error("不能标记本机为遗失或淘汰");
   const existing = await readDeviceRetirement(e, targetId, signal);
   if (existing) return existing;

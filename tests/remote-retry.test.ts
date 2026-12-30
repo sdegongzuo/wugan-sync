@@ -32,6 +32,55 @@ test("only reads and content addressed puts retry timeouts", async () => {
   }
 });
 
+test("OSS unsafe-write disables timeout and 429/503 retries", async () => {
+  for (const [method, key] of [
+    ["PUT", "wugan/vault.json"],
+    ["PUT", "wugan/heads/device.json"],
+    ["DELETE", "wugan/heads/device.json"],
+    ["POST", ""],
+  ] as const) {
+    expect(requestRetryPolicy(method, key, true)).toBe("unsafe-write");
+    for (const status of [408, 429, 503]) {
+      let attempts = 0;
+      await expect(
+        retry(
+          async () => {
+            attempts++;
+            throw new RemoteError(status);
+          },
+          undefined,
+          0,
+          "unsafe-write"
+        )
+      ).rejects.toThrow();
+      expect(attempts).toBe(1);
+    }
+  }
+  expect(requestRetryPolicy("GET", "wugan/heads/device.json", true)).toBe(
+    "read"
+  );
+  expect(requestRetryPolicy("PUT", `wugan/blobs/${"a".repeat(64)}`, true)).toBe(
+    "content"
+  );
+});
+
+test("normal write still retries 429/503 on S3-compatible backends", async () => {
+  for (const status of [429, 503]) {
+    let attempts = 0;
+    await retry(
+      async () => {
+        attempts++;
+        if (attempts === 1) throw new RemoteError(status);
+        return "ok";
+      },
+      undefined,
+      0,
+      "write"
+    );
+    expect(attempts).toBe(2);
+  }
+});
+
 test("read retries transient server and network failures", async () => {
   let attempts = 0;
   const result = await retry(

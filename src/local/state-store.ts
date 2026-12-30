@@ -36,6 +36,12 @@ type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
 export type SalvageState = { affected: string[]; oldSeqs: number[] };
+export type OssRiskAck = { version: 1; atMs: number };
+export type OssUnknownVersioningAck = {
+  version: 1;
+  atMs: number;
+  target: string;
+};
 export type LastSyncRecord = { atMs: number; pushed: number; pulled: number };
 export type ScopeSkippedEntry = {
   materializedSha256: string | null;
@@ -305,6 +311,49 @@ export class StateStore {
   getVaultId() {
     return this.meta<string>("vaultId");
   }
+  async getOssRiskAck(): Promise<OssRiskAck | undefined> {
+    const raw = await this.meta<unknown>("ossRiskAck");
+    if (typeof raw !== "object" || raw === null) return;
+    const record = raw as Record<string, unknown>;
+    if (
+      record.version !== 1 ||
+      typeof record.atMs !== "number" ||
+      !Number.isFinite(record.atMs)
+    )
+      return;
+    return { version: 1, atMs: record.atMs };
+  }
+  setOssRiskAck() {
+    const ack: OssRiskAck = { version: 1, atMs: Date.now() };
+    return write(this.db, ["meta"], (tx) =>
+      tx.objectStore("meta").put(ack, "ossRiskAck")
+    );
+  }
+  async getOssUnknownVersioningAck(): Promise<
+    OssUnknownVersioningAck | undefined
+  > {
+    const raw = await this.meta<unknown>("ossUnknownVersioningAck");
+    if (typeof raw !== "object" || raw === null) return;
+    const record = raw as Record<string, unknown>;
+    if (
+      record.version !== 1 ||
+      typeof record.atMs !== "number" ||
+      !Number.isFinite(record.atMs) ||
+      typeof record.target !== "string"
+    )
+      return;
+    return { version: 1, atMs: record.atMs, target: record.target };
+  }
+  setOssUnknownVersioningAck(target: string) {
+    const ack: OssUnknownVersioningAck = {
+      version: 1,
+      atMs: Date.now(),
+      target,
+    };
+    return write(this.db, ["meta"], (tx) =>
+      tx.objectStore("meta").put(ack, "ossUnknownVersioningAck")
+    );
+  }
   getSalvage() {
     return this.meta<SalvageState>("salvage");
   }
@@ -560,6 +609,8 @@ export class StateStore {
         "isolations",
         "syncLease",
         "activityLog",
+        "ossRiskAck",
+        "ossUnknownVersioningAck",
       ])
     );
   }

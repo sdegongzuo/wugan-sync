@@ -1,11 +1,11 @@
 # Wugan Sync
 
-Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.7.2 and later. It supports S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV. It uses a Web Crypto binary envelope and per-vault IndexedDB state. Try it in a separate test vault first and keep an offline backup.
+Wugan Sync is an end-to-end encrypted sync plugin for Obsidian 1.7.2 and later. It supports S3-compatible storage, Cloudflare R2, and WebDAV, plus Aliyun OSS as an experimental backend. It uses a Web Crypto binary envelope and per-vault IndexedDB state. Try it in a separate test vault first and keep an offline backup.
 
 ## Features
 
 - End-to-end encrypted file sync across desktop and mobile devices. Empty folders are skipped.
-- S3-compatible storage, Cloudflare R2, Aliyun OSS, and WebDAV back ends.
+- S3-compatible storage, Cloudflare R2, and WebDAV back ends; Aliyun OSS is available as an explicitly opted-in experimental backend (not part of strict reliability acceptance; S3 / R2 / WebDAV are recommended for production).
 - Deterministic chunked uploads for large files, crash-safe outbox recovery, and line-level conflict merging.
 - Causal snapshots for fast catch-up, desktop-only cleanup dry-run preview, and cloud history browsing for the current note.
 - Credentials, device IDs, and derived keys stay out of the plugin's `data.json`. Encrypted configuration exports include storage credentials, so protect the export and its password.
@@ -16,7 +16,7 @@ Build the plugin and copy `main.js`, `manifest.json`, and `styles.css` into `<va
 
 ## First connection
 
-1. Choose a provider. For S3-compatible services, enter the endpoint without the bucket name or path, the region, the bucket, and an optional prefix. Aliyun OSS uses bucket-name subdomains with a region such as `cn-hangzhou`. R2 uses `auto`. For WebDAV, enter the full HTTPS URL of an existing directory, the username, an app password, and an optional prefix; conditional writes and strong ETags are required.
+1. Choose a provider. For S3-compatible services, enter the endpoint without the bucket name or path, the region, the bucket, and an optional prefix. Aliyun OSS (experimental) uses bucket-name subdomains with a region such as `cn-hangzhou`; before enabling writes you must confirm its risk notice (existing OSS setups also require one confirmation after upgrade, and OSS writes stay paused until then). Bucket versioning is checked on connect and unlock: enabled or suspended buckets unlock read-only with no remote writes, and unknown versioning blocks new vaults and requires explicit confirmation for existing ones. R2 uses `auto`. For WebDAV, enter the full HTTPS URL of an existing directory, the username, an app password, and an optional prefix; conditional writes and strong ETags are required.
 2. Enter access credentials separately on each device. Click **Save and unlock** (保存并解锁). The first connection to an empty bucket creates the encrypted vault and starts syncing. Keep your passphrase safe; it cannot be recovered if lost.
 3. Connect other devices with the same bucket, prefix, and passphrase. Starting from an empty local vault is recommended. Use **Sync now** in the command palette to check status.
 4. With a note open, use **View cloud history for current note** (查看当前笔记云端历史版本) to scan historical versions from device commits, decrypt and preview them, and restore them to the current file or a copy.
@@ -31,7 +31,7 @@ Changing the passphrase requires both the old and new passphrases. It does not r
 
 All storage endpoints must use `https://` (plain `http://` is accepted only for `localhost`, `127.0.0.1`, and `[::1]` self-testing). The backend must support atomic conditional creation (`If-None-Match: *` for S3/R2/WebDAV, `x-oss-forbid-overwrite: true` for Aliyun OSS); otherwise initialization stops to avoid splitting the vault.
 
-Passphrase changes use a conditional write (`If-Match` on the current `vault.json` ETag) and fail with a prompt to re-enter the latest passphrase when another device changed it first. Note: object-level `If-Match` is not supported by every Aliyun OSS deployment; on such backends the conditional header may be ignored, so avoid changing the passphrase concurrently from multiple devices.
+Passphrase changes use a conditional write (`If-Match` on the current `vault.json` ETag) and fail with a prompt to re-enter the latest passphrase when another device changed it first. Note: object-level `If-Match` is not supported by Aliyun OSS, so OSS passphrase changes are not concurrency-safe and are intended for single-device use. If an OSS passphrase change times out, the plugin checks the remote wrapped key to confirm the actual result instead of replaying the old request; if the state cannot be confirmed, lock and unlock again to verify.
 
 ## Privacy and vault access
 
@@ -67,7 +67,7 @@ pnpm check            # Biome check
 
 ## 中文简介
 
-无感同步是一个面向 Obsidian 1.7.2 及以上版本的端到端加密同步插件，支持 S3 兼容存储、Cloudflare R2、阿里云 OSS 和 WebDAV。它会枚举库内文件路径以完成整库同步，文件内容在本地加密后才上传到你配置的存储服务。建议先在独立测试库中验证并保留离线备份，完整说明请参见上方英文文档。
+无感同步是一个面向 Obsidian 1.7.2 及以上版本的端到端加密同步插件，支持 S3 兼容存储、Cloudflare R2、WebDAV，以及作为实验性后端的阿里云 OSS（不计入严格可靠性验收，生产同步推荐使用 S3 / R2 / WebDAV）。它会枚举库内文件路径以完成整库同步，文件内容在本地加密后才上传到你配置的存储服务。建议先在独立测试库中验证并保留离线备份，完整说明请参见上方英文文档。
 
 ### 常用操作
 
@@ -78,6 +78,7 @@ pnpm check            # Biome check
 - **社区插件**　需自行安装。仅同步勾选插件的完整 `data.json`，不传插件代码、缓存、工作区布局和无感同步自身。风险提示根据插件 ID 判断，不能识别或过滤所有密钥。勾选前请检查文件，接收后可能需要重启 Obsidian。取消勾选不会清除云端历史。
 - **处理批量变更**　已跟踪文件的修改和删除合计达到 20 个，或至少 5 个且超过已跟踪文件的 20%，会弹出清单。选择「从云端恢复」会丢弃清单中的本地修改，按本机上次同步的版本恢复。关闭弹窗会暂停本次会话的自动同步，点击「立即同步」可重新确认。云端批量删除默认也需确认，关闭该开关后仅提醒。
 - **云端存储分析与清理预览（仅桌面）**　运行「云端存储分析与手动清理（先预览）」查看空间占用、最大文件与候选清理清单。当前版本严格只读，不删除任何远端对象。
+- **阿里云 OSS（实验性）**　首次启用需确认实验性风险，升级前已有配置也需确认一次；未确认时暂停 OSS 写入但保留本地数据、凭据和历史。桶版本控制开启或暂停时仅允许只读解锁，无法核实时新建仓库会被拒绝，已有仓库需明确确认风险后按实验性方式继续。OSS 改密仅适合单设备操作。
 - **保留规则**　候选清单仅统计超过 37 天且无引用的文件对象，以及满足保留期（最近 30 天或至少 1000 条提交，且需快照覆盖）的候选历史与僵尸设备。普通同步不会自动清扫。
 - **重置或换桶**　「高级 → 本地恢复」可解除隔离阻断、重置本机索引或解绑远端。重置会清空待同步队列、冲突记录和本机基线，解绑还会清除已存凭据和密钥。请先备份未同步内容。
 

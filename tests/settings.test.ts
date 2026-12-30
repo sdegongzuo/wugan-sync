@@ -172,6 +172,37 @@ describe("SettingsTab sync scope collapse", () => {
     );
   });
 
+  test("OSS is labelled experimental and risk warning is visible only for OSS", () => {
+    const { tab } = createTab();
+    const providerOptions = () => {
+      const defs = tab.getSettingDefinitions();
+      const provider = defs.find(
+        (item) => "control" in item && item.control?.key === "provider"
+      );
+      if (!(provider && "control" in provider && provider.control))
+        return undefined;
+      const control = provider.control;
+      return "options" in control
+        ? (control.options as Record<string, string>)
+        : undefined;
+    };
+    const riskDef = () => {
+      const defs = tab.getSettingDefinitions();
+      return defs.find(
+        (item) => "name" in item && item.name === "阿里云 OSS（实验性）风险提示"
+      );
+    };
+    expect(providerOptions()?.oss).toBe("阿里云 OSS（实验性）");
+    expect(visible(riskDef() as never)).toBe(false);
+    tab.setControlValue("provider", "oss");
+    const risk = riskDef();
+    expect(visible(risk as never)).toBe(true);
+    const desc = risk && "desc" in risk ? risk.desc : "";
+    expect(desc).toContain("推荐生产使用 S3 / Cloudflare R2 / WebDAV");
+    expect(desc).toContain("并发修改口令不安全");
+    expect(desc).toContain("迟到写入");
+  });
+
   test("scope rules are collapsed by default, toggle in place, and reset on hide", () => {
     const { tab, update } = createTab();
     const inspect = () => {
