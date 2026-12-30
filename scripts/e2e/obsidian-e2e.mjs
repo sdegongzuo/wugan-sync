@@ -637,6 +637,7 @@ async function main() {
         `--user-data-dir=${userDataDir}`,
         `--remote-debugging-port=${cdpPort}`,
         "--disable-gpu-sandbox",
+        "--disable-features=CalculateNativeWinOcclusion",
       ],
       { stdio: "ignore" }
     );
@@ -1589,6 +1590,7 @@ async function main() {
             `--user-data-dir=${davUd}`,
             `--remote-debugging-port=${davPort}`,
             "--disable-gpu-sandbox",
+            "--disable-features=CalculateNativeWinOcclusion",
           ],
           { stdio: "ignore" }
         );

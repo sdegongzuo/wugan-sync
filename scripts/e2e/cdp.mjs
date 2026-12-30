@@ -140,6 +140,8 @@ export class CdpPage {
           )
         ),
         activeTab: window.app?.setting?.activeTab?.id ?? null,
+        visibility: document.visibilityState,
+        focused: document.hasFocus(),
       };
     }).catch(() => null);
     throw new Error(
