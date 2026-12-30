@@ -13,8 +13,10 @@ import {
   type ActivityEntry,
   type ClassifiedError,
   formatClock,
+  formatLogTime,
   formatRelative,
   message,
+  type SyncActivityChange,
 } from "./messages";
 
 export type StatusTone =
@@ -46,6 +48,7 @@ export interface StatusActions {
   lock: () => void;
   unlock: () => void;
   openFile: (path: string) => void;
+  clearLog?: () => void;
   resolveConflict: (entryId: string) => void;
   overwriteConflict: (entryId: string) => Promise<void>;
   overwriteAllConflicts: (entryIds: string[]) => void;
@@ -75,14 +78,34 @@ function conflictSignature(s: StatusSnapshot) {
     .join("|");
 }
 
-function logSignature(entries: ActivityEntry[]) {
-  return entries
-    .slice(0, 20)
+const LOG_PAGE_SIZE = 20;
+const INLINE_CHANGES_MAX = 5;
+const INLINE_CHANGES_PREVIEW = 3;
+
+const actionText: Record<SyncActivityChange["action"], string> = {
+  create: "新增",
+  update: "更新",
+  rename: "重命名",
+  delete: "删除",
+};
+
+function changeTag(change: SyncActivityChange) {
+  const arrow = change.direction === "push" ? "↑" : "↓";
+  return `${arrow} ${actionText[change.action]}`;
+}
+
+function changeSignature(change: SyncActivityChange) {
+  return `${change.direction}:${change.action}:${change.from ?? ""}>${change.path}`;
+}
+
+function logSignature(entries: ActivityEntry[], limit: number) {
+  return `${entries.length}#${limit}|${entries
+    .slice(0, limit)
     .map(
       (entry) =>
-        `${entry.atMs}:${entry.level}:${entry.summary}:${entry.detail ?? ""}:${entry.paths?.join(",") ?? ""}`
+        `${entry.atMs}:${entry.level}:${entry.summary}:${entry.detail ?? ""}:${entry.paths?.join(",") ?? ""}:${entry.changes?.map(changeSignature).join(";") ?? ""}:${entry.omittedChanges ?? 0}`
     )
-    .join("|");
+    .join("|")}`;
 }
 
 export class ConfirmOverwriteModal extends Modal {
@@ -149,6 +172,10 @@ export class StatusPanel {
   private stateTextEl?: HTMLElement;
   private conflictKey?: string;
   private logKey?: string;
+  private logLimit = LOG_PAGE_SIZE;
+  private diagSummaryEl?: HTMLElement;
+  private diagBadgeRev = 0;
+  private prevSyncing = false;
   private snapshot: StatusSnapshot;
 
   constructor(
@@ -175,7 +202,9 @@ export class StatusPanel {
       cls: options?.compact ? "wugan-pane-section" : undefined,
     });
     this.mountDiagnostics();
+    this.prevSyncing = !!initial.syncing;
     this.update(initial);
+    if (!initial.locked && !initial.syncing) void this.refreshDiagCount();
   }
 
   private dismiss() {
@@ -217,6 +246,8 @@ export class StatusPanel {
   }
 
   update(next: StatusSnapshot) {
+    const finishedSync = this.prevSyncing && !next.syncing;
+    this.prevSyncing = !!next.syncing;
     this.snapshot = next;
     this.renderOverview(next);
     this.renderIssue(next);
@@ -225,11 +256,29 @@ export class StatusPanel {
       this.conflictKey = nextConflictKey;
       this.renderConflicts(next);
     }
-    const nextLogKey = logSignature(next.log);
+    const nextLogKey = logSignature(next.log, this.logLimit);
     if (nextLogKey !== this.logKey) {
       this.logKey = nextLogKey;
       this.renderLog(next);
     }
+    if (finishedSync && !next.locked) void this.refreshDiagCount();
+  }
+
+  private updateDiagSummary(count: number) {
+    if (!this.diagSummaryEl) return;
+    this.diagSummaryEl.setText(
+      count > 0 ? `未同步 / 已跳过（${count}）` : "未同步 / 已跳过"
+    );
+  }
+
+  private async refreshDiagCount() {
+    const current = ++this.diagBadgeRev;
+    try {
+      const rows = await this.actions.diagnostics();
+      if (current !== this.diagBadgeRev || !this.diagSummaryEl?.isConnected)
+        return;
+      this.updateDiagSummary(rows.length);
+    } catch {}
   }
 
   private renderOverview(s: StatusSnapshot) {
@@ -237,7 +286,9 @@ export class StatusPanel {
     this.overviewEl.empty();
     const last = s.lastSync;
     const lastText = last
-      ? `上次同步：${formatRelative(last.atMs)}（${formatClock(last.atMs)}）· 推送 ${last.pushed} / 拉取 ${last.pulled}`
+      ? last.pushed === 0 && last.pulled === 0
+        ? `上次检查：${formatRelative(last.atMs)}（${formatClock(last.atMs)}）· 已是最新`
+        : `上次同步：${formatRelative(last.atMs)}（${formatClock(last.atMs)}）· 推送 ${last.pushed} / 拉取 ${last.pulled}`
       : "上次同步：尚未同步";
 
     if (this.options?.compact) {
@@ -358,7 +409,9 @@ export class StatusPanel {
     const details = this.diagnosticsEl.createEl("details", {
       cls: this.options?.compact ? "wugan-pane-details" : undefined,
     });
-    details.createEl("summary", { text: "未同步 / 已跳过" });
+    this.diagSummaryEl = details.createEl("summary", {
+      text: "未同步 / 已跳过",
+    });
     const panel = details.createDiv();
     let revision = 0;
     const refresh = async () => {
@@ -369,6 +422,7 @@ export class StatusPanel {
       try {
         const rows = await a.diagnostics();
         if (current !== revision || !details.isConnected) return;
+        this.updateDiagSummary(rows.length);
         panel.empty();
         new Setting(panel)
           .setName(`共 ${rows.length} 项`)
@@ -563,21 +617,85 @@ export class StatusPanel {
     }
   }
 
+  private appendChangeRow(parent: HTMLElement, change: SyncActivityChange) {
+    const row = parent.createDiv({ cls: "wugan-log-change" });
+    row.createEl("span", {
+      text: changeTag(change),
+      cls: `wugan-log-change-tag wugan-log-change-${change.direction} wugan-log-change-${change.action}`,
+    });
+    const label =
+      change.action === "rename" && change.from
+        ? `${change.from} → ${change.path}`
+        : change.path;
+    if (change.action === "delete") {
+      row.createEl("span", {
+        text: label,
+        cls: "wugan-log-change-path wugan-log-change-deleted",
+      });
+      return;
+    }
+    const pathBtn = row.createEl("button", {
+      text: label,
+      cls: "wugan-log-change-path wugan-clickable",
+    });
+    pathBtn.addEventListener("click", () => {
+      this.dismiss();
+      this.actions.openFile(change.path);
+    });
+  }
+
   private renderLog(s: StatusSnapshot) {
     this.logEl.empty();
-    this.logEl.createEl("p", {
+    const header = this.logEl.createDiv({ cls: "wugan-log-header" });
+    header.createEl("p", {
       text: "最近动态",
       cls: "wugan-log-title",
     });
+    if (s.log.length && this.actions.clearLog) {
+      const clearBtn = header.createEl("button", {
+        text: "清空",
+        cls: "wugan-log-clear",
+      });
+      clearBtn.addEventListener("click", () => {
+        this.logLimit = LOG_PAGE_SIZE;
+        this.actions.clearLog?.();
+      });
+    }
     if (!s.log.length) {
       this.logEl.createEl("p", { text: "暂无同步记录" });
       return;
     }
-    for (const entry of s.log.slice(0, 20)) {
-      const line = this.logEl.createEl("p", {
-        text: `${formatClock(entry.atMs)} · ${entry.summary}`,
+    const now = Date.now();
+    for (const entry of s.log.slice(0, this.logLimit)) {
+      const box = this.logEl.createDiv({
+        cls: `wugan-log-entry wugan-log-level-${entry.level}`,
+      });
+      const line = box.createEl("p", {
+        text: `${formatLogTime(entry.atMs, now)} · ${entry.summary}`,
         cls: "wugan-log-line",
       });
+      if (entry.changes?.length) {
+        const list = box.createDiv({ cls: "wugan-log-changes" });
+        const inlineCount =
+          entry.changes.length <= INLINE_CHANGES_MAX
+            ? entry.changes.length
+            : INLINE_CHANGES_PREVIEW;
+        for (const change of entry.changes.slice(0, inlineCount))
+          this.appendChangeRow(list, change);
+        if (entry.changes.length > inlineCount) {
+          const rest = entry.changes.slice(inlineCount);
+          const more = box.createEl("details", { cls: "wugan-log-more" });
+          more.createEl("summary", { text: `展开其余 ${rest.length} 项` });
+          const restList = more.createDiv({ cls: "wugan-log-changes" });
+          for (const change of rest) this.appendChangeRow(restList, change);
+        }
+      }
+      if (entry.omittedChanges && entry.omittedChanges > 0) {
+        box.createEl("p", {
+          text: `… 另有 ${entry.omittedChanges} 项未保留明细`,
+          cls: "wugan-log-detail",
+        });
+      }
       const detail = [
         entry.detail,
         entry.paths?.length ? entry.paths.join("、") : undefined,
@@ -586,11 +704,23 @@ export class StatusPanel {
         .join(" · ");
       if (detail) {
         line.title = detail;
-        this.logEl.createEl("p", {
+        box.createEl("p", {
           text: detail,
           cls: "wugan-log-detail",
         });
       }
+    }
+    if (s.log.length > this.logLimit) {
+      const remaining = s.log.length - this.logLimit;
+      const moreBtn = this.logEl.createEl("button", {
+        text: `显示更多（剩余 ${remaining} 条）`,
+        cls: "wugan-log-load-more",
+      });
+      moreBtn.addEventListener("click", () => {
+        this.logLimit += LOG_PAGE_SIZE;
+        this.logKey = logSignature(this.snapshot.log, this.logLimit);
+        this.renderLog(this.snapshot);
+      });
     }
   }
 

@@ -1,3 +1,4 @@
+import type { SyncActivityChange } from "../core/activity";
 import { runBatch } from "../core/concurrency";
 import type {
   BlobRef,
@@ -21,6 +22,7 @@ import { blobId, blobKey, paths, required, updates } from "./protocol";
 
 export interface PullReport {
   commits: number;
+  changes: SyncActivityChange[];
   merged: string[];
   conflicts: ConflictEntry[];
   resolvedConflicts: string[];
@@ -77,6 +79,7 @@ export async function applyCommit(
     if (skipped.delete(path)) skippedDirty = true;
   };
   const accepted: Op[] = [];
+  const changes: SyncActivityChange[] = [];
   const acceptApplied = (op: Op) => {
     for (const p of paths(op)) clearSkipped(p);
     accepted.push(op);
@@ -296,6 +299,8 @@ export async function applyCommit(
       if (changed && digest !== null) continue;
       await disk.apply(op, undefined, digest);
       clearSuperseded(path, null);
+      if (digest !== null || prior)
+        changes.push({ direction: "pull", action: "delete", path });
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
       const targetRow = state.files.get(op.to);
@@ -383,6 +388,12 @@ export async function applyCommit(
       if (actual) {
         await disk.apply(op, undefined, digest);
         materializedRename();
+        changes.push({
+          direction: "pull",
+          action: "rename",
+          from: op.from,
+          path: op.to,
+        });
         if (prior && base && changed) {
           accepted.push({ kind: "delete", path, baseBlob: prior.blob });
           accepted.push({
@@ -407,6 +418,12 @@ export async function applyCommit(
         if (prior) {
           await disk.apply(op, undefined, digest);
           materializedRename();
+          changes.push({
+            direction: "pull",
+            action: "rename",
+            from: op.from,
+            path: op.to,
+          });
           accepted.push(op);
         }
         continue;
@@ -420,6 +437,16 @@ export async function applyCommit(
           null
         );
         materializedRename();
+        changes.push(
+          prior
+            ? {
+                direction: "pull",
+                action: "rename",
+                from: op.from,
+                path: op.to,
+              }
+            : { direction: "pull", action: "create", path: op.to }
+        );
         await cacheMd(engine, op.to, base, bytes);
         if (prior)
           accepted.push({ kind: "delete", path, baseBlob: prior.blob });
@@ -457,6 +484,7 @@ export async function applyCommit(
         const to = await available(decision.rename.to);
         if (decision.loser.path === path) {
           await disk.apply({ ...op, path: to }, incoming, null);
+          changes.push({ direction: "pull", action: "create", path: to });
           acceptApplied(op);
           queueRename(path, to, op.blob);
           continue;
@@ -564,6 +592,11 @@ export async function applyCommit(
         throw new Error("Conflict requires local read");
       checkAbort(signal);
       await disk.apply(op, output, digest);
+      changes.push({
+        direction: "pull",
+        action: !prior && !actual ? "create" : "update",
+        path,
+      });
       await cacheMd(engine, path, op.blob, incoming);
       clearSuperseded(path, await sha256(output));
     }
@@ -571,6 +604,7 @@ export async function applyCommit(
   }
   return {
     ...updates(state, { ...c, ops: accepted }),
+    changes,
     pending,
     merged: [...mergedPaths],
     conflicts: [...conflicts.values()],

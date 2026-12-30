@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import type { SyncActivityChange } from "../core/activity";
 import { normalizeSyncPath } from "../core/path";
 import {
   BlobRef,
@@ -269,7 +270,7 @@ export async function catchup(
       (!list.length && candidates.length)
     )
       throw new Error("需要一台已有完整数据的设备在线生成快照");
-    return;
+    return [];
   }
   const picked = await loadSnapshot(e, best.obj, signal);
   const target = new Map(picked.files.map((f) => [f.path, f]));
@@ -287,6 +288,7 @@ export async function catchup(
   }
   const files = [];
   const removeFiles: string[] = [];
+  const activity: SyncActivityChange[] = [];
   const conflicts: ConflictEntry[] = [];
   const removeConflicts: string[] = [];
   const pending: {
@@ -331,6 +333,7 @@ export async function catchup(
       signal
     );
     if (next && changes.files.length) files.push(next);
+    activity.push(...changes.changes);
     removeFiles.push(...changes.removeFiles);
     pending.push(...changes.pending);
     conflicts.push(...changes.conflicts);
@@ -352,4 +355,5 @@ export async function catchup(
     ...(retired && salvage ? { salvage } : {}),
   });
   e.deviceId = deviceId;
+  return activity;
 }

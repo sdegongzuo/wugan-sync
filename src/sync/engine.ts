@@ -1,3 +1,7 @@
+import {
+  compactActivityChanges,
+  type SyncActivityChange,
+} from "../core/activity";
 import { normalizeSyncPath } from "../core/path";
 import type {
   BlobRef,
@@ -123,11 +127,11 @@ export class SyncEngine {
       return publish(this, op, signal);
     });
   }
-  applyBatch(changes: Change[], signal?: AbortSignal) {
+  applyBatch(changes: Change[], signal?: AbortSignal, onFileDone?: () => void) {
     return this.exclusive(async () => {
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
-      return publishMany(this, approved, signal);
+      return publishMany(this, approved, signal, false, onFileDone);
     });
   }
   recover(signal?: AbortSignal, resolutionRecovery = false) {
@@ -471,6 +475,7 @@ export class SyncEngine {
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
       let retriedCatchup = false;
+      const catchupChanges: SyncActivityChange[] = [];
       for (;;) {
         if (await state.getSalvage()) {
           await this.completeSalvage(signal);
@@ -504,16 +509,18 @@ export class SyncEngine {
           fetched.some((h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1);
         if (retired) {
           const affected = this.affectedPaths(oldOutbox);
-          await catchup(
-            this,
-            listHeads,
-            seen,
-            true,
-            true,
-            signal,
-            oldOutbox.length
-              ? { affected, oldSeqs: oldOutbox.map((row) => row.seq) }
-              : undefined
+          catchupChanges.push(
+            ...(await catchup(
+              this,
+              listHeads,
+              seen,
+              true,
+              true,
+              signal,
+              oldOutbox.length
+                ? { affected, oldSeqs: oldOutbox.map((row) => row.seq) }
+                : undefined
+            ))
           );
           this.checkedEmptyHeads = listHeads.length === 0;
           seen = (await state.getSeen()) ?? {};
@@ -530,7 +537,9 @@ export class SyncEngine {
           etags = (await state.getHeadEtags()) ?? {};
           if (seen[this.deviceId] !== beforeResume) continue;
           if (gap || fresh) {
-            await catchup(this, listHeads, seen, false, gap, signal);
+            catchupChanges.push(
+              ...(await catchup(this, listHeads, seen, false, gap, signal))
+            );
             this.checkedEmptyHeads = listHeads.length === 0;
             seen = (await state.getSeen()) ?? {};
             etags = (await state.getHeadEtags()) ?? {};
@@ -575,7 +584,9 @@ export class SyncEngine {
         }
         if (!retriedCatchup && this.missingDependency(queue, seen)) {
           retriedCatchup = true;
-          await catchup(this, listHeads, seen, false, true, signal);
+          catchupChanges.push(
+            ...(await catchup(this, listHeads, seen, false, true, signal))
+          );
           this.checkedEmptyHeads = listHeads.length === 0;
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
@@ -594,6 +605,7 @@ export class SyncEngine {
             signal
           );
         const merged = new Set<string>();
+        const pulledChanges: SyncActivityChange[] = [];
         const conflicts = new Map<string, ConflictEntry>();
         const resolvedConflicts = new Set<string>();
         let seenDirty = false;
@@ -605,6 +617,7 @@ export class SyncEngine {
             continue;
           }
           const applied = await applyCommit(this, { ...c, ops }, signal);
+          pulledChanges.push(...applied.changes);
           for (const p of applied.merged) merged.add(p);
           for (const id of applied.removeConflicts) {
             conflicts.delete(id);
@@ -638,6 +651,10 @@ export class SyncEngine {
         }
         return {
           commits: count,
+          changes: compactActivityChanges([
+            ...catchupChanges,
+            ...pulledChanges,
+          ]),
           merged: [...merged],
           conflicts: [...conflicts.values()],
           resolvedConflicts: [...resolvedConflicts],

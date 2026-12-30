@@ -152,6 +152,7 @@ vi.mock("obsidian", () => ({
   Setting: FakeSetting,
 }));
 
+import type { ActivityEntry } from "../src/ui/messages";
 import type { StatusActions, StatusSnapshot } from "../src/ui/status-modal";
 import { StatusView, VIEW_TYPE_STATUS } from "../src/ui/status-view";
 
@@ -287,6 +288,133 @@ describe("StatusView sidebar tab", () => {
     expect(actions.openSettings).toHaveBeenCalledTimes(1);
     expect(actions.lock).toHaveBeenCalledTimes(1);
     expect(actions.openDevices).toHaveBeenCalledTimes(1);
+
+    await view.onClose();
+  });
+
+  test("renders file-level sync changes, collapsible overflow, pagination and clear action", async () => {
+    const clearLog = vi.fn();
+    const actions = makeActions({ clearLog });
+    const now = Date.now();
+    const manyEntries: ActivityEntry[] = Array.from({ length: 22 }, (_, i) => ({
+      atMs: now - (i + 1) * 1000,
+      level: "info" as const,
+      summary: `同步完成 ${i}`,
+    }));
+    manyEntries[0] = {
+      atMs: now,
+      level: "info",
+      summary: "同步完成：推送 1，拉取 5",
+      changes: [
+        { direction: "push", action: "update", path: "Notes/今天.md" },
+        { direction: "pull", action: "create", path: "Notes/新增.md" },
+        {
+          direction: "pull",
+          action: "rename",
+          from: "旧名.md",
+          path: "新名.md",
+        },
+        { direction: "pull", action: "delete", path: "废弃.md" },
+        { direction: "pull", action: "update", path: "Notes/第四.md" },
+        { direction: "pull", action: "update", path: "Notes/第五.md" },
+      ],
+      omittedChanges: 4,
+    };
+
+    const view = new StatusView({} as WorkspaceLeaf, {
+      snapshot: () => makeSnapshot({ log: manyEntries }),
+      actions: () => actions,
+      subscribe: () => () => {},
+      refreshDevices: () => {},
+    });
+
+    await view.onOpen();
+    const root = view.contentEl as unknown as FakeElNode;
+    const changeRows = root.findAll((el) => el.classes.has("wugan-log-change"));
+    expect(changeRows).toHaveLength(6);
+    const fold = root.findAll((el) => el.classes.has("wugan-log-more"))[0];
+    expect(fold).toBeDefined();
+    expect(fold.children[0].textContent).toBe("展开其余 3 项");
+
+    const openBtn = root.findAll(
+      (el) => el.tag === "button" && el.textContent === "旧名.md → 新名.md"
+    )[0];
+    expect(openBtn).toBeDefined();
+    openBtn.click();
+    expect(actions.openFile).toHaveBeenCalledWith("新名.md");
+
+    const deletedBtn = root.findAll(
+      (el) => el.tag === "button" && el.textContent === "废弃.md"
+    );
+    expect(deletedBtn).toHaveLength(0);
+    expect(
+      root.findAll(
+        (el) =>
+          el.classes.has("wugan-log-change-deleted") &&
+          el.textContent === "废弃.md"
+      )
+    ).toHaveLength(1);
+
+    expect(
+      root.findAll((el) => el.textContent === "… 另有 4 项未保留明细")
+    ).toHaveLength(1);
+
+    expect(
+      root.findAll((el) => el.classes.has("wugan-log-entry"))
+    ).toHaveLength(20);
+    const loadMore = root.findAll((el) =>
+      el.classes.has("wugan-log-load-more")
+    )[0];
+    expect(loadMore.textContent).toBe("显示更多（剩余 2 条）");
+    loadMore.click();
+    expect(
+      root.findAll((el) => el.classes.has("wugan-log-entry"))
+    ).toHaveLength(22);
+
+    const clearBtn = root.findAll((el) => el.classes.has("wugan-log-clear"))[0];
+    clearBtn.click();
+    expect(clearLog).toHaveBeenCalledTimes(1);
+
+    await view.onClose();
+  });
+
+  test("shows idle check copy and updates diagnostics count badge automatically", async () => {
+    const actions = makeActions({
+      diagnostics: async () => [
+        {
+          path: "big.bin",
+          reason: "超过大小上限",
+          allow: false,
+          local: true,
+          overwrite: false,
+        },
+        {
+          path: "ignored.md",
+          reason: "已忽略",
+          allow: true,
+          local: true,
+          overwrite: false,
+        },
+      ],
+    });
+    const view = new StatusView({} as WorkspaceLeaf, {
+      snapshot: () =>
+        makeSnapshot({
+          lastSync: { atMs: Date.now() - 2000, pushed: 0, pulled: 0 },
+        }),
+      actions: () => actions,
+      subscribe: () => () => {},
+      refreshDevices: () => {},
+    });
+
+    await view.onOpen();
+    await Promise.resolve();
+    const root = view.contentEl as unknown as FakeElNode;
+    const metas = root.findAll((el) => el.classes.has("wugan-pane-meta"));
+    expect(metas[0].textContent).toContain("上次检查：");
+    expect(metas[0].textContent).toContain("已是最新");
+    const summary = root.findAll((el) => el.tag === "summary")[0];
+    expect(summary.textContent).toBe("未同步 / 已跳过（2）");
 
     await view.onClose();
   });

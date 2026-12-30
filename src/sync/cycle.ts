@@ -1,3 +1,7 @@
+import {
+  compactActivityChanges,
+  type SyncActivityChange,
+} from "../core/activity";
 import type { ConflictEntry } from "../core/schema";
 import { type Bytes, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
@@ -10,6 +14,7 @@ import { snapshotIfDue } from "./snapshot-manager";
 export interface CycleSummary {
   pushed: number;
   pulled: number;
+  changes: SyncActivityChange[];
   merged: string[];
   conflicts: ConflictEntry[];
   durationMs: number;
@@ -286,6 +291,7 @@ export class Cycle {
       if (!coldStart)
         await this.sweepUnchanged(signal, dirty, force, held, skipped);
       const changes: Change[] = [];
+      const createdPaths = new Set<string>();
       const overlay = new Map<
         string,
         { plainSha256: string; mtimeMs: number } | null
@@ -349,6 +355,7 @@ export class Cycle {
         } else {
           const next = await sha256(actual.data);
           if (!has || next !== hash) {
+            if (!has) createdPaths.add(path);
             changes.push({
               path,
               expectedHash: next,
@@ -359,21 +366,53 @@ export class Cycle {
           }
         }
       }
+      let uploaded = 0;
       onProgress?.({ phase: "push", done: 0, total: changes.length });
       if (!changes.length) await settleBulkRestore(e, signal);
       const published = changes.length
-        ? await e.applyBatch(changes, signal)
+        ? await e.applyBatch(changes, signal, () => {
+            uploaded = Math.min(changes.length, uploaded + 1);
+            onProgress?.({
+              phase: "push",
+              done: uploaded,
+              total: changes.length,
+            });
+          })
         : [];
-      onProgress?.({
-        phase: "push",
-        done: changes.length,
-        total: changes.length,
-      });
+      if (uploaded < changes.length || !changes.length)
+        onProgress?.({
+          phase: "push",
+          done: changes.length,
+          total: changes.length,
+        });
       onProgress?.({ phase: "snapshot" });
       await snapshotIfDue(e, signal, this.pending);
+      const pushedChanges: SyncActivityChange[] = [];
+      for (const commit of published) {
+        for (const op of commit.ops) {
+          if (op.kind === "put") {
+            const action = createdPaths.delete(op.path) ? "create" : "update";
+            pushedChanges.push({ direction: "push", action, path: op.path });
+          } else if (op.kind === "delete") {
+            pushedChanges.push({
+              direction: "push",
+              action: "delete",
+              path: op.path,
+            });
+          } else {
+            pushedChanges.push({
+              direction: "push",
+              action: "rename",
+              from: op.from,
+              path: op.to,
+            });
+          }
+        }
+      }
       const summary: CycleSummary = {
         pushed: published.reduce((sum, c) => sum + c.ops.length, 0),
-        pulled: report.commits,
+        pulled: report.changes.length || report.commits,
+        changes: [...report.changes, ...compactActivityChanges(pushedChanges)],
         merged: [...this.carriedMerged],
         conflicts: [...this.carriedConflicts.values()],
         durationMs: Date.now() - startedAt,

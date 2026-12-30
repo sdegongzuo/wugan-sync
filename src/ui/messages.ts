@@ -1,4 +1,21 @@
 import { Notice } from "obsidian";
+import {
+  ACTIVITY_LOG_LIMIT,
+  type ActivityEntry,
+  type ActivityLevel,
+  type SyncActivityAction,
+  type SyncActivityChange,
+  type SyncActivityDirection,
+  trimActivityEntry,
+} from "../core/activity";
+
+export type {
+  ActivityEntry,
+  ActivityLevel,
+  SyncActivityAction,
+  SyncActivityChange,
+  SyncActivityDirection,
+};
 
 export type ErrorKind =
   "silent-retry" | "offline" | "busy" | "auth" | "fatal" | "unknown";
@@ -194,26 +211,31 @@ export class NoticeDeduper {
   }
 }
 
-export type ActivityLevel = "info" | "warn" | "error";
-
-export interface ActivityEntry {
-  atMs: number;
-  level: ActivityLevel;
-  summary: string;
-  detail?: string;
-  paths?: string[];
-}
-
 export class ActivityLog {
   private items: ActivityEntry[] = [];
-  constructor(private limit = 30) {}
+  constructor(private limit = ACTIVITY_LOG_LIMIT) {}
+  load(entries: ActivityEntry[]) {
+    const merged = [
+      ...entries.map((entry) => trimActivityEntry(entry)),
+      ...this.items,
+    ];
+    this.items =
+      merged.length > this.limit
+        ? merged.slice(merged.length - this.limit)
+        : merged;
+  }
   add(entry: Omit<ActivityEntry, "atMs"> & { atMs?: number }) {
-    this.items.push({ ...entry, atMs: entry.atMs ?? Date.now() });
+    this.items.push(
+      trimActivityEntry({ ...entry, atMs: entry.atMs ?? Date.now() })
+    );
     if (this.items.length > this.limit)
       this.items.splice(0, this.items.length - this.limit);
   }
   list() {
     return [...this.items].reverse();
+  }
+  snapshot() {
+    return [...this.items];
   }
   clear() {
     this.items = [];
@@ -251,6 +273,19 @@ export function formatClock(ms: number) {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export function formatLogTime(ms: number, now = Date.now()) {
+  const d = new Date(ms);
+  const cur = new Date(now);
+  if (
+    d.getFullYear() === cur.getFullYear() &&
+    d.getMonth() === cur.getMonth() &&
+    d.getDate() === cur.getDate()
+  )
+    return formatClock(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 export function formatRelative(ms: number, now = Date.now()) {

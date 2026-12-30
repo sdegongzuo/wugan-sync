@@ -341,3 +341,66 @@ test("SecretStorage isolates vaults by appId, migrates IDB credentials, and fall
   >;
   expect(raw.v).toBe(1);
 });
+
+test("activity log persists bounded entries per vault and respects reset/unbind", async () => {
+  const appA = "activity-a";
+  const appB = "activity-b";
+  const sA = await StateStore.open(appA);
+  const sB = await StateStore.open(appB);
+
+  const manyChanges = Array.from({ length: 65 }, (_, i) => ({
+    direction: "push" as const,
+    action: "create" as const,
+    path: `bulk/note-${i}.md`,
+  }));
+  const entries = Array.from({ length: 120 }, (_, i) => ({
+    atMs: 1000 + i,
+    level: "info" as const,
+    summary: `同步完成 ${i}`,
+    ...(i === 119 ? { changes: manyChanges } : {}),
+  }));
+  await sA.setActivityLog(entries);
+  expect(await sB.getActivityLog()).toEqual([]);
+  sA.close();
+  sB.close();
+
+  const reopened = await StateStore.open(appA);
+  const loaded = await reopened.getActivityLog();
+  expect(loaded).toHaveLength(100);
+  expect(loaded[0].summary).toBe("同步完成 20");
+  expect(loaded[99].summary).toBe("同步完成 119");
+  expect(loaded[99].changes).toHaveLength(50);
+  expect(loaded[99].omittedChanges).toBe(15);
+
+  await reopened.resetSyncIndex();
+  expect(await reopened.getActivityLog()).toHaveLength(100);
+
+  await reopened.unbindRemote();
+  expect(await reopened.getActivityLog()).toEqual([]);
+  reopened.close();
+
+  await putRawMeta(appA, "activityLog", [
+    { atMs: 10, level: "info", summary: "valid" },
+    { atMs: "bad", level: "info", summary: "invalid" },
+    null,
+  ]);
+  const sanitized = await StateStore.open(appA);
+  expect(await sanitized.getActivityLog()).toEqual([
+    { atMs: 10, level: "info", summary: "valid" },
+  ]);
+  await sanitized.setActivityLog([]);
+  expect(await sanitized.getActivityLog()).toEqual([]);
+  await sanitized.setLastSync({ atMs: 12345, pushed: 2, pulled: 3 });
+  sanitized.close();
+  expect(await rawMeta(appA, "activityLog")).toBeUndefined();
+
+  const withLast = await StateStore.open(appA);
+  expect(await withLast.getLastSync()).toEqual({
+    atMs: 12345,
+    pushed: 2,
+    pulled: 3,
+  });
+  await withLast.resetSyncIndex();
+  expect(await withLast.getLastSync()).toBeUndefined();
+  withLast.close();
+});

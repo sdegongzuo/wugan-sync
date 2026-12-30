@@ -180,7 +180,8 @@ async function publishChunk(
   engine: SyncEngine,
   changes: Change[],
   signal?: AbortSignal,
-  allowPendingResolution = false
+  allowPendingResolution = false,
+  onFileDone?: () => void
 ) {
   const { state, disk } = engine;
   if (!allowPendingResolution && (await state.getResolution()))
@@ -287,7 +288,7 @@ async function publishChunk(
   checkAbort(signal);
   await state.commit({ outbox: [row] });
   if (retirementFailure) throw retirementFailure;
-  return advance(engine, row, { sources }, signal);
+  return advance(engine, row, { sources }, signal, onFileDone);
 }
 export async function publish(
   engine: SyncEngine,
@@ -301,12 +302,19 @@ export async function publishMany(
   engine: SyncEngine,
   changes: Change[],
   signal?: AbortSignal,
-  allowPendingResolution = false
+  allowPendingResolution = false,
+  onFileDone?: () => void
 ) {
   const commits: Commit[] = [];
   for (const chunk of chunkChanges(changes))
     commits.push(
-      await publishChunk(engine, chunk, signal, allowPendingResolution)
+      await publishChunk(
+        engine,
+        chunk,
+        signal,
+        allowPendingResolution,
+        onFileDone
+      )
     );
   return commits;
 }
@@ -520,7 +528,8 @@ async function advance(
   engine: SyncEngine,
   row: OutboxEntry,
   input: { sources?: Bytes[]; mtimeMs?: number },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onFileDone?: () => void
 ) {
   const {
     state,
@@ -577,6 +586,7 @@ async function advance(
         engine.chunkWidth
       );
       refs[b] = blob;
+      onFileDone?.();
       if (draft.path.toLowerCase().endsWith(".md") && blob.kind === "single") {
         try {
           await state.cacheText(draft.path, blob.blobId, decode(source));

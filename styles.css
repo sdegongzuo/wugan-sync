@@ -25,15 +25,106 @@
   text-align: left;
   margin-bottom: 4px;
 }
+.wugan-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  margin-bottom: 6px;
+}
 .wugan-log-title {
   font-weight: 600;
-  margin-top: 16px;
+  margin: 0;
+}
+.wugan-log-clear {
+  font-size: var(--font-ui-smaller);
+  padding: 2px 8px;
+  min-height: 24px;
+}
+.wugan-log-entry {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.wugan-log-entry:last-of-type {
+  border-bottom: 0;
 }
 .wugan-log-line {
-  margin: 2px 0;
+  margin: 0;
+}
+.wugan-log-level-warn > .wugan-log-line {
+  color: var(--text-warning);
+}
+.wugan-log-level-error > .wugan-log-line {
+  color: var(--text-error);
+}
+.wugan-log-changes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+  padding-left: 4px;
+}
+.wugan-log-change {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--font-ui-smaller);
+  line-height: 1.45;
+}
+.wugan-log-change-tag {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.wugan-log-change-push {
+  color: var(--text-accent);
+}
+.wugan-log-change-pull {
+  color: var(--text-success);
+}
+.wugan-log-change-delete {
+  color: var(--text-error);
+}
+.wugan-log-change-path {
+  min-width: 0;
+  text-align: left;
+  word-break: break-all;
+  color: var(--text-normal);
+}
+button.wugan-log-change-path {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  height: auto;
+  min-height: 0;
+  font-size: inherit;
+  line-height: inherit;
+}
+button.wugan-log-change-path:hover {
+  text-decoration: underline;
+  color: var(--text-accent);
+}
+.wugan-log-change-deleted {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.wugan-log-more {
+  margin-top: 4px;
+  padding-left: 4px;
+}
+.wugan-log-more > summary {
+  cursor: pointer;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.wugan-log-load-more {
+  margin-top: 8px;
+  width: 100%;
 }
 .wugan-log-detail {
-  margin: 0 0 8px;
+  margin: 4px 0 0;
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
   white-space: pre-wrap;

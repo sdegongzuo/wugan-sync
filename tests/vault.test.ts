@@ -980,7 +980,7 @@ test("deleting a folder on device A removes its files and empty folders on devic
 
   expect((await cycleA.run(signal())).pushed).toBe(2);
   const syncedB = await cycleB.run(signal());
-  expect(syncedB.pulled).toBe(1);
+  expect(syncedB.pulled).toBe(2);
   expect(syncedB.pushed).toBe(0);
   expect(vaultB.files.has("project/sub/one.md")).toBe(false);
   expect(vaultB.files.has("project/two.md")).toBe(false);

@@ -159,7 +159,8 @@ export class Controller implements Actions {
   private waiting = false;
   private issue?: ClassifiedError;
   private lastSync?: { atMs: number; pushed: number; pulled: number };
-  private log = new ActivityLog(30);
+  private log = new ActivityLog();
+  private logPersist: Promise<void> = Promise.resolve();
   private deduper = new NoticeDeduper(60_000);
   private devices = new Map<string, DeviceInfo>();
   private statusListeners = new Set<() => void>();
@@ -172,8 +173,35 @@ export class Controller implements Actions {
       } catch {}
     }
   }
+  private persistLastSync(record: {
+    atMs: number;
+    pushed: number;
+    pulled: number;
+  }) {
+    this.logPersist = this.logPersist
+      .then(() => {
+        if (this.disposed) return;
+        return this.state.setLastSync(record);
+      })
+      .catch(() => undefined);
+  }
+  private persistLog() {
+    const snapshot = this.log.snapshot();
+    this.logPersist = this.logPersist
+      .then(() => {
+        if (this.disposed) return;
+        return this.state.setActivityLog(snapshot);
+      })
+      .catch(() => undefined);
+  }
   private recordLog(entry: Omit<ActivityEntry, "atMs">) {
     this.log.add(entry);
+    this.persistLog();
+    this.notifyStatus();
+  }
+  private clearLog() {
+    this.log.clear();
+    this.persistLog();
     this.notifyStatus();
   }
   subscribeStatus(listener: () => void) {
@@ -244,6 +272,13 @@ export class Controller implements Actions {
   }
   async init() {
     await this.disk.load();
+    try {
+      const savedLog = await this.state.getActivityLog();
+      if (savedLog.length) this.log.load(savedLog);
+    } catch {}
+    try {
+      this.lastSync = await this.state.getLastSync();
+    } catch {}
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
     this.settings = publicSettings(stored ?? {});
     this.applyDiskScope();
@@ -351,16 +386,19 @@ export class Controller implements Actions {
           pushed: summary.pushed,
           pulled: summary.pulled,
         };
+        if (summary.pushed > 0 || summary.pulled > 0)
+          this.persistLastSync(this.lastSync);
         if (summary.merged.length)
           this.recordLog({
             level: "info",
             summary: `自动合并 ${summary.merged.length} 篇`,
             paths: summary.merged,
           });
-        if (summary.pushed > 0 || summary.pulled > 0)
+        if (summary.pushed > 0 || summary.pulled > 0 || summary.changes.length)
           this.recordLog({
             level: "info",
             summary: `同步完成：推送 ${summary.pushed}，拉取 ${summary.pulled}`,
+            ...(summary.changes.length ? { changes: summary.changes } : {}),
           });
         if (summary.conflicts.length) this.notifyConflicts(summary.conflicts);
         if (Date.now() - this.lastProfileAt >= 300000) {
@@ -552,10 +590,13 @@ export class Controller implements Actions {
         tone: "pending",
       };
     const last = this.lastSync;
+    const idleLast = last && last.pushed === 0 && last.pulled === 0;
     return {
       text: "✓ 已同步",
       title: last
-        ? `上次同步 ${formatClock(last.atMs)} · 推送 ${last.pushed} / 拉取 ${last.pulled}`
+        ? idleLast
+          ? `上次检查 ${formatClock(last.atMs)} · 已是最新`
+          : `上次同步 ${formatClock(last.atMs)} · 推送 ${last.pushed} / 拉取 ${last.pulled}`
         : "点击查看同步状态与日志",
       tone: "ok",
     };
@@ -769,8 +810,14 @@ export class Controller implements Actions {
       },
       unlock: () => this.unlockPrompt(),
       openFile: (target) => {
+        const existing = this.plugin.app.vault.getAbstractFileByPath(target);
+        if (!existing || !("stat" in existing)) {
+          new Notice("本机已不存在此文件");
+          return;
+        }
         void this.plugin.app.workspace.openLinkText(target, "", false);
       },
+      clearLog: () => this.clearLog(),
       resolveConflict: (entryId) => this.openConflict(entryId),
       overwriteConflict: (entryId) => this.overwriteConflictWithRemote(entryId),
       overwriteAllConflicts: (entryIds) =>
@@ -1155,6 +1202,7 @@ export class Controller implements Actions {
       this.applyDiskScope();
       await this.plugin.saveData(this.settings);
       await this.disk.load();
+      this.log.clear();
       this.devices.clear();
       this.lastSync = undefined;
       this.lastProfileAt = 0;
@@ -1171,6 +1219,7 @@ export class Controller implements Actions {
     this.statusListeners.clear();
     this.manual?.abort();
     await this.pause();
+    await this.logPersist;
     this.state.close();
   }
   private async restart(engine: SyncEngine) {

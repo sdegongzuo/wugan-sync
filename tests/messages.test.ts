@@ -28,11 +28,13 @@ vi.mock("obsidian", () => {
   return { Notice };
 });
 
+import { compactActivityChanges } from "../src/core/activity";
 import {
   ActivityLog,
   classifyError,
   connectionError,
   formatClock,
+  formatLogTime,
   formatRelative,
   NoticeDeduper,
   ProgressNotice,
@@ -217,8 +219,53 @@ test("ProgressNotice updates in place and hides after timeout", () => {
 test("formatClock and formatRelative", () => {
   const at = new Date(2026, 0, 2, 3, 4, 5).getTime();
   expect(formatClock(at)).toBe("03:04:05");
+  expect(formatLogTime(at, new Date(2026, 0, 2, 18, 0, 0).getTime())).toBe(
+    "03:04:05"
+  );
+  expect(formatLogTime(at, new Date(2026, 0, 3, 8, 0, 0).getTime())).toBe(
+    "01-02 03:04"
+  );
   expect(formatRelative(at, at + 10_000)).toBe("刚刚");
   expect(formatRelative(at, at + 5 * 60_000)).toBe("5 分钟前");
   expect(formatRelative(at, at + 3 * 3600_000)).toBe("3 小时前");
   expect(formatRelative(at, at + 2 * 86400_000)).toBe("2 天前");
+});
+
+test("ActivityLog loads persisted history before in-memory entries and compacts changes", () => {
+  const log = new ActivityLog(4);
+  log.add({ atMs: 400, level: "warn", summary: "early" });
+  log.load([
+    { atMs: 100, level: "info", summary: "old-1" },
+    { atMs: 200, level: "info", summary: "old-2" },
+    { atMs: 300, level: "info", summary: "old-3" },
+    { atMs: 350, level: "info", summary: "old-4" },
+  ]);
+  expect(log.snapshot().map((e) => e.summary)).toEqual([
+    "old-2",
+    "old-3",
+    "old-4",
+    "early",
+  ]);
+  expect(log.list().map((e) => e.summary)).toEqual([
+    "early",
+    "old-4",
+    "old-3",
+    "old-2",
+  ]);
+  expect(
+    compactActivityChanges([
+      { direction: "pull", action: "create", path: "a.md" },
+      { direction: "pull", action: "update", path: "a.md" },
+      { direction: "pull", action: "update", path: "b.md" },
+      { direction: "pull", action: "update", path: "b.md" },
+      { direction: "pull", action: "create", path: "c.md" },
+      { direction: "pull", action: "delete", path: "c.md" },
+      { direction: "push", action: "update", path: "a.md" },
+    ])
+  ).toEqual([
+    { direction: "pull", action: "create", path: "a.md" },
+    { direction: "pull", action: "update", path: "b.md" },
+    { direction: "pull", action: "delete", path: "c.md" },
+    { direction: "push", action: "update", path: "a.md" },
+  ]);
 });

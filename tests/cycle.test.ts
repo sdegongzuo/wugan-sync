@@ -848,3 +848,86 @@ test("concurrent append-append across two devices auto-merges with zero conflict
   stateA.close();
   stateB.close();
 });
+
+test("CycleSummary reports push and pull file-level activity changes", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map([
+    ["notes/keep.md", "v1"],
+    ["notes/old.md", "move-me"],
+    ["notes/drop.md", "bye"],
+  ]);
+  const filesB = new Map<string, string>();
+  const diskA = syncDisk(filesA);
+  const diskB = syncDisk(filesB);
+  const stateA = await StateStore.open("cycle-activity-a");
+  const stateB = await StateStore.open("cycle-activity-b");
+  const a = await SyncEngine.open(remote, stateA, session, diskA);
+  const b = await SyncEngine.open(remote, stateB, session, diskB);
+  const cycleA = new Cycle(a, diskA);
+  const cycleB = new Cycle(b, diskB);
+
+  const pushDone: number[] = [];
+  const firstPush = await cycleA.run(new AbortController().signal, (p) => {
+    if (p.phase === "push" && p.done !== undefined) pushDone.push(p.done);
+  });
+  expect(pushDone).toContain(1);
+  expect(pushDone).toContain(2);
+  expect(pushDone[pushDone.length - 1]).toBe(3);
+  expect(firstPush.pushed).toBe(3);
+  expect(firstPush.changes).toEqual([
+    { direction: "push", action: "create", path: "notes/keep.md" },
+    { direction: "push", action: "create", path: "notes/old.md" },
+    { direction: "push", action: "create", path: "notes/drop.md" },
+  ]);
+
+  const firstPull = await cycleB.run(new AbortController().signal);
+  expect(firstPull.pulled).toBe(3);
+  expect(firstPull.changes).toEqual([
+    { direction: "pull", action: "create", path: "notes/keep.md" },
+    { direction: "pull", action: "create", path: "notes/old.md" },
+    { direction: "pull", action: "create", path: "notes/drop.md" },
+  ]);
+
+  filesA.set("notes/keep.md", "v2");
+  cycleA.notify("notes/keep.md");
+  filesA.set("notes/moved.md", "move-me");
+  filesA.delete("notes/old.md");
+  cycleA.notify("notes/moved.md", "notes/old.md");
+  filesA.delete("notes/drop.md");
+  cycleA.notify("notes/drop.md");
+
+  const secondPush = await cycleA.run(new AbortController().signal);
+  expect(secondPush.changes).toEqual([
+    {
+      direction: "push",
+      action: "rename",
+      from: "notes/old.md",
+      path: "notes/moved.md",
+    },
+    { direction: "push", action: "delete", path: "notes/drop.md" },
+    { direction: "push", action: "update", path: "notes/keep.md" },
+  ]);
+
+  const secondPull = await cycleB.run(new AbortController().signal);
+  expect(secondPull.pulled).toBe(3);
+  expect(secondPull.changes).toEqual([
+    {
+      direction: "pull",
+      action: "rename",
+      from: "notes/old.md",
+      path: "notes/moved.md",
+    },
+    { direction: "pull", action: "delete", path: "notes/drop.md" },
+    { direction: "pull", action: "update", path: "notes/keep.md" },
+  ]);
+
+  const idle = await cycleB.run(new AbortController().signal);
+  expect(idle.pushed).toBe(0);
+  expect(idle.pulled).toBe(0);
+  expect(idle.changes).toEqual([]);
+
+  stateA.close();
+  stateB.close();
+});

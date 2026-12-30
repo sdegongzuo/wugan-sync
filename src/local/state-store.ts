@@ -1,4 +1,10 @@
 import { parse } from "valibot";
+import {
+  ACTIVITY_LOG_LIMIT,
+  type ActivityEntry,
+  parseActivityLog,
+  trimActivityEntry,
+} from "../core/activity";
 import { normalizeSyncPath } from "../core/path";
 import { BlobRef, ConflictEntry, Op, OutboxEntry } from "../core/schema";
 import type { Seen } from "../core/vector";
@@ -30,6 +36,7 @@ type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
 export type SalvageState = { affected: string[]; oldSeqs: number[] };
+export type LastSyncRecord = { atMs: number; pushed: number; pulled: number };
 export type ScopeSkippedEntry = {
   materializedSha256: string | null;
   kind?: "put" | "delete" | "rename-source" | "rename-target";
@@ -320,6 +327,43 @@ export class StateStore {
       else m.delete("isolations");
     });
   }
+  async getActivityLog(): Promise<ActivityEntry[]> {
+    return parseActivityLog(await this.meta<unknown>("activityLog"));
+  }
+  setActivityLog(entries: ActivityEntry[]) {
+    const trimmed = entries
+      .slice(-ACTIVITY_LOG_LIMIT)
+      .map((entry) => trimActivityEntry(entry));
+    return write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      if (trimmed.length) m.put(trimmed, "activityLog");
+      else m.delete("activityLog");
+    });
+  }
+  async getLastSync(): Promise<LastSyncRecord | undefined> {
+    const raw = await this.meta<unknown>("lastSync");
+    if (typeof raw !== "object" || raw === null) return undefined;
+    const r = raw as Record<string, unknown>;
+    if (
+      typeof r.atMs !== "number" ||
+      !Number.isFinite(r.atMs) ||
+      typeof r.pushed !== "number" ||
+      !Number.isInteger(r.pushed) ||
+      r.pushed < 0 ||
+      typeof r.pulled !== "number" ||
+      !Number.isInteger(r.pulled) ||
+      r.pulled < 0
+    )
+      return undefined;
+    return { atMs: r.atMs, pushed: r.pushed, pulled: r.pulled };
+  }
+  setLastSync(value: LastSyncRecord | null) {
+    return write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      if (value) m.put(value, "lastSync");
+      else m.delete("lastSync");
+    });
+  }
   async snapshotTrusted() {
     return (await this.meta<string>("snapshotGuard")) === "strict-v1";
   }
@@ -515,6 +559,7 @@ export class StateStore {
         "credKey",
         "isolations",
         "syncLease",
+        "activityLog",
       ])
     );
   }
