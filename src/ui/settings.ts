@@ -221,6 +221,9 @@ class ExportConfigModal extends Modal {
   onOpen() {
     this.setTitle("导出配置（加密）");
     this.contentEl.createEl("p", {
+      text: "导出的是打开窗口时的设置草稿，包含尚未保存或验证的连接与范围设置，请核对后使用。",
+    });
+    this.contentEl.createEl("p", {
       text: "导出内容包含云存储 Access Key 等敏感凭据，默认需设置加密口令后生成。复制或下载到另一台设备的「导入配置」时需输入同一口令；不包含同步口令与本地密钥。",
     });
     const area = this.contentEl.createEl("textarea", {
@@ -507,6 +510,7 @@ export class SettingsTab extends PluginSettingTab {
     this.credentials = this.resolvedCredentials();
   }
   private testing = false;
+  private reopen = false;
   private scopeRulesOpen = false;
   private syncSecrets() {
     const store = keychain(this.app);
@@ -721,7 +725,9 @@ export class SettingsTab extends PluginSettingTab {
     this.actions
       .applyScope({ ...this.draft })
       .then(() => {
-        this.resetDraft();
+        Object.assign(this.draft, scopeSettings(this.actions.settings));
+        this.draft.confirmIncomingDeletes =
+          this.actions.settings.confirmIncomingDeletes;
         this.refresh();
       })
       .catch((err: unknown) => {
@@ -883,7 +889,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "同步范围 · 应用",
-        desc: "保存后立即生效，并把云端已存在且重新放行的文件补回本机。",
+        desc: "修改范围后请保存范围设置以生效。保存后会补回云端已存在且重新放行的文件。",
         render: (setting) => {
           setting.addButton((b) =>
             b.setButtonText("保存范围设置").onClick(() => this.saveScope())
@@ -903,7 +909,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "端到端加密",
-        desc: "首次连接空桶将创建加密仓库并开始双向同步。请妥善保存口令，遗失无法恢复。",
+        desc: "连接配置修改后请保存并解锁以生效。首次连接空桶将创建加密仓库并开始双向同步。请妥善保存口令，遗失无法恢复。",
         render: (setting) => {
           setting.addButton((b) =>
             b
@@ -962,11 +968,15 @@ export class SettingsTab extends PluginSettingTab {
   }
   display() {
     this.scopeRulesOpen = false;
-    this.resetDraft();
+    if (this.reopen) {
+      this.reopen = false;
+      this.resetDraft();
+    }
     this.renderLegacy();
   }
   hide() {
     this.scopeRulesOpen = false;
+    this.reopen = true;
     super.hide();
   }
   private renderLegacy() {

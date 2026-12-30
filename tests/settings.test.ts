@@ -33,32 +33,120 @@ const collapsibleKeys = [
   "mobileMaxAttachmentMb",
 ];
 
-function createTab() {
+function createTab(app = { appId: "vault-test" } as unknown as App) {
   const settings = publicSettings({});
   const update = vi.fn();
-  const tab = new SettingsTab(
-    { appId: "vault-test" } as unknown as App,
-    {} as Plugin,
-    {
-      settings,
-      credentials: { accessKeyId: "", secretAccessKey: "" },
-      desktop: true,
-      isLocked: () => false,
-      statusSummary: () => "已同步",
-      testConnection: async () => ({ ok: true, message: "ok" }),
-      enable: async () => {},
-      applyScope: async () => {},
-      changePassword: () => {},
-      lock: async () => {},
-      clean: () => {},
-      clearIsolationBlock: async () => {},
-      resetLocalIndex: async () => {},
-      unbindRemote: async () => {},
-    }
-  );
+  const tab = new SettingsTab(app, {} as Plugin, {
+    settings,
+    credentials: { accessKeyId: "", secretAccessKey: "" },
+    desktop: true,
+    isLocked: () => false,
+    statusSummary: () => "已同步",
+    testConnection: async () => ({ ok: true, message: "ok" }),
+    enable: async () => {},
+    applyScope: async () => {},
+    changePassword: () => {},
+    lock: async () => {},
+    clean: () => {},
+    clearIsolationBlock: async () => {},
+    resetLocalIndex: async () => {},
+    unbindRemote: async () => {},
+  });
   (tab as unknown as { update: () => void }).update = update;
   return { tab, update };
 }
+
+test("saving scope and reopening settings preserve the edited credential pair", async () => {
+  const secrets = new Map<string, string>();
+  const setSecret = vi.fn((id: string, value: string) =>
+    secrets.set(id, value)
+  );
+  const app = {
+    appId: "vault-test",
+    secretStorage: {
+      getSecret: (id: string) => secrets.get(id) ?? null,
+      setSecret,
+    },
+  } as unknown as App;
+  const { tab } = createTab(app);
+  const internal = tab as unknown as {
+    draft: { endpoint: string };
+    actions: { credentials: { accessKeyId: string; secretAccessKey: string } };
+    saveScope: () => void;
+    resolvedCredentials: () => { accessKeyId: string; secretAccessKey: string };
+    renderLegacy: () => void;
+  };
+  internal.actions.credentials = {
+    accessKeyId: "old-id",
+    secretAccessKey: "old-secret",
+  };
+  secrets.set("new-id-ref", "new-id");
+  secrets.set("new-secret-ref", "new-secret");
+  tab.setControlValue("accessKeyId", "new-id-ref");
+  tab.setControlValue("secretAccessKey", "new-secret-ref");
+  internal.draft.endpoint = "https://new.example";
+  internal.renderLegacy = vi.fn();
+  internal.saveScope();
+  await Promise.resolve();
+  tab.display();
+  expect(internal.draft.endpoint).toBe("https://new.example");
+  expect(internal.resolvedCredentials()).toEqual({
+    accessKeyId: "new-id",
+    secretAccessKey: "new-secret",
+  });
+  expect(setSecret).not.toHaveBeenCalled();
+});
+
+test("closing and reopening restores active credentials over stale fixed secrets", () => {
+  const secrets = new Map<string, string>();
+  const setSecret = vi.fn((id: string, value: string) =>
+    secrets.set(id, value)
+  );
+  const app = {
+    appId: "vault-test",
+    secretStorage: {
+      getSecret: (id: string) => secrets.get(id) ?? null,
+      setSecret,
+    },
+  } as unknown as App;
+  const { tab } = createTab(app);
+  const internal = tab as unknown as {
+    draft: { endpoint: string; ignorePrefixes: string[] };
+    actions: {
+      settings: { endpoint: string; ignorePrefixes: string[] };
+      credentials: { accessKeyId: string; secretAccessKey: string };
+    };
+    resolvedCredentials: () => { accessKeyId: string; secretAccessKey: string };
+    renderLegacy: () => void;
+  };
+  internal.renderLegacy = vi.fn();
+  internal.draft.endpoint = "https://unsaved.example";
+  tab.setControlValue("accessKeyId", "unsaved-ref");
+  tab.hide();
+  internal.actions.settings = {
+    ...internal.actions.settings,
+    endpoint: "https://current.example",
+    ignorePrefixes: ["external"],
+  };
+  internal.actions.credentials = {
+    accessKeyId: "current-id",
+    secretAccessKey: "current-secret",
+  };
+  secrets.set("wugan-vaulttest-access-key-id", "other-id");
+  secrets.set("wugan-vaulttest-secret-access-key", "other-secret");
+  tab.display();
+  expect(internal.draft.endpoint).toBe("https://current.example");
+  expect(internal.draft.ignorePrefixes).toEqual(["external"]);
+  expect(internal.resolvedCredentials()).toEqual(internal.actions.credentials);
+  expect(setSecret).toHaveBeenCalledWith(
+    "wugan-vaulttest-access-key-id",
+    "current-id"
+  );
+  expect(setSecret).toHaveBeenCalledWith(
+    "wugan-vaulttest-secret-access-key",
+    "current-secret"
+  );
+});
 
 function visible(item: { visible?: boolean | (() => boolean) }) {
   if (typeof item.visible === "function") return item.visible();
