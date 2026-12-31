@@ -201,6 +201,7 @@ import {
   readAdmission,
 } from "../src/sync/admission-io";
 import { type Disk, SyncEngine } from "../src/sync/engine";
+import { joinEpoch } from "../src/sync/engine-join";
 import {
   freezeEpochCutover,
   peekEpochCutoverIndex,
@@ -219,7 +220,12 @@ import {
   EpochJoinWizardModal,
   EpochSweepWizardModal,
 } from "../src/ui/epoch-security-modal";
-import { activateCutover, memDisk, setupE1Vault } from "./epoch-round2-helpers";
+import {
+  activateCutover,
+  memDisk,
+  openFreshE2Device,
+  setupE1Vault,
+} from "./epoch-round2-helpers";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -737,8 +743,10 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
   }, 180_000);
 
   it("P1-2 重启后导入新卡并在 join 模态输入旧凭据完整恢复（含旧 commit 已清扫分支）", async () => {
-    for (const swept of [false, true]) {
-      const label = swept ? "swept" : "present";
+    for (const mode of ["present", "swept", "skip"]) {
+      const swept = mode !== "present";
+      const skip = mode === "skip";
+      const label = mode;
       const pwE1 = "pw-r5-rst-" + label + "-e1";
       const pwE2 = "pw-r5-rst-" + label + "-e2";
       const v = await setupE1Vault(pwE1);
@@ -774,6 +782,19 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
       expect(row.commitBytes).toBeTruthy();
       const cdev = await cleanCutoverDevice(v, "rst-" + label);
       const act = await activateCutover(cdev, pwE2);
+      let target = act;
+      let wrongSession: typeof v.session | undefined;
+      const targetPassword = skip ? "pw-r6-e3" : pwE2;
+      if (skip) {
+        const e2 = await openFreshE2Device(v.remote, act.finalCardJson, pwE2);
+        wrongSession = e2.session;
+        e2.disk.files.delete("doc.md");
+        await e2.engine.change({ kind: "delete", path: "doc.md" });
+        target = await activateCutover(
+          { ...e2, remote: v.remote, password: pwE2 },
+          targetPassword
+        );
+      }
       const ck = commitKeyFor(v.engine.deviceId, row.seq, v.session.epochId);
       expect(await v.remote.get(ck)).toBeTruthy();
       if (swept) {
@@ -793,15 +814,15 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
       const uE2 = await unlockVaultV2({
         remote: v.remote,
         state: st,
-        password: pwE2,
-        recoveryCard: act.finalCardJson,
+        password: targetPassword,
+        recoveryCard: target.finalCardJson,
       });
-      expect(uE2.session.epoch).toBe(2);
+      expect(uE2.session.epoch).toBe(skip ? 3 : 2);
       await proto.enterEpochAfterAuth.call(c, {
         remote: v.remote,
         session: uE2.session,
-        password: pwE2,
-        cardSkEncoded: act.skE,
+        password: targetPassword,
+        cardSkEncoded: target.skE,
         explicitJoin: true,
       });
       const joinModal = h.modals.find(
@@ -814,6 +835,33 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
         if (key === ck) ckGets++;
         return origGet(key, opts);
       }) as typeof v.remote.get;
+      if (skip) {
+        const writes = trackWrites(v.remote);
+        const engine = await SyncEngine.open(
+          v.remote,
+          st,
+          uE2.session,
+          v.disk as unknown as Disk,
+          false
+        );
+        await expect(
+          joinEpoch({
+            engine,
+            password: targetPassword,
+            secretKeyEncoded: target.skE,
+            priorSession: wrongSession,
+          })
+        ).rejects.toThrow("来源纪元");
+        expect(await st.outbox()).toEqual(rows);
+        textControl("旧纪元口令").change(pwE2);
+        textControl("旧纪元 Secret Key").change(act.skE);
+        buttonControl("开始 / 继续数据对账").click();
+        await waitIdle(joinModal as unknown, 120000);
+        expect(startCalls).toBe(0);
+        expect(writes).toEqual({ put: 0, append: 0, del: 0 });
+        expect(await st.outbox()).toEqual(rows);
+        expect(await st.getMeta("epochJoinMarker")).toBeUndefined();
+      }
       textControl("旧纪元口令").change(pwE1);
       textControl("旧纪元 Secret Key").change(oldSk!);
       buttonControl("开始 / 继续数据对账").click();
@@ -830,6 +878,11 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
       expect(ckGets).toBe(0);
       expect(await st.getMeta("epochReadyForSync")).toBeTruthy();
       expect(await st.outbox()).toHaveLength(0);
+      if (skip) {
+        expect(st.files.has("doc.md")).toBe(false);
+        expect(v.disk.files.has("doc.md")).toBe(false);
+        continue;
+      }
       expect(st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(dB));
       expect(decode(v.disk.files.get("doc.md")!.data)).toBe(
         "B-restart-" + label

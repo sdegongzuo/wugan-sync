@@ -395,6 +395,18 @@ async function publishChunk(
     ...(ops.length ? { ops } : {}),
     commitSent: false,
     gcEpoch,
+    ...(engine.session.protocolVersion === 2
+      ? {
+          source: {
+            vaultId: engine.session.vaultId,
+            epoch: engine.session.epoch ?? 1,
+            ...(engine.session.epochId
+              ? { epochId: engine.session.epochId }
+              : {}),
+            deviceId: engine.deviceId,
+          },
+        }
+      : {}),
     ...(joinPermit
       ? {
           joinTxId: joinPermit.txId,

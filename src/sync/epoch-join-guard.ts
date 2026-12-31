@@ -7,6 +7,7 @@ export const EPOCH_JOIN_BOX_META_KEY = "epochJoinTxBox";
 export const EPOCH_JOIN_MARKER_META_KEY = "epochJoinMarker";
 export const RETAINED_UNRECOVERED_META_KEY = "retainedUnrecoveredConflicts";
 export const EPOCH_JOIN_RECEIPTS_META_KEY = "epochJoinReceipts";
+export const EPOCH_JOIN_PLAN_INDEX_KEY = "epochJoinPlanIndexV1" as const;
 export const EPOCH_FRESH_INIT_MARKER_META_KEY = "epochFreshInitMarker";
 export const EPOCH_READY_FOR_SYNC_META_KEY = "epochReadyForSync";
 

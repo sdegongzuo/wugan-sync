@@ -664,179 +664,239 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
   }, 240_000);
 
-  it("P1-1 真实 UI 保全切钥：本地删除已跟踪文件、清空/新建零字节文件均可完成 join", async () => {
-    const pwE1 = "pw-r5-p11-ui-e1";
-    const pwE2 = "pw-r5-p11-ui-e2";
-    const v = await setupE1Vault(pwE1);
-    const A = utf8("P11-A");
-    const D = utf8("P11-DEL");
-    const C = utf8("P11-CLEAR");
-    v.disk.files.set("doc.md", { data: A, mtimeMs: 1 });
-    await v.engine.push("doc.md", A, 1);
-    v.disk.files.set("del.md", { data: D, mtimeMs: 2 });
-    await v.engine.push("del.md", D, 2);
-    v.disk.files.set("clear.md", { data: C, mtimeMs: 3 });
-    await v.engine.push("clear.md", C, 3);
-    let loopRejected = false;
-    for (let i = 0; i < 400 && !loopRejected; i++) {
-      const data = utf8("p11-seed-" + i);
+  it.each(["original", "edited", "restart"])(
+    "真实 UI 保全切钥、删除确认与零字节 %s",
+    async (mode) => {
+      const pwE1 = "pw-r5-p11-ui-e1";
+      const pwE2 = "pw-r5-p11-ui-e2";
+      const v = await setupE1Vault(pwE1);
+      const A = utf8("P11-A");
+      const D = utf8("P11-DEL");
+      const C = utf8("P11-CLEAR");
+      v.disk.files.set("doc.md", { data: A, mtimeMs: 1 });
+      await v.engine.push("doc.md", A, 1);
+      v.disk.files.set("del.md", { data: D, mtimeMs: 2 });
+      await v.engine.push("del.md", D, 2);
+      v.disk.files.set("clear.md", { data: C, mtimeMs: 3 });
+      await v.engine.push("clear.md", C, 3);
+      let loopRejected = false;
+      for (let i = 0; i < 400 && !loopRejected; i++) {
+        const data = utf8("p11-seed-" + i);
+        try {
+          await v.engine.push("seed-" + i + ".md", data, 2000 + i);
+          v.disk.files.set("seed-" + i + ".md", {
+            data,
+            mtimeMs: 2000 + i,
+          });
+        } catch (err) {
+          expect(err).toBeInstanceOf(AdmissionSoftLimitReservedError);
+          loopRejected = true;
+        }
+      }
+      expect(loopRejected).toBe(true);
+      const B = utf8("P11-B");
+      const empty = new Uint8Array(0);
+      const emptySha = await sha256(empty);
+      v.disk.files.set("doc.md", { data: B, mtimeMs: 9001 });
+      v.disk.files.delete("del.md");
+      v.disk.files.set("clear.md", { data: empty, mtimeMs: 9002 });
+      v.disk.files.set("empty.md", { data: empty, mtimeMs: 9003 });
+      let rejected = false;
       try {
-        await v.engine.push("seed-" + i + ".md", data, 2000 + i);
-        v.disk.files.set("seed-" + i + ".md", {
-          data,
-          mtimeMs: 2000 + i,
-        });
+        await v.engine.push("doc.md", B, 9001);
       } catch (err) {
         expect(err).toBeInstanceOf(AdmissionSoftLimitReservedError);
-        loopRejected = true;
+        rejected = true;
       }
-    }
-    expect(loopRejected).toBe(true);
-    const B = utf8("P11-B");
-    const empty = new Uint8Array(0);
-    const emptySha = await sha256(empty);
-    v.disk.files.set("doc.md", { data: B, mtimeMs: 9001 });
-    v.disk.files.delete("del.md");
-    v.disk.files.set("clear.md", { data: empty, mtimeMs: 9002 });
-    v.disk.files.set("empty.md", { data: empty, mtimeMs: 9003 });
-    let rejected = false;
-    try {
-      await v.engine.push("doc.md", B, 9001);
-    } catch (err) {
-      expect(err).toBeInstanceOf(AdmissionSoftLimitReservedError);
-      rejected = true;
-    }
-    expect(rejected).toBe(true);
-    expect(await v.st.outbox()).toHaveLength(0);
-    trustedDisk(v.disk);
-    const c = makeC(v.st, v.disk, v.engine);
-    let handedOff = false;
-    let startCalls = 0;
-    let currentSession: VaultSession = v.session;
-    c.start = async () => {
-      startCalls++;
-      c.locked = false;
-      c.explicitUserLock = false;
-      c.scheduler = { start: () => {}, stop: async () => {} };
-    };
-    const runTask = proto.makeEpochRunTask.call(c, {
-      remote: v.remote,
-      session: () => currentSession,
-      shouldAutoStart: () => !handedOff,
-    });
-    const modal = new EpochCutoverWizardModal({} as never, {
-      remote: v.remote,
-      state: v.st,
-      getSession: () => currentSession,
-      runTask,
-      verifyLocalClean: (sig, preserve) =>
-        proto.c7LocalScanAndSync.call(c, v.engine, sig, preserve),
-      onActivated: async (nextSession: VaultSession) => {
-        handedOff = true;
-        currentSession = nextSession;
-        await proto.enterEpochAfterAuth.call(c, {
-          remote: v.remote,
-          session: nextSession,
-          priorSession: v.session,
-          existingOwner: c.manual,
-        });
-      },
-    });
-    await (modal as unknown as { init: () => Promise<void> }).init();
-    for (let i = 0; i < 300; i++) {
-      if (
-        h.controls.some(
-          (x) =>
-            x.kind === "button" &&
-            String(x.label).includes("生成新纪元密钥草稿")
+      expect(rejected).toBe(true);
+      expect(await v.st.outbox()).toHaveLength(0);
+      trustedDisk(v.disk);
+      const c = makeC(v.st, v.disk, v.engine);
+      let handedOff = false;
+      let startCalls = 0;
+      let currentSession: VaultSession = v.session;
+      c.start = async () => {
+        startCalls++;
+        c.locked = false;
+        c.explicitUserLock = false;
+        c.scheduler = { start: () => {}, stop: async () => {} };
+      };
+      const runTask = proto.makeEpochRunTask.call(c, {
+        remote: v.remote,
+        session: () => currentSession,
+        shouldAutoStart: () => !handedOff,
+      });
+      const modal = new EpochCutoverWizardModal({} as never, {
+        remote: v.remote,
+        state: v.st,
+        getSession: () => currentSession,
+        runTask,
+        verifyLocalClean: (sig, preserve) =>
+          proto.c7LocalScanAndSync.call(c, v.engine, sig, preserve),
+        onActivated: async (nextSession: VaultSession) => {
+          handedOff = true;
+          currentSession = nextSession;
+          await proto.enterEpochAfterAuth.call(c, {
+            remote: v.remote,
+            session: nextSession,
+            priorSession: v.session,
+            existingOwner: c.manual,
+          });
+        },
+      });
+      await (modal as unknown as { init: () => Promise<void> }).init();
+      for (let i = 0; i < 300; i++) {
+        if (
+          h.controls.some(
+            (x) =>
+              x.kind === "button" &&
+              String(x.label).includes("生成新纪元密钥草稿")
+          )
         )
-      )
-        break;
-      await sleep(15);
-    }
-    toggleControl("容量接近软限保全切钥").set(true);
-    textControl("新同步口令").change(pwE2);
-    textControl("确认新口令").change(pwE2);
-    toggleControl("我已理解撤销范围").set(true);
-    buttonControl("生成新纪元密钥草稿").click();
-    await waitIdle(modal as unknown, 60000);
-    const recModal = modal as unknown as Record<string, unknown>;
-    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
-      "draft"
-    );
-    const draft = recModal.draft as { secretKeyEncoded?: string } | undefined;
-    const skE = draft?.secretKeyEncoded;
-    expect(skE).toBeTruthy();
-    const preserve = await v.st.getMeta<{
-      entries: {
-        path: string;
-        deleted?: boolean;
-        localSize: number;
-        localBytesBase64: string;
-      }[];
-    }>(CAPACITY_C7_PRESERVE_META_KEY);
-    expect(preserve).toBeTruthy();
-    const delEntry = preserve!.entries.find((e) => e.path === "del.md");
-    expect(delEntry?.deleted).toBe(true);
-    expect(delEntry?.localSize).toBe(0);
-    expect(delEntry?.localBytesBase64).toBe("");
-    const clearEntry = preserve!.entries.find((e) => e.path === "clear.md");
-    expect(clearEntry?.localSize).toBe(0);
-    expect(clearEntry?.localBytesBase64).toBe("");
-    const emptyEntry = preserve!.entries.find((e) => e.path === "empty.md");
-    expect(emptyEntry?.localSize).toBe(0);
-    expect(emptyEntry?.localBytesBase64).toBe("");
-    toggleControl("已离线保存上述 SK_E 与 Recovery Key").set(true);
-    buttonControl("冻结旧纪元并构建认证新根").click();
-    await waitIdle(modal as unknown, 120000);
-    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
-      "final-card"
-    );
-    const fp = String(recModal.fingerprint ?? "");
-    expect(fp.length).toBe(16);
-    textControl("回填 16 位指纹核对").change(fp);
-    toggleControl("我已离线备份最终恢复卡").set(true);
-    buttonControl("确认最终恢复卡，进入撤销提交确认").click();
-    await waitIdle(modal as unknown, 60000);
-    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("c8");
-    toggleControl("我已确认上述 C8 前置条件与不可逆后果").set(true);
-    buttonControl("提交撤销并发送激活（不可逆）").click();
-    await waitIdle(modal as unknown, 120000);
-    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("done");
-    const joinModal = h.modals.find((m) => m instanceof EpochJoinWizardModal) as
-      | EpochJoinWizardModal
-      | undefined;
-    expect(joinModal).toBeTruthy();
-    (joinModal as unknown as { render: () => void }).render();
-    textControl("加入恢复卡对应的新密码").change(pwE2);
-    textControl("新 Secret Key").change(String(skE));
-    buttonControl("开始 / 继续数据对账").click();
-    await waitIdle(joinModal as unknown, 120000);
-    const jrec = joinModal as unknown as Record<string, unknown>;
-    const pending = Array.isArray(jrec.pendingDeletes)
-      ? (jrec.pendingDeletes as string[])
-      : [];
-    if (pending.length > 0) {
-      expect(pending).toContain("del.md");
-      toggleControl("我已核对并确认执行上述批量删除").set(true);
-      buttonControl("确认删除并完成对账").click();
+          break;
+        await sleep(15);
+      }
+      toggleControl("容量接近软限保全切钥").set(true);
+      textControl("新同步口令").change(pwE2);
+      textControl("确认新口令").change(pwE2);
+      toggleControl("我已理解撤销范围").set(true);
+      buttonControl("生成新纪元密钥草稿").click();
+      await waitIdle(modal as unknown, 60000);
+      const recModal = modal as unknown as Record<string, unknown>;
+      expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
+        "draft"
+      );
+      const draft = recModal.draft as { secretKeyEncoded?: string } | undefined;
+      const skE = draft?.secretKeyEncoded;
+      expect(skE).toBeTruthy();
+      const preserve = await v.st.getMeta<{
+        entries: {
+          path: string;
+          deleted?: boolean;
+          localSize: number;
+          localBytesBase64: string;
+        }[];
+      }>(CAPACITY_C7_PRESERVE_META_KEY);
+      expect(preserve).toBeTruthy();
+      const delEntry = preserve!.entries.find((e) => e.path === "del.md");
+      expect(delEntry?.deleted).toBe(true);
+      expect(delEntry?.localSize).toBe(0);
+      expect(delEntry?.localBytesBase64).toBe("");
+      const clearEntry = preserve!.entries.find((e) => e.path === "clear.md");
+      expect(clearEntry?.localSize).toBe(0);
+      expect(clearEntry?.localBytesBase64).toBe("");
+      const emptyEntry = preserve!.entries.find((e) => e.path === "empty.md");
+      expect(emptyEntry?.localSize).toBe(0);
+      expect(emptyEntry?.localBytesBase64).toBe("");
+      toggleControl("已离线保存上述 SK_E 与 Recovery Key").set(true);
+      buttonControl("冻结旧纪元并构建认证新根").click();
+      await waitIdle(modal as unknown, 120000);
+      expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
+        "final-card"
+      );
+      const later = utf8("C-after-freeze");
+      if (mode !== "original") {
+        v.disk.files.set("doc.md", { data: later, mtimeMs: 10001 });
+        v.disk.files.set("del.md", { data: later, mtimeMs: 10002 });
+        v.disk.files.delete("clear.md");
+      }
+      const fp = String(recModal.fingerprint ?? "");
+      expect(fp.length).toBe(16);
+      textControl("回填 16 位指纹核对").change(fp);
+      toggleControl("我已离线备份最终恢复卡").set(true);
+      buttonControl("确认最终恢复卡，进入撤销提交确认").click();
+      await waitIdle(modal as unknown, 60000);
+      expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("c8");
+      toggleControl("我已确认上述 C8 前置条件与不可逆后果").set(true);
+      buttonControl("提交撤销并发送激活（不可逆）").click();
+      await waitIdle(modal as unknown, 120000);
+      expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
+        "done"
+      );
+      if (mode === "restart") {
+        const appId = v.st.vaultAppId;
+        v.st.close();
+        v.st = await StateStore.open(appId);
+        const restarted = makeC(v.st, v.disk, undefined);
+        restarted.start = c.start;
+        h.modals.length = 0;
+        await proto.enterEpochAfterAuth.call(restarted, {
+          remote: v.remote,
+          session: currentSession,
+          password: pwE2,
+          cardSkEncoded: skE,
+          explicitJoin: true,
+        });
+      }
+      const joinModal = h.modals.find(
+        (m) => m instanceof EpochJoinWizardModal
+      ) as EpochJoinWizardModal | undefined;
+      expect(joinModal).toBeTruthy();
+      (joinModal as unknown as { render: () => void }).render();
+      textControl("加入恢复卡对应的新密码").change(pwE2);
+      textControl("新 Secret Key").change(String(skE));
+      buttonControl("开始 / 继续数据对账").click();
       await waitIdle(joinModal as unknown, 120000);
-    }
-    for (let i = 0; i < 6000 && startCalls === 0; i++) await sleep(15);
-    expect(
-      startCalls,
-      "status=" + String(jrec.status) + " notices=" + JSON.stringify(h.notices)
-    ).toBeGreaterThan(0);
-    expect(await v.st.getMeta("epochReadyForSync")).toBeTruthy();
-    expect(v.disk.files.get("doc.md")?.data).toEqual(B);
-    expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(B));
-    expect(v.disk.files.has("del.md")).toBe(false);
-    expect(v.st.files.get("del.md")).toBeUndefined();
-    expect(v.disk.files.get("clear.md")?.data.length).toBe(0);
-    expect(v.st.files.get("clear.md")?.blob.plainSha256).toBe(emptySha);
-    expect(v.disk.files.get("empty.md")?.data.length).toBe(0);
-    expect(v.st.files.get("empty.md")?.blob.plainSha256).toBe(emptySha);
-    expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
-    expect(await v.st.outbox()).toHaveLength(0);
-  }, 300_000);
+      const jrec = joinModal as unknown as Record<string, unknown>;
+      const pending = Array.isArray(jrec.pendingDeletes)
+        ? (jrec.pendingDeletes as string[])
+        : [];
+      if (pending.length > 0) {
+        expect(pending).toContain(mode === "original" ? "del.md" : "clear.md");
+        toggleControl("我已核对并确认执行上述批量删除").set(true);
+        buttonControl("确认删除并完成对账").click();
+        await waitIdle(joinModal as unknown, 120000);
+      }
+      for (let i = 0; i < 6000 && startCalls === 0; i++) await sleep(15);
+      expect(
+        startCalls,
+        "status=" +
+          String(jrec.status) +
+          " notices=" +
+          JSON.stringify(h.notices)
+      ).toBeGreaterThan(0);
+      expect(await v.st.getMeta("epochReadyForSync")).toBeTruthy();
+      if (mode !== "original") {
+        expect(v.disk.files.get("doc.md")?.data).toEqual(later);
+        expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(
+          await sha256(later)
+        );
+        expect(v.disk.files.get("del.md")?.data).toEqual(later);
+        expect(v.st.files.get("del.md")?.blob.plainSha256).toBe(
+          await sha256(later)
+        );
+        expect(v.st.files.has("clear.md")).toBe(false);
+        const retained = await v.st.getMeta<
+          {
+            path: string;
+            inlineBytesBase64?: string;
+            copyInlineBase64?: string;
+          }[]
+        >("retainedUnrecoveredConflicts");
+        expect(
+          retained?.find((r) => r.path === "doc.md")?.inlineBytesBase64
+        ).toBe(
+          preserve!.entries.find((e) => e.path === "doc.md")?.localBytesBase64
+        );
+        expect(
+          retained?.find((r) => r.path === "del.md")?.copyInlineBase64
+        ).toBeTruthy();
+        expect(
+          await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)
+        ).toBeUndefined();
+        return;
+      }
+      expect(v.disk.files.get("doc.md")?.data).toEqual(B);
+      expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(B));
+      expect(v.disk.files.has("del.md")).toBe(false);
+      expect(v.st.files.get("del.md")).toBeUndefined();
+      expect(v.disk.files.get("clear.md")?.data.length).toBe(0);
+      expect(v.st.files.get("clear.md")?.blob.plainSha256).toBe(emptySha);
+      expect(v.disk.files.get("empty.md")?.data.length).toBe(0);
+      expect(v.st.files.get("empty.md")?.blob.plainSha256).toBe(emptySha);
+      expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
+      expect(await v.st.outbox()).toHaveLength(0);
+    },
+    300_000
+  );
 });

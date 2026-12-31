@@ -199,6 +199,14 @@ export const OutboxEntry = v.pipe(
     createdAtMs: int(),
     gcEpoch: v.optional(int(0)),
     joinTxId: v.optional(id),
+    source: v.optional(
+      v.strictObject({
+        vaultId: id,
+        epoch: int(1),
+        epochId: v.optional(id),
+        deviceId: id,
+      })
+    ),
     fixedBase: v.optional(v.boolean()),
     fixedSeen: v.optional(v.record(v.string(), int(0))),
   }),

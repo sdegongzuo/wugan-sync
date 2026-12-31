@@ -900,7 +900,7 @@ export class EpochJoinWizardModal extends Modal {
               "当前入口不支持旧纪元只读取证，请先恢复旧纪元会话后再继续"
             );
           if (!this.oldPw.trim())
-            throw new Error("只读取证上一纪元需要输入旧纪元口令");
+            throw new Error("请提供本机同步基线所属纪元的口令");
           const derived = await this.deps.derivePriorSession({
             password: this.oldPw,
             ...(this.oldSk.trim() ? { secretKeyText: this.oldSk.trim() } : {}),
@@ -981,7 +981,7 @@ export class EpochJoinWizardModal extends Modal {
         });
       if (!this.deps.priorSession && !this.derivedPriorSession) {
         contentEl.createEl("p", {
-          text: "若本机缺少旧纪元会话（例如重启后导入新恢复卡），但上次 join 前已有已 admit 未落账 Outbox 或已安装旧事务，则需输入旧纪元凭据做只读取证：只校验旧包裹、旧纪元段 MAC 与本地已钉扎历史，用于核验旧 Outbox/commit，不会回退 pin、不安装旧纪元会话，也不允许旧纪元远端写入。",
+          text: "若本机缺少旧纪元会话（例如重启后导入新恢复卡），但上次 join 前已有已 admit 未落账 Outbox 或已安装旧事务，则需输入本机同步基线所属纪元的凭据做只读取证（可能跨过多个纪元）：只校验旧包裹、旧纪元段 MAC 与本地已钉扎历史，用于核验旧 Outbox/commit，不会回退 pin、不安装旧纪元会话，也不允许旧纪元远端写入。",
         });
         new Setting(contentEl)
           .setName("旧纪元口令（仅旧会话缺失时的只读取证）")

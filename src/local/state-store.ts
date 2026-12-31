@@ -94,6 +94,33 @@ export type EpochReadyForSync = {
   epochId: string;
   rootRecordSha256: string;
 };
+export const EPOCH_LOCAL_SOURCE_META_KEY = "epochLocalSourceV1" as const;
+export type EpochLocalSource = {
+  v: 1;
+  vaultId: string;
+  genesisSha256: string;
+  epoch: number;
+  epochId: string | null;
+  rootRecordSha256: string | null;
+  deviceId: string | null;
+  recordedAtMs: number;
+};
+export function isEpochLocalSource(v: unknown): v is EpochLocalSource {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Partial<EpochLocalSource>;
+  return (
+    o.v === 1 &&
+    typeof o.vaultId === "string" &&
+    typeof o.genesisSha256 === "string" &&
+    typeof o.epoch === "number" &&
+    Number.isSafeInteger(o.epoch) &&
+    o.epoch >= 1 &&
+    (o.epochId === null || typeof o.epochId === "string") &&
+    (o.rootRecordSha256 === null || typeof o.rootRecordSha256 === "string") &&
+    (o.deviceId === null || typeof o.deviceId === "string") &&
+    typeof o.recordedAtMs === "number"
+  );
+}
 
 // 游标 map 单调合并：offset 只增不减；同 offset 链哈希冲突或 bootstrap 哈希不符直接拒绝
 export function mergeAdmissionCursorMaps(
@@ -1010,7 +1037,34 @@ export class StateStore {
               ? { chainHistory: sortedChain }
               : {}),
           };
-          store.put(next, "v2VaultPin");
+          const rDevice = store.get("deviceId");
+          rDevice.onsuccess = () => {
+            const rSource = store.get("epochLocalSourceV1");
+            rSource.onsuccess = () => {
+              const advanced =
+                !!existing &&
+                input.epoch !== undefined &&
+                input.epoch > (existing.epoch ?? 1);
+              if (advanced && !isEpochLocalSource(rSource.result)) {
+                const dev =
+                  typeof rDevice.result === "string" ? rDevice.result : null;
+                store.put(
+                  {
+                    v: 1,
+                    vaultId: existing.vaultId,
+                    genesisSha256: existing.genesisSha256,
+                    epoch: existing.epoch ?? 1,
+                    epochId: existing.epochId ?? null,
+                    rootRecordSha256: existing.rootRecordSha256 ?? null,
+                    deviceId: dev,
+                    recordedAtMs: Date.now(),
+                  } satisfies EpochLocalSource,
+                  EPOCH_LOCAL_SOURCE_META_KEY
+                );
+              }
+              store.put(next, "v2VaultPin");
+            };
+          };
         };
       };
     });

@@ -42,7 +42,12 @@ import {
   withUnlockedMasterV2,
   wrapChainOriginHex,
 } from "../crypto/two-secret";
-import type { StateStore, V2VaultPin } from "../local/state-store";
+import {
+  EPOCH_LOCAL_SOURCE_META_KEY,
+  isEpochLocalSource,
+  type StateStore,
+  type V2VaultPin,
+} from "../local/state-store";
 import {
   type BucketVersioning,
   checkAbort,
@@ -55,6 +60,7 @@ import {
   readAdmission,
   verifyEpochRotateAdmissionBinding,
 } from "./admission-io";
+import { EPOCH_JOIN_MARKER_META_KEY } from "./epoch-join-guard";
 import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import type { VaultSession } from "./vault";
 
@@ -931,9 +937,8 @@ export async function derivePriorSessionForJoin(args: {
   const targetEpoch = targetSession.epoch ?? 1;
   if (targetEpoch < 2 || !targetSession.epochId)
     throw new PriorSessionUnavailableError(
-      "当前不是已认证的 E2+ 新纪元会话，无法只读取证上一纪元"
+      "当前不是已认证的 E2+ 新纪元会话，无法只读取证旧纪元"
     );
-  const oldEpoch = targetEpoch - 1;
   const stLatest = await readEffectiveV2(remote, signal);
   if (!stLatest) throw new PriorSessionUnavailableError("远端缺少 v2 创世对象");
   if (
@@ -950,6 +955,25 @@ export async function derivePriorSessionForJoin(args: {
     throw new PriorSessionUnavailableError(
       "仅支持 append-log 仓库的旧纪元只读取证"
     );
+  const src = await state.getMeta<unknown>(EPOCH_LOCAL_SOURCE_META_KEY);
+  if (
+    !isEpochLocalSource(src) ||
+    src.vaultId !== stLatest.vaultId ||
+    src.genesisSha256 !== stLatest.genesisSha256 ||
+    src.epoch >= targetEpoch ||
+    src.deviceId !== (await state.getMeta("deviceId"))
+  )
+    throw new PriorSessionUnavailableError("本机来源纪元或设备身份无法核实");
+  const marker = await state.getMeta<{ targetEpochId?: string }>(
+    EPOCH_JOIN_MARKER_META_KEY
+  );
+  if (
+    marker?.targetEpochId &&
+    marker.targetEpochId !== targetSession.epochId &&
+    marker.targetEpochId !== src.epochId
+  )
+    throw new PriorSessionUnavailableError("旧 join 事务与本机来源纪元不匹配");
+  const oldEpoch = src.epoch;
   let card: EpochRecoveryCard | undefined;
   if (args.recoveryCard?.trim()) card = parseCardInput(args.recoveryCard);
   const skText = args.secretKeyText?.trim() || card?.secretKeyEncoded;
@@ -981,6 +1005,11 @@ export async function derivePriorSessionForJoin(args: {
   const oldSt = await projectEffectivePrefix(stLatest, entries.slice(0, cut));
   if (v2EffectiveEpoch(oldSt) !== oldEpoch)
     throw new PriorSessionUnavailableError("旧纪元投影 epoch 不符");
+  if (
+    src.epochId !== (oldSt.epochId ?? null) ||
+    src.rootRecordSha256 !== (oldSt.rootRecordSha256 ?? null)
+  )
+    throw new PriorSessionUnavailableError("本机来源纪元与认证历史不一致");
   if (
     card &&
     (card.vaultId !== oldSt.vaultId ||

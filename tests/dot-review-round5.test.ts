@@ -111,97 +111,166 @@ async function cutoverFromDevice(
 }
 
 describe("dot 第 5 轮复审：同步层反例回归", () => {
-  it("P0-1a 未执行的三方合并 M 跨 E3 接续仍保留 P 与合并字节，不覆盖第二行", async () => {
-    const pwE1 = "pw-r5-p01a-e1";
-    const pwE2 = "pw-r5-p01a-e2";
-    const pwE3 = "pw-r5-p01a-e3";
-    const v = await setupE1Vault(pwE1);
-    const baseText = "line1=A\nline2=A";
-    const base = utf8(baseText);
-    await v.engine.push("doc.md", base, 1);
-    v.disk.files.set("doc.md", { data: base, mtimeMs: 1 });
-    const c = await cutoverDevice(v, "p01a");
-    const rText = "line1=A\nline2=R";
-    const rBytes = utf8(rText);
-    c.disk.files.set("doc.md", { data: rBytes, mtimeMs: 2 });
-    await c.engine.push("doc.md", rBytes, 2);
-    const act2 = await activateCutover(c, pwE2);
-    const uE2 = await unlockVaultV2({
-      remote: v.remote,
-      state: v.st,
-      password: pwE2,
-      recoveryCard: act2.finalCardJson,
-    });
-    const lText = "line1=L\nline2=A";
-    const lBytes = utf8(lText);
-    v.disk.files.set("doc.md", { data: lBytes, mtimeMs: 50 });
-    const origApply = v.disk.apply.bind(v.disk);
-    let crashInjected = false;
-    let applyProbe = 0;
-    v.disk.apply = async (op, content) => {
-      if (op.kind === "put" && op.path === "doc.md") {
-        applyProbe++;
-        if (!crashInjected) {
+  it.each([
+    ["planned", "unchanged"],
+    ["planned", "delete"],
+    ["planned", "modify"],
+    ["applied", "delete"],
+    ["applied", "modify"],
+    ["admitted", "delete"],
+    ["admitted", "modify"],
+    ["settled", "delete"],
+    ["settled", "modify"],
+  ])(
+    "三方合并 M 跨 E3 接续 %s → %s",
+    async (stage, action) => {
+      const pwE1 = "pw-r5-p01a-e1";
+      const pwE2 = "pw-r5-p01a-e2";
+      const pwE3 = "pw-r5-p01a-e3";
+      const v = await setupE1Vault(pwE1);
+      const baseText = "line1=A\nline2=A";
+      const base = utf8(baseText);
+      await v.engine.push("doc.md", base, 1);
+      v.disk.files.set("doc.md", { data: base, mtimeMs: 1 });
+      const c = await cutoverDevice(v, "p01a");
+      const rText = "line1=A\nline2=R";
+      const rBytes = utf8(rText);
+      c.disk.files.set("doc.md", { data: rBytes, mtimeMs: 2 });
+      await c.engine.push("doc.md", rBytes, 2);
+      const act2 = await activateCutover(c, pwE2);
+      const uE2 = await unlockVaultV2({
+        remote: v.remote,
+        state: v.st,
+        password: pwE2,
+        recoveryCard: act2.finalCardJson,
+      });
+      const lText = "line1=L\nline2=A";
+      const lBytes = utf8(lText);
+      v.disk.files.set("doc.md", { data: lBytes, mtimeMs: 50 });
+      const origApply = v.disk.apply.bind(v.disk);
+      let crashInjected = false;
+      let applyProbe = 0;
+      v.disk.apply = async (op, content) => {
+        if (op.kind === "put" && op.path === "doc.md") {
+          applyProbe++;
+          if (stage === "planned" && !crashInjected) {
+            crashInjected = true;
+            throw new Error("power-loss-before-merge-apply");
+          }
+        }
+        return origApply(op, content);
+      };
+      const commit = v.st.commit.bind(v.st);
+      const save = v.st.writeEpochJoinBoxMarker.bind(v.st);
+      v.st.commit = async (batch) => {
+        if (stage === "admitted" && batch.removeOutbox?.length && batch.seen) {
           crashInjected = true;
           throw new Error("power-loss-before-merge-apply");
         }
+        return commit(batch);
+      };
+      v.st.writeEpochJoinBoxMarker = async (args) => {
+        const plan = (
+          args.planIndex as { paths: Record<string, { stage: string }> }
+        )?.paths["doc.md"];
+        if (
+          (stage === "applied" && plan?.stage === "replay-queued") ||
+          (stage === "settled" && plan?.stage === "done")
+        ) {
+          crashInjected = true;
+          throw new Error("power-loss-before-merge-apply");
+        }
+        return save(args);
+      };
+      const engJoin2 = await SyncEngine.open(
+        v.remote,
+        v.st,
+        uE2.session,
+        v.disk as unknown as Disk,
+        false
+      );
+      await expect(
+        joinEpoch({
+          engine: engJoin2,
+          password: pwE2,
+          secretKeyEncoded: act2.skE,
+          priorSession: v.session,
+          confirmDeletes: true,
+        })
+      ).rejects.toThrow("power-loss-before-merge-apply");
+      expect(crashInjected).toBe(true);
+      expect(applyProbe).toBeGreaterThan(0);
+      v.st.commit = commit;
+      v.st.writeEpochJoinBoxMarker = save;
+      const merged = "line1=L\nline2=R";
+      const published = stage === "admitted" || stage === "settled";
+      expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(
+        await sha256(stage === "settled" ? utf8(merged) : rBytes)
+      );
+      expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(
+        stage === "planned" ? lText : merged
+      );
+      const e2Clean = await openFreshE2Device(
+        v.remote,
+        act2.finalCardJson,
+        pwE2
+      );
+      expect(decode(await readDiskBytes(e2Clean.disk, "doc.md"))).toBe(
+        published ? merged : rText
+      );
+      const modified = "line1=" + (published ? "L" : "A") + "\nline2=E3";
+      if (action === "delete") {
+        e2Clean.disk.files.delete("doc.md");
+        await e2Clean.engine.change({ kind: "delete", path: "doc.md" });
+      } else if (action === "modify") {
+        e2Clean.disk.files.set("doc.md", {
+          data: utf8(modified),
+          mtimeMs: 100,
+        });
+        await e2Clean.engine.push("doc.md", utf8(modified), 100);
       }
-      return origApply(op, content);
-    };
-    const engJoin2 = await SyncEngine.open(
-      v.remote,
-      v.st,
-      uE2.session,
-      v.disk as unknown as Disk,
-      false
-    );
-    await expect(
-      joinEpoch({
-        engine: engJoin2,
-        password: pwE2,
-        secretKeyEncoded: act2.skE,
-        priorSession: v.session,
+      const cut3 = await cutoverFromDevice(
+        { remote: v.remote, st: e2Clean.st, session: e2Clean.session },
+        pwE3
+      );
+      const uE3 = await unlockVaultV2({
+        remote: v.remote,
+        state: v.st,
+        password: pwE3,
+        recoveryCard: cut3.cardJson,
+      });
+      const engJoin3 = await SyncEngine.open(
+        v.remote,
+        v.st,
+        uE3.session,
+        v.disk as unknown as Disk,
+        false
+      );
+      const jr3 = await joinEpoch({
+        engine: engJoin3,
+        password: pwE3,
+        secretKeyEncoded: cut3.skE,
+        priorSession: uE2.session,
         confirmDeletes: true,
-      })
-    ).rejects.toThrow("power-loss-before-merge-apply");
-    expect(crashInjected).toBe(true);
-    expect(applyProbe).toBeGreaterThan(0);
-    expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(
-      await sha256(rBytes)
-    );
-    expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(lText);
-    const e2Clean = await openFreshE2Device(v.remote, act2.finalCardJson, pwE2);
-    expect(decode(await readDiskBytes(e2Clean.disk, "doc.md"))).toBe(rText);
-    const cut3 = await cutoverFromDevice(
-      { remote: v.remote, st: e2Clean.st, session: e2Clean.session },
-      pwE3
-    );
-    const uE3 = await unlockVaultV2({
-      remote: v.remote,
-      state: v.st,
-      password: pwE3,
-      recoveryCard: cut3.cardJson,
-    });
-    const engJoin3 = await SyncEngine.open(
-      v.remote,
-      v.st,
-      uE3.session,
-      v.disk as unknown as Disk,
-      false
-    );
-    const jr3 = await joinEpoch({
-      engine: engJoin3,
-      password: pwE3,
-      secretKeyEncoded: cut3.skE,
-      priorSession: uE2.session,
-      confirmDeletes: true,
-    });
-    expect(jr3.status).toBe("completed");
-    const expectText = "line1=L\nline2=R";
-    const expectSha = await sha256(utf8(expectText));
-    expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(expectSha);
-    expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(expectText);
-  }, 240_000);
+      });
+      expect(jr3.status).toBe("completed");
+      if (published && action === "delete") {
+        expect(v.disk.files.has("doc.md")).toBe(false);
+        expect(v.st.files.has("doc.md")).toBe(false);
+        return;
+      }
+      const expectText =
+        action === "modify"
+          ? "line1=L\nline2=E3"
+          : stage === "planned" && action === "delete"
+            ? lText
+            : merged;
+      const expectSha = await sha256(utf8(expectText));
+      expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(expectSha);
+      expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(expectText);
+    },
+    240_000
+  );
 
   it("P0-1b clean-align 已 done 后用户改回旧内容跨 E3 接续不得静默覆盖", async () => {
     const pwE1 = "pw-r5-p01b-e1";
