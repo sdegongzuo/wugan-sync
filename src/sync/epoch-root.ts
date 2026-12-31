@@ -13,7 +13,7 @@ import { base64 } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
 import { checkAbort } from "../remote/store";
-import { admitHashKey } from "./admission";
+import { type AdmissionState, admitHashKey } from "./admission";
 import { readAdmission } from "./admission-io";
 import { applyCommit } from "./apply";
 import type { SyncEngine } from "./engine";
@@ -99,6 +99,53 @@ export async function verifyRootAuthTag(
 
 export function serializeRootRecord(root: EpochRootRecord): Bytes {
   return utf8(canonicalJson(parse(EpochRootRecordSchema, root)));
+}
+
+export async function freezeProof(state: AdmissionState) {
+  const freeze = state.activeFreeze;
+  if (!freeze || !state.frozenCommitHashes || !state.frozenFrontier)
+    throw Error("缺少冻结前缀");
+  const commits = [...state.frozenCommitHashes].map(([key, hash]) => {
+    const split = key.lastIndexOf(":");
+    const deviceId = key.slice(0, split);
+    const seq = Number(key.slice(split + 1));
+    return {
+      deviceId,
+      seq,
+      commitKey: commitKeyFor(deviceId, seq, state.epochId ?? undefined),
+      commitSha256: hash,
+    };
+  });
+  commits.sort(
+    (a, b) => compareCodePoint(a.deviceId, b.deviceId) || a.seq - b.seq
+  );
+  return {
+    offset: freeze.offset,
+    lineSha256: freeze.lineSha256,
+    commitHashesSha256: await sha256(
+      utf8("wugan:source-freeze:v2\n" + canonicalJson(commits))
+    ),
+  };
+}
+
+export async function assertFreezeProof(
+  root: EpochRootRecord,
+  state: AdmissionState
+) {
+  const freeze = state.activeFreeze;
+  if (
+    !root.sourceFreeze ||
+    !freeze ||
+    root.fromEpoch !== state.epoch ||
+    root.fromEpochId !== state.epochId ||
+    root.epoch !== freeze.targetEpoch ||
+    root.epochId !== freeze.targetEpochId ||
+    root.rotationId !== freeze.rotationId ||
+    canonicalJson(root.frozenFrontier) !==
+      canonicalJson(state.frozenFrontier) ||
+    canonicalJson(root.sourceFreeze) !== canonicalJson(await freezeProof(state))
+  )
+    throw Error("认证根与源 admission 冻结前缀不符，已保留现场");
 }
 
 export async function buildAndEncodeInitialCommit(args: {

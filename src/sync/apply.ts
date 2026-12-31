@@ -19,6 +19,7 @@ import {
 } from "./conflicts";
 import type { SyncEngine } from "./engine";
 import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
+import { journalDisk } from "./epoch-materialization";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
 
 export interface PullReport {
@@ -50,7 +51,8 @@ export async function applyCommit(
   c: Commit,
   signal?: AbortSignal
 ) {
-  const { disk, state, remote, session } = engine;
+  const { state, remote, session } = engine;
+  const disk = await journalDisk(state, session, engine.disk, c);
   const scopeIgnored = (path: string) => disk.ignored?.(path) === true;
   const scopeExceeds = (size: number, path: string) =>
     disk.exceedsLimit?.(size, path) === true;

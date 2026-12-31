@@ -1,4 +1,4 @@
-import { sha256 } from "../crypto/bytes";
+import { randomUUID, sha256 } from "../crypto/bytes";
 import type { SyncEngine } from "./engine";
 import {
   EPOCH_FRESH_INIT_MARKER_META_KEY,
@@ -8,6 +8,11 @@ import {
   getEpochJoinMarker,
   hasLocalEpochStateEvidence,
 } from "./epoch-join-guard";
+import {
+  FRESH_MATERIALIZATION_KEY,
+  freshJournal,
+  newJournal,
+} from "./epoch-materialization";
 import { ensureEpochRootApplied, verifyAndDecodeEpochRoot } from "./epoch-root";
 import { readAdmissionBoundEffectiveV2 } from "./vault-v2";
 
@@ -94,6 +99,7 @@ export async function initFreshEpochDevice(args: {
 
   if (!resumed) {
     const marker: EpochFreshInitMarker = {
+      txId: randomUUID(),
       vaultId: session.vaultId,
       epoch,
       epochId: session.epochId,
@@ -102,10 +108,37 @@ export async function initFreshEpochDevice(args: {
       phase: "prepared",
     };
     await state.commit({
-      metaPut: { [EPOCH_FRESH_INIT_MARKER_META_KEY]: marker },
+      metaPut: {
+        [EPOCH_FRESH_INIT_MARKER_META_KEY]: marker,
+        [FRESH_MATERIALIZATION_KEY]: newJournal(marker),
+      },
     });
   }
 
+  if (existingMarker && !(await state.getMeta(FRESH_MATERIALIZATION_KEY))) {
+    if (
+      existingMarker.txId ||
+      state.files.size ||
+      !(await verifyLocalDiskEmpty())
+    )
+      throw new EpochFreshInitRefusedError(
+        "旧 fresh 标记缺少物化记录，保留现场"
+      );
+    const marker = { ...existingMarker, txId: randomUUID() };
+    await state.commit({
+      metaPut: {
+        [EPOCH_FRESH_INIT_MARKER_META_KEY]: marker,
+        [FRESH_MATERIALIZATION_KEY]: newJournal(marker),
+      },
+    });
+  }
+  const journal = await freshJournal(state);
+  for (const write of journal?.writes ?? []) {
+    const current = await engine.disk.read(write.path);
+    const actual = current ? await sha256(current.data) : null;
+    if (actual !== write.target && (write.done || actual !== write.before))
+      throw new EpochFreshInitRefusedError("fresh 物化后有新编辑，须执行 join");
+  }
   const reconcileDiskToStateFiles = async () => {
     for (const [p, row] of state.files) {
       const d = await engine.disk.read?.(p);
@@ -132,7 +165,7 @@ export async function initFreshEpochDevice(args: {
 
   // 3) 单个 IDB 事务原子清 marker 并写精确四元组 ready
   await state.commit({
-    metaDelete: [EPOCH_FRESH_INIT_MARKER_META_KEY],
+    metaDelete: [EPOCH_FRESH_INIT_MARKER_META_KEY, FRESH_MATERIALIZATION_KEY],
     metaPut: {
       [EPOCH_READY_FOR_SYNC_META_KEY]: {
         vaultId: session.vaultId,

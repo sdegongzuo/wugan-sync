@@ -65,12 +65,14 @@ import {
   rootRecordKeyFor,
 } from "./epoch-ns";
 import {
+  assertFreezeProof,
   buildAndEncodeInitialCommit,
   compareCodePoint,
   computeFilesManifestSha256,
   computeRootAuthTag,
   type EpochTreeFile,
   foldTreeFromCommits,
+  freezeProof,
   putImmutableVerified,
   serializeRootRecord,
   verifyAndDecodeEpochRoot,
@@ -1561,7 +1563,7 @@ export async function buildEpochCutoverRoot(args: {
       );
 
       const baseRoot = {
-        formatVersion: 1 as const,
+        formatVersion: 2 as const,
         vaultId: draft.vaultId,
         epoch: draft.targetEpoch,
         epochId: draft.targetEpochId,
@@ -1572,6 +1574,7 @@ export async function buildEpochCutoverRoot(args: {
         sourceWrapKeyVersion: draft.sourceWrapKeyVersion as number,
         sourceWrapLogSha256: draft.sourceWrapLogSha256 as string,
         frozenFrontier: draft.frozenAdmissionFrontier as Record<string, number>,
+        sourceFreeze: await freezeProof(adm.state),
         snapshotKey: draft.snapshotKey,
         snapshotSha256: draft.snapshotSha256,
         initialCommitKey: draft.initialCommitKey,
@@ -1627,13 +1630,14 @@ export async function buildEpochCutoverRoot(args: {
     )
       throw new Error("目标命名空间 admission root-genesis 初始前沿未就绪");
 
-    await verifyCutoverFullRestore({
+    const verified = await verifyCutoverFullRestore({
       remote,
       draft,
       keys: keysE,
       authKey: authKeyE,
       signal,
     });
+    await assertFreezeProof(verified.root, adm.state);
 
     if (!draft.finalCard) {
       draft.finalCard = {
@@ -1745,13 +1749,14 @@ export async function enterEpochCutoverCommitting(args: {
     args.password,
     skE.raw
   );
-  await verifyCutoverFullRestore({
+  const verified = await verifyCutoverFullRestore({
     remote,
     draft,
     keys: keysE,
     authKey: authKeyE,
     signal,
   });
+  await assertFreezeProof(verified.root, adm.state);
 
   const s = adm.state;
   const rawWrapNow = mustWrapBytes(st);
@@ -1982,13 +1987,14 @@ export async function sendEpochCutoverActivation(args: {
     args.password,
     skE.raw
   );
-  await verifyCutoverFullRestore({
+  const verified = await verifyCutoverFullRestore({
     remote,
     draft,
     keys: keysE,
     authKey: authKeyE,
     signal,
   });
+  await assertFreezeProof(verified.root, adm.state);
 
   if (!draft.activationSent || draft.phase !== "activation-sent") {
     draft.activationSent = true;
@@ -2050,7 +2056,8 @@ export async function sendEpochCutoverActivation(args: {
           readBackEpoch: draft.targetEpoch,
           rawBodyOverride: candidateBytes,
           assertWriteStillAllowed: async () => {
-            const c = await readAdmission(ctx, { signal });
+            const c = await readAdmission(ctx, { full: true, signal });
+            await assertFreezeProof(verified.root, c.state);
             if (
               c.state.status !== "COMMITTING" ||
               c.state.lastIntent?.candidateLineSha256 !==
@@ -2067,7 +2074,8 @@ export async function sendEpochCutoverActivation(args: {
           ...(signal ? { signal } : {}),
         });
       } else {
-        const cNow = await readAdmission(ctx, { signal });
+        const cNow = await readAdmission(ctx, { full: true, signal });
+        await assertFreezeProof(verified.root, cNow.state);
         if (
           cNow.state.status !== "COMMITTING" ||
           cNow.state.lastIntent?.candidateLineSha256 !==
@@ -2556,6 +2564,7 @@ export async function recoverCommittingEpoch(args: {
       sNow.state.activeFreeze?.rotationId !== intent.rotationId
     )
       throw new EpochFrozenError("COMMITTING");
+    await assertFreezeProof(vr.root, sNow.state);
     if (
       sNow.state.lastIntent?.candidateLineSha256 !== intent.candidateLineSha256
     )

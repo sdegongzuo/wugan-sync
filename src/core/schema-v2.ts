@@ -89,7 +89,7 @@ export const KeyWrapV2Entry = v.strictObject({
 export type KeyWrapV2Entry = v.InferOutput<typeof KeyWrapV2Entry>;
 
 export const EpochRootRecord = v.strictObject({
-  formatVersion: v.literal(1),
+  formatVersion: v.literal(2),
   vaultId: SafeIdV2,
   epoch: v.pipe(positiveInt, v.minValue(2)),
   epochId: SafeIdV2,
@@ -99,6 +99,11 @@ export const EpochRootRecord = v.strictObject({
   fromEpochId: v.nullable(SafeIdV2),
   sourceWrapKeyVersion: positiveInt,
   sourceWrapLogSha256: hashHex,
+  sourceFreeze: v.strictObject({
+    offset: positiveInt,
+    lineSha256: hashHex,
+    commitHashesSha256: hashHex,
+  }),
   frozenFrontier: v.record(
     SafeIdV2,
     v.pipe(v.number(), v.safeInteger(), v.minValue(0))

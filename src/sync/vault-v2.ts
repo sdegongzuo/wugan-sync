@@ -2,6 +2,7 @@ import { parse } from "valibot";
 import {
   type EpochRecoveryCard,
   EpochRecoveryCard as EpochRecoveryCardSchema,
+  EpochRootRecord,
   type KeyWrapV2Crypto,
   KeyWrapV2Entry,
   type RecoveryWrapV2,
@@ -57,11 +58,14 @@ import {
 } from "../remote/store";
 import { AdmissionCorruptError, EpochFrozenError } from "./admission";
 import {
+  matchIntentBinding,
   readAdmission,
+  readRetiredAdmission,
   verifyEpochRotateAdmissionBinding,
 } from "./admission-io";
 import { EPOCH_JOIN_MARKER_META_KEY } from "./epoch-join-guard";
 import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
+import { assertFreezeProof } from "./epoch-root";
 import type { VaultSession } from "./vault";
 
 export const vaultV2GenesisPath = "wugan/vault-v2.json";
@@ -920,6 +924,99 @@ export class PriorSessionUnavailableError extends Error {
     super(message);
     this.name = "PriorSessionUnavailableError";
   }
+}
+
+export async function verifiedSourceAdmission(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  session: VaultSession;
+  prior: VaultSession | { epoch: number; epochId?: string; vaultId: string };
+  signal?: AbortSignal;
+}) {
+  const { remote, state, session, prior, signal } = args;
+  const epoch = prior.epoch ?? 1;
+  const wrap = await readEffectiveV2(remote, signal);
+  const pin = await state.getV2VaultPin();
+  if (
+    !wrap ||
+    !session.authKey ||
+    wrap.vaultId !== session.vaultId ||
+    prior.vaultId !== session.vaultId ||
+    wrap.genesisSha256 !== pin?.genesisSha256 ||
+    wrap.epoch !== session.epoch ||
+    wrap.epochId !== session.epochId ||
+    wrap.rootRecordSha256 !== session.rootRecordSha256
+  )
+    throw Error("旧准入取证缺少认证链或会话不符");
+  await verifyV2StateMacs(session.authKey, wrap);
+  const index = wrap.entries.findIndex(
+    (r) => r.kind === "epoch-rotate" && r.epoch === epoch + 1
+  );
+  const row = wrap.entries[index];
+  const span = wrap.wrapLineSpans?.[index];
+  const bytes = wrap.rawWrapLogBytes;
+  if (
+    !row?.epochId ||
+    !span ||
+    !bytes ||
+    row.rootRecordKey !== rootRecordKeyFor(row.epochId)
+  )
+    throw Error("缺少来源纪元的直接后继");
+  const source = await projectEffectivePrefix(
+    wrap,
+    wrap.entries.slice(0, index)
+  );
+  if (
+    v2EffectiveEpoch(source) !== epoch ||
+    source.epochId !== prior.epochId ||
+    !row.prevMac
+  )
+    throw Error("旧会话与认证来源不符");
+  const joining = "keys" in prior;
+  if (joining) {
+    if (!prior.authKey || source.rootRecordSha256 !== prior.rootRecordSha256)
+      throw Error("旧会话缺少认证证据");
+    await verifySegmentMacs(prior.authKey, source, epoch);
+    await verifyEntryPrevMacV2(prior.authKey, {
+      ...v2RowMacFields(wrap, row),
+      prevMac: row.prevMac,
+    });
+  }
+  const admission = await readRetiredAdmission(
+    {
+      remote,
+      state,
+      session: joining ? prior : { ...prior, keys: session.keys },
+    },
+    signal
+  );
+  const intent = await matchIntentBinding(admission.lines, {
+    row,
+    rawCandidateLineWithNl: bytes.slice(
+      span.offset,
+      span.offset + span.byteLength
+    ),
+    positionInWrap: span.offset,
+    sourceWrapPrefixBytes: bytes.slice(0, span.offset),
+  });
+  const obj = await remote.get(row.rootRecordKey, { signal });
+  if (!obj || (await sha256(new Uint8Array(obj.body))) !== row.rootRecordSha256)
+    throw Error("直接后继认证根缺失或哈希不符");
+  const root = parse(
+    EpochRootRecord,
+    JSON.parse(decode(new Uint8Array(obj.body)))
+  );
+  if (
+    root.vaultId !== wrap.vaultId ||
+    root.genesisSha256 !== wrap.genesisSha256 ||
+    root.epoch !== row.epoch ||
+    root.epochId !== row.epochId ||
+    intent.rotationId !== root.rotationId ||
+    admission.state.status !== "COMMITTING"
+  )
+    throw Error("直接后继认证根与激活行不符");
+  await assertFreezeProof(root, admission.state);
+  return admission.state;
 }
 
 // 1. 只读旧纪元取证：校验旧纪元包裹、段 MAC、本地已钉扎历史后返回仅内存会话，不写 pin/秘密/协议版本

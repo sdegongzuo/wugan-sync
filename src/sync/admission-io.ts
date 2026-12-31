@@ -1219,7 +1219,7 @@ async function readFullAdmissionDirect(
   });
   return expandAdmissionLines(remote, physical, signal, { bypassCache: true });
 }
-function matchIntentBinding(
+export function matchIntentBinding(
   lines: readonly ParsedAdmissionLine[],
   args: {
     row: KeyWrapV2Entry;
@@ -1241,6 +1241,7 @@ function matchIntentBinding(
         intent.targetEpochId === args.row.epochId &&
         intent.targetEpoch === args.row.epoch &&
         intent.rootRecordSha256 === args.row.rootRecordSha256 &&
+        intent.rootRecordKey === args.row.rootRecordKey &&
         intent.candidateLineSha256 === lineHash &&
         intent.expectedKeyWrapPosition === args.positionInWrap &&
         intent.sourceKeyWrapByteLength === args.positionInWrap &&
@@ -1257,6 +1258,24 @@ function matchIntentBinding(
       "key-wrap 的 epoch-rotate 行未匹配源 admission 的有效 commit-intent（候选哈希/位置/前缀或根哈希不符）"
     );
   })();
+}
+
+export async function readRetiredAdmission(
+  ctx: AdmissionContext,
+  signal?: AbortSignal
+) {
+  const { epoch, epochId } = epochParams(ctx.session);
+  const lines = await readFullAdmissionDirect(
+    ctx.remote,
+    admissionKeyFor(epochId),
+    ctx.session.authKey,
+    epoch,
+    epochId,
+    signal
+  );
+  const state = computeAdmissionState(lines);
+  assertCursorPinnedOn(lines, state, await readSavedCursor(ctx));
+  return { lines, state };
 }
 
 export async function bootstrapNamespaceAdmission(

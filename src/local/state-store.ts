@@ -1339,6 +1339,8 @@ export class StateStore {
         "ossUnknownVersioningAck",
         "protocolVersion",
         "v2VaultPin",
+        "epochJoinSupersededBox",
+        "retainedUnrecoveredConflicts",
         "admissionCursors",
         "admissionCursor",
         "v2SecretKeyBox",

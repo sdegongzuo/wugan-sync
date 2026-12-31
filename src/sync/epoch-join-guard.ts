@@ -21,6 +21,7 @@ export class EpochJoinRequiredError extends Error {
 }
 
 export type EpochFreshInitMarker = {
+  txId?: string;
   vaultId: string;
   epoch: number;
   epochId: string;
@@ -37,6 +38,7 @@ export function parseEpochFreshInitMarker(
     throw new EpochJoinCorruptBoxError("epochFreshInitMarker 结构损坏");
   const r = v as Record<string, unknown>;
   if (
+    (r.txId !== undefined && (typeof r.txId !== "string" || !r.txId)) ||
     typeof r.vaultId !== "string" ||
     typeof r.epoch !== "number" ||
     !Number.isSafeInteger(r.epoch) ||
@@ -56,6 +58,7 @@ export function parseEpochFreshInitMarker(
     rootSeen[k] = n;
   }
   return {
+    ...(typeof r.txId === "string" ? { txId: r.txId } : {}),
     vaultId: r.vaultId,
     epoch: r.epoch,
     epochId: r.epochId,

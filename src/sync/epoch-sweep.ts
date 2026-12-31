@@ -52,6 +52,7 @@ import {
   authenticateEpoch,
   readEffectiveV2,
   v2EffectiveEpoch,
+  verifiedSourceAdmission,
 } from "./vault-v2";
 
 export const EPOCH_SWEEP_META_KEY = "epochSweepTx";
@@ -334,6 +335,17 @@ export async function preSweepRecheck(args: {
   } else if (retiredEpochId) {
     throw new EpochSweepGateError("epoch 1 清扫不接受 epochId 参数");
   }
+  await verifiedSourceAdmission({
+    remote,
+    state,
+    session,
+    signal,
+    prior: {
+      epoch: retiredEpoch,
+      epochId: retiredEpochId,
+      vaultId: session.vaultId,
+    },
+  });
   checkAbort(signal);
 
   const adm = await readAdmission(
