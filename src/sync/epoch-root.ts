@@ -478,6 +478,9 @@ export async function loadEpochTreeAtFrontier(args: {
   rootSnapshotCreatedAtMs: number;
   rootCreatedAtMs: number;
   rootNewDeviceId: string;
+  rootRotationId: string;
+  rootFrozenFrontier: Record<string, number>;
+  rootFromEpochId: string | null;
 }> {
   const { session, remote, state, signal } = args;
   if (!session.epochId || !session.rootRecordSha256 || !session.epoch)
@@ -603,5 +606,8 @@ export async function loadEpochTreeAtFrontier(args: {
     rootSnapshotCreatedAtMs: verified.snapshot.createdAtMs,
     rootCreatedAtMs: verified.root.createdAtMs,
     rootNewDeviceId: verified.root.createdByDeviceId,
+    rootRotationId: verified.root.rotationId,
+    rootFrozenFrontier: { ...verified.root.frozenFrontier },
+    rootFromEpochId: verified.root.fromEpochId,
   };
 }

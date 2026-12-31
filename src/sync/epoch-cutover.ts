@@ -325,17 +325,71 @@ export type CapacityPreservedEdit = {
   priorBlob?: import("../core/schema").BlobRef;
   priorMtimeMs?: number;
   priorLastCommit?: { deviceId: string; seq: number; createdAtMs?: number };
+  deleted?: boolean;
   localPlainSha256: string;
   localBytesBase64: string;
+  localSize: number;
   localMtimeMs: number;
 };
 
 export type CapacityC7PreserveRecord = {
-  version: 1;
+  version: 2;
   recordedAtMs: number;
   admissionLastOffset: number;
+  vaultId: string;
+  sourceEpoch: number;
+  sourceEpochId: string | null;
+  targetEpoch?: number;
+  targetEpochId?: string;
+  rotationId?: string;
+  sourceRootRecordSha256?: string;
+  frozenAdmissionFrontier?: Record<string, number>;
+  frozenAdmissionLastOffset?: number;
   entries: CapacityPreservedEdit[];
 };
+
+export function capacityRecordBoundToSource(
+  r: CapacityC7PreserveRecord,
+  source: {
+    vaultId: string;
+    epoch: number;
+    epochId?: string | null;
+    rootRecordSha256?: string;
+  }
+): boolean {
+  if (
+    r.vaultId !== source.vaultId ||
+    r.sourceEpoch !== source.epoch ||
+    r.sourceEpochId !== (source.epochId ?? null)
+  )
+    return false;
+  if (
+    r.sourceRootRecordSha256 !== undefined &&
+    r.sourceRootRecordSha256 !== (source.rootRecordSha256 ?? undefined)
+  )
+    return false;
+  return true;
+}
+
+export async function capacityPreserveBytesValid(
+  r: CapacityC7PreserveRecord
+): Promise<boolean> {
+  const emptySha = await sha256(new Uint8Array(0));
+  for (const e of r.entries) {
+    let bytes: Bytes;
+    try {
+      bytes = from64(e.localBytesBase64);
+    } catch {
+      return false;
+    }
+    if (bytes.length !== e.localSize) return false;
+    if ((await sha256(bytes)) !== e.localPlainSha256) return false;
+    if (e.deleted) {
+      if (bytes.length !== 0 || e.localPlainSha256 !== emptySha) return false;
+    }
+  }
+  return true;
+}
 
 export function isNearAdmissionSoftLimitState(st: {
   status: string;
@@ -357,20 +411,29 @@ export function isCapacityPreserveRecord(
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const r = v as Record<string, unknown>;
   if (
-    r.version !== 1 ||
+    r.version !== 2 ||
     !Array.isArray(r.entries) ||
     typeof r.recordedAtMs !== "number" ||
-    typeof r.admissionLastOffset !== "number"
+    typeof r.admissionLastOffset !== "number" ||
+    typeof r.vaultId !== "string" ||
+    typeof r.sourceEpoch !== "number" ||
+    !(typeof r.sourceEpochId === "string" || r.sourceEpochId === null)
   )
     return false;
   return r.entries.every((e) => {
     if (!e || typeof e !== "object") return false;
     const x = e as Record<string, unknown>;
+    if (x.deleted !== undefined && typeof x.deleted !== "boolean") return false;
+    const deleted = x.deleted === true;
     return (
       typeof x.path === "string" &&
       typeof x.localPlainSha256 === "string" &&
       typeof x.localBytesBase64 === "string" &&
-      x.localBytesBase64.length > 0
+      typeof x.localSize === "number" &&
+      Number.isSafeInteger(x.localSize) &&
+      x.localSize >= 0 &&
+      typeof x.localMtimeMs === "number" &&
+      (!deleted || (x.localSize === 0 && x.localBytesBase64 === ""))
     );
   });
 }
@@ -686,20 +749,33 @@ export async function prepareEpochCutover(args: {
     throw new EpochCutoverGateError(
       "本地磁盘存在未同步或未可信扫描的编辑，拒绝发起切钥；请先执行普通同步并处理批量删除确认后重试"
     );
+  let capacityRecord: CapacityC7PreserveRecord | undefined;
   if (args.allowCapacitySoftLimitLocalEdits) {
     const capAdm = await readAdmission(
       { remote, state, session },
       { ...(args.signal ? { signal: args.signal } : {}) }
     );
-    if (
-      isNearAdmissionSoftLimitState(capAdm.state) &&
-      !isCapacityPreserveRecord(
-        await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY)
-      )
-    )
-      throw new EpochCutoverGateError(
-        "容量保全切钥缺少已持久化的本地未同步修改保全记录，拒绝切钥"
+    if (isNearAdmissionSoftLimitState(capAdm.state)) {
+      const capRaw = await state.getMeta<unknown>(
+        CAPACITY_C7_PRESERVE_META_KEY
       );
+      if (
+        !isCapacityPreserveRecord(capRaw) ||
+        !capacityRecordBoundToSource(capRaw, {
+          vaultId: st.vaultId,
+          epoch: sourceEpoch,
+          epochId: st.epochId ?? null,
+          ...(st.rootRecordSha256
+            ? { rootRecordSha256: st.rootRecordSha256 }
+            : {}),
+        }) ||
+        !(await capacityPreserveBytesValid(capRaw))
+      )
+        throw new EpochCutoverGateError(
+          "容量保全切钥缺少与当前源纪元绑定且字节哈希有效的本地未同步修改保全记录，拒绝切钥"
+        );
+      capacityRecord = capRaw;
+    }
   }
 
   const prev = await peekEpochCutoverIndex(state);
@@ -759,6 +835,24 @@ export async function prepareEpochCutover(args: {
       updatedAtMs: now,
     };
     await persistDraft(state, draft, args.newPassword, sk.raw);
+    if (capacityRecord) {
+      await state.commit({
+        metaPut: {
+          [CAPACITY_C7_PRESERVE_META_KEY]: {
+            ...capacityRecord,
+            vaultId: draft.vaultId,
+            sourceEpoch: draft.fromEpoch,
+            sourceEpochId: draft.fromEpochId,
+            targetEpoch: draft.targetEpoch,
+            targetEpochId: draft.targetEpochId,
+            rotationId: draft.rotationId,
+            ...(st.rootRecordSha256
+              ? { sourceRootRecordSha256: st.rootRecordSha256 }
+              : {}),
+          } satisfies CapacityC7PreserveRecord,
+        },
+      });
+    }
     return {
       draft: cutoverPublicInfo(draft),
       secretKeyEncoded: sk.encoded,
@@ -789,6 +883,56 @@ export async function freezeEpochCutover(args: {
   const ctx = { remote, state, session: sourceSession };
   const adm0 = await readAdmission(ctx, { full: true, signal });
   if (
+    args.allowCapacitySoftLimitLocalEdits &&
+    isNearAdmissionSoftLimitState(adm0.state)
+  ) {
+    const capRaw = await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY);
+    if (
+      !isCapacityPreserveRecord(capRaw) ||
+      !capacityRecordBoundToSource(capRaw, {
+        vaultId: draft.vaultId,
+        epoch: draft.fromEpoch,
+        epochId: draft.fromEpochId,
+        ...(draft.sourceRootRecordSha256
+          ? { rootRecordSha256: draft.sourceRootRecordSha256 }
+          : {}),
+      }) ||
+      !(await capacityPreserveBytesValid(capRaw))
+    )
+      throw new EpochCutoverGateError(
+        "容量保全切钥缺少与当前源纪元/草稿绑定且字节哈希有效的本地未同步修改保全记录，拒绝冻结"
+      );
+    const hasTargetBinding =
+      capRaw.targetEpoch !== undefined ||
+      capRaw.targetEpochId !== undefined ||
+      capRaw.rotationId !== undefined;
+    if (
+      hasTargetBinding &&
+      (capRaw.targetEpoch !== draft.targetEpoch ||
+        capRaw.targetEpochId !== draft.targetEpochId ||
+        capRaw.rotationId !== draft.rotationId)
+    )
+      throw new EpochCutoverGateError(
+        "容量保全记录绑定的目标纪元/rotationId 与当前切钥草稿不符，拒绝冻结"
+      );
+    await state.commit({
+      metaPut: {
+        [CAPACITY_C7_PRESERVE_META_KEY]: {
+          ...capRaw,
+          vaultId: draft.vaultId,
+          sourceEpoch: draft.fromEpoch,
+          sourceEpochId: draft.fromEpochId,
+          targetEpoch: draft.targetEpoch,
+          targetEpochId: draft.targetEpochId,
+          rotationId: draft.rotationId,
+          ...(draft.sourceRootRecordSha256
+            ? { sourceRootRecordSha256: draft.sourceRootRecordSha256 }
+            : {}),
+        } satisfies CapacityC7PreserveRecord,
+      },
+    });
+  }
+  if (
     (adm0.state.status === "FROZEN" || adm0.state.status === "COMMITTING") &&
     adm0.state.activeFreeze?.rotationId === draft.rotationId
   ) {
@@ -814,17 +958,6 @@ export async function freezeEpochCutover(args: {
     throw new EpochCutoverGateError(
       "C7 不满足：本地磁盘存在未同步或未可信扫描的编辑，拒绝冻结；请先执行普通同步并处理批量删除确认后重试"
     );
-  if (args.allowCapacitySoftLimitLocalEdits) {
-    if (
-      isNearAdmissionSoftLimitState(adm0.state) &&
-      !isCapacityPreserveRecord(
-        await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY)
-      )
-    )
-      throw new EpochCutoverGateError(
-        "容量保全切钥缺少已持久化的本地未同步修改保全记录，拒绝冻结"
-      );
-  }
   draft.c7CheckedAtMs = Date.now();
   await persistDraft(state, draft, args.password, skE.raw);
   if (adm0.state.status !== "PUBLISHING")
@@ -1002,6 +1135,32 @@ async function finishFreezeDraft(
     s.frozenCommitHashes ?? new Map<string, string>()
   );
   await persistDraft(state, draft, password, skERaw);
+  const capRaw = await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY);
+  if (
+    isCapacityPreserveRecord(capRaw) &&
+    capRaw.vaultId === draft.vaultId &&
+    capRaw.sourceEpoch === draft.fromEpoch &&
+    capRaw.sourceEpochId === draft.fromEpochId &&
+    capRaw.targetEpoch === draft.targetEpoch &&
+    capRaw.targetEpochId === draft.targetEpochId &&
+    capRaw.rotationId === draft.rotationId
+  ) {
+    if (!(await capacityPreserveBytesValid(capRaw)))
+      throw new EpochCutoverGateError(
+        "容量保全记录字节哈希校验失败，拒绝冻结完成并保留现场"
+      );
+    await state.commit({
+      metaPut: {
+        [CAPACITY_C7_PRESERVE_META_KEY]: {
+          ...capRaw,
+          frozenAdmissionFrontier: {
+            ...(draft.frozenAdmissionFrontier ?? s.admittedSeq),
+          },
+          frozenAdmissionLastOffset: s.lastOffset,
+        } satisfies CapacityC7PreserveRecord,
+      },
+    });
+  }
   return cutoverPublicInfo(draft);
 }
 
@@ -2094,7 +2253,7 @@ export async function abandonEpochCutover(args: {
     state,
     boxMetaKey: CUTOVER_BOX_META_KEY,
     indexMetaKey: CUTOVER_INDEX_META_KEY,
-    extraMetaDelete: ["epochCutoverGuard"],
+    extraMetaDelete: ["epochCutoverGuard", CAPACITY_C7_PRESERVE_META_KEY],
   });
   return { abandoned: true };
 }

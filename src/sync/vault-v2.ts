@@ -909,6 +909,161 @@ export async function readAdmissionBoundEffectiveV2(args: {
   );
 }
 
+export class PriorSessionUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PriorSessionUnavailableError";
+  }
+}
+
+// 1. 只读旧纪元取证：校验旧纪元包裹、段 MAC、本地已钉扎历史后返回仅内存会话，不写 pin/秘密/协议版本
+export async function derivePriorSessionForJoin(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  targetSession: VaultSession;
+  password?: string;
+  secretKeyText?: string;
+  recoveryCard?: string;
+  signal?: AbortSignal;
+}): Promise<VaultSession> {
+  const { remote, state, targetSession, signal } = args;
+  checkAbort(signal);
+  const targetEpoch = targetSession.epoch ?? 1;
+  if (targetEpoch < 2 || !targetSession.epochId)
+    throw new PriorSessionUnavailableError(
+      "当前不是已认证的 E2+ 新纪元会话，无法只读取证上一纪元"
+    );
+  const oldEpoch = targetEpoch - 1;
+  const stLatest = await readEffectiveV2(remote, signal);
+  if (!stLatest) throw new PriorSessionUnavailableError("远端缺少 v2 创世对象");
+  if (
+    stLatest.vaultId !== targetSession.vaultId ||
+    v2EffectiveEpoch(stLatest) !== targetEpoch ||
+    stLatest.epochId !== targetSession.epochId ||
+    (targetSession.rootRecordSha256 !== undefined &&
+      stLatest.rootRecordSha256 !== targetSession.rootRecordSha256)
+  )
+    throw new PriorSessionUnavailableError(
+      "远端有效纪元与当前已认证目标会话不一致，无法只读取证旧纪元"
+    );
+  if (stLatest.updateMode !== "oss-append-log")
+    throw new PriorSessionUnavailableError(
+      "仅支持 append-log 仓库的旧纪元只读取证"
+    );
+  let card: EpochRecoveryCard | undefined;
+  if (args.recoveryCard?.trim()) card = parseCardInput(args.recoveryCard);
+  const skText = args.secretKeyText?.trim() || card?.secretKeyEncoded;
+  if (!args.password)
+    throw new PriorSessionUnavailableError("需要输入旧纪元口令");
+  if (!skText)
+    throw new PriorSessionUnavailableError(
+      "需要输入旧纪元 Secret Key 或旧恢复卡"
+    );
+  const sk = await parseSecretKey(skText);
+  const entries = stLatest.entries;
+  let cut = entries.length;
+  if (oldEpoch === 1) {
+    const nextRot = entries.findIndex((r) => r.kind === "epoch-rotate");
+    if (nextRot >= 0) cut = nextRot;
+  } else {
+    const rotIdx = entries.findIndex(
+      (r) => r.kind === "epoch-rotate" && r.epoch === oldEpoch
+    );
+    const nextRot = entries.findIndex(
+      (r) => r.kind === "epoch-rotate" && r.epoch === oldEpoch + 1
+    );
+    if (rotIdx < 0)
+      throw new PriorSessionUnavailableError("旧纪元起始 rotate 行缺失");
+    cut = nextRot >= 0 ? nextRot : entries.length;
+    if (rotIdx >= cut)
+      throw new PriorSessionUnavailableError("旧纪元起始 rotate 行位置异常");
+  }
+  const oldSt = await projectEffectivePrefix(stLatest, entries.slice(0, cut));
+  if (v2EffectiveEpoch(oldSt) !== oldEpoch)
+    throw new PriorSessionUnavailableError("旧纪元投影 epoch 不符");
+  if (
+    card &&
+    (card.vaultId !== oldSt.vaultId ||
+      card.epoch !== oldEpoch ||
+      card.epochId !== oldSt.epochId ||
+      card.genesisSha256 !== oldSt.genesisSha256 ||
+      card.rootRecordSha256 !== oldSt.rootRecordSha256 ||
+      card.rootRecordKey !== rootRecordKeyFor(oldSt.epochId ?? ""))
+  )
+    throw new PriorSessionUnavailableError(
+      "旧恢复卡与旧纪元 epoch/epochId/rootRecordSha256/genesisSha256 不匹配"
+    );
+  const pin = await state.getV2VaultPin();
+  if (!pin)
+    throw new PriorSessionUnavailableError(
+      "本机缺少已钉扎密钥历史，无法只读取证旧纪元"
+    );
+  if (
+    pin.vaultId !== stLatest.vaultId ||
+    pin.genesisSha256 !== stLatest.genesisSha256
+  )
+    throw new PriorSessionUnavailableError("本地钉扎创世与远端不一致");
+  if (
+    (pin.epoch ?? 1) !== targetEpoch ||
+    pin.epochId !== targetSession.epochId ||
+    (pin.rootRecordSha256 ?? undefined) !==
+      (stLatest.rootRecordSha256 ?? undefined)
+  )
+    throw new PriorSessionUnavailableError(
+      "本地钉扎纪元与当前目标纪元不一致，拒绝只读取证旧纪元"
+    );
+  const checkWrapHash = async (kv: number, actual: string) => {
+    if (pin.wrapHistory?.[String(kv)] !== actual)
+      throw new PriorSessionUnavailableError(
+        "旧纪元密钥包裹不在本地已钉扎 wrapHistory 中，拒绝只读取证"
+      );
+  };
+  await checkWrapHash(
+    1,
+    await effectiveWrapSha256(
+      stLatest.vaultId,
+      1,
+      stLatest.genesis.crypto,
+      stLatest.genesis.recoveryWrap
+    )
+  );
+  for (const row of oldSt.entries) {
+    await checkWrapHash(
+      row.keyVersion,
+      await effectiveWrapSha256(
+        stLatest.vaultId,
+        row.keyVersion,
+        row.crypto,
+        row.recoveryWrap
+      )
+    );
+    const chain = oldSt.chainHistory?.[String(row.keyVersion)];
+    if (!chain || pin.chainHistory?.[String(row.keyVersion)] !== chain)
+      throw new PriorSessionUnavailableError(
+        "旧纪元滚动链哈希不在本地已钉扎 chainHistory 中，拒绝只读取证"
+      );
+  }
+  return withUnlockedMasterV2(
+    {
+      password: args.password,
+      secretKeyRaw: sk.raw,
+      crypto: oldSt.crypto,
+      vaultId: oldSt.vaultId,
+      keyVersion: oldSt.keyVersion,
+    },
+    async (_master, keys, authKey) => {
+      await verifyKeyCheckValue(
+        keys.metaKey,
+        oldSt.vaultId,
+        oldSt.crypto.keyCheck
+      );
+      await verifySegmentMacs(authKey, oldSt, oldEpoch);
+      checkAbort(signal);
+      return sessionFromEffective(oldSt, keys, authKey);
+    }
+  );
+}
+
 export async function authenticateEpoch<T = undefined>(
   args: AuthenticateEpochArgs<T>
 ): Promise<AuthenticateEpochResult<T>> {

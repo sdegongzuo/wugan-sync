@@ -48,6 +48,7 @@ import {
   CAPACITY_C7_PRESERVE_META_KEY,
   type CapacityC7PreserveRecord,
   type CapacityPreservedEdit,
+  isCapacityPreserveRecord,
   isNearAdmissionSoftLimitState,
   recoverCommittingEpoch,
 } from "../sync/epoch-cutover";
@@ -93,6 +94,7 @@ import {
   assertNoMixedGenesis,
   changeVaultPasswordV2,
   commitPreparedVaultV2,
+  derivePriorSessionForJoin,
   EpochChangedError,
   hasV1Genesis,
   hasV2Genesis,
@@ -2487,15 +2489,27 @@ export class Controller implements Actions {
         (p) => !this.disk.ignored?.(p)
       );
       if (preserveSoftLimit && nearSoftLimit) {
-        const missingTracked = trackedPaths.filter((p) => !diskPaths.has(p));
-        if (missingTracked.length > 0) return false;
+        const emptySha = await sha256(new Uint8Array(0));
         const entries: CapacityPreservedEdit[] = [];
         for (const p of trackedPaths) {
           checkAbort(signal);
           const row = e.state.files.get(p);
           if (!row) return false;
           const d = await e.disk.read?.(p);
-          if (!d) return false;
+          if (!d) {
+            entries.push({
+              path: p,
+              priorBlob: row.blob,
+              priorMtimeMs: row.mtimeMs,
+              priorLastCommit: { ...row.lastCommit },
+              deleted: true,
+              localPlainSha256: emptySha,
+              localBytesBase64: "",
+              localSize: 0,
+              localMtimeMs: Date.now(),
+            });
+            continue;
+          }
           const sha = await sha256(d.data);
           if (sha === row.blob.plainSha256) continue;
           entries.push({
@@ -2505,6 +2519,7 @@ export class Controller implements Actions {
             priorLastCommit: { ...row.lastCommit },
             localPlainSha256: sha,
             localBytesBase64: encodeBytesBase64(d.data),
+            localSize: d.data.length,
             localMtimeMs: d.mtimeMs,
           });
         }
@@ -2518,15 +2533,54 @@ export class Controller implements Actions {
             path: f.path,
             localPlainSha256: sha,
             localBytesBase64: encodeBytesBase64(d.data),
+            localSize: d.data.length,
             localMtimeMs: d.mtimeMs,
           });
         }
+        const existingRaw = await this.state.getMeta<unknown>(
+          CAPACITY_C7_PRESERVE_META_KEY
+        );
+        const existing =
+          isCapacityPreserveRecord(existingRaw) &&
+          existingRaw.vaultId === e.session.vaultId &&
+          existingRaw.sourceEpoch === (e.session.epoch ?? 1) &&
+          existingRaw.sourceEpochId === (e.session.epochId ?? null)
+            ? existingRaw
+            : undefined;
         await this.state.commit({
           metaPut: {
             [CAPACITY_C7_PRESERVE_META_KEY]: {
-              version: 1,
+              version: 2,
               recordedAtMs: Date.now(),
               admissionLastOffset: adm.state.lastOffset,
+              vaultId: e.session.vaultId,
+              sourceEpoch: e.session.epoch ?? 1,
+              sourceEpochId: e.session.epochId ?? null,
+              ...(e.session.rootRecordSha256
+                ? { sourceRootRecordSha256: e.session.rootRecordSha256 }
+                : {}),
+              ...(existing?.targetEpoch !== undefined
+                ? { targetEpoch: existing.targetEpoch }
+                : {}),
+              ...(existing?.targetEpochId !== undefined
+                ? { targetEpochId: existing.targetEpochId }
+                : {}),
+              ...(existing?.rotationId !== undefined
+                ? { rotationId: existing.rotationId }
+                : {}),
+              ...(existing?.frozenAdmissionFrontier !== undefined
+                ? {
+                    frozenAdmissionFrontier: {
+                      ...existing.frozenAdmissionFrontier,
+                    },
+                  }
+                : {}),
+              ...(existing?.frozenAdmissionLastOffset !== undefined
+                ? {
+                    frozenAdmissionLastOffset:
+                      existing.frozenAdmissionLastOffset,
+                  }
+                : {}),
               entries,
             } satisfies CapacityC7PreserveRecord,
           },
@@ -2789,6 +2843,18 @@ export class Controller implements Actions {
         ? { secretKeyEncodedFromCard: opts.cardSkEncoded }
         : {}),
       ...(opts?.priorSession ? { priorSession: opts.priorSession } : {}),
+      derivePriorSession: (input) =>
+        derivePriorSessionForJoin({
+          remote,
+          state: this.state,
+          targetSession: session,
+          password: input.password,
+          ...(input.secretKeyText
+            ? { secretKeyText: input.secretKeyText }
+            : {}),
+          ...(input.recoveryCard ? { recoveryCard: input.recoveryCard } : {}),
+          signal: input.signal,
+        }),
       runTask,
       onCompleted: async () => {
         if (

@@ -206,7 +206,7 @@ import {
   peekEpochCutoverIndex,
   prepareEpochCutover,
 } from "../src/sync/epoch-cutover";
-import { admissionKeyFor } from "../src/sync/epoch-ns";
+import { admissionKeyFor, commitKeyFor } from "../src/sync/epoch-ns";
 import { EPOCH_SWEEP_META_KEY } from "../src/sync/epoch-sweep";
 import {
   commitPreparedVaultV2,
@@ -735,4 +735,114 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(w.put + w.append + w.del).toBe(0);
     expect(await v.st.outbox()).toHaveLength(1);
   }, 180_000);
+
+  it("P1-2 重启后导入新卡并在 join 模态输入旧凭据完整恢复（含旧 commit 已清扫分支）", async () => {
+    for (const swept of [false, true]) {
+      const label = swept ? "swept" : "present";
+      const pwE1 = "pw-r5-rst-" + label + "-e1";
+      const pwE2 = "pw-r5-rst-" + label + "-e2";
+      const v = await setupE1Vault(pwE1);
+      const appId = v.st.vaultAppId;
+      const dA = utf8("A-restart-" + label);
+      v.disk.files.set("doc.md", { data: dA, mtimeMs: 1 });
+      await v.engine.push("doc.md", dA, 1);
+      const pinOld = await v.st.getV2VaultPin();
+      const oldSk = await v.st.getV2SecretKey({
+        vaultId: pinOld!.vaultId,
+        genesisSha256: pinOld!.genesisSha256,
+      });
+      expect(oldSk).toBeTruthy();
+      const origCommit = v.st.commit.bind(v.st);
+      let injected = false;
+      v.st.commit = async (batch) => {
+        if (!injected && batch.removeOutbox?.length && batch.seen) {
+          injected = true;
+          throw new Error("power-loss-restart-" + label);
+        }
+        return origCommit(batch);
+      };
+      const dB = utf8("B-restart-" + label);
+      v.disk.files.set("doc.md", { data: dB, mtimeMs: 10 });
+      await expect(v.engine.push("doc.md", dB, 10)).rejects.toThrow(
+        "power-loss-restart-" + label
+      );
+      v.st.commit = origCommit;
+      expect(injected).toBe(true);
+      const rows = await v.st.outbox();
+      expect(rows).toHaveLength(1);
+      const row = rows[0];
+      expect(row.commitBytes).toBeTruthy();
+      const cdev = await cleanCutoverDevice(v, "rst-" + label);
+      const act = await activateCutover(cdev, pwE2);
+      const ck = commitKeyFor(v.engine.deviceId, row.seq, v.session.epochId);
+      expect(await v.remote.get(ck)).toBeTruthy();
+      if (swept) {
+        await v.remote.delete(ck);
+        expect(await v.remote.get(ck)).toBeNull();
+      }
+      v.st.close();
+      const st = await StateStore.open(appId);
+      const c = makeC(st, v.disk);
+      let startCalls = 0;
+      c.start = async () => {
+        startCalls++;
+        c.locked = false;
+        c.explicitUserLock = false;
+        c.scheduler = { start: () => {}, stop: async () => {} };
+      };
+      const uE2 = await unlockVaultV2({
+        remote: v.remote,
+        state: st,
+        password: pwE2,
+        recoveryCard: act.finalCardJson,
+      });
+      expect(uE2.session.epoch).toBe(2);
+      await proto.enterEpochAfterAuth.call(c, {
+        remote: v.remote,
+        session: uE2.session,
+        password: pwE2,
+        cardSkEncoded: act.skE,
+        explicitJoin: true,
+      });
+      const joinModal = h.modals.find(
+        (m) => m instanceof EpochJoinWizardModal
+      ) as EpochJoinWizardModal | undefined;
+      expect(joinModal).toBeTruthy();
+      let ckGets = 0;
+      const origGet = v.remote.get.bind(v.remote);
+      v.remote.get = (async (key: string, opts?: { signal?: AbortSignal }) => {
+        if (key === ck) ckGets++;
+        return origGet(key, opts);
+      }) as typeof v.remote.get;
+      textControl("旧纪元口令").change(pwE1);
+      textControl("旧纪元 Secret Key").change(oldSk!);
+      buttonControl("开始 / 继续数据对账").click();
+      await waitIdle(joinModal as unknown, 120000);
+      for (let i = 0; i < 6000 && startCalls === 0; i++) await sleep(15);
+      const jrec = joinModal as unknown as Record<string, unknown>;
+      expect(
+        startCalls,
+        "status=" +
+          String(jrec.status) +
+          " notices=" +
+          JSON.stringify(h.notices)
+      ).toBeGreaterThan(0);
+      expect(ckGets).toBe(0);
+      expect(await st.getMeta("epochReadyForSync")).toBeTruthy();
+      expect(await st.outbox()).toHaveLength(0);
+      expect(st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(dB));
+      expect(decode(v.disk.files.get("doc.md")!.data)).toBe(
+        "B-restart-" + label
+      );
+      const pin = await st.getV2VaultPin();
+      expect(pin?.epoch).toBe(2);
+      expect(pin?.epochId).toBe(uE2.session.epochId);
+      expect(
+        await st.getV2SecretKey({
+          vaultId: pin!.vaultId,
+          genesisSha256: pin!.genesisSha256,
+        })
+      ).toBe(act.skE);
+    }
+  }, 300_000);
 });

@@ -854,6 +854,12 @@ export class EpochJoinWizardModal extends Modal {
       initialPassword?: string;
       secretKeyEncodedFromCard?: string;
       priorSession?: VaultSession;
+      derivePriorSession?: (input: {
+        password: string;
+        secretKeyText?: string;
+        recoveryCard?: string;
+        signal: AbortSignal;
+      }) => Promise<VaultSession>;
       runTask: RunExclusiveTask;
       onCompleted: () => Promise<void>;
     }
@@ -861,6 +867,10 @@ export class EpochJoinWizardModal extends Modal {
     super(app);
     this.pw = deps.initialPassword ?? "";
   }
+  private oldPw = "";
+  private oldSk = "";
+  private oldCard = "";
+  private derivedPriorSession: VaultSession | undefined;
   onOpen() {
     this.render();
   }
@@ -877,9 +887,31 @@ export class EpochJoinWizardModal extends Modal {
       const engine = this.deps.engine;
       const pw = this.pw;
       const skEVal = this.skE || this.deps.secretKeyEncodedFromCard;
-      const priorSession = this.deps.priorSession;
       const runTask = this.deps.runTask;
       await runTask(async (sig) => {
+        const oldCredsProvided =
+          this.oldPw.trim() !== "" ||
+          this.oldSk.trim() !== "" ||
+          this.oldCard.trim() !== "";
+        let priorSession = this.deps.priorSession ?? this.derivedPriorSession;
+        if (!priorSession && oldCredsProvided) {
+          if (!this.deps.derivePriorSession)
+            throw new Error(
+              "当前入口不支持旧纪元只读取证，请先恢复旧纪元会话后再继续"
+            );
+          if (!this.oldPw.trim())
+            throw new Error("只读取证上一纪元需要输入旧纪元口令");
+          const derived = await this.deps.derivePriorSession({
+            password: this.oldPw,
+            ...(this.oldSk.trim() ? { secretKeyText: this.oldSk.trim() } : {}),
+            ...(this.oldCard.trim()
+              ? { recoveryCard: this.oldCard.trim() }
+              : {}),
+            signal: sig,
+          });
+          this.derivedPriorSession = derived;
+          priorSession = derived;
+        }
         const base = {
           engine,
           password: pw,
@@ -947,6 +979,36 @@ export class EpochJoinWizardModal extends Modal {
             this.skE = v.trim();
           });
         });
+      if (!this.deps.priorSession && !this.derivedPriorSession) {
+        contentEl.createEl("p", {
+          text: "若本机缺少旧纪元会话（例如重启后导入新恢复卡），但上次 join 前已有已 admit 未落账 Outbox 或已安装旧事务，则需输入旧纪元凭据做只读取证：只校验旧包裹、旧纪元段 MAC 与本地已钉扎历史，用于核验旧 Outbox/commit，不会回退 pin、不安装旧纪元会话，也不允许旧纪元远端写入。",
+        });
+        new Setting(contentEl)
+          .setName("旧纪元口令（仅旧会话缺失时的只读取证）")
+          .addText((t) => {
+            t.inputEl.type = "password";
+            t.setValue(this.oldPw);
+            t.onChange((v) => {
+              this.oldPw = v;
+            });
+          });
+        new Setting(contentEl)
+          .setName("旧纪元 Secret Key（WGN1-…，可留空则用旧恢复卡）")
+          .addText((t) => {
+            t.setValue(this.oldSk);
+            t.onChange((v) => {
+              this.oldSk = v.trim();
+            });
+          });
+        new Setting(contentEl)
+          .setName("旧纪元恢复卡 JSON（可选）")
+          .addText((t) => {
+            t.setValue(this.oldCard);
+            t.onChange((v) => {
+              this.oldCard = v.trim();
+            });
+          });
+      }
       new Setting(contentEl).addButton((b) =>
         b
           .setButtonText(this.busy ? "对账中…" : "开始 / 继续数据对账")

@@ -44,8 +44,11 @@ import {
 import {
   CAPACITY_C7_PRESERVE_META_KEY,
   type CapacityC7PreserveRecord,
+  type CapacityPreservedEdit,
   CUTOVER_BOX_META_KEY,
   CUTOVER_INDEX_META_KEY,
+  capacityPreserveBytesValid,
+  isCapacityPreserveRecord,
 } from "./epoch-cutover";
 import {
   EPOCH_FRESH_INIT_MARKER_META_KEY,
@@ -76,6 +79,19 @@ export const EPOCH_JOIN_PURPOSE = "epoch-join" as const;
 export const EPOCH_JOIN_PLAN_INDEX_KEY = "epochJoinPlanIndexV1" as const;
 
 type JoinPlanIndexRecord = {
+  version: 2;
+  txId: string;
+  targetEpochId: string;
+  boxDataSha256: string;
+  recordedAtMs: number;
+  paths: Record<string, JoinPathPlan>;
+  priorFiles: Record<string, PriorJoinFile>;
+  baseInlineByPath: Record<string, string>;
+  rFrontier: Record<string, number>;
+  rRows: Record<string, JoinBaseR>;
+};
+
+type LegacyJoinPlanIndexRecord = {
   version: 1;
   txId: string;
   targetEpochId: string;
@@ -91,6 +107,105 @@ type JoinPlanIndexRecord = {
     }
   >;
 };
+
+function planIndexRecordFor(
+  tx: EpochJoinTx,
+  boxDataSha256: string,
+  recordedAtMs: number
+): JoinPlanIndexRecord {
+  return {
+    version: 2,
+    txId: tx.txId,
+    targetEpochId: tx.targetEpochId,
+    boxDataSha256,
+    recordedAtMs,
+    paths: JSON.parse(JSON.stringify(tx.paths)) as Record<string, JoinPathPlan>,
+    priorFiles: JSON.parse(JSON.stringify(tx.priorFiles)) as Record<
+      string,
+      PriorJoinFile
+    >,
+    baseInlineByPath: { ...tx.baseInlineByPath },
+    rFrontier: { ...tx.rFrontier },
+    rRows: JSON.parse(JSON.stringify(tx.rRows)) as Record<string, JoinBaseR>,
+  };
+}
+
+function parsePlanIndexRecord(
+  raw: unknown,
+  marker: { txId: string; targetEpochId?: string; boxDataSha256: string },
+  legacyTxId: string
+): { record: JoinPlanIndexRecord; full: boolean } | null {
+  if (!isRecord(raw)) return null;
+  if (!isRecord(raw.paths)) return null;
+  if (raw.version === 1) {
+    if (
+      raw.txId !== marker.txId ||
+      raw.targetEpochId !== marker.targetEpochId ||
+      raw.boxDataSha256 !== marker.boxDataSha256
+    )
+      return null;
+    const paths: Record<string, JoinPathPlan> = {};
+    for (const [p, pl] of Object.entries(raw.paths)) {
+      if (
+        !isRecord(pl) ||
+        typeof pl.intent !== "string" ||
+        typeof pl.stage !== "string"
+      )
+        return null;
+      paths[p] = {
+        intent: pl.intent as JoinIntent,
+        baseR: null,
+        rFrontierRef: legacyTxId,
+        expectedLocalSha256:
+          typeof pl.expectedLocalSha256 === "string"
+            ? pl.expectedLocalSha256
+            : null,
+        planDiskSha256:
+          typeof pl.planDiskSha256 === "string" ? pl.planDiskSha256 : null,
+        stage: pl.stage as JoinStage,
+      };
+    }
+    return {
+      record: {
+        version: 2,
+        txId: marker.txId,
+        targetEpochId: marker.targetEpochId ?? legacyTxId,
+        boxDataSha256: marker.boxDataSha256,
+        recordedAtMs:
+          typeof raw.recordedAtMs === "number" ? raw.recordedAtMs : 0,
+        paths,
+        priorFiles: {},
+        baseInlineByPath: {},
+        rFrontier: {},
+        rRows: {},
+      },
+      full: false,
+    };
+  }
+  if (raw.version !== 2) return null;
+  if (
+    raw.txId !== marker.txId ||
+    raw.targetEpochId !== marker.targetEpochId ||
+    raw.boxDataSha256 !== marker.boxDataSha256 ||
+    !isRecord(raw.priorFiles) ||
+    !isRecord(raw.baseInlineByPath) ||
+    !isRecord(raw.rFrontier) ||
+    !isRecord(raw.rRows)
+  )
+    return null;
+  for (const pl of Object.values(raw.paths)) {
+    if (
+      !isRecord(pl) ||
+      typeof pl.intent !== "string" ||
+      typeof pl.stage !== "string"
+    )
+      return null;
+  }
+  return {
+    record: raw as unknown as JoinPlanIndexRecord,
+    full: true,
+  };
+}
 export class EpochJoinGateError extends Error {
   constructor(message: string) {
     super(message);
@@ -296,24 +411,7 @@ async function persistJoinBox(
       targetEpochId: tx.targetEpochId,
     },
     expectedDataSha256: dataHash,
-    planIndex: {
-      version: 1,
-      txId: tx.txId,
-      targetEpochId: tx.targetEpochId,
-      boxDataSha256: dataHash,
-      recordedAtMs: tx.createdAtMs,
-      paths: Object.fromEntries(
-        Object.entries(tx.paths).map(([p, pl]) => [
-          p,
-          {
-            intent: pl.intent,
-            expectedLocalSha256: pl.expectedLocalSha256,
-            planDiskSha256: pl.planDiskSha256,
-            stage: pl.stage,
-          },
-        ])
-      ),
-    } satisfies JoinPlanIndexRecord,
+    planIndex: planIndexRecordFor(tx, dataHash, tx.createdAtMs),
   });
 }
 
@@ -1386,6 +1484,7 @@ async function runEpochJoin(
       }
     | undefined;
   let crossEpochPlanIdx: JoinPlanIndexRecord | undefined;
+  let crossEpochPlanFull = false;
   if (existing) {
     let crossEpoch =
       existing.marker.targetEpochId !== undefined &&
@@ -1448,40 +1547,27 @@ async function runEpochJoin(
           if (!(err instanceof EpochBoxError)) throw err;
         }
         if (oldTx) {
-          crossEpochPlanIdx = {
-            version: 1,
-            txId: oldTx.txId,
-            targetEpochId: oldTx.targetEpochId,
-            boxDataSha256: existing.marker.boxDataSha256,
-            recordedAtMs: oldTx.createdAtMs,
-            paths: Object.fromEntries(
-              Object.entries(oldTx.paths).map(([p, pl]) => [
-                p,
-                {
-                  intent: pl.intent,
-                  expectedLocalSha256: pl.expectedLocalSha256,
-                  planDiskSha256: pl.planDiskSha256,
-                  stage: pl.stage,
-                },
-              ])
-            ),
-          };
+          crossEpochPlanIdx = planIndexRecordFor(
+            oldTx,
+            existing.marker.boxDataSha256,
+            oldTx.createdAtMs
+          );
+          crossEpochPlanFull = true;
         } else {
           const rawIdx = await state.getMeta<unknown>(
             EPOCH_JOIN_PLAN_INDEX_KEY
           );
-          if (
-            isRecord(rawIdx) &&
-            rawIdx.version === 1 &&
-            rawIdx.txId === existing.marker.txId &&
-            rawIdx.targetEpochId === existing.marker.targetEpochId &&
-            rawIdx.boxDataSha256 === existing.marker.boxDataSha256 &&
-            isRecord(rawIdx.paths)
-          ) {
-            crossEpochPlanIdx = rawIdx as unknown as JoinPlanIndexRecord;
+          const parsedIdx = parsePlanIndexRecord(
+            rawIdx,
+            existing.marker,
+            existing.marker.txId
+          );
+          if (parsedIdx) {
+            crossEpochPlanIdx = parsedIdx.record;
+            crossEpochPlanFull = parsedIdx.full;
           } else {
             throw new EpochJoinGateError(
-              "旧 join 事务已安装基线但旧盒无法用当前凭据解密且缺少与 marker 绑定的原子路径计划索引，无法区分未落盘干净对齐与本地新编辑；旧事务盒与 marker 已原样保留，请先恢复旧纪元会话完成或取消旧 join 后重试"
+              "旧 join 事务已安装基线但旧盒无法用当前凭据解密且缺少与 marker 绑定的原子完整路径计划索引，无法区分未落盘合并、已执行路径与本地新编辑；旧事务盒与 marker 已原样保留，请先恢复旧纪元会话完成或取消旧 join 后重试"
             );
           }
         }
@@ -1675,43 +1761,79 @@ async function runEpochJoin(
       for (const [k, v] of pMap) priorFiles[k] = v;
     }
 
-    const capRaw = await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY);
-    if (
-      isRecord(capRaw) &&
-      capRaw.version === 1 &&
-      Array.isArray(capRaw.entries)
-    ) {
-      for (const rawE of capRaw.entries) {
-        if (!isRecord(rawE) || typeof rawE.path !== "string") continue;
-        const ePath = normalizeSyncPath(rawE.path).path;
+    const carriedBaseInline: Record<string, string> = {};
+    if (crossEpochPlanIdx) {
+      const oldReceipts =
+        crossEpochPlanFull && crossEpochPlanIdx
+          ? Object.values(
+              (
+                await state.getMeta<EpochJoinReceiptsMap>(
+                  EPOCH_JOIN_RECEIPTS_META_KEY
+                )
+              )?.[crossEpochPlanIdx.txId] ?? {}
+            )
+          : [];
+      const oldReceiptFor = (p: string, oldPlan: JoinPathPlan) =>
+        oldPlan.intent === "replay-put"
+          ? oldReceipts.some((r) =>
+              r.items.some(
+                (it) =>
+                  it.kind === "put" &&
+                  it.path === p &&
+                  it.plainSha256 === oldPlan.planDiskSha256
+              )
+            )
+          : oldPlan.intent === "replay-delete"
+            ? oldReceipts.some((r) =>
+                r.items.some((it) => it.kind === "delete" && it.path === p)
+              )
+            : false;
+      const restoreOldPrior = (p: string) => {
+        const oldPrior = crossEpochPlanIdx?.priorFiles[p];
+        if (oldPrior) priorFiles[p] = JSON.parse(JSON.stringify(oldPrior));
+        else delete priorFiles[p];
+        const cached = crossEpochPlanIdx?.baseInlineByPath[p];
+        if (cached !== undefined) carriedBaseInline[p] = cached;
+        else delete carriedBaseInline[p];
+      };
+      for (const [p, oldPlan] of Object.entries(crossEpochPlanIdx.paths)) {
         if (
-          isRecord(rawE.priorBlob) &&
-          typeof rawE.priorBlob.plainSha256 === "string"
-        ) {
-          const pb = rawE.priorBlob as unknown as BlobRef;
-          priorFiles[ePath] = {
-            path: ePath,
-            plainSha256: pb.plainSha256,
-            blob: pb,
-            mtimeMs:
-              typeof rawE.priorMtimeMs === "number"
-                ? rawE.priorMtimeMs
-                : Date.now(),
-            lastCommit:
-              isRecord(rawE.priorLastCommit) &&
-              typeof rawE.priorLastCommit.deviceId === "string" &&
-              typeof rawE.priorLastCommit.seq === "number"
-                ? {
-                    deviceId: rawE.priorLastCommit.deviceId,
-                    seq: rawE.priorLastCommit.seq,
-                    ...(typeof rawE.priorLastCommit.createdAtMs === "number"
-                      ? { createdAtMs: rawE.priorLastCommit.createdAtMs }
-                      : {}),
-                  }
-                : { deviceId: oldLocalDeviceId, seq: 0 },
-          };
-        } else {
-          delete priorFiles[ePath];
+          oldPlan.intent !== "replay-put" &&
+          oldPlan.intent !== "replay-delete"
+        )
+          continue;
+        const rd = await disk.read?.(p);
+        const curSha = rd ? await sha256(rd.data) : null;
+        const advanced =
+          oldPlan.stage === "disk-applied" ||
+          oldPlan.stage === "replay-queued" ||
+          oldPlan.stage === "done";
+        const executed =
+          advanced ||
+          oldReceiptFor(p, oldPlan) ||
+          (oldPlan.intent === "replay-put" &&
+            oldPlan.stage === "decided" &&
+            curSha !== null &&
+            curSha === oldPlan.planDiskSha256 &&
+            oldPlan.planDiskSha256 !== oldPlan.expectedLocalSha256);
+        if (!executed) {
+          if (!crossEpochPlanFull)
+            throw new EpochJoinGateError(
+              "旧 join 计划索引不含旧基线快照，无法证明未执行回放路径的原 P 与合并语义；已挂起并保留旧盒与现场"
+            );
+          restoreOldPrior(p);
+        } else if (oldPlan.intent === "replay-put") {
+          if (oldPlan.baseR) {
+            priorFiles[p] = {
+              path: p,
+              plainSha256: oldPlan.baseR.blob.plainSha256,
+              blob: oldPlan.baseR.blob,
+              mtimeMs: oldPlan.baseR.mtimeMs,
+              lastCommit: { ...oldPlan.baseR.lastCommit },
+            };
+          } else {
+            delete priorFiles[p];
+          }
         }
       }
     }
@@ -1730,6 +1852,84 @@ async function runEpochJoin(
         mtimeMs: row.mtimeMs,
         lastCommit: { ...row.lastCommit },
       };
+    }
+
+    const capacityEntries = new Map<string, CapacityPreservedEdit>();
+    const capRaw = await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY);
+    if (isCapacityPreserveRecord(capRaw)) {
+      const frontiersEqual = (
+        a: Record<string, number>,
+        b: Record<string, number>
+      ) => {
+        const ak = Object.keys(a);
+        const bk = Object.keys(b);
+        return ak.length === bk.length && ak.every((k) => a[k] === b[k]);
+      };
+      const bindingMatch =
+        capRaw.vaultId === session.vaultId &&
+        capRaw.sourceEpoch === (session.epoch ?? 1) - 1 &&
+        capRaw.targetEpoch === session.epoch &&
+        capRaw.targetEpochId === session.epochId &&
+        capRaw.sourceEpochId === rRes.rootFromEpochId &&
+        capRaw.rotationId === rRes.rootRotationId &&
+        capRaw.frozenAdmissionFrontier !== undefined &&
+        frontiersEqual(capRaw.frozenAdmissionFrontier, rRes.rootFrozenFrontier);
+      if (bindingMatch) {
+        if (!(await capacityPreserveBytesValid(capRaw)))
+          throw new EpochJoinGateError(
+            "容量保全记录字节哈希校验失败，拒绝 join 并保留现场与记录"
+          );
+        for (const e of capRaw.entries) {
+          const p = normalizeSyncPath(e.path).path;
+          const rd = await disk.read?.(p);
+          if (e.deleted) {
+            if (rd !== null)
+              throw new EpochJoinGateError(
+                `容量保全删除意图路径当前磁盘仍有文件，无法证明语义: ${p}；已挂起并保留记录与现场`
+              );
+          } else {
+            const curSha = rd ? await sha256(rd.data) : null;
+            if (
+              !rd ||
+              rd.data.length !== e.localSize ||
+              curSha !== e.localPlainSha256
+            )
+              throw new EpochJoinGateError(
+                `容量保全记录与当前磁盘内容不一致: ${p}；已挂起并保留记录与现场`
+              );
+          }
+          if (
+            isRecord(e.priorBlob) &&
+            typeof e.priorBlob.plainSha256 === "string"
+          ) {
+            const pb = e.priorBlob as unknown as BlobRef;
+            priorFiles[p] = {
+              path: p,
+              plainSha256: pb.plainSha256,
+              blob: pb,
+              mtimeMs:
+                typeof e.priorMtimeMs === "number"
+                  ? e.priorMtimeMs
+                  : Date.now(),
+              lastCommit:
+                e.priorLastCommit &&
+                typeof e.priorLastCommit.deviceId === "string" &&
+                typeof e.priorLastCommit.seq === "number"
+                  ? {
+                      deviceId: e.priorLastCommit.deviceId,
+                      seq: e.priorLastCommit.seq,
+                      ...(typeof e.priorLastCommit.createdAtMs === "number"
+                        ? { createdAtMs: e.priorLastCommit.createdAtMs }
+                        : {}),
+                    }
+                  : { deviceId: oldLocalDeviceId, seq: 0 },
+            };
+          } else {
+            delete priorFiles[p];
+          }
+          capacityEntries.set(p, e);
+        }
+      }
     }
 
     const preservation = await preserveOldConflicts({
@@ -1795,7 +1995,7 @@ async function runEpochJoin(
       unrecoveredConflictPaths: preservation.unrecoveredPaths,
       unresolvedConflictsRaw: preservation.unresolvedRaw,
       retainedExtra: [],
-      baseInlineByPath: {},
+      baseInlineByPath: carriedBaseInline,
       paths: {},
     };
     delete tx.rFrontier[""];
@@ -2177,6 +2377,7 @@ async function runEpochJoin(
         ...listed.map((f) => normalizeSyncPath(f.path).path),
         ...Object.keys(oldScopeSkipped),
         ...unpublishedOutboxPaths,
+        ...capacityEntries.keys(),
       ]),
     ].sort();
     const crossCleanExpected = new Map<string, string | null>();
@@ -2184,6 +2385,7 @@ async function runEpochJoin(
       for (const [p, pi] of Object.entries(crossEpochPlanIdx.paths)) {
         if (
           pi.intent !== "clean-align" ||
+          pi.stage !== "decided" ||
           pi.expectedLocalSha256 === pi.planDiskSha256
         )
           continue;
@@ -2193,6 +2395,18 @@ async function runEpochJoin(
           crossCleanExpected.set(p, curSha);
       }
     }
+    const attachCapacityBytes = (p: string) => {
+      const capE = capacityEntries.get(p);
+      const pl = tx.paths[p];
+      if (
+        capE &&
+        !capE.deleted &&
+        pl &&
+        pl.planDiskSha256 !== null &&
+        pl.planDiskSha256 === capE.localPlainSha256
+      )
+        pl.plannedBytesInlineBase64 = capE.localBytesBase64;
+    };
     for (const p of allPaths) {
       checkAbort(signal);
       if (crossCleanExpected.has(p)) {
@@ -2217,10 +2431,12 @@ async function runEpochJoin(
               ...(priorFiles[p] ? { deleteBaseBlob: priorFiles[p].blob } : {}),
               stage: "decided",
             };
+        attachCapacityBytes(p);
         continue;
       }
       const d = await decideJoinPath(deps, p);
       tx.paths[p] = d.plan;
+      attachCapacityBytes(p);
     }
 
     const allConflicts = [
@@ -2267,24 +2483,7 @@ async function runEpochJoin(
         mapKey: await admissionCursorMapKey(state, session),
         cursor: admissionCursorOf(adm.state),
       },
-      planIndex: {
-        version: 1,
-        txId: tx.txId,
-        targetEpochId: tx.targetEpochId,
-        boxDataSha256: dataHash,
-        recordedAtMs: Date.now(),
-        paths: Object.fromEntries(
-          Object.entries(tx.paths).map(([p, pl]) => [
-            p,
-            {
-              intent: pl.intent,
-              expectedLocalSha256: pl.expectedLocalSha256,
-              planDiskSha256: pl.planDiskSha256,
-              stage: pl.stage,
-            },
-          ])
-        ),
-      } satisfies JoinPlanIndexRecord,
+      planIndex: planIndexRecordFor(tx, dataHash, Date.now()),
       ...(crossEpochArchive
         ? {
             extraMetaPut: {
