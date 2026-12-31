@@ -151,7 +151,6 @@ export async function assertEpochReadyForSession(
     !isReadyForSession(await getEpochReadyForSync(state), session)
   )
     throw new EpochJoinRequiredError();
-  // E1/E2 会话均需核对本机 pin 与远端 admission 绑定有效纪元，不能因 session.epochId 为空跳过
   const pin = await state.getV2VaultPin();
   const pinEpoch = pin?.epoch ?? 1;
   if (

@@ -29,7 +29,6 @@ import { setupE1Vault } from "./epoch-round2-helpers";
 describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Outbox 保全（64 KiB mock 软限）", () => {
   it("接近软限时新 push 在 Outbox 落盘前抛 AdmissionSoftLimitReservedError 且 Outbox 保持 0", async () => {
     const v = await setupE1Vault("pw-soft-pre");
-    // setupE1Vault 已 confirmAndBootstrapAdmission
     let reached = false;
     for (let i = 0; i < 220; i++) {
       try {
@@ -72,7 +71,6 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
     expect(beforeOffset).toBeGreaterThanOrEqual(49500);
     expect(beforeOffset).toBeLessThan(54000);
 
-    // 注入一次 admission admit 追加失败，制造 Outbox 已冻结落盘但未 admit 的真实行
     const origAppend = v.remote.appendObject!.bind(v.remote);
     let injected = false;
     v.remote.appendObject = async (key, pos, body, signal) => {
@@ -100,7 +98,6 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
       ).state.admittedSeq[v.engine.deviceId] ?? 0) + 1
     );
 
-    // 在干净异机上切 E1→E2（C7 在本机运行；但 Outbox 在旧设备 st 上，因此在旧设备 st 上直接发起 C7）
     const prep = await prepareEpochCutover({
       remote: v.remote,
       state: v.st,
@@ -108,7 +105,6 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
       newPassword: "pw-soft-e2",
       stage1SecretsConfirmed: true,
     });
-    // prepareEpochCutover 已通过 C7（未抛 Outbox 非空错误），保留 Outbox 继续冻结
     expect(await v.st.outbox()).toHaveLength(1);
     await freezeEpochCutover({
       remote: v.remote,
@@ -158,7 +154,6 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
       v.disk as never,
       false
     );
-    // 清空 Outbox 以外的普通写门禁干扰：join 内部使用 permit 重放
     const jr = await joinEpoch({
       engine: engE2,
       password: "pw-soft-e2",

@@ -410,7 +410,6 @@ async function publishChunk(
       throw new EpochFrozenError(
         admSt.status === "COMMITTING" ? "COMMITTING" : "FROZEN"
       );
-    // 软限预留前置：在落 Outbox 前确认本行 admit 加上并发余量后仍不越过普通 admit 软限
     const estBytes =
       utf8(
         canonicalJson({

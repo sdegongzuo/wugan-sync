@@ -419,7 +419,6 @@ describe("admission I/O and frontier authority", () => {
     await confirmAndBootstrapAdmission({ remote, state: stA, session });
 
     // bootstrap 包含了本机 seq 1（Head 已发）；本机 seen 已是 1
-    // 先在 PUBLISHING 时注入一次 admit 失败，制造“Outbox 已落盘但 admit 未完成”的崩溃现场
     const origAppend = remote.appendObject!.bind(remote);
     let injectedAdmitFail = false;
     remote.appendObject = async (key, pos, body, ct, opts) => {
@@ -440,7 +439,6 @@ describe("admission I/O and frontier authority", () => {
       { remote, state: stA, session },
       { rotationId: "rot-freeze-1", targetEpoch: 2, targetEpochId: "ep-next-1" }
     );
-    // FROZEN 期间 resume 不确认旧 Outbox，保留待恢复
     await eA.pull();
     expect(await stA.outbox()).toHaveLength(1);
     expect((await stA.getSeen())?.[eA.deviceId]).toBe(1);

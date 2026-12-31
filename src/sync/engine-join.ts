@@ -1370,7 +1370,6 @@ async function runEpochJoin(
         throw new EpochJoinGateError(
           "本地存在旧纪元的未完成 join 事务，请为新纪元发起新的 join 对账"
         );
-      // 跨再次切钥接续：归档旧加密盒，原子清旧 join/fresh 事务标记；保留已落盘文件、state.files、Outbox 与冲突材料供新纪元三方裁决
       await state.commit({
         metaPut: {
           [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: {
@@ -1462,8 +1461,6 @@ async function runEpochJoin(
         ) === row.commitBytesSha256
       );
     });
-    // P1-3：把已 admit 但断电未落账的旧 Outbox 提交按序折入 P 基线（核验远端 commit 密文哈希与身份），
-    // 避免三方裁决把已确认的旧写入/旧删除误当用户新编辑重放或反向删除 R 新文件。
     const unpublishedSeqSet = new Set(unpublishedOldOutbox.map((r) => r.seq));
     const admittedUnapplied = oldOutbox
       .filter((r) => !unpublishedSeqSet.has(r.seq))
@@ -1697,7 +1694,6 @@ async function runEpochJoin(
         const bpSha = await sha256(bp);
         if (seenPlainSha.has(bpSha)) continue;
         seenPlainSha.add(bpSha);
-        // 每个并发幸存版本必须使用其自身 blob 解密出的真实明文 bp 保全
         pushHeldConflict(
           {
             id: uniqueEntryId(cc.path, `rcon${bi}`),
@@ -1927,7 +1923,6 @@ async function runEpochJoin(
     ];
     const unpublishedOutboxPaths = new Set<string>();
     for (const r of unpublishedOldOutbox) {
-      // edit 型 Outbox 的 row.ops 常为空，真实 put/delete 操作在冻结 commitBytes 内
       let opsList: Op[] = r.ops ?? [];
       if (r.commitBytes && args.priorSession) {
         try {
@@ -1943,7 +1938,6 @@ async function runEpochJoin(
       for (const op of opsList)
         for (const p of opPaths(op))
           unpublishedOutboxPaths.add(normalizeSyncPath(p).path);
-      // commitEpochJoin 会清空 Outbox 并随盒删除 oldOutbox；将冻结行及其独有 blob 明文存入永久 retainedExtra
       const rowMeta = JSON.stringify({
         outboxSeq: r.seq,
         commitBytesSha256: r.commitBytesSha256 ?? null,

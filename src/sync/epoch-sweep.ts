@@ -560,7 +560,6 @@ async function recheckBatchLight(args: {
     )
       throw new EpochSweepGateError(`批次 key 超出白名单或命中保护项: ${key}`);
   }
-  // 全量分片复核结束后、发出本批 DELETE 前的最后时点复查：本机 ready、epoch/plan 与桶版控
   checkAbort(signal);
   if (!isReadyForSession(await getEpochReadyForSync(state), session))
     throw new EpochSweepGateError("全量复核后本机 ready 状态已变化，停止删除");

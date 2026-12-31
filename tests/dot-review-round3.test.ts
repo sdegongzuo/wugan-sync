@@ -729,7 +729,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
       from: "struct.md",
       to: "struct-r.md",
     });
-    // 旧设备本地对 struct.md 做了未发布编辑（磁盘 L=LOCAL-STRUCT-EDIT）
     v.disk.files.set("struct.md", {
       data: utf8("LOCAL-STRUCT-EDIT"),
       mtimeMs: 999,
@@ -844,7 +843,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const act2 = await activateCutover(vc, "pw-p16b-e2");
     const skE2 = act2.skE;
 
-    // 在 stB 上发起 E2 join 并停在 awaiting-delete-confirm（留下未完成 join 盒）
     const uE2B = await unlockVaultV2({
       remote: v.remote,
       state: stB,
@@ -888,7 +886,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
       mtimeMs: 777,
     });
 
-    // 异机推进 E2→E3
     const e2Clean = await openFreshE2Device(
       v.remote,
       act2.finalCardJson,
@@ -948,7 +945,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const after = await v.st.getAdmissionCursors();
     expect(after).toEqual(before);
 
-    // 远端回退为早期合法 MAC 前缀
     await v.remote.put(key, toAB(earlyBytes), "application/octet-stream");
     await expect(
       readAdmission(
@@ -964,7 +960,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
 
   it("P1-7 manifestCache：分片被删/篡改后全量复核绕过缓存抛错，增量缓存读取仍可用", async () => {
     const v = await setupE1Vault("pw-p17m-e1");
-    // 手工上传一个外部清单并构造引用它的 admission 日志以填充 manifestCache
     const authKey = v.session.authKey!;
     const mRef = await uploadInitialAdmitsManifest(v.remote, [
       {
@@ -995,7 +990,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     });
     const first = await expandAdmissionLines(v.remote, phys);
     expect(first.length).toBe(2);
-    // 删除远端清单分片：缓存增量/普通 expand 仍命中缓存，全量复核绕过缓存必须失败
     const partKey = initialManifestPartKey(mRef.manifestSha256, 0);
     await v.remote.delete(partKey);
     const cached = await expandAdmissionLines(v.remote, phys);
@@ -1023,7 +1017,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
       "pw-p18-e2"
     );
 
-    // 认证 E2 但未 ready 的新会话
     const stNR = await StateStore.open("r3-nr-" + crypto.randomUUID());
     const uNR = await unlockVaultV2({
       remote: v.remote,
@@ -1040,7 +1033,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
       })
     ).rejects.toThrow(/ready/);
 
-    // fresh marker 残留拒绝
     await e2Fresh.st.commit({
       metaPut: {
         [EPOCH_FRESH_INIT_MARKER_META_KEY]: {
@@ -1073,7 +1065,6 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     });
     expect(plan.candidateKeys.length).toBeGreaterThan(0);
 
-    // 批次全量复核结束后、postSt 认证根复查读取期间开启桶版控 → 批次末最后版控复查拦截，0 次 DELETE
     let genesisReadsInSweep = 0;
     let flippedInBatchRecheck = false;
     let deleteCalls = 0;

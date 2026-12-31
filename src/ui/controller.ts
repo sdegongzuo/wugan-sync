@@ -2425,7 +2425,6 @@ export class Controller implements Actions {
   ): Promise<boolean> {
     try {
       checkAbort(signal);
-      // C7 纯核验：绝不自动 pull/push/delete，本地未同步或缺失文件交由正常 Cycle 与批量确认处理
       const s = await this.trustedDiskScan();
       if (!s.trusted) return false;
       await assertLocalC7Clean(this.state, {

@@ -299,7 +299,6 @@ export function foldTreeFromCommits(args: {
   }
   const conflictPaths: string[] = [];
   for (const [p, cs] of touched) {
-    // 仅未解决的最大因果 tips 构成并发冲突；已被后续 M 覆盖的历史 A/B 分支不再阻断
     const tips = cs.filter(
       (c) => !cs.some((o) => o !== c && versionCovered(o, c.deviceId, c.seq))
     );

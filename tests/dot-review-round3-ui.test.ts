@@ -324,7 +324,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     h.controls.length = 0;
     h.notices.length = 0;
     h.modals.length = 0;
-    // withLock 降级路径使用 window.setInterval；有 navigator.locks 时提供直接执行锁
     if (!(globalThis as unknown as Record<string, unknown>).window)
       (globalThis as unknown as Record<string, unknown>).window = globalThis;
     const nav = globalThis.navigator as unknown as Record<string, unknown>;
@@ -340,9 +339,7 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
           ) => cb({ name: _name }),
         },
       });
-    } catch {
-      // fallback window = globalThis 已保证 setInterval 可用
-    }
+    } catch {}
   });
 
   it("P0-1 真实 c7LocalScanAndSync：30 文件磁盘缺失只读返回 false、零远端写，prepare/freeze C7 阻断且 freeze 不追加 admission", async () => {
@@ -372,10 +369,8 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
         }
       ).c7LocalScanAndSync.call(c, e, sig);
 
-    // 正向探针：30 文件一致时纯核验为 true
     expect(await c7(v.engine)).toBe(true);
 
-    // 先在干净状态建切钥草稿，验证 freezeEpochCutover 也走纯核验 C7
     const prepClean = await prepareEpochCutover({
       remote: v.remote,
       state: v.st,
@@ -386,7 +381,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     });
     expect(prepClean.secretKeyEncoded).toBeTruthy();
 
-    // 从磁盘删掉 30 个文件（模拟未同步本地删除）
     v.disk.files.clear();
     const w = trackWrites(v.remote);
     const preAdm = await readAdmission(
@@ -428,7 +422,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(postAdm.state.status).toBe("PUBLISHING");
     expect(postAdm.state.lastOffset).toBe(preAdm.state.lastOffset);
 
-    // 恢复 30 个一致文件后正向恢复 true
     for (const [p, data] of expected) v.disk.files.set(p, { data, mtimeMs: 1 });
     expect(await c7(v.engine)).toBe(true);
   }, 120_000);
@@ -459,7 +452,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     });
     await (m as unknown as { init: () => Promise<void> }).init();
 
-    // 第一次：不勾 C8
     textControl("新同步口令").change("pw-ui-c8-e2");
     textControl("确认新口令").change("pw-ui-c8-e2");
     toggleControl("我已理解撤销范围").set(true);
@@ -471,7 +463,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(lockSignals.length).toBe(0);
     expect(await v.remote.get(admissionKeyFor())).toBeNull();
 
-    // 第二次：勾选 C8 后成功启用准入并生成加密草稿
     toggleControl("C8：确认其他客户端已升级").set(true);
     textControl("新同步口令").change("pw-ui-c8-e2");
     textControl("确认新口令").change("pw-ui-c8-e2");
@@ -523,7 +514,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     })();
     const act = await activateCutover(vc, "pw-ui-p15-e2");
 
-    // Part A：lock() 清空缓存未 ready 会话并递增 lockGeneration
     const stA = await StateStore.open("r3-ui-p15a-" + crypto.randomUUID());
     await stA.commit({ vaultId: v.session.vaultId });
     const uA = await unlockVaultV2({
@@ -549,7 +539,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(cA.lockGeneration).toBe(1);
     expect(cA.locked).toBe(true);
 
-    // Part B：真实 openEpochJoinForSession 打开 EpochJoinWizardModal 并跑 runTask
     const stB = await StateStore.open("r3-ui-p15b-" + crypto.randomUUID());
     await stB.commit({ vaultId: v.session.vaultId });
     const uB = await unlockVaultV2({
@@ -594,7 +583,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     const modal = h.modals[h.modals.length - 1] as EpochJoinWizardModal;
     expect(modal).toBeInstanceOf(EpochJoinWizardModal);
 
-    // 在 modal 打开后再挂网络暂停钩子，只拦截 runTask 内的网络读取
     let gateRelease: () => void = () => {};
     const gate = new Promise<void>((r) => {
       gateRelease = r;
@@ -641,7 +629,6 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(startCalls).toBe(0);
     expect(c.manual).toBeUndefined();
 
-    // onCompleted 在锁后触发也拒绝且不启动会话
     const deps = (
       modal as unknown as { deps: { onCompleted: () => Promise<void> } }
     ).deps;
