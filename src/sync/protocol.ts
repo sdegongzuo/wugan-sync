@@ -11,6 +11,12 @@ import {
   commitsDirFor,
   headKeyFor,
 } from "./epoch-ns";
+import {
+  applyCommitMeta,
+  applyLogicalOps,
+  type LogicalFileRow,
+  sameLogicalRow,
+} from "./logical-reduce";
 import type { VaultSession } from "./vault";
 export const heads = "wugan/heads/";
 export const headsFor = (epochId?: string) =>
@@ -68,42 +74,21 @@ export function paths(op: Op) {
 export function blobId(blob?: BlobRef) {
   return blob?.kind === "single" ? blob.blobId : blob?.manifestBlobId;
 }
+// 11-3 本地提交落账也走统一逻辑归约，避免绕过 Modify > Delete 或回退已推进基线
 export function updates(state: StateStore, c: Commit) {
-  const files = new Map<
-    string,
-    {
-      path: string;
-      blob: BlobRef;
-      mtimeMs: number;
-      lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-    }
-  >();
-  const removed = new Set<string>();
-  const lastCommit = {
-    createdAtMs: c.createdAtMs,
-    seq: c.seq,
-    deviceId: c.deviceId,
-  };
-  for (const op of c.ops) {
-    if (op.kind === "put")
-      files.set(op.path, {
-        path: op.path,
-        blob: op.blob,
-        mtimeMs: op.mtimeMs,
-        lastCommit,
-      });
-    else {
-      const path = op.kind === "rename" ? op.from : op.path;
-      if (op.kind === "rename") {
-        const row = files.get(path) ?? state.files.get(path);
-        if (!row) throw new Error("Missing rename source");
-        files.set(op.to, { ...row, path: op.to, lastCommit });
-      }
-      files.delete(path);
-      removed.add(path);
-    }
+  const before = new Map<string, LogicalFileRow>();
+  for (const [p, row] of state.files) before.set(p, row);
+  const work = new Map<string, LogicalFileRow>(before);
+  applyLogicalOps(work, applyCommitMeta(c), c.ops, (r) => r, {
+    strictRename: true,
+  });
+  const files: LogicalFileRow[] = [];
+  for (const [p, row] of work) {
+    const prev = before.get(p);
+    if (!prev || !sameLogicalRow(prev, row)) files.push(row);
   }
-  return { files: [...files.values()], removeFiles: [...removed] };
+  const removeFiles = [...before.keys()].filter((p) => !work.has(p));
+  return { files, removeFiles };
 }
 export function headBytes(
   deviceId: string,

@@ -307,6 +307,55 @@ const ARCHIVAL_RETAINED_KINDS = new Set([
 export function isRetainedHeldRecord(r: { sourceKind?: string }): boolean {
   return !r.sourceKind || !ARCHIVAL_RETAINED_KINDS.has(r.sourceKind);
 }
+// 11-6 统一记录分类：纯归档材料与真正待裁决 held 分开
+export function retainedRecordKind(r: {
+  sourceKind?: string;
+}): "held" | "archive" {
+  return isRetainedHeldRecord(r) ? "held" : "archive";
+}
+export type RetainedRecordConfirmation = { key: string; digest: string };
+export function retainedRecordKey(r: RetainedUnrecoveredRecord): string {
+  return JSON.stringify([
+    r.path,
+    r.txId,
+    r.sourceKind ?? "",
+    r.recordedAtMs,
+    r.deleted === true,
+    r.unrecovered === true,
+    r.copyPath ?? "",
+  ]);
+}
+function fnv1a32(text: string, seed: number) {
+  let h = seed >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+// 11-7 记录内容摘要覆盖原始条目与全部保全字节，授权绑定具体内容
+export function retainedRecordDigest(r: RetainedUnrecoveredRecord): string {
+  const content = JSON.stringify([
+    retainedRecordKey(r),
+    r.inlineBytesBase64 ?? "",
+    r.copyInlineBase64 ?? "",
+    r.rawEntries ?? [],
+  ]);
+  const a = fnv1a32(content, 0x811c9dc5);
+  const b = fnv1a32(content, 0x9e3779b9);
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
+export function retainedConfirmationFor(
+  r: RetainedUnrecoveredRecord
+): RetainedRecordConfirmation {
+  return { key: retainedRecordKey(r), digest: retainedRecordDigest(r) };
+}
+export function matchesRetainedConfirmation(
+  r: RetainedUnrecoveredRecord,
+  c: RetainedRecordConfirmation
+) {
+  return c.key === retainedRecordKey(r) && c.digest === retainedRecordDigest(r);
+}
 export function extractRetainedUnrecoveredPaths(v: unknown): Set<string> {
   const out = new Set<string>();
   if (Array.isArray(v)) {

@@ -3,13 +3,20 @@ import {
   type ButtonComponent,
   Modal,
   Notice,
+  Platform,
   Setting,
 } from "obsidian";
 import type { ConflictEntry } from "../core/schema";
 import { remoteOverwritePlan } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
-import type { RetainedUnrecoveredRecord } from "../sync/epoch-join-guard";
+import {
+  type RetainedRecordConfirmation,
+  type RetainedUnrecoveredRecord,
+  retainedConfirmationFor,
+  retainedRecordKind,
+} from "../sync/epoch-join-guard";
 import type { DiagnosticRow } from "./diagnostics";
+import { exportText } from "./export-actions";
 import {
   type ActivityEntry,
   type ClassifiedError,
@@ -35,6 +42,7 @@ export interface StatusSnapshot {
   lastSync?: { atMs: number; pushed: number; pulled: number };
   conflicts: ConflictEntry[];
   retained?: RetainedHeldGroup[];
+  archives?: RetainedHeldGroup[];
   deviceId?: string;
   label?: (deviceId: string) => string;
   issue?: ClassifiedError;
@@ -65,7 +73,11 @@ export interface StatusActions {
   resolveRetained: (
     path: string,
     action: "keep-local" | "take-remote",
-    confirmRecordIndexes?: number[]
+    confirmRecords: RetainedRecordConfirmation[]
+  ) => Promise<void>;
+  clearArchives?: (
+    confirm: RetainedRecordConfirmation[],
+    paths: string[]
   ) => Promise<void>;
   openDevices?: () => void;
 }
@@ -93,8 +105,8 @@ function conflictSignature(s: StatusSnapshot) {
     .join("|");
 }
 
-function retainedSignature(s: StatusSnapshot) {
-  return (s.retained ?? [])
+function groupSignature(groups: RetainedHeldGroup[]) {
+  return groups
     .map(
       (group) =>
         `${group.path}:${group.localPresent ? 1 : 0}:${group.remotePresent ? 1 : 0}:${group.records
@@ -105,6 +117,9 @@ function retainedSignature(s: StatusSnapshot) {
           .join(",")}`
     )
     .join("|");
+}
+function retainedSignature(s: StatusSnapshot) {
+  return `${groupSignature(s.retained ?? [])}#${groupSignature(s.archives ?? [])}`;
 }
 function base64ByteLength(b64?: string) {
   if (!b64) return null;
@@ -127,6 +142,36 @@ function previewInlineBytes(b64?: string) {
   } catch {
     return "";
   }
+}
+function decodeInlineFull(b64?: string): string | null {
+  if (!b64) return null;
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+// 11-14 归档/保全材料完整内容载荷：包含原始条目与完整解码文本，供查看与导出
+function retainedMaterialPayload(r: RetainedUnrecoveredRecord) {
+  return {
+    path: r.path,
+    txId: r.txId,
+    sourceKind: r.sourceKind ?? null,
+    recordedAtMs: r.recordedAtMs,
+    deleted: r.deleted === true,
+    unrecovered: r.unrecovered === true,
+    copyPath: r.copyPath ?? null,
+    kind: retainedRecordKind(r),
+    confirmation: retainedConfirmationFor(r),
+    inlineBytesBase64: r.inlineBytesBase64 ?? null,
+    inlineText: decodeInlineFull(r.inlineBytesBase64),
+    copyInlineBase64: r.copyInlineBase64 ?? null,
+    copyText: decodeInlineFull(r.copyInlineBase64),
+    rawEntries: r.rawEntries ?? [],
+  };
 }
 function retainedRecordLine(r: RetainedUnrecoveredRecord, index: number) {
   const parts = [`记录 #${index + 1}`];
@@ -239,6 +284,80 @@ export class ConfirmOverwriteModal extends Modal {
       this.cancelled = true;
       this.config.onCancel?.();
     }
+  }
+}
+
+// 11-15 完整查看并导出保全/归档材料，不再受 80 字预览限制
+export class RetainedMaterialModal extends Modal {
+  constructor(
+    app: App,
+    private config: {
+      title: string;
+      path: string;
+      records: RetainedUnrecoveredRecord[];
+    }
+  ) {
+    super(app);
+  }
+  onOpen() {
+    const c = this.config;
+    this.setTitle(c.title);
+    const root = this.contentEl;
+    root.createEl("p", {
+      text: `路径：${c.path}（共 ${c.records.length} 条记录）`,
+    });
+    const payloads = c.records.map(retainedMaterialPayload);
+    for (const [index, payload] of payloads.entries()) {
+      root.createEl("h4", {
+        text: `记录 #${index + 1} · 来源：${payload.sourceKind ?? "未标注"} · 身份：${payload.confirmation.key} · 摘要：${payload.confirmation.digest}`,
+      });
+      const body =
+        payload.inlineText ??
+        payload.inlineBytesBase64 ??
+        (payload.deleted ? "（删除意图，无内联字节）" : "（无内联字节）");
+      root.createEl("pre", { text: body });
+      if (payload.copyText || payload.copyInlineBase64 || payload.copyPath)
+        root.createEl("pre", {
+          text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${payload.copyText ?? payload.copyInlineBase64 ?? "（无字节）"}`,
+        });
+      if (payload.rawEntries.length)
+        root.createEl("pre", {
+          text: `原始条目：${JSON.stringify(payload.rawEntries)}`,
+        });
+    }
+    new Setting(root)
+      .addButton((b) =>
+        b.setButtonText("导出全部材料").onClick(() => {
+          const safePath = c.path.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
+          void exportText(
+            JSON.stringify(
+              { path: c.path, exportedAtMs: Date.now(), records: payloads },
+              null,
+              2
+            ),
+            `wugan-retained-${safePath || "records"}.json`,
+            Platform.isMobile
+          ).then((result) => {
+            new Notice(
+              result === "cancelled"
+                ? "已取消"
+                : result === "manual"
+                  ? "导出失败"
+                  : result === "copied"
+                    ? "已复制到剪贴板"
+                    : "已导出，请确认保存位置"
+            );
+          });
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText("关闭").onClick(() => {
+          this.close();
+        })
+      );
+  }
+  onClose() {
+    this.contentEl.empty();
   }
 }
 
@@ -580,11 +699,16 @@ export class StatusPanel {
     clearTimers(this.conflictTimers);
     this.conflictsEl.empty();
     const retainedGroups = s.retained ?? [];
-    const retainedPaths = new Set(retainedGroups.map((g) => g.path));
+    const archiveGroups = s.archives ?? [];
+    const heldPaths = new Set(retainedGroups.map((g) => g.path));
     const conflictItems = s.conflicts.filter(
-      (item) => !retainedPaths.has(item.path)
+      (item) => !heldPaths.has(item.path)
     );
-    if (!conflictItems.length && !retainedGroups.length) {
+    if (
+      !conflictItems.length &&
+      !retainedGroups.length &&
+      !archiveGroups.length
+    ) {
       this.conflictsEl.addClass("is-hidden");
       return;
     }
@@ -593,7 +717,9 @@ export class StatusPanel {
     const box = this.conflictsEl.createDiv();
     const remaining = [...conflictItems];
     const remainingRetained = [...retainedGroups];
-    const totalCount = () => remaining.length + remainingRetained.length;
+    const remainingArchives = [...archiveGroups];
+    const totalCount = () =>
+      remaining.length + remainingRetained.length + remainingArchives.length;
     let busy = false;
     let batchButton: ButtonComponent | undefined;
     const formatWho = (deviceId: string) =>
@@ -604,7 +730,7 @@ export class StatusPanel {
     const header = new Setting(box)
       .setName(`冲突收件箱（${totalCount()}）`)
       .setDesc(
-        "未在笔记目录生成多余文件，可逐条处理或一键全部采用云端版本；保全记录需明确选择保留本地或采用远端"
+        "未在笔记目录生成多余文件，可逐条处理或一键全部采用云端版本；待裁决保全需明确选择保留本地或采用远端；纯材料归档不阻断同步，可独立查看导出或清除"
       );
     if (remaining.length) {
       header.addButton((b) => {
@@ -711,11 +837,12 @@ export class StatusPanel {
     }
     for (const group of retainedGroups) {
       const recordCount = group.records.length;
+      const confirmRecords = group.records.map(retainedConfirmationFor);
       const stateBits = [
         "保全待裁决",
         group.localPresent ? "本机存在文件" : "本机无文件",
         group.remotePresent ? "远端存在版本" : "远端无版本",
-        `${recordCount} 条保全记录`,
+        `${recordCount} 条待裁决记录`,
       ];
       const row = new Setting(box)
         .setName(group.path)
@@ -724,13 +851,13 @@ export class StatusPanel {
       const buttons: ButtonComponent[] = [];
       const runResolve = async (
         action: "keep-local" | "take-remote",
-        confirmRecordIndexes?: number[]
+        confirmed: RetainedRecordConfirmation[]
       ) => {
         busy = true;
         batchButton?.setDisabled(true);
         for (const btn of buttons) btn.setDisabled(true);
         try {
-          await a.resolveRetained(group.path, action, confirmRecordIndexes);
+          await a.resolveRetained(group.path, action, confirmed);
           const idx = remainingRetained.findIndex((g) => g.path === group.path);
           if (idx >= 0) remainingRetained.splice(idx, 1);
           row.settingEl.remove();
@@ -756,11 +883,7 @@ export class StatusPanel {
           confirmText: keepLocal ? "确认保留本地" : "确认采用远端",
           onConfirm: () => {
             this.dismiss();
-            void a.resolveRetained(
-              group.path,
-              action,
-              group.records.map((_, i) => i)
-            );
+            void a.resolveRetained(group.path, action, confirmRecords);
           },
         }).open();
       };
@@ -781,13 +904,23 @@ export class StatusPanel {
             b,
             idle,
             confirm,
-            () => runResolve(action),
+            () =>
+              runResolve(action, group.records.map(retainedConfirmationFor)),
             () => busy
           );
         });
       };
       addAction("keep-local", "保留本地", "确认保留本地");
       addAction("take-remote", "采用远端", "确认采用远端");
+      row.addButton((b) =>
+        b.setButtonText("查看内容").onClick(() => {
+          new RetainedMaterialModal(this.app, {
+            title: "待裁决保全完整内容",
+            path: group.path,
+            records: group.records,
+          }).open();
+        })
+      );
       if (group.localPresent)
         row.addButton((b) =>
           b.setButtonText("打开笔记").onClick(() => {
@@ -796,6 +929,63 @@ export class StatusPanel {
             a.openFile(group.path);
           })
         );
+    }
+    for (const group of archiveGroups) {
+      const recordCount = group.records.length;
+      const archiveConfirms = group.records.map(retainedConfirmationFor);
+      const stateBits = [
+        "材料归档（非待裁决）",
+        group.localPresent ? "本机存在文件" : "本机无文件",
+        group.remotePresent ? "远端存在版本" : "远端无版本",
+        `${recordCount} 条归档记录`,
+      ];
+      const row = new Setting(box)
+        .setName(group.path)
+        .setDesc(stateBits.join(" · "));
+      row.settingEl.addClass("wugan-conflict-item");
+      const archiveButtons: ButtonComponent[] = [];
+      row.addButton((b) =>
+        b.setButtonText("查看内容").onClick(() => {
+          new RetainedMaterialModal(this.app, {
+            title: "归档材料完整内容",
+            path: group.path,
+            records: group.records,
+          }).open();
+        })
+      );
+      if (a.clearArchives) {
+        row.addButton((b) => {
+          archiveButtons.push(b);
+          this.armButton(
+            this.conflictTimers,
+            b,
+            "清除归档",
+            "确认清除",
+            async () => {
+              if (!a.clearArchives) return;
+              busy = true;
+              batchButton?.setDisabled(true);
+              for (const btn of archiveButtons) btn.setDisabled(true);
+              try {
+                await a.clearArchives(archiveConfirms, [group.path]);
+                const idx = remainingArchives.findIndex(
+                  (g) => g.path === group.path
+                );
+                if (idx >= 0) remainingArchives.splice(idx, 1);
+                row.settingEl.remove();
+                updateCount();
+              } catch (err) {
+                new Notice(message(err));
+                for (const btn of archiveButtons) btn.setDisabled(false);
+                batchButton?.setDisabled(!remaining.length);
+              } finally {
+                busy = false;
+              }
+            },
+            () => busy
+          );
+        });
+      }
     }
   }
 

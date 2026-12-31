@@ -10,13 +10,19 @@ import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
 import type { PendingResolution } from "../local/state-store";
 import { checkAbort } from "../remote/store";
+import { admitHashKey } from "./admission";
 import { isAdmissionActive, readAdmission } from "./admission-io";
 import { shortConflictPath } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
 import {
+  isRetainedHeldRecord,
+  matchesRetainedConfirmation,
   RETAINED_UNRECOVERED_META_KEY,
+  type RetainedRecordConfirmation,
   type RetainedUnrecoveredRecord,
 } from "./epoch-join-guard";
+import { loadEpochTreeAtFrontier } from "./epoch-root";
+import { sameLogicalRow } from "./logical-reduce";
 import { blobKey, commitKey, readCommit, required } from "./protocol";
 
 export type ResolveAction =
@@ -276,24 +282,67 @@ function blobRef(data: Bytes, digest: string): BlobRef {
     cipherSize: data.length,
   };
 }
-async function retainedRemovalPatch(state: SyncEngine["state"], path: string) {
+async function retainedRecordsForPath(
+  state: SyncEngine["state"],
+  path: string
+): Promise<RetainedUnrecoveredRecord[]> {
+  const raw = await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY);
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (x): x is RetainedUnrecoveredRecord =>
+      !!x &&
+      typeof x === "object" &&
+      (x as RetainedUnrecoveredRecord).path === path
+  );
+}
+// 11-9 清理仅移除被 confirmation 精确绑定的 held 记录；纯归档与其他未确认记录不动
+async function removeRetainedRecords(
+  state: SyncEngine["state"],
+  confirmed: RetainedRecordConfirmation[]
+) {
+  if (!confirmed.length) return {};
   const raw = await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY);
   if (!Array.isArray(raw)) return {};
-  const remaining = raw.filter(
-    (x) =>
-      !(
-        x &&
-        typeof x === "object" &&
-        (x as RetainedUnrecoveredRecord).path === path
-      )
-  );
+  const remaining = raw.filter((x) => {
+    if (!x || typeof x !== "object") return true;
+    const r = x as RetainedUnrecoveredRecord;
+    if (!isRetainedHeldRecord(r)) return true;
+    return !confirmed.some((c) => matchesRetainedConfirmation(r, c));
+  });
   if (remaining.length === raw.length) return {};
   return remaining.length
     ? { metaPut: { [RETAINED_UNRECOVERED_META_KEY]: remaining } }
     : { metaDelete: [RETAINED_UNRECOVERED_META_KEY] };
 }
-// 10-6 人工裁决前拉取并核验 admitted 逻辑基线已被本地 seen 完整覆盖
-async function pullAndVerifyBaseline(engine: SyncEngine, signal?: AbortSignal) {
+// 11-10 裁决授权必须逐条匹配当前 held 记录身份与内容摘要，不接受仅靠下标
+function validateRetainedConfirmations(
+  heldRecords: RetainedUnrecoveredRecord[],
+  confirm: RetainedRecordConfirmation[] | undefined
+) {
+  if (!heldRecords.length) throw new Error("该路径不存在待裁决的保全记录");
+  const list = confirm ?? [];
+  if (list.length !== heldRecords.length)
+    throw new Error(
+      "该路径的待裁决保全记录必须逐条确认身份与内容摘要后再执行裁决"
+    );
+  const used = new Set<number>();
+  for (const c of list) {
+    const idx = heldRecords.findIndex(
+      (r, i) => !used.has(i) && matchesRetainedConfirmation(r, c)
+    );
+    if (idx < 0)
+      throw new Error(
+        "保全记录确认信息与当前记录身份或内容摘要不一致，请重新查看后确认"
+      );
+    used.add(idx);
+  }
+}
+// 10-6 人工裁决前拉取并核验 admitted 逻辑基线已被本地 seen 完整覆盖，且目标路径逻辑树与认证 frontier 一致
+async function pullAndVerifyBaseline(
+  engine: SyncEngine,
+  signal?: AbortSignal,
+  verifyPaths?: string[]
+) {
   await engine.pull(signal);
   const ctx = {
     remote: engine.remote,
@@ -311,6 +360,24 @@ async function pullAndVerifyBaseline(engine: SyncEngine, signal?: AbortSignal) {
       throw new Error(
         "无法确认最新远端逻辑基线已完整应用，已保留保全记录，请稍后重试"
       );
+  }
+  if (
+    verifyPaths?.length &&
+    engine.session.epochId &&
+    engine.session.rootRecordSha256
+  ) {
+    const tree = await loadEpochTreeAtFrontier({
+      remote: engine.remote,
+      state: engine.state,
+      session: engine.session,
+      ...(signal ? { signal } : {}),
+    });
+    for (const p of verifyPaths) {
+      if (!sameLogicalRow(tree.files.get(p), engine.state.files.get(p)))
+        throw new Error(
+          "本地逻辑基线与已准入 frontier 不一致，已保留保全记录，请稍后重试"
+        );
+    }
   }
 }
 async function failResolution(
@@ -461,7 +528,7 @@ async function resumeResolution(
       session: engine.session,
     };
     if (await isAdmissionActive(ctx, signal))
-      await pullAndVerifyBaseline(engine, signal);
+      await pullAndVerifyBaseline(engine, signal, [initial.path]);
   }
   const entry = state.conflicts.get(initial.entryId);
   if (!entry && !initial.retainedPath) {
@@ -473,6 +540,215 @@ async function resumeResolution(
     checkAbort(signal);
     await state.commit({ resolution: res });
   };
+  if (res.retainedPath) {
+    const path = res.path;
+    const deviceId = engine.deviceId;
+    const plannedDiskSha = res.mainDeleted ? null : res.mainSha256;
+    const diskSha = async () => {
+      const live = (await engine.disk.read?.(path)) ?? null;
+      return live ? await sha256(live.data) : null;
+    };
+    const readOwnCommit = async (seq: number) => {
+      const obj = await engine.remote.get(
+        commitKey(deviceId, seq, engine.session.epochId),
+        signal ? { signal } : {}
+      );
+      if (!obj) return null;
+      const raw = new Uint8Array(obj.body) as Bytes;
+      const hash = await sha256(raw);
+      let commit: Commit;
+      try {
+        commit = await readCommit(engine.session, raw, deviceId, seq);
+      } catch {
+        return failResolution(
+          engine,
+          "裁决提交身份不一致，已保留保全记录，请重新确认解决方式"
+        );
+      }
+      return { commit, hash };
+    };
+    const planMatches = (commit: Commit) =>
+      commit.ops.some((op) =>
+        res.mainDeleted
+          ? op.kind === "delete" && op.path === path
+          : op.kind === "put" &&
+            op.path === path &&
+            op.blob.plainSha256 === res.mainSha256 &&
+            op.blob.plainSize === res.nextBytes.length
+      );
+    const verifyAdmittedHash = async (seq: number, hash: string) => {
+      const ctx = {
+        remote: engine.remote,
+        state: engine.state,
+        session: engine.session,
+      };
+      if (!(await isAdmissionActive(ctx, signal))) return;
+      const adm = await readAdmission(ctx, {
+        full: true,
+        ...(signal ? { signal } : {}),
+      });
+      if ((adm.state.admittedSeq[deviceId] ?? 0) < seq)
+        return failResolution(
+          engine,
+          "裁决提交尚未被 admission 准入，已保留保全记录，请稍后重试"
+        );
+      const expected = adm.state.admittedHashes.get(
+        admitHashKey(deviceId, seq)
+      );
+      if (!expected || expected !== hash)
+        return failResolution(
+          engine,
+          "裁决提交准入哈希与远端不符，已保留保全记录，请重新确认解决方式"
+        );
+    };
+    const hasReceipt = async (seq: number) => {
+      const seen = (await state.getSeen())?.[deviceId] ?? 0;
+      if (seen < seq) return false;
+      return !(await state.outbox()).some((row) => row.seq === seq);
+    };
+    let published = false;
+    if (res.mainSeq) {
+      const got = await readOwnCommit(res.mainSeq);
+      if (got && planMatches(got.commit)) {
+        if (res.mainCommitSha256 && res.mainCommitSha256 !== got.hash)
+          await failResolution(
+            engine,
+            "裁决提交哈希与落账凭证不一致，已保留保全记录，请重新确认解决方式"
+          );
+        await verifyAdmittedHash(res.mainSeq, got.hash);
+        if (!(await hasReceipt(res.mainSeq)))
+          await failResolution(
+            engine,
+            "旧裁决提交缺少本地落账凭证，已保留保全记录，请重新确认解决方式"
+          );
+        if (!res.mainCommitSha256)
+          await persist({ mainCommitSha256: got.hash });
+        published = true;
+      }
+    }
+    if (!published) {
+      // 11-11 尚未发布时先核对远端逻辑基线与裁决时基线一致，避免把旧决定套用到后续版本
+      const row = state.files.get(path);
+      const currentBase = row?.blob.plainSha256 ?? null;
+      if (
+        res.plannedBaseSha256 !== undefined &&
+        res.plannedBaseSha256 !== currentBase
+      )
+        await failResolution(
+          engine,
+          "远端在裁决完成前已更新，已保留保全记录，请重新确认解决方式"
+        );
+      if (res.mainDeleted && !state.files.has(path)) {
+        if ((await diskSha()) !== res.diskSha256)
+          await failResolution(
+            engine,
+            "冲突解决中断后文件已被再次修改，已保留当前内容，请重新确认解决方式"
+          );
+        await ensurePlannedDelete(engine, path, res.diskSha256);
+      } else {
+        if (res.mainDeleted) {
+          const actual = await diskSha();
+          if (actual !== null) {
+            if (actual !== res.diskSha256)
+              await failResolution(
+                engine,
+                "冲突解决中断后文件已被再次修改，已保留当前内容，请重新确认解决方式"
+              );
+            await ensurePlannedDelete(engine, path, res.diskSha256);
+          }
+        } else {
+          const actual = await diskSha();
+          if (actual !== res.mainSha256) {
+            if (actual !== res.diskSha256)
+              await failResolution(
+                engine,
+                "冲突解决中断后文件已被再次修改，已保留当前内容，请重新确认解决方式"
+              );
+            await ensurePlannedDisk(
+              engine,
+              path,
+              res.nextBytes,
+              res.mainSha256,
+              res.diskSha256,
+              res.now
+            );
+          }
+        }
+        if (!res.mainSeq) {
+          const seen = (await state.getSeen())?.[deviceId] ?? 0;
+          await persist({ phase: "pushing", mainSeq: seen + 1 });
+        } else if (res.phase !== "pushing") {
+          await persist({ phase: "pushing" });
+        }
+        await ensurePublished(
+          engine,
+          res,
+          res.mainSeq as number,
+          path,
+          res.nextBytes,
+          res.mainSha256,
+          signal
+        );
+        const got = await readOwnCommit(res.mainSeq as number);
+        if (!got || !planMatches(got.commit))
+          return await failResolution(
+            engine,
+            "裁决提交未生成预期内容，已保留保全记录，请重新确认解决方式"
+          );
+        await verifyAdmittedHash(res.mainSeq as number, got.hash);
+        await persist({ mainCommitSha256: got.hash });
+      }
+    }
+    // 11-12 旧裁决已确认完成：按最新 admitted 逻辑树物化，不重复执行历史删除结果
+    await pullAndVerifyBaseline(engine, signal, [path]);
+    const latestRow = state.files.get(path);
+    const plannedNow = await diskSha();
+    if (plannedNow !== plannedDiskSha)
+      await failResolution(
+        engine,
+        "文件在裁决恢复期间已被再次修改，已保留保全记录，请重新确认解决方式"
+      );
+    if (latestRow) {
+      const bytes = await loadBlob(engine, latestRow.blob, signal);
+      if ((await sha256(bytes)) !== latestRow.blob.plainSha256)
+        await failResolution(
+          engine,
+          "云端最新版本内容校验失败，已保留保全记录，请稍后重试"
+        );
+      if (plannedNow !== latestRow.blob.plainSha256 || !plannedNow)
+        await engine.disk.apply(
+          {
+            path,
+            kind: "put",
+            blob: latestRow.blob,
+            mtimeMs: latestRow.mtimeMs,
+          },
+          bytes,
+          plannedNow
+        );
+    } else if (plannedNow !== null) {
+      await engine.disk.apply({ kind: "delete", path }, undefined, plannedNow);
+    }
+    const confirmed = res.confirmedRetained ?? [];
+    const retainedPatch = await removeRetainedRecords(state, confirmed);
+    const removeIds = entry
+      ? [entry.id]
+      : [...state.conflicts.values()]
+          .filter((c) => c.path === path && c.mode === "local-held")
+          .map((c) => c.id);
+    const otherHeldConflict = [...state.conflicts.values()].some(
+      (c) =>
+        c.path === path && c.mode === "local-held" && !removeIds.includes(c.id)
+    );
+    await state.commit({
+      ...(removeIds.length && !otherHeldConflict
+        ? { removeConflicts: removeIds }
+        : {}),
+      resolution: null,
+      ...retainedPatch,
+    });
+    return { path };
+  }
   if (res.copyPath && res.copyBytes) {
     const copySha = res.copySha256 ?? (await sha256(res.copyBytes));
     await ensurePlannedDisk(
@@ -563,26 +839,16 @@ async function resumeResolution(
     res.mainSha256,
     signal
   );
-  // 9-15 显式人工裁决成功后才原子移除对应持久保全与冲突记录
+  // 9-15 显式人工裁决成功后才原子移除对应冲突记录；不清理未确认的归档/held 记录
   const removeIds = entry
     ? [entry.id]
     : [...state.conflicts.values()]
         .filter((c) => c.path === res.path && c.mode === "local-held")
         .map((c) => c.id);
-  const otherHeld = [...state.conflicts.values()].some(
-    (c) =>
-      c.path === res.path &&
-      c.mode === "local-held" &&
-      !removeIds.includes(c.id)
-  );
-  const retainedPatch = otherHeld
-    ? {}
-    : await retainedRemovalPatch(state, res.path);
   await state.commit({
     ...(removeIds.length ? { removeConflicts: removeIds } : {}),
     ...(res.mainDeleted ? { removeFiles: [res.path] } : {}),
     resolution: null,
-    ...retainedPatch,
   });
   return { path: res.path, copyPath: res.copyPath };
 }
@@ -677,7 +943,7 @@ export async function resolveRetainedHeld(
   input: string,
   action: "keep-local" | "take-remote",
   signal?: AbortSignal,
-  opts?: { confirmRecordIndexes?: number[] }
+  opts?: { confirmRecords?: RetainedRecordConfirmation[] }
 ): Promise<{ path: string; copyPath?: string }> {
   engine.assertWritable();
   await engine.guardWrite?.(signal);
@@ -688,31 +954,11 @@ export async function resolveRetainedHeld(
       throw new Error("有未完成的冲突解决操作，请先重试原冲突");
     return resumeResolution(engine, pending, signal);
   }
-  const raw = await engine.state.getMeta<unknown>(
-    RETAINED_UNRECOVERED_META_KEY
-  );
-  const records = Array.isArray(raw)
-    ? raw.filter(
-        (x) =>
-          x &&
-          typeof x === "object" &&
-          (x as RetainedUnrecoveredRecord).path === path
-      )
-    : [];
-  if (!records.length) throw new Error("该路径不存在待裁决的保全记录");
-  if (records.length > 1) {
-    const idx = opts?.confirmRecordIndexes;
-    const valid =
-      Array.isArray(idx) &&
-      idx.length === records.length &&
-      new Set(idx).size === records.length &&
-      idx.every((v) => Number.isSafeInteger(v) && v >= 0 && v < records.length);
-    if (!valid)
-      throw new Error(
-        "该路径存在多条待裁决保全记录，请显式确认全部记录后再执行裁决"
-      );
-  }
-  await pullAndVerifyBaseline(engine, signal);
+  await pullAndVerifyBaseline(engine, signal, [path]);
+  const records = await retainedRecordsForPath(engine.state, path);
+  const heldRecords = records.filter((r) => isRetainedHeldRecord(r));
+  validateRetainedConfirmations(heldRecords, opts?.confirmRecords);
+  const confirmed = opts?.confirmRecords ?? [];
   const live = (await engine.disk.read?.(path)) ?? null;
   const liveSha = live ? await sha256(live.data) : null;
   checkAbort(signal);
@@ -721,7 +967,7 @@ export async function resolveRetainedHeld(
     const ids = [...engine.state.conflicts.values()]
       .filter((c) => c.path === path && c.mode === "local-held")
       .map((c) => c.id);
-    const retainedPatch = await retainedRemovalPatch(engine.state, path);
+    const retainedPatch = await removeRetainedRecords(engine.state, confirmed);
     if (row) {
       const bytes = await loadBlob(engine, row.blob, signal);
       if ((await sha256(bytes)) !== row.blob.plainSha256)
@@ -759,6 +1005,8 @@ export async function resolveRetainedHeld(
     mainSha256: live ? (liveSha as string) : "0".repeat(64),
     retainedPath: path,
     now: Date.now(),
+    plannedBaseSha256: engine.state.files.get(path)?.blob.plainSha256 ?? null,
+    confirmedRetained: confirmed,
     ...(!live ? { mainDeleted: true } : {}),
   };
   checkAbort(signal);
@@ -766,6 +1014,50 @@ export async function resolveRetainedHeld(
   return resumeResolution(engine, resolution, signal, {
     baselineVerified: true,
   });
+}
+
+// 11-13 纯材料归档可独立清除，授权绑定具体归档记录身份与内容摘要，不影响 held 记录
+export async function clearRetainedArchiveRecords(
+  engine: SyncEngine,
+  confirm: RetainedRecordConfirmation[],
+  signal?: AbortSignal
+): Promise<number> {
+  engine.assertWritable();
+  await engine.guardWrite?.(signal);
+  if (!confirm.length) throw new Error("未指定要清除的归档记录");
+  checkAbort(signal);
+  const raw = await engine.state.getMeta<unknown>(
+    RETAINED_UNRECOVERED_META_KEY
+  );
+  if (!Array.isArray(raw)) throw new Error("归档记录已不存在");
+  const archives = raw.filter(
+    (x): x is RetainedUnrecoveredRecord =>
+      !!x &&
+      typeof x === "object" &&
+      !isRetainedHeldRecord(x as { sourceKind?: string })
+  );
+  const used = new Set<number>();
+  for (const c of confirm) {
+    const idx = archives.findIndex(
+      (r, i) => !used.has(i) && matchesRetainedConfirmation(r, c)
+    );
+    if (idx < 0)
+      throw new Error("归档记录身份或内容摘要不一致，请重新查看后确认");
+    used.add(idx);
+  }
+  const remaining = raw.filter((x) => {
+    if (!x || typeof x !== "object") return true;
+    if (isRetainedHeldRecord(x as { sourceKind?: string })) return true;
+    return !confirm.some((c) =>
+      matchesRetainedConfirmation(x as RetainedUnrecoveredRecord, c)
+    );
+  });
+  await engine.state.commit(
+    remaining.length
+      ? { metaPut: { [RETAINED_UNRECOVERED_META_KEY]: remaining } }
+      : { metaDelete: [RETAINED_UNRECOVERED_META_KEY] }
+  );
+  return used.size;
 }
 
 export async function resolveConflictWithRemote(

@@ -16,6 +16,7 @@ import { applyCommit } from "./apply";
 import { reviewBatch } from "./bulk-guard";
 import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
+import { isRetainedHeldRecord } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import { type HeadRef, readHeads } from "./head-store";
@@ -58,7 +59,8 @@ export async function snapshotBlockReason(e: SyncEngine, pending = 0) {
   if ((await e.state.pending()).length) return "存在待处理的本地结构变更";
   if (await e.state.getResolution()) return "存在未完成的冲突解决操作";
   if (e.state.conflicts.size) return "存在未解决冲突";
-  if (e.state.getRetainedUnrecovered().length) return "存在未裁决的保全记录";
+  if (e.state.getRetainedUnrecovered().some((r) => isRetainedHeldRecord(r)))
+    return "存在未裁决的保全记录";
   if (!(await e.state.snapshotTrusted()))
     return "本地状态来自旧版本，需要完整重新同步后才能生成可信快照";
   if (pending > 0) return "存在待同步变更";

@@ -18,6 +18,7 @@ import {
   getRetainedUnrecoveredPaths,
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
+  retainedConfirmationFor,
 } from "../src/sync/epoch-join-guard";
 import { unlockVaultV2 } from "../src/sync/vault-v2";
 import {
@@ -673,7 +674,18 @@ describe("dot round9 物化未知与持久 held", () => {
         ).rejects.toThrow("未裁决保全");
         expect((await h.st.outbox()).length).toBe(0);
       }
-      const res = await resolveRetainedHeld(h.engine, P, resolution);
+      const res = await resolveRetainedHeld(
+        h.engine,
+        P,
+        resolution,
+        undefined,
+        {
+          confirmRecords: h.st
+            .getRetainedUnrecovered()
+            .filter((r) => r.path === P)
+            .map(retainedConfirmationFor),
+        }
+      );
       expect(res.path).toBe(P);
       await expectResolvedCleared(h.st);
 

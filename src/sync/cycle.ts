@@ -239,10 +239,20 @@ export class Cycle {
         continue;
       }
       const actual = await disk.read(entry.path);
-      if (actual && (await sha256(actual.data)) === entry.other.plainSha256) {
+      const currentRow = e.state.files.get(entry.path);
+      // 11-5 仅在远端逻辑基线尚未前进（或恰为 other 版本）时自动清除；绝不把过期 other 回写已推进基线
+      const baselineSafe =
+        !currentRow ||
+        (!!entry.other.blob &&
+          currentRow.blob.plainSha256 === entry.other.plainSha256);
+      if (
+        baselineSafe &&
+        actual &&
+        (await sha256(actual.data)) === entry.other.plainSha256
+      ) {
         autoCleared.push(entry.id);
         this.carriedConflicts.delete(entry.id);
-        if (entry.other.blob && entry.other.seq) {
+        if (!currentRow && entry.other.blob && entry.other.seq) {
           rebasedFiles.push({
             path: entry.path,
             blob: entry.other.blob,

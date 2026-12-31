@@ -251,6 +251,10 @@ export type PendingResolution = {
   now: number;
   copySeq?: number;
   mainSeq?: number;
+  // 11-8 人工裁决恢复凭据：基线快照、精确提交哈希与已确认记录身份/摘要
+  plannedBaseSha256?: string | null;
+  mainCommitSha256?: string;
+  confirmedRetained?: { key: string; digest: string }[];
 };
 type Batch = {
   deviceId?: string;

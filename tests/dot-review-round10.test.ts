@@ -172,6 +172,7 @@ import {
   getRetainedUnrecoveredPaths,
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
+  retainedConfirmationFor,
 } from "../src/sync/epoch-join-guard";
 import { snapshotBlockReason } from "../src/sync/snapshot-manager";
 import { unlockVaultV2 } from "../src/sync/vault-v2";
@@ -409,7 +410,12 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     );
     expect(await freshE3.disk.read(P)).toBeNull();
 
-    await resolveRetainedHeld(target3.engine, P, "take-remote");
+    await resolveRetainedHeld(target3.engine, P, "take-remote", undefined, {
+      confirmRecords: st3
+        .getRetainedUnrecovered()
+        .filter((r) => r.path === P)
+        .map(retainedConfirmationFor),
+    });
     expect(await v.disk.read(P)).toBeNull();
     expect(st3.getRetainedUnrecovered().some((r) => r.path === P)).toBe(false);
     expect(await st3.getResolution()).toBeUndefined();
@@ -429,7 +435,12 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     expect(decode((await h.disk.read(P))!.data)).toBe("C");
     expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(true);
 
-    await resolveRetainedHeld(h.engine, P, "take-remote");
+    await resolveRetainedHeld(h.engine, P, "take-remote", undefined, {
+      confirmRecords: h.st
+        .getRetainedUnrecovered()
+        .filter((r) => r.path === P)
+        .map(retainedConfirmationFor),
+    });
     expect(decode((await h.disk.read(P))!.data)).toBe("D");
     expect(h.st.files.get(P)?.blob.plainSha256).toBe(await sha256(utf8("D")));
     expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(false);
@@ -465,7 +476,12 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     const rec = h.st.getRetainedUnrecovered().find((r) => r.path === P);
     expect(rec?.deleted).toBe(true);
 
-    await resolveRetainedHeld(h.engine, P, "keep-local");
+    await resolveRetainedHeld(h.engine, P, "keep-local", undefined, {
+      confirmRecords: h.st
+        .getRetainedUnrecovered()
+        .filter((r) => r.path === P)
+        .map(retainedConfirmationFor),
+    });
     expect(await h.disk.read(P)).toBeNull();
     expect(h.st.files.has(P)).toBe(false);
     expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(false);
@@ -501,7 +517,12 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     expect(decode((await h.disk.read(P))!.data)).toBe("C");
     expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(true);
 
-    await resolveRetainedHeld(h.engine, P, "keep-local");
+    await resolveRetainedHeld(h.engine, P, "keep-local", undefined, {
+      confirmRecords: h.st
+        .getRetainedUnrecovered()
+        .filter((r) => r.path === P)
+        .map(retainedConfirmationFor),
+    });
     expect(decode((await h.disk.read(P))!.data)).toBe("C");
     expect(h.st.files.get(P)?.blob.plainSha256).toBe(await sha256(utf8("C")));
     expect(h.st.files.get(Q)?.blob.plainSha256).toBe(await sha256(utf8("B")));
@@ -539,17 +560,20 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
       held.st.getRetainedUnrecovered().filter((r) => r.path === P)
     ).toHaveLength(2);
 
+    const heldRecords = held.st
+      .getRetainedUnrecovered()
+      .filter((r) => r.path === P);
     await expect(
       resolveRetainedHeld(held.engine, P, "take-remote")
-    ).rejects.toThrow("多条");
+    ).rejects.toThrow("必须逐条确认");
     await expect(
       resolveRetainedHeld(held.engine, P, "take-remote", undefined, {
-        confirmRecordIndexes: [0],
+        confirmRecords: [retainedConfirmationFor(heldRecords[0])],
       })
-    ).rejects.toThrow("多条");
+    ).rejects.toThrow("必须逐条确认");
     await expect(
       resolveRetainedHeld(held.engine, P, "take-remote", undefined, {
-        confirmRecordIndexes: [0, 1],
+        confirmRecords: heldRecords.map(retainedConfirmationFor),
       })
     ).resolves.toMatchObject({ path: P });
     expect((await getRetainedUnrecoveredPaths(held.st)).has(P)).toBe(false);
@@ -595,7 +619,11 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     expect(snapshot.retained?.[0].records).toHaveLength(1);
 
     const actions = (c.statusActions as () => StatusActions).call(c);
-    await actions.resolveRetained(P, "keep-local");
+    await actions.resolveRetained(
+      P,
+      "keep-local",
+      snapshot.retained![0].records.map(retainedConfirmationFor)
+    );
     expect(decode((await h2.disk.read(P))!.data)).toBe("C");
     expect((await getRetainedUnrecoveredPaths(h2.st)).has(P)).toBe(false);
     expect(await h2.st.getResolution()).toBeUndefined();
@@ -671,7 +699,7 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     expect(singleActions.resolveRetained).toHaveBeenCalledWith(
       P,
       "keep-local",
-      undefined
+      [retainedConfirmationFor(record)]
     );
 
     h.controls.length = 0;
@@ -699,7 +727,7 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     expect(multiActions.resolveRetained).toHaveBeenCalledWith(
       P,
       "take-remote",
-      [0, 1]
+      [retainedConfirmationFor(record), retainedConfirmationFor(deleted)]
     );
   }, 180000);
 });

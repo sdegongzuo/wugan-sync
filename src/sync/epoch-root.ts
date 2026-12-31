@@ -19,6 +19,7 @@ import { applyCommit } from "./apply";
 import type { SyncEngine } from "./engine";
 import { commitKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import { type FoldFile, foldCommits, orderCommits } from "./fold";
+import { applyCommitMeta, applyLogicalOps } from "./logical-reduce";
 import { blobKey, readCommit, required } from "./protocol";
 import {
   type Snapshot,
@@ -357,34 +358,9 @@ export function foldTreeFromCommits(args: {
   const folded = foldCommits(ordered, baseMap);
   const out = new Map<string, EpochTreeFile>();
   for (const [p, r] of args.baseFiles) out.set(p, { ...r, blob: r.blob });
-  for (const c of ordered) {
-    for (const op of folded.get(c) ?? []) {
-      const lastCommit = {
-        deviceId: c.deviceId,
-        seq: c.seq,
-        createdAtMs: c.createdAtMs,
-      };
-      if (op.kind === "put")
-        out.set(op.path, {
-          path: op.path,
-          blob: op.blob,
-          mtimeMs: op.mtimeMs,
-          lastCommit,
-        });
-      else if (op.kind === "delete") out.delete(op.path);
-      else {
-        const prev = out.get(op.from);
-        out.delete(op.from);
-        if (prev)
-          out.set(op.to, {
-            path: op.to,
-            blob: prev.blob,
-            mtimeMs: prev.mtimeMs,
-            lastCommit,
-          });
-      }
-    }
-  }
+  // 11-4 认证树归约与普通/held 逻辑基线共用同一契约
+  for (const c of ordered)
+    applyLogicalOps(out, applyCommitMeta(c), folded.get(c) ?? [], (r) => r);
   return { files: out, ordered };
 }
 
@@ -599,7 +575,8 @@ export async function loadEpochTreeAtFrontier(args: {
   const folded = foldCommits(ordered, baseMap);
   const survivingPuts = new Map<string, Map<string, BlobRef>>();
   for (const c of ordered) {
-    for (const op of folded.get(c) ?? []) {
+    const ops = folded.get(c) ?? [];
+    for (const op of ops) {
       if (op.kind === "put") {
         const m = survivingPuts.get(op.path) ?? new Map<string, BlobRef>();
         m.set(
@@ -608,34 +585,8 @@ export async function loadEpochTreeAtFrontier(args: {
         );
         survivingPuts.set(op.path, m);
       }
-      const lastCommit = {
-        deviceId: c.deviceId,
-        seq: c.seq,
-        createdAtMs: c.createdAtMs,
-      };
-      if (op.kind === "put")
-        baseRows.set(op.path, {
-          path: op.path,
-          blob: op.blob,
-          mtimeMs: op.mtimeMs,
-          lastCommit,
-        });
-      else if (op.kind === "delete") {
-        const cur = baseRows.get(op.path);
-        if (!cur || cur.blob.plainSha256 === (op.baseBlob?.plainSha256 ?? null))
-          baseRows.delete(op.path);
-      } else {
-        const prev = baseRows.get(op.from);
-        baseRows.delete(op.from);
-        if (prev)
-          baseRows.set(op.to, {
-            path: op.to,
-            blob: prev.blob,
-            mtimeMs: prev.mtimeMs,
-            lastCommit,
-          });
-      }
     }
+    applyLogicalOps(baseRows, applyCommitMeta(c), ops, (r) => r);
   }
   // 并发幸存 put 不做静默覆盖：全部交给 join 生成自包含 held 冲突
   const concurrentConflicts: { path: string; blobs: BlobRef[] }[] = [];

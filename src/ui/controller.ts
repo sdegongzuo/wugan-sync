@@ -22,6 +22,7 @@ import {
 import { WebDavStore } from "../remote/webdav-store";
 import { readAdmission } from "../sync/admission-io";
 import {
+  clearRetainedArchiveRecords,
   encodeBytesBase64,
   loadConflict,
   overwriteFileFromRemote,
@@ -64,6 +65,8 @@ import {
   getEpochReadyForSync,
   hasLocalEpochStateEvidence,
   isReadyForSession,
+  type RetainedRecordConfirmation,
+  retainedRecordKind,
 } from "../sync/epoch-join-guard";
 import { rootRecordKeyFor } from "../sync/epoch-ns";
 import { getEpochSweepTx } from "../sync/epoch-sweep";
@@ -1085,15 +1088,18 @@ export class Controller implements Actions {
       remote: remoteLabel(this.settings),
       lastSync: this.lastSync,
       conflicts: this.state.getConflicts(),
-      retained: this.retainedGroups(),
+      retained: this.retainedGroups("held"),
+      archives: this.retainedGroups("archive"),
       deviceId: this.engine?.deviceId,
       label: (deviceId: string) => this.deviceLabel(deviceId),
       issue,
       log: this.log.list(),
     };
   }
-  private retainedGroups(): RetainedHeldGroup[] {
-    const records = this.state.getRetainedUnrecovered();
+  private retainedGroups(kind: "held" | "archive"): RetainedHeldGroup[] {
+    const records = this.state
+      .getRetainedUnrecovered()
+      .filter((r) => retainedRecordKind(r) === kind);
     if (!records.length) return [];
     const groups = new Map<string, RetainedHeldGroup>();
     for (const record of records) {
@@ -1345,8 +1351,10 @@ export class Controller implements Actions {
       overwriteConflict: (entryId) => this.overwriteConflictWithRemote(entryId),
       overwriteAllConflicts: (entryIds) =>
         this.overwriteAllConflictsWithRemote(entryIds),
-      resolveRetained: (path, action, confirmRecordIndexes) =>
-        this.resolveRetainedHeldWithAction(path, action, confirmRecordIndexes),
+      resolveRetained: (path, action, confirmRecords) =>
+        this.resolveRetainedHeldWithAction(path, action, confirmRecords),
+      clearArchives: (confirm, paths) =>
+        this.clearRetainedArchivesWithAction(confirm, paths),
       openDevices: () => this.openDevices(),
     };
   }
@@ -1418,11 +1426,11 @@ export class Controller implements Actions {
   async resolveRetainedHeldWithAction(
     path: string,
     action: "keep-local" | "take-remote",
-    confirmRecordIndexes?: number[]
+    confirmRecords?: RetainedRecordConfirmation[]
   ) {
     await this.runAction(async (current, signal) => {
       const done = await resolveRetainedHeld(current, path, action, signal, {
-        ...(confirmRecordIndexes ? { confirmRecordIndexes } : {}),
+        ...(confirmRecords ? { confirmRecords } : {}),
       });
       this.cycle?.clearDirty(done.path);
       this.renderStatus();
@@ -1431,6 +1439,18 @@ export class Controller implements Actions {
           ? `已对「${done.path}」的保全记录选择保留本地并同步`
           : `已对「${done.path}」的保全记录选择采用远端版本`;
       this.recordLog({ level: "info", summary, paths: [done.path] });
+      new Notice(summary);
+    });
+  }
+  async clearRetainedArchivesWithAction(
+    confirm: RetainedRecordConfirmation[],
+    paths: string[]
+  ) {
+    await this.runAction(async (current, signal) => {
+      const count = await clearRetainedArchiveRecords(current, confirm, signal);
+      this.renderStatus();
+      const summary = `已清除 ${count} 条已确认的归档材料`;
+      this.recordLog({ level: "info", summary, paths });
       new Notice(summary);
     });
   }
