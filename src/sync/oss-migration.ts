@@ -51,12 +51,12 @@ async function migrateDevice(
     if (logRef) {
       await readHeadLog(e, logRef, signal);
       const tail = await readLogTailEntry(e, logRef, signal);
-      if (tail.kind !== "migrate") return;
-      const candidate = Math.max(
-        legacyHead?.latestSeq ?? 0,
-        localSeq,
-        tail.head.latestSeq
-      );
+      if (tail.kind !== "migrate") {
+        if (localSeq > tail.head.latestSeq)
+          throw new Error("远端 Head 日志落后于本地已确认进度");
+        return;
+      }
+      const candidate = Math.max(localSeq, tail.head.latestSeq);
       if (candidate <= tail.head.latestSeq) return;
       await verifyCommits(e, deviceId, tail.head.latestSeq, candidate, signal);
       const retired =

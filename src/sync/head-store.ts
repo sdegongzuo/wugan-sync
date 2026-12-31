@@ -441,10 +441,7 @@ export async function appendHeadLog(
           : confirmed.bytes;
       if (raw.byteLength < bytes.byteLength)
         throw new Error("Head 日志写入校验失败");
-      if (
-        confirmed.etag !== result.etag ||
-        !equalBytes(raw.subarray(0, bytes.byteLength), bytes)
-      )
+      if (!equalBytes(raw.subarray(0, bytes.byteLength), bytes))
         throw new Error("Head 日志写入校验失败");
       let tail = parseEntries(raw, {
         deviceId,

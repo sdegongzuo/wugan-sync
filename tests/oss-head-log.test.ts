@@ -369,6 +369,42 @@ test("normal object at log key fails with explicit non-appendable error", async 
   state.close();
 });
 
+test("append accepts a concurrent promotion appended before readback", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-promote-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  const extra = encodeHeadLogEntry(
+    parse(OssHeadLogEntry, {
+      v: 1,
+      head: head("devA", 2),
+      kind: "migrate",
+      opId: "op-promote-0002",
+      actorDeviceId: "devB",
+    })
+  );
+  remote.appendInterceptor = (args, commit) => {
+    const result = commit();
+    remote.appendInterceptor = undefined;
+    void remote.appendObject(
+      args.key,
+      result.nextAppendPosition,
+      extra,
+      "application/octet-stream"
+    );
+    return result;
+  };
+  const out = await appendHeadLog(
+    e,
+    "devA",
+    { ...entry("devA", 1), kind: "migrate", opId: "op-seed-0001" },
+    { allowCreate: true }
+  );
+  expect(out.status).toBe("appended");
+  const ref = (await listHeadRefs(e))[0];
+  expect((await readLogTailEntry(e, ref)).head.latestSeq).toBe(2);
+  state.close();
+});
+
 test("append retry policy does not replay timeouts but retries 409-free transient", async () => {
   const remote = ossRemote();
   const state = await StateStore.open(`head-retry-${crypto.randomUUID()}`);
