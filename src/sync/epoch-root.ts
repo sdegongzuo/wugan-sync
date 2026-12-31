@@ -22,9 +22,11 @@ import { type FoldFile, foldCommits, orderCommits } from "./fold";
 import { applyCommitMeta, applyLogicalOps } from "./logical-reduce";
 import { blobKey, readCommit, required } from "./protocol";
 import {
+  loadSnapshot,
   type Snapshot,
   SnapshotSchema,
   snapshotObjectKey,
+  snapshotsRootFor,
 } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
 
@@ -314,6 +316,36 @@ export async function loadInitialRootSnapshot(args: {
   return { ...snap, contentHash: args.snapshotSha256 };
 }
 
+// 14-1 认证树与采用最新共用同一并发 tips 判定：覆盖因果的提交之外仍有多个因果 tip 即未收敛
+export function unresolvedConcurrentPathsOf(
+  commits: readonly Commit[]
+): string[] {
+  const touched = new Map<string, Commit[]>();
+  for (const c of commits) {
+    const ps = new Set<string>();
+    for (const op of c.ops) {
+      if (op.kind === "put" || op.kind === "delete") ps.add(op.path);
+      else {
+        ps.add(op.from);
+        ps.add(op.to);
+      }
+    }
+    for (const p of ps) {
+      const arr = touched.get(p) ?? [];
+      arr.push(c);
+      touched.set(p, arr);
+    }
+  }
+  const out: string[] = [];
+  for (const [p, cs] of touched) {
+    const tips = cs.filter(
+      (c) => !cs.some((o) => o !== c && versionCovered(o, c.deviceId, c.seq))
+    );
+    if (tips.length > 1) out.push(p);
+  }
+  return out.sort(compareCodePoint);
+}
+
 export function foldTreeFromCommits(args: {
   commits: Commit[];
   baseFiles: ReadonlyMap<string, EpochTreeFile>;
@@ -321,15 +353,8 @@ export function foldTreeFromCommits(args: {
   fromEpochId?: string;
 }): { files: Map<string, EpochTreeFile>; ordered: Commit[] } {
   const ordered = orderCommits(args.commits, { ...args.baseSeen });
-  const touched = new Map<string, Commit[]>();
   for (const c of ordered) {
-    const paths = new Set<string>();
     for (const op of c.ops) {
-      if (op.kind === "put" || op.kind === "delete") paths.add(op.path);
-      else {
-        paths.add(op.from);
-        paths.add(op.to);
-      }
       const b =
         op.kind === "put"
           ? op.blob
@@ -339,19 +364,8 @@ export function foldTreeFromCommits(args: {
       if (b && (b.epochId ?? undefined) !== (args.fromEpochId ?? undefined))
         throw new Error("commit 引用了跨命名空间的 BlobRef");
     }
-    for (const p of paths) {
-      const arr = touched.get(p) ?? [];
-      arr.push(c);
-      touched.set(p, arr);
-    }
   }
-  const conflictPaths: string[] = [];
-  for (const [p, cs] of touched) {
-    const tips = cs.filter(
-      (c) => !cs.some((o) => o !== c && versionCovered(o, c.deviceId, c.seq))
-    );
-    if (tips.length > 1) conflictPaths.push(p);
-  }
+  const conflictPaths = unresolvedConcurrentPathsOf(ordered);
   if (conflictPaths.length) throw new EpochTreeConflictError(conflictPaths);
   const baseMap = new Map<string, FoldFile>();
   for (const [p, row] of args.baseFiles) baseMap.set(p, row);
@@ -495,9 +509,12 @@ export async function loadEpochTreeAtFrontier(args: {
   signal?: AbortSignal;
   // 13-3 可选绑定到本次已消费的精确认证前缀快照，不重读可能继续增长的 admission 尾部
   admissionState?: AdmissionState;
+  // 14-2 允许从已认证固定冻结前沿安全归约（仅用于恢复/基线核验，join 与清扫仍须 PUBLISHING）
+  allowFrozen?: boolean;
 }): Promise<{
   files: Map<string, EpochTreeFile>;
   concurrentConflicts: { path: string; blobs: BlobRef[] }[];
+  unresolvedConcurrentPaths: string[];
   frontier: Record<string, number>;
   rootSnapshotSeen: Record<string, number>;
   rootSnapshotCreatedAtMs: number;
@@ -508,30 +525,124 @@ export async function loadEpochTreeAtFrontier(args: {
   rootFromEpochId: string | null;
 }> {
   const { session, remote, state, signal } = args;
-  if (!session.epochId || !session.rootRecordSha256 || !session.epoch)
-    throw new Error("当前会话缺少新纪元 root 锚定信息，无法计算 R");
-  const verified = await verifyAndDecodeEpochRoot({
-    remote,
-    metaKey: session.keys.metaKey,
-    ...(session.authKey ? { authKey: session.authKey } : {}),
-    vaultId: session.vaultId,
-    epoch: session.epoch,
-    epochId: session.epochId,
-    ...(session.rootRecordKey ? { rootRecordKey: session.rootRecordKey } : {}),
-    rootRecordSha256: session.rootRecordSha256,
-    signal,
-  });
+  const newEpoch = !!(
+    session.epochId ||
+    session.rootRecordSha256 ||
+    (session.epoch ?? 1) >= 2
+  );
+  let verified:
+    | Awaited<ReturnType<typeof verifyAndDecodeEpochRoot>>
+    | undefined;
+  if (newEpoch) {
+    if (!session.epochId || !session.rootRecordSha256 || !session.epoch)
+      throw new Error("当前会话缺少新纪元 root 锚定信息，无法计算 R");
+    verified = await verifyAndDecodeEpochRoot({
+      remote,
+      metaKey: session.keys.metaKey,
+      ...(session.authKey ? { authKey: session.authKey } : {}),
+      vaultId: session.vaultId,
+      epoch: session.epoch,
+      epochId: session.epochId,
+      ...(session.rootRecordKey
+        ? { rootRecordKey: session.rootRecordKey }
+        : {}),
+      rootRecordSha256: session.rootRecordSha256,
+      signal,
+    });
+  } else if (session.epochId || session.rootRecordSha256) {
+    throw new Error("当前会话纪元信息不一致，拒绝计算逻辑树");
+  }
   const admState =
     args.admissionState ??
     (await readAdmission({ remote, state, session }, { signal })).state;
-  if (admState.epochId !== session.epochId)
+  if (newEpoch) {
+    if (admState.epochId !== session.epochId)
+      throw new Error("admission 快照与当前密钥纪元不一致，拒绝计算逻辑树");
+  } else if (admState.epoch !== 1 || admState.epochId !== null) {
     throw new Error("admission 快照与当前密钥纪元不一致，拒绝计算逻辑树");
-  if (admState.status !== "PUBLISHING")
+  }
+  let frontier: Record<string, number>;
+  let hashes: Map<string, string>;
+  if (admState.status === "PUBLISHING") {
+    frontier = { ...admState.admittedSeq };
+    hashes = admState.admittedHashes;
+  } else if (
+    args.allowFrozen &&
+    (admState.status === "FROZEN" || admState.status === "COMMITTING") &&
+    admState.frozenFrontier &&
+    admState.frozenCommitHashes
+  ) {
+    // 14-2 冻结/提交切换期间固定前沿与冻结哈希仍为已认证前缀，读端可安全归约
+    frontier = { ...admState.frozenFrontier };
+    hashes = admState.frozenCommitHashes;
+  } else {
     throw new Error(
       "目标新纪元 admission 不在 PUBLISHING，拒绝在不明确 frontier 下 join"
     );
-  const frontier: Record<string, number> = { ...admState.admittedSeq };
-  const baseSeen: Record<string, number> = { ...verified.snapshot.seen };
+  }
+  const baseMap = new Map<string, FoldFile>();
+  const baseRows = new Map<string, EpochTreeFile>();
+  let baseSeen: Record<string, number> = {};
+  let rootSnapshotCreatedAtMs = 0;
+  const addBase = (files: readonly EpochTreeFile[], createdAtMs: number) => {
+    rootSnapshotCreatedAtMs = createdAtMs;
+    for (const f of files) {
+      const row: EpochTreeFile = {
+        path: f.path,
+        blob: f.blob,
+        mtimeMs: f.mtimeMs,
+        lastCommit: { ...f.lastCommit },
+      };
+      baseMap.set(row.path, {
+        blob: row.blob,
+        mtimeMs: row.mtimeMs,
+        lastCommit: row.lastCommit,
+      });
+      baseRows.set(row.path, row);
+    }
+  };
+  if (verified) {
+    baseSeen = { ...verified.snapshot.seen };
+    addBase(verified.snapshot.files, verified.snapshot.createdAtMs);
+  } else {
+    // 14-1 E1 已 bootstrap：可信基线为覆盖 floor 且不超认证前沿的 strict-v1 快照；无 floor 则空基座
+    const floors = admState.floorSeq;
+    if (Object.values(floors).some((n) => n > 0)) {
+      let best: Snapshot | null = null;
+      for (const obj of await remote.list(snapshotsRootFor(undefined), {
+        signal,
+      })) {
+        checkAbort(signal);
+        try {
+          const s = await loadSnapshot(
+            { remote, session } as unknown as SyncEngine,
+            obj,
+            signal
+          );
+          if (s.guard !== "strict-v1" || s.epochId !== undefined) continue;
+          if (!Object.entries(floors).every(([d, n]) => (s.seen[d] ?? 0) >= n))
+            continue;
+          if (
+            !Object.entries(s.seen).every(
+              ([d, n]) => (s.seen[d] ?? 0) <= (frontier[d] ?? 0)
+            )
+          )
+            continue;
+          if (s.files.some((f) => (f.blob.epochId ?? undefined) !== undefined))
+            continue;
+          if (!best || s.createdAtMs > best.createdAtMs) best = s;
+        } catch (err) {
+          if (signal?.aborted) throw err;
+        }
+      }
+      if (!best)
+        throw new Error(
+          "epoch 1 admission floor 超出任何可信基线快照，拒绝计算逻辑树"
+        );
+      baseSeen = { ...best.seen };
+      addBase(best.files, best.createdAtMs);
+    }
+  }
   const commits: Commit[] = [];
   for (const d of Object.keys(frontier).sort()) {
     const to = frontier[d] ?? 0;
@@ -549,9 +660,7 @@ export async function loadEpochTreeAtFrontier(args: {
             const obj = await remote.get(ck, { signal });
             if (!obj) throw new Error(`新纪元 admitted commit 缺失: ${ck}`);
             const raw = new Uint8Array(obj.body) as Bytes;
-            const expectedHash = admState.admittedHashes.get(
-              admitHashKey(d, n)
-            );
+            const expectedHash = hashes.get(admitHashKey(d, n));
             if (!expectedHash || (await sha256(raw)) !== expectedHash)
               throw new Error(`新纪元 admitted commit 密文哈希不符: ${ck}`);
             return readCommit(session, raw, d, n);
@@ -560,22 +669,6 @@ export async function loadEpochTreeAtFrontier(args: {
       }
       commits.push(...(await Promise.all(jobs)));
     }
-  }
-  const baseMap = new Map<string, FoldFile>();
-  const baseRows = new Map<string, EpochTreeFile>();
-  for (const f of verified.snapshot.files) {
-    const row: EpochTreeFile = {
-      path: f.path,
-      blob: f.blob,
-      mtimeMs: f.mtimeMs,
-      lastCommit: { ...f.lastCommit },
-    };
-    baseMap.set(row.path, {
-      blob: row.blob,
-      mtimeMs: row.mtimeMs,
-      lastCommit: row.lastCommit,
-    });
-    baseRows.set(row.path, row);
   }
   const ordered = orderCommits(commits, { ...baseSeen });
   const folded = foldCommits(ordered, baseMap);
@@ -605,13 +698,14 @@ export async function loadEpochTreeAtFrontier(args: {
   return {
     files: baseRows,
     concurrentConflicts,
+    unresolvedConcurrentPaths: unresolvedConcurrentPathsOf(ordered),
     frontier,
     rootSnapshotSeen: baseSeen,
-    rootSnapshotCreatedAtMs: verified.snapshot.createdAtMs,
-    rootCreatedAtMs: verified.root.createdAtMs,
-    rootNewDeviceId: verified.root.createdByDeviceId,
-    rootRotationId: verified.root.rotationId,
-    rootFrozenFrontier: { ...verified.root.frozenFrontier },
-    rootFromEpochId: verified.root.fromEpochId,
+    rootSnapshotCreatedAtMs,
+    rootCreatedAtMs: verified?.root.createdAtMs ?? 0,
+    rootNewDeviceId: verified?.root.createdByDeviceId ?? "",
+    rootRotationId: verified?.root.rotationId ?? "",
+    rootFrozenFrontier: verified ? { ...verified.root.frozenFrontier } : {},
+    rootFromEpochId: verified?.root.fromEpochId ?? null,
   };
 }

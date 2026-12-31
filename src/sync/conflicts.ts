@@ -10,10 +10,11 @@ import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
 import type { PendingResolution } from "../local/state-store";
 import { checkAbort } from "../remote/store";
+import type { AdmissionState } from "./admission";
 import { admitHashKey } from "./admission";
 import { isAdmissionActive, readAdmission } from "./admission-io";
 import { shortConflictPath } from "./conflict-resolver";
-import type { SyncEngine } from "./engine";
+import { HELD_CANONICAL_PENDING_META_KEY, type SyncEngine } from "./engine";
 import {
   isRetainedHeldRecord,
   matchesRetainedConfirmation,
@@ -391,6 +392,68 @@ export function resolutionActionKey(action: ResolveAction) {
       : { kind: action.kind }
   );
 }
+// 14-3 持久化授权类型互斥推断（兼容无类型旧记录），冲突字段组合一律拒绝继续
+export function pendingResolutionKind(
+  res: PendingResolution
+): "history" | "retained" | "remote-latest" {
+  const hasRetained = !!res.retainedPath;
+  const hasRemoteLatest = !!res.remoteLatest;
+  if (res.authorizationKind) {
+    if (
+      (res.authorizationKind === "retained") !== hasRetained ||
+      (res.authorizationKind === "remote-latest") !== hasRemoteLatest ||
+      (res.authorizationKind === "history" && (hasRetained || hasRemoteLatest))
+    )
+      throw new Error(
+        "冲突解决授权记录类型不一致，已保留原记录，请重新确认解决方式"
+      );
+    return res.authorizationKind;
+  }
+  if (hasRetained && hasRemoteLatest)
+    throw new Error(
+      "冲突解决授权记录类型不一致，已保留原记录，请重新确认解决方式"
+    );
+  if (hasRetained) return "retained";
+  if (hasRemoteLatest) return "remote-latest";
+  return "history";
+}
+// 14-1 统一认证逻辑状态读取：E1/E2 与冻结前缀都只从认证树取当前逻辑行与并发 tips，禁止把 state.files 当 R
+async function loadAuthenticatedTree(
+  engine: SyncEngine,
+  signal?: AbortSignal,
+  admissionState?: AdmissionState
+) {
+  const ctx = {
+    remote: engine.remote,
+    state: engine.state,
+    session: engine.session,
+  };
+  if (!(await isAdmissionActive(ctx, signal))) return null;
+  const adm =
+    admissionState ??
+    (
+      await readAdmission(ctx, {
+        full: true,
+        ...(signal ? { signal } : {}),
+      })
+    ).state;
+  const tree = await loadEpochTreeAtFrontier({
+    remote: engine.remote,
+    state: engine.state,
+    session: engine.session,
+    ...(signal ? { signal } : {}),
+    admissionState: adm,
+    allowFrozen: true,
+  });
+  const seen = (await engine.state.getSeen()) ?? {};
+  for (const [deviceId, seq] of Object.entries(tree.frontier)) {
+    if ((seen[deviceId] ?? 0) < seq)
+      throw new Error(
+        "无法确认最新远端逻辑基线已完整应用，已保留取证记录，请稍后重试"
+      );
+  }
+  return { tree, admission: adm };
+}
 // 10-6 人工裁决前拉取并核验 admitted 逻辑基线已被本地 seen 完整覆盖，且目标路径逻辑树与认证 frontier 一致
 async function pullAndVerifyBaseline(
   engine: SyncEngine,
@@ -415,23 +478,21 @@ async function pullAndVerifyBaseline(
         "无法确认最新远端逻辑基线已完整应用，已保留保全记录，请稍后重试"
       );
   }
+  // 14-2 规范化未真正完成前不得宣称逻辑基线就绪
   if (
-    verifyPaths?.length &&
-    engine.session.epochId &&
-    engine.session.rootRecordSha256
-  ) {
-    const tree = await loadEpochTreeAtFrontier({
-      remote: engine.remote,
-      state: engine.state,
-      session: engine.session,
-      ...(signal ? { signal } : {}),
-    });
-    for (const p of verifyPaths) {
-      if (!sameLogicalRow(tree.files.get(p), engine.state.files.get(p)))
-        throw new Error(
-          "本地逻辑基线与已准入 frontier 不一致，已保留保全记录，请稍后重试"
-        );
-    }
+    (await engine.state.getMeta<unknown>(HELD_CANONICAL_PENDING_META_KEY)) !=
+    null
+  )
+    throw new Error("本地 held 逻辑基线规范化尚未完成，请稍后重试拉取");
+  if (verifyPaths?.length) {
+    const auth = await loadAuthenticatedTree(engine, signal, adm.state);
+    if (auth)
+      for (const p of verifyPaths) {
+        if (!sameLogicalRow(auth.tree.files.get(p), engine.state.files.get(p)))
+          throw new Error(
+            "本地逻辑基线与已准入 frontier 不一致，已保留保全记录，请稍后重试"
+          );
+      }
   }
 }
 async function failResolution(
@@ -573,6 +634,8 @@ async function resumeResolution(
   await engine.guardWrite?.(signal);
   await engine.precheckHeadRollbacks(signal);
   const { state } = engine;
+  // 14-3 恢复前先校验持久化授权类型互斥，拒绝字段自相矛盾的记录
+  pendingResolutionKind(initial);
   // 12-10 普通未完成计划绝不可在 held 路径上继续物化或发布
   if (
     !initial.retainedPath &&
@@ -912,7 +975,7 @@ async function resumeResolution(
     });
     return { path };
   }
-  // 13-2 采用当前认证云端状态（含已删除）：读取认证逻辑行并复用授权前像/持久化物化计划，不发布复活提交
+  // 13-2/14-1/14-4 采用当前认证云端状态（含已删除）：只认认证树逻辑行与 frontier，多并发 tip 须先发布覆盖提交
   if (res.remoteLatest) {
     const path = res.path;
     const ctx = {
@@ -925,15 +988,169 @@ async function resumeResolution(
       const live = (await engine.disk.read?.(path)) ?? null;
       return live ? await sha256(live.data) : null;
     };
-    let frontier: Record<string, number> = {};
-    if (await isAdmissionActive(ctx, signal)) {
-      const admNow = await readAdmission(ctx, {
-        full: true,
-        ...(signal ? { signal } : {}),
-      });
-      frontier = { ...admNow.state.admittedSeq };
+    const ensureRemoteResolutionCommit = async () => {
+      let rc = res.remoteResolutionCommit;
+      if (!rc || rc.done) return;
+      if (!rc.targetSha256)
+        await failResolution(
+          engine,
+          "并发冲突裁决目标缺失，已保留冲突，请重新确认解决方式"
+        );
+      const targetSha = rc.targetSha256;
+      const readOwnCommit = async (seq: number) => {
+        const obj = await engine.remote.get(
+          commitKey(engine.deviceId, seq, engine.session.epochId),
+          signal ? { signal } : {}
+        );
+        if (!obj) return null;
+        const raw = new Uint8Array(obj.body) as Bytes;
+        const hash = await sha256(raw);
+        let commit: Commit;
+        try {
+          commit = await readCommit(engine.session, raw, engine.deviceId, seq);
+        } catch {
+          return failResolution(
+            engine,
+            "并发冲突裁决提交身份不一致，已保留冲突，请重新确认解决方式"
+          );
+        }
+        return { commit, hash };
+      };
+      const planMatches = (commit: Commit) =>
+        commit.ops.some(
+          (op) =>
+            op.kind === "put" &&
+            op.path === path &&
+            op.blob.plainSha256 === targetSha
+        );
+      const verifyAdmitted = async (seq: number, hash: string) => {
+        const admNow = await readAdmission(ctx, {
+          full: true,
+          ...(signal ? { signal } : {}),
+        });
+        if ((admNow.state.admittedSeq[engine.deviceId] ?? 0) < seq)
+          await failResolution(
+            engine,
+            "并发冲突裁决提交尚未准入，已保留冲突，请稍后重试"
+          );
+        const expected = admNow.state.admittedHashes.get(
+          admitHashKey(engine.deviceId, seq)
+        );
+        if (!expected || expected !== hash)
+          await failResolution(
+            engine,
+            "并发冲突裁决提交准入哈希不符，已保留冲突，请重新确认解决方式"
+          );
+      };
+      let published = false;
+      if (rc.seq !== undefined) {
+        const got = await readOwnCommit(rc.seq);
+        if (got && planMatches(got.commit)) {
+          if (rc.commitSha256 && rc.commitSha256 !== got.hash)
+            await failResolution(
+              engine,
+              "并发冲突裁决提交哈希与落账凭证不一致，已保留冲突，请重新确认解决方式"
+            );
+          await verifyAdmitted(rc.seq, got.hash);
+          const seenNow =
+            (await engine.state.getSeen())?.[engine.deviceId] ?? 0;
+          if (seenNow < rc.seq)
+            await failResolution(
+              engine,
+              "并发冲突裁决提交缺少本地落账凭证，已保留冲突，请稍后重试"
+            );
+          rc = { ...rc, done: true, commitSha256: got.hash };
+          res = await persist({ remoteResolutionCommit: rc });
+          published = true;
+        }
+      }
+      if (!published) {
+        const auth = await loadAuthenticatedTree(engine, signal);
+        const canonical = auth?.tree.files.get(path) ?? null;
+        if (!canonical || canonical.blob.plainSha256 !== targetSha)
+          return await failResolution(
+            engine,
+            "并发冲突裁决目标已变化，已保留冲突，请重新确认解决方式"
+          );
+        const seenNow = (await engine.state.getSeen())?.[engine.deviceId] ?? 0;
+        if (rc.seq === undefined) {
+          rc = { ...rc, seq: seenNow + 1 };
+          res = await persist({ remoteResolutionCommit: rc });
+        } else if (seenNow >= rc.seq || seenNow + 1 !== rc.seq)
+          await failResolution(
+            engine,
+            "并发冲突裁决提交序号已被占用，已保留冲突，请重新确认解决方式"
+          );
+        const bytes = await loadBlob(engine, canonical.blob, signal);
+        if ((await sha256(bytes)) !== targetSha)
+          await failResolution(
+            engine,
+            "并发冲突裁决内容校验失败，已保留冲突，请稍后重试"
+          );
+        await engine.pushResolution(path, bytes, canonical.mtimeMs, signal);
+        const got = await readOwnCommit(rc.seq as number);
+        if (!got || !planMatches(got.commit))
+          return await failResolution(
+            engine,
+            "并发冲突裁决提交未生成预期内容，已保留冲突，请重新确认解决方式"
+          );
+        await verifyAdmitted(rc.seq as number, got.hash);
+        rc = { ...rc, done: true, commitSha256: got.hash };
+        res = await persist({ remoteResolutionCommit: rc });
+      }
+      // 裁决提交落账后重新拉取并核验认证树已无该路径并发 tip
+      await pullAndVerifyBaseline(engine, signal, [path]);
+      const after = await loadAuthenticatedTree(engine, signal);
+      if (after) {
+        const row = after.tree.files.get(path) ?? null;
+        if (
+          after.tree.unresolvedConcurrentPaths.includes(path) ||
+          (row?.blob.plainSha256 ?? null) !== targetSha
+        )
+          await failResolution(
+            engine,
+            "远端并发冲突尚未收敛，已保留冲突，请稍后重试"
+          );
+      }
+    };
+    let auth = await loadAuthenticatedTree(engine, signal);
+    if (auth && auth.tree.unresolvedConcurrentPaths.includes(path)) {
+      const canonical = auth.tree.files.get(path) ?? null;
+      // 14-4 并发 tip 且采用结果为删除：无覆盖提交可形成，明确拒绝并保留冲突
+      if (!canonical)
+        return await failResolution(
+          engine,
+          "远端并发冲突当前采用结果为删除，无法安全覆盖并发版本，已保留冲突，请先处理并发版本"
+        );
+      const existingRc = res.remoteResolutionCommit;
+      if (
+        !existingRc ||
+        existingRc.targetSha256 !== canonical.blob.plainSha256
+      ) {
+        res = await persist({
+          remoteResolutionCommit: {
+            done: false,
+            targetSha256: canonical.blob.plainSha256,
+          },
+        });
+      }
+      await ensureRemoteResolutionCommit();
+      auth = await loadAuthenticatedTree(engine, signal);
+    } else if (res.remoteResolutionCommit && !res.remoteResolutionCommit.done) {
+      await ensureRemoteResolutionCommit();
+      auth = await loadAuthenticatedTree(engine, signal);
     }
-    const latestRow = state.files.get(path);
+    if (auth && auth.tree.unresolvedConcurrentPaths.includes(path))
+      await failResolution(
+        engine,
+        "远端并发冲突尚未收敛，已保留冲突，请稍后重试"
+      );
+    const frontier: Record<string, number> = auth
+      ? { ...auth.tree.frontier }
+      : {};
+    const latestRow = auth
+      ? (auth.tree.files.get(path) ?? null)
+      : (engine.state.files.get(path) ?? null);
     const targetSha = latestRow?.blob.plainSha256 ?? null;
     const makePlan = (before: string | null, done = false) => ({
       frontier,
@@ -1162,7 +1379,7 @@ async function resumeResolution(
   });
   return { path: res.path, copyPath: res.copyPath };
 }
-// 13-2 采用当前认证云端状态的唯一授权入口：读取认证逻辑行（条目不存=已删除），绑定授权前像后恢复物化
+// 13-2/14-1 采用当前认证云端状态的唯一授权入口：读取认证逻辑行（条目不存=已删除），绑定授权前像后恢复物化
 async function resolveLatestRemote(
   engine: SyncEngine,
   entry: ConflictEntry,
@@ -1173,10 +1390,18 @@ async function resolveLatestRemote(
   const path = entry.path;
   const pending = await engine.state.getResolution();
   if (pending) {
-    if (pending.retainedPath) throw heldResolutionError(pending.path);
-    if (!pending.remoteLatest || pending.path !== path)
-      throw new Error("有未完成的冲突解决操作，请先重试原冲突");
-    if (pending.entryId !== entry.id)
+    const kind = pendingResolutionKind(pending);
+    if (kind === "retained") throw heldResolutionError(pending.path);
+    // 14-3 admission 模式下云端最新入口绝不复用历史裁决授权
+    if (kind === "history")
+      throw new Error(
+        "存在未完成的历史裁决操作，不能改用云端最新，请先按原选择重试原冲突"
+      );
+    if (
+      !pending.remoteLatest ||
+      pending.path !== path ||
+      pending.entryId !== entry.id
+    )
       throw new Error("有未完成的冲突解决操作，请先重试原冲突");
     return resumeResolution(engine, pending, signal);
   }
@@ -1185,25 +1410,19 @@ async function resolveLatestRemote(
   await pullAndVerifyBaseline(engine, signal, [path]);
   if (await hasHeldRetainedRecords(engine.state, path))
     throw heldResolutionError(path);
-  const ctx = {
-    remote: engine.remote,
-    state: engine.state,
-    session: engine.session,
-  };
-  let frontier: Record<string, number> = {};
-  if (await isAdmissionActive(ctx, signal)) {
-    const adm = await readAdmission(ctx, {
-      full: true,
-      ...(signal ? { signal } : {}),
-    });
-    frontier = { ...adm.state.admittedSeq };
-    const seen = (await engine.state.getSeen()) ?? {};
-    if (Object.entries(frontier).some(([d, n]) => (seen[d] ?? 0) < n))
-      throw new Error(
-        "无法确认最新远端逻辑基线已完整应用，已保留冲突，请稍后重试"
-      );
-  }
-  const row = engine.state.files.get(path) ?? null;
+  const auth = await loadAuthenticatedTree(engine, signal);
+  const row = auth
+    ? (auth.tree.files.get(path) ?? null)
+    : (engine.state.files.get(path) ?? null);
+  const frontier: Record<string, number> = auth
+    ? { ...auth.tree.frontier }
+    : {};
+  // 14-4 多因果 tip 时目标仍按认证 canonical 行授权，但须在恢复状态机里先发布覆盖提交
+  const multiTip = !!auth && auth.tree.unresolvedConcurrentPaths.includes(path);
+  if (multiTip && !row)
+    throw new Error(
+      "远端并发冲突当前采用结果为删除，无法安全覆盖并发版本，已保留冲突，请先处理并发版本"
+    );
   const live = (await engine.disk.read?.(path)) ?? null;
   const liveSha = live ? await sha256(live.data) : null;
   checkAbort(signal);
@@ -1216,20 +1435,30 @@ async function resolveLatestRemote(
     diskSha256: liveSha,
     mainSha256: targetSha ?? "0".repeat(64),
     now: Date.now(),
+    authorizationKind: "remote-latest",
     remoteLatest: true,
-    remoteFinalize: {
-      frontier,
-      target: row
-        ? {
-            blob: row.blob,
-            mtimeMs: row.mtimeMs,
-            lastCommit: { ...row.lastCommit },
-          }
-        : null,
-      beforeSha256: liveSha,
-      targetSha256: targetSha,
-      done: false,
-    },
+    ...(multiTip
+      ? {
+          remoteResolutionCommit: {
+            done: false,
+            targetSha256: targetSha,
+          },
+        }
+      : {
+          remoteFinalize: {
+            frontier,
+            target: row
+              ? {
+                  blob: row.blob,
+                  mtimeMs: row.mtimeMs,
+                  lastCommit: { ...row.lastCommit },
+                }
+              : null,
+            beforeSha256: liveSha,
+            targetSha256: targetSha,
+            done: false,
+          },
+        }),
   };
   checkAbort(signal);
   await engine.state.commit({ resolution });
@@ -1256,9 +1485,10 @@ export async function resolveConflict(
   await engine.guardWrite?.(signal);
   const pending = await engine.state.getResolution();
   if (pending) {
-    // 12-6 普通入口绝不恢复保全裁决，且持久化选择只能按原动作恢复
-    if (pending.retainedPath) throw heldResolutionError(pending.path);
-    if (pending.remoteLatest)
+    // 12-6/14-3 普通入口绝不恢复保全或云端最新授权，且历史选择只能按原动作恢复
+    const kind = pendingResolutionKind(pending);
+    if (kind === "retained") throw heldResolutionError(pending.path);
+    if (kind === "remote-latest")
       throw new Error("有未完成的云端覆盖操作，请先重试原冲突");
     if (pending.entryId !== entryId)
       throw new Error("有未完成的冲突解决操作，请先重试原冲突");
@@ -1322,6 +1552,7 @@ export async function resolveConflict(
     diskSha256: baselineSha,
     mainSha256: await sha256(nextBytes),
     now,
+    authorizationKind: "history",
     actionKey: resolutionActionKey(action),
     ...(copyPath && copyBytes
       ? { copyPath, copyBytes, copySha256: await sha256(copyBytes) }
@@ -1345,7 +1576,7 @@ export async function resolveRetainedHeld(
   const path = normalizeSyncPath(input).path;
   const pending = await engine.state.getResolution();
   if (pending) {
-    if (pending.path !== path || !pending.retainedPath)
+    if (pendingResolutionKind(pending) !== "retained" || pending.path !== path)
       throw new Error("有未完成的冲突解决操作，请先重试原冲突");
     // 12-6 断电后只能按原选择恢复；反向动作抛错且不清除未完成记录
     if (pending.retainedAction !== action)
@@ -1393,6 +1624,7 @@ export async function resolveRetainedHeld(
         : live
           ? (liveSha as string)
           : "0".repeat(64),
+    authorizationKind: "retained",
     retainedPath: path,
     retainedAction: action,
     retainedEpochId: engine.session.epochId,
@@ -1459,12 +1691,27 @@ export async function resolveConflictWithRemote(
 ): Promise<{ path: string; copyPath?: string }> {
   engine.assertWritable();
   await engine.guardWrite?.(signal);
+  const ctx = {
+    remote: engine.remote,
+    state: engine.state,
+    session: engine.session,
+  };
   const pending = await engine.state.getResolution();
   if (pending) {
-    if (pending.retainedPath) throw heldResolutionError(pending.path);
+    const kind = pendingResolutionKind(pending);
+    if (kind === "retained") throw heldResolutionError(pending.path);
+    if (kind === "remote-latest") {
+      if (pending.entryId !== entryId)
+        throw new Error("有未完成的冲突解决操作，请先重试原冲突");
+      return resumeResolution(engine, pending, signal);
+    }
+    // 14-3 admission 模式云端最新入口绝不按历史 actionKey 恢复，明确拒绝且零新 admit
+    if (await isAdmissionActive(ctx, signal))
+      throw new Error(
+        "存在未完成的历史裁决操作，不能改用云端最新，请先按原选择重试原冲突"
+      );
     if (pending.entryId !== entryId)
       throw new Error("有未完成的冲突解决操作，请先重试原冲突");
-    if (pending.remoteLatest) return resumeResolution(engine, pending, signal);
     const entry = engine.state.conflicts.get(entryId);
     if (entry) {
       const plan = remoteOverwritePlan(entry, engine.deviceId);
@@ -1480,11 +1727,6 @@ export async function resolveConflictWithRemote(
   if (!entry) throw new Error("冲突记录已不存在");
   if (await hasHeldRetainedRecords(engine.state, entry.path))
     throw heldResolutionError(entry.path);
-  const ctx = {
-    remote: engine.remote,
-    state: engine.state,
-    session: engine.session,
-  };
   // 13-2 已准入环境“采用云端最新”统一读取当前认证逻辑行（含已删除），不再拿历史冲突版本当当前 R
   if (await isAdmissionActive(ctx, signal))
     return resolveLatestRemote(engine, entry, signal);
@@ -1539,9 +1781,9 @@ export async function overwriteFileFromRemote(
   const target = normalizeSyncPath(input).path;
   const existingPending = await engine.state.getResolution();
   if (existingPending) {
-    if (existingPending.retainedPath)
-      throw heldResolutionError(existingPending.path);
-    if (existingPending.remoteLatest && existingPending.path === target) {
+    const kind = pendingResolutionKind(existingPending);
+    if (kind === "retained") throw heldResolutionError(existingPending.path);
+    if (kind === "remote-latest" && existingPending.path === target) {
       await resolveConflictWithRemote(engine, existingPending.entryId, signal);
       return { path: target, status: "resolved-conflict" };
     }

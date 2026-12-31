@@ -1,0 +1,672 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const h = vi.hoisted(() => {
+  class FakeEl {
+    children: FakeEl[] = [];
+    textContent = "";
+    cls = "";
+    style: Record<string, string> = {};
+    isConnected = true;
+    constructor(public isRoot = false) {}
+    createEl(_tag: string, opts?: { text?: string; cls?: string }) {
+      const c = new FakeEl(false);
+      if (opts?.text !== undefined) c.textContent = String(opts.text);
+      if (opts?.cls) c.cls = opts.cls;
+      this.children.push(c);
+      return c;
+    }
+    createDiv(opts?: { text?: string; cls?: string }) {
+      return this.createEl("div", opts);
+    }
+    createSpan(opts?: { text?: string; cls?: string }) {
+      return this.createEl("span", opts);
+    }
+    empty() {
+      this.children = [];
+    }
+    setText(t: string) {
+      this.textContent = String(t);
+    }
+    addClass() {}
+    removeClass() {}
+    toggleClass() {}
+    setAttribute() {}
+    setAttr() {}
+  }
+  const modals: Array<{ contentEl: FakeEl; title: string }> = [];
+  class FakeModalBase {
+    contentEl = new FakeEl();
+    title = "";
+    constructor(_app?: unknown) {}
+    setTitle(t: string) {
+      this.title = t;
+    }
+    open() {
+      (this as unknown as { onOpen?: () => void }).onOpen?.();
+      modals.push(this as unknown as { contentEl: FakeEl; title: string });
+    }
+    close() {
+      (this as unknown as { onClose?: () => void }).onClose?.();
+    }
+    onOpen() {}
+    onClose() {}
+  }
+  return {
+    controls: [] as Array<Record<string, unknown>>,
+    modals,
+    notices: [] as string[],
+    FakeEl,
+    FakeModalBase,
+  };
+});
+
+vi.mock("obsidian", () => {
+  class Notice {
+    constructor(message?: unknown) {
+      h.notices.push(String(message ?? ""));
+    }
+  }
+  const FakeEl = h.FakeEl;
+  class Setting {
+    settingEl = new FakeEl();
+    name = "";
+    desc = "";
+    constructor(_el?: unknown) {}
+    setName(n: string) {
+      this.name = String(n);
+      return this;
+    }
+    setDesc(d?: unknown) {
+      this.desc = String(d ?? "");
+      return this;
+    }
+    setHeading() {
+      return this;
+    }
+    addButton(cb: (b: unknown) => void) {
+      let label = "";
+      let disabled = false;
+      let click = () => {};
+      const rec: Record<string, unknown> = {
+        kind: "button",
+        name: this.name,
+        desc: this.desc,
+        label,
+        disabled,
+        click: () => click(),
+      };
+      const btn = {
+        buttonEl: new FakeEl(),
+        setButtonText(v: string) {
+          label = String(v);
+          rec.label = label;
+          return btn;
+        },
+        setCta() {
+          return btn;
+        },
+        setWarning() {
+          rec.warning = true;
+          return btn;
+        },
+        setDisabled(d: boolean) {
+          disabled = !!d;
+          rec.disabled = disabled;
+          return btn;
+        },
+        onClick(fn: () => void) {
+          click = fn;
+          return btn;
+        },
+        setTooltip() {
+          return btn;
+        },
+      };
+      h.controls.push(rec);
+      cb(btn);
+      return this;
+    }
+    addExtraButton() {
+      return this;
+    }
+  }
+  return {
+    ItemView: class {},
+    Modal: h.FakeModalBase,
+    Notice,
+    Platform: {
+      isDesktop: false,
+      isMobile: false,
+      isWin: true,
+      isMacOS: false,
+      isLinux: false,
+      isIosApp: false,
+      isAndroidApp: false,
+    },
+    Plugin: class {},
+    TFile: class {},
+    PluginSettingTab: class {},
+    Setting,
+    requestUrl: async () => {
+      throw new Error("network disabled in test");
+    },
+  };
+});
+
+import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { StateStore } from "../src/local/state-store";
+import { readAdmission } from "../src/sync/admission-io";
+import {
+  overwriteFileFromRemote,
+  resolutionActionKey,
+  resolveConflict,
+  resolveConflictWithRemote,
+} from "../src/sync/conflicts";
+import {
+  type Disk,
+  HELD_CANONICAL_PENDING_META_KEY,
+  SyncEngine,
+} from "../src/sync/engine";
+import {
+  buildEpochCutoverRoot,
+  confirmEpochCutoverFinalCard,
+  enterEpochCutoverCommitting,
+  freezeEpochCutover,
+  prepareEpochCutover,
+  sendEpochCutoverActivation,
+} from "../src/sync/epoch-cutover";
+import { getRetainedUnrecoveredPaths } from "../src/sync/epoch-join-guard";
+import { loadEpochTreeAtFrontier } from "../src/sync/epoch-root";
+import { unlockVaultV2 } from "../src/sync/vault-v2";
+import { Controller } from "../src/ui/controller";
+import { publicSettings } from "../src/ui/settings";
+import {
+  activateCutover,
+  memDisk,
+  openFreshE2Device,
+  setupE1Vault,
+} from "./epoch-round2-helpers";
+
+const P = "doc.md";
+const BIN = "bin.dat";
+type Device = Awaited<ReturnType<typeof setupE1Vault>>;
+type Cut = Awaited<ReturnType<typeof activateCutover>>;
+type Pw = (n: number) => string;
+
+beforeEach(() => {
+  h.controls.length = 0;
+  h.modals.length = 0;
+  h.notices.length = 0;
+});
+
+async function reopen(st: StateStore) {
+  const id = st.vaultAppId;
+  st.close();
+  return StateStore.open(id);
+}
+
+async function enter(
+  v: Device,
+  st: StateStore,
+  disk: Device["disk"],
+  cut: Cut,
+  pw: Pw,
+  n: number
+) {
+  const { session } = await unlockVaultV2({
+    remote: v.remote,
+    state: st,
+    password: pw(n),
+    recoveryCard: cut.finalCardJson,
+  });
+  const engine = await SyncEngine.open(
+    v.remote,
+    st,
+    session,
+    disk as unknown as Disk,
+    false
+  );
+  return { engine, session, password: pw(n), secretKeyEncoded: cut.skE };
+}
+
+async function editP(engine: SyncEngine, disk: Device["disk"], value: string) {
+  const data = utf8(value);
+  disk.files.set(P, { data, mtimeMs: 10 });
+  await engine.push(P, data, 10);
+}
+
+async function pushAt(
+  dev: { disk: ReturnType<typeof memDisk>; engine: SyncEngine },
+  path: string,
+  value: string,
+  mtimeMs: number
+) {
+  const data = utf8(value);
+  dev.disk.files.set(path, { data, mtimeMs });
+  await dev.engine.push(path, data, mtimeMs);
+}
+
+async function cutoverDevice(v: Device, label: string) {
+  const st = await StateStore.open(`r14-cdev-${label}-${crypto.randomUUID()}`);
+  await st.commit({ vaultId: v.session.vaultId });
+  const disk = memDisk();
+  const engine = await SyncEngine.open(
+    v.remote,
+    st,
+    v.session,
+    disk as unknown as Disk,
+    false
+  );
+  await engine.pull();
+  return {
+    remote: v.remote,
+    st,
+    session: v.session,
+    engine,
+    disk,
+    password: v.password,
+  };
+}
+
+async function count(engine: SyncEngine) {
+  const { state } = await readAdmission(engine, { full: true });
+  return Object.values(state.admittedSeq).reduce((a, b) => a + b, 0);
+}
+
+async function setupCleanAlign(tag: string, pw: Pw) {
+  const v = await setupE1Vault();
+  await editP(v.engine, v.disk, "A");
+  const c = await cutoverDevice(v, `align-${tag}`);
+  await editP(c.engine, c.disk, "B");
+  const cut = await activateCutover(c, pw(2));
+  return { v, cut };
+}
+
+function makeController(dev: {
+  st: StateStore;
+  disk: { read: Device["disk"]["read"] };
+  engine: SyncEngine;
+}) {
+  const c = Object.create(Controller.prototype) as Record<string, unknown>;
+  c.state = dev.st;
+  c.engine = dev.engine;
+  c.disk = dev.disk;
+  c.plugin = {
+    app: {
+      vault: {
+        getAbstractFileByPath: (p: string) =>
+          p === BIN || p === P ? {} : null,
+        configDir: ".obsidian",
+      },
+    },
+  };
+  c.appId = dev.st.vaultAppId;
+  c.settings = publicSettings({});
+  c.credentials = { accessKeyId: "", secretAccessKey: "" };
+  c.locked = false;
+  c.manual = undefined;
+  c.devices = new Map();
+  c.log = { list: () => [] };
+  c.cycle = undefined;
+  c.scheduler = {
+    task: async (fn: (signal: AbortSignal) => Promise<void>) =>
+      fn(new AbortController().signal),
+  };
+  c.openStatus = vi.fn();
+  c.renderStatus = () => {};
+  c.recordLog = () => {};
+  c.persistLog = () => {};
+  return c;
+}
+
+describe("dot round14 认证状态读取、授权互斥、冻结规范化与并发 tips 收敛", () => {
+  it("P0-1 E1 已 bootstrap：本地冲突后远端删除，采用最新零新 admit 删除本地且不复活 A", async () => {
+    const v = await setupE1Vault();
+    v.disk.files.set(BIN, { data: utf8("A"), mtimeMs: 10 });
+    await v.engine.push(BIN, utf8("A"), 10);
+    const R = await cutoverDevice(v, "p01-e1");
+    // R 已拉取 A，本地修改为 B 后推送；v 本地未发布修改 C 形成 local-held 冲突
+    v.disk.files.set(BIN, { data: utf8("C"), mtimeMs: 20 });
+    await pushAt(R, BIN, "B", 30);
+    await v.engine.pull();
+    const conflict = [...v.st.conflicts.values()].find((c) => c.path === BIN);
+    expect(conflict).toBeDefined();
+    expect(conflict!.mode).toBe("local-held");
+    expect(conflict!.other.plainSha256).toBe(await sha256(utf8("B")));
+    // R 合法删除 BIN，v 拉取后认证逻辑行缺行、磁盘保留 C 与冲突
+    R.disk.files.delete(BIN);
+    await R.engine.change({ kind: "delete", path: BIN });
+    await v.engine.pull();
+    expect(v.st.files.has(BIN)).toBe(false);
+    expect(v.st.conflicts.has(conflict!.id)).toBe(true);
+    expect(decode((await v.disk.read(BIN))!.data)).toBe("C");
+
+    const before = await count(v.engine);
+    const res = await overwriteFileFromRemote(v.engine, BIN);
+    expect(res.status).toBe("resolved-conflict");
+    expect(await count(v.engine)).toBe(before);
+    expect(await v.st.getResolution()).toBeUndefined();
+    expect(v.st.files.has(BIN)).toBe(false);
+    expect(await v.disk.read(BIN)).toBeNull();
+    expect([...v.st.conflicts.values()].some((e) => e.path === BIN)).toBe(
+      false
+    );
+    // 另一方拉取不出现 A/B/C 复活
+    await R.engine.pull();
+    expect(R.st.files.has(BIN)).toBe(false);
+    expect(await R.disk.read(BIN)).toBeNull();
+    expect(await count(R.engine)).toBe(before);
+  }, 240000);
+
+  it("P0-2 历史 pending 遇远端删除：状态面板采用最新被明确拒绝且零新 admit/不清 pending", async () => {
+    const pw: Pw = (n) => `r14-p02-hist-${n}`;
+    const { v, cut } = await setupCleanAlign("p02-hist", pw);
+    const A = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const B = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    await pushAt(A, BIN, "base", 10);
+    await B.engine.pull();
+    B.disk.files.set(BIN, { data: utf8("C"), mtimeMs: 20 });
+    await pushAt(A, BIN, "B", 30);
+    await B.engine.pull();
+    const conflict = [...B.st.conflicts.values()].find((c) => c.path === BIN);
+    expect(conflict).toBeDefined();
+    expect(conflict!.mode).toBe("local-held");
+    // 历史 take-other pending：首次物化写盘前断电，保留历史授权与冲突
+    const origApply = B.disk.apply;
+    let tripped = false;
+    B.disk.apply = async (op, content) => {
+      if (!tripped && op.kind === "put" && op.path === BIN) {
+        tripped = true;
+        throw new Error("power-before-history");
+      }
+      return origApply.call(B.disk, op, content);
+    };
+    await expect(
+      resolveConflict(B.engine, conflict!.id, { kind: "take-other" })
+    ).rejects.toThrow("power-before-history");
+    B.disk.apply = origApply;
+    expect(tripped).toBe(true);
+    expect(await B.st.getResolution()).toMatchObject({
+      authorizationKind: "history",
+      actionKey: resolutionActionKey({ kind: "take-other" }),
+    });
+    // 远端合法删除 BIN；B 拉取后认证逻辑行缺行，冲突与历史 pending 仍在
+    A.disk.files.delete(BIN);
+    await A.engine.change({ kind: "delete", path: BIN });
+    await B.engine.pull();
+    expect(B.st.files.has(BIN)).toBe(false);
+    expect(B.st.conflicts.has(conflict!.id)).toBe(true);
+    expect(decode((await B.disk.read(BIN))!.data)).toBe("C");
+
+    const before = await count(B.engine);
+    const c = makeController(B);
+    const actions = (
+      c.statusActions as () => {
+        overwriteConflict: (id: string) => Promise<void>;
+      }
+    ).call(c);
+    await expect(actions.overwriteConflict(conflict!.id)).rejects.toThrow(
+      "历史裁决"
+    );
+    expect(await count(B.engine)).toBe(before);
+    expect(await B.st.getResolution()).toMatchObject({
+      authorizationKind: "history",
+      actionKey: resolutionActionKey({ kind: "take-other" }),
+    });
+    expect(B.st.conflicts.has(conflict!.id)).toBe(true);
+    expect(B.st.files.has(BIN)).toBe(false);
+    expect(decode((await B.disk.read(BIN))!.data)).toBe("C");
+    // 不发布旧冲突版本 B 复活
+    await A.engine.pull();
+    expect(A.st.files.has(BIN)).toBe(false);
+    expect(await A.disk.read(BIN)).toBeNull();
+    expect(await count(A.engine)).toBe(before);
+  }, 240000);
+
+  it("P1-1 规范化前断电后另一设备冻结纪元：重启 pull 从冻结前缀恢复 canonical 并清 marker", async () => {
+    const pw: Pw = (n) => `r14-p11-freeze-${n}`;
+    const v = await setupE1Vault();
+    await editP(v.engine, v.disk, "A");
+    const c = await cutoverDevice(v, "p11-freeze");
+    await editP(c.engine, c.disk, "B");
+    const cut = await activateCutover(c, pw(2));
+    // 建立 E2 held 冲突状态
+    const base = await enter(v, v.st, v.disk, cut, pw, 2);
+    const origApply = v.disk.apply;
+    v.disk.apply = async (op, content) => {
+      if ((op.kind === "put" || op.kind === "delete") && op.path === P)
+        throw new Error("power-before-apply");
+      return origApply.call(v.disk, op, content);
+    };
+    const { joinEpoch } = await import("../src/sync/engine-join");
+    await expect(
+      joinEpoch({
+        engine: base.engine,
+        password: pw(2),
+        secretKeyEncoded: cut.skE,
+        priorSession: v.session,
+        confirmDeletes: true,
+      })
+    ).rejects.toThrow("power-before-apply");
+    v.disk.apply = origApply;
+    v.disk.files.set(P, { data: utf8("C"), mtimeMs: 90 });
+    let st = await reopen(v.st);
+    const target = await enter(v, st, v.disk, cut, pw, 2);
+    const { joinEpoch: join2 } = await import("../src/sync/engine-join");
+    const r = await join2({
+      engine: target.engine,
+      password: pw(2),
+      secretKeyEncoded: cut.skE,
+      priorSession: v.session,
+      confirmDeletes: true,
+    });
+    expect(r.status).toBe("completed");
+    const x = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const y = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const [devD, devE] =
+      x.engine.deviceId < y.engine.deviceId ? [x, y] : [y, x];
+    const canonicalE = await sha256(utf8("E"));
+    await pushAt(devE, P, "E", 30);
+    await target.engine.pull();
+    expect(st.files.get(P)?.blob.plainSha256).toBe(canonicalE);
+    await pushAt(devD, P, "D", 20);
+    const origCommit = st.commit.bind(st);
+    let tripped = false;
+    st.commit = async (batch) => {
+      if (
+        !tripped &&
+        batch.metaDelete?.includes(HELD_CANONICAL_PENDING_META_KEY)
+      ) {
+        tripped = true;
+        throw new Error("power-before-canonical");
+      }
+      return origCommit(batch);
+    };
+    await expect(target.engine.pull()).rejects.toThrow(
+      "power-before-canonical"
+    );
+    st.commit = origCommit;
+    expect(tripped).toBe(true);
+    expect(await st.getMeta(HELD_CANONICAL_PENDING_META_KEY)).toBeDefined();
+    // 另一干净设备冻结当前纪元（FROZEN），固定认证前缀
+    const prep = await prepareEpochCutover({
+      remote: v.remote,
+      state: devE.st,
+      session: devE.session,
+      newPassword: pw(3),
+      stage1SecretsConfirmed: true,
+    });
+    await freezeEpochCutover({
+      remote: v.remote,
+      state: devE.st,
+      sourceSession: devE.session,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+    });
+    // 重启后从冻结前缀安全归约 canonical，且仅在规范化成功后清 marker
+    const st2 = await reopen(st);
+    expect(await st2.getMeta(HELD_CANONICAL_PENDING_META_KEY)).toBeDefined();
+    const restarted = await enter(v, st2, v.disk, cut, pw, 2);
+    await restarted.engine.pull();
+    expect(st2.files.get(P)?.blob.plainSha256).toBe(canonicalE);
+    expect(await st2.getMeta(HELD_CANONICAL_PENDING_META_KEY)).toBeUndefined();
+    expect((await getRetainedUnrecoveredPaths(st2)).has(P)).toBe(true);
+    expect(decode((await v.disk.read(P))!.data)).toBe("C");
+  }, 300000);
+
+  it("P1-2 两设备并发二进制 put D/E：采用最新发布覆盖裁决提交后才清冲突，随后再次切钥成功", async () => {
+    const pw: Pw = (n) => `r14-p12-tips-${n}`;
+    const { v, cut } = await setupCleanAlign("p12-tips", pw);
+    const A = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const B = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    await pushAt(A, BIN, "base", 10);
+    await B.engine.pull();
+    B.disk.files.set(BIN, { data: utf8("C"), mtimeMs: 20 });
+    await pushAt(A, BIN, "B", 30);
+    await B.engine.pull();
+    const conflict = [...B.st.conflicts.values()].find((c) => c.path === BIN);
+    expect(conflict).toBeDefined();
+    expect(conflict!.mode).toBe("local-held");
+    // 两设备并发二进制 put D/E，形成真正多因果 tips
+    const x = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const y = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    await pushAt(x, BIN, "D", 40);
+    await pushAt(y, BIN, "E", 50);
+    await B.engine.pull();
+    expect(decode((await B.disk.read(BIN))!.data)).toBe("C");
+    const currentConflict = [...B.st.conflicts.values()].find(
+      (c) => c.path === BIN
+    );
+    expect(currentConflict).toBeDefined();
+    const preTree = await loadEpochTreeAtFrontier({
+      remote: v.remote,
+      state: B.st,
+      session: B.engine.session,
+      allowFrozen: true,
+    });
+    expect(preTree.unresolvedConcurrentPaths).toContain(BIN);
+    const canonicalShaD = await sha256(utf8("D"));
+    const canonicalShaE = await sha256(utf8("E"));
+    const expectedSha = preTree.files.get(BIN)?.blob.plainSha256;
+    expect([canonicalShaD, canonicalShaE]).toContain(expectedSha);
+    const expectedText = expectedSha === canonicalShaD ? "D" : "E";
+    const before = await count(B.engine);
+    const res = await resolveConflictWithRemote(B.engine, currentConflict!.id);
+    expect(res.path).toBe(BIN);
+    // 多 tip 必须形成覆盖全部 tips 的认证裁决提交（+1 admit），随后才清冲突并物化 canonical
+    expect(await count(B.engine)).toBe(before + 1);
+    expect(await B.st.getResolution()).toBeUndefined();
+    expect([...B.st.conflicts.values()].some((e) => e.path === BIN)).toBe(
+      false
+    );
+    expect(await B.st.pending()).toEqual([]);
+    expect(decode((await B.disk.read(BIN))!.data)).toBe(expectedText);
+    expect(B.st.files.get(BIN)?.blob.plainSha256).toBe(expectedSha);
+    const tree = await loadEpochTreeAtFrontier({
+      remote: v.remote,
+      state: B.st,
+      session: B.engine.session,
+      allowFrozen: true,
+    });
+    expect(tree.unresolvedConcurrentPaths).toEqual([]);
+    expect(tree.files.get(BIN)?.blob.plainSha256).toBe(expectedSha);
+    // 再次切钥（E2→E3）端到端成功：建根折叠 epoch2 提交不得再有多 tip 冲突
+    const clean = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    await clean.engine.pull();
+    const cleanDevice = {
+      remote: v.remote,
+      st: clean.st,
+      session: clean.session,
+      engine: clean.engine,
+      disk: clean.disk,
+      password: pw(2),
+    } as unknown as Device;
+    const prep = await prepareEpochCutover({
+      remote: v.remote,
+      state: clean.st,
+      session: clean.session,
+      newPassword: pw(3),
+      stage1SecretsConfirmed: true,
+    });
+    await freezeEpochCutover({
+      remote: v.remote,
+      state: clean.st,
+      sourceSession: clean.session,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+    });
+    const root = await buildEpochCutoverRoot({
+      remote: v.remote,
+      state: clean.st,
+      sourceSession: clean.session,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+    });
+    expect(root.finalCardJson).toBeTruthy();
+    await confirmEpochCutoverFinalCard({
+      state: clean.st,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+      confirmedByUser: true,
+    });
+    await enterEpochCutoverCommitting({
+      remote: v.remote,
+      state: clean.st,
+      sourceSession: clean.session,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+      confirmFinalCardBackedUp: true,
+    });
+    const act = await sendEpochCutoverActivation({
+      remote: v.remote,
+      state: clean.st,
+      sourceSession: clean.session,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+    });
+    expect(act.activated).toBe(true);
+    expect(act.session.epoch).toBe(3);
+    expect(cleanDevice.remote).toBe(v.remote);
+  }, 300000);
+
+  it("P1-2 并发 tips 为删除与重命名时采用最新拒绝并保留冲突", async () => {
+    const pw: Pw = (n) => `r14-p12-del-${n}`;
+    const { v, cut } = await setupCleanAlign("p12-del", pw);
+    const A = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const B = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    await pushAt(A, BIN, "base", 10);
+    await B.engine.pull();
+    B.disk.files.set(BIN, { data: utf8("C"), mtimeMs: 20 });
+    await pushAt(A, BIN, "B", 30);
+    await B.engine.pull();
+    const x = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const y = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    // 两 tips 均以 B 为 base：x 删除 BIN，y 重命名 BIN→Q
+    x.disk.files.delete(BIN);
+    await x.engine.change({ kind: "delete", path: BIN });
+    y.disk.files.delete(BIN);
+    y.disk.files.set("q.md", { data: utf8("B"), mtimeMs: 40 });
+    await y.engine.change({ kind: "rename", from: BIN, to: "q.md" });
+    await B.engine.pull();
+    const tree = await loadEpochTreeAtFrontier({
+      remote: v.remote,
+      state: B.st,
+      session: B.engine.session,
+      allowFrozen: true,
+    });
+    expect(tree.unresolvedConcurrentPaths).toEqual([BIN]);
+    expect(tree.files.has(BIN)).toBe(false);
+    const currentConflict = [...B.st.conflicts.values()].find(
+      (c) => c.path === BIN
+    );
+    expect(currentConflict).toBeDefined();
+    const before = await count(B.engine);
+    await expect(
+      resolveConflictWithRemote(B.engine, currentConflict!.id)
+    ).rejects.toThrow("采用结果为删除");
+    expect(await count(B.engine)).toBe(before);
+    expect(await B.st.getResolution()).toBeUndefined();
+    expect(B.st.conflicts.has(currentConflict!.id)).toBe(true);
+    expect(decode((await B.disk.read(BIN))!.data)).toBe("C");
+  }, 300000);
+});

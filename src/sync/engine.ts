@@ -1031,6 +1031,22 @@ export class SyncEngine {
     const pulledChanges: SyncActivityChange[] = [];
     const conflicts = new Map<string, ConflictEntry>();
     const resolvedConflicts = new Set<string>();
+    // 14-2 追踪拉取过程中真实 held 路径集合，marker 与首次 seen 推进同事务持久化
+    const retainedPaths = await getRetainedUnrecoveredPaths(state);
+    const conflictState = new Map(
+      [...state.conflicts.values()].map((entry) => [entry.id, entry])
+    );
+    const currentHeldPaths = () => {
+      const held = new Set<string>();
+      for (const entry of conflictState.values())
+        if (entry.mode === "local-held") held.add(entry.path);
+      for (const p of retainedPaths) held.add(p);
+      return held;
+    };
+    const pendingMarker = (held: Set<string>) => ({
+      frontier: { ...consumedAdmission.admittedSeq },
+      paths: [...held].sort(),
+    });
     for (const c of ordered) {
       const ops = folded.get(c) ?? [];
       if (!ops.length) {
@@ -1043,12 +1059,15 @@ export class SyncEngine {
       for (const id of applied.removeConflicts) {
         conflicts.delete(id);
         resolvedConflicts.add(id);
+        conflictState.delete(id);
       }
       for (const record of applied.conflicts) {
         resolvedConflicts.delete(record.id);
         conflicts.set(record.id, record);
+        conflictState.set(record.id, record);
       }
       seen[c.deviceId] = c.seq;
+      const heldNow = currentHeldPaths();
       checkAbort(signal);
       await state.commit({
         files: applied.files,
@@ -1059,19 +1078,20 @@ export class SyncEngine {
         ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
         seen: { ...seen },
         admissionCursorPut: cursorPut,
-        metaPut: { admissionEnabled: true },
+        metaPut: {
+          admissionEnabled: true,
+          ...(heldNow.size
+            ? { [HELD_CANONICAL_PENDING_META_KEY]: pendingMarker(heldNow) }
+            : {}),
+        },
       });
     }
     const heldPaths = new Set<string>();
     for (const c of state.conflicts.values())
       if (c.mode === "local-held") heldPaths.add(c.path);
     for (const p of await getRetainedUnrecoveredPaths(state)) heldPaths.add(p);
-    const canNormalize =
-      consumedAdmission.status === "PUBLISHING" &&
-      !!session.epochId &&
-      !!session.rootRecordSha256 &&
-      !!session.epoch &&
-      heldPaths.size > 0;
+    // 14-2 冻结前缀仍可完成规范化：不得因暂不可规范化而删除 marker
+    const needNormalize = heldPaths.size > 0;
     const hadMarker =
       (await state.getMeta<unknown>(HELD_CANONICAL_PENDING_META_KEY)) != null;
     checkAbort(signal);
@@ -1081,27 +1101,23 @@ export class SyncEngine {
       admissionCursorPut: cursorPut,
       metaPut: {
         admissionEnabled: true,
-        ...(canNormalize
-          ? {
-              [HELD_CANONICAL_PENDING_META_KEY]: {
-                frontier: { ...consumedAdmission.admittedSeq },
-                paths: [...heldPaths],
-              },
-            }
+        ...(needNormalize
+          ? { [HELD_CANONICAL_PENDING_META_KEY]: pendingMarker(heldPaths) }
           : {}),
       },
-      ...(!canNormalize && hadMarker
+      ...(!needNormalize && hadMarker
         ? { metaDelete: [HELD_CANONICAL_PENDING_META_KEY] }
         : {}),
     });
-    // 13-3 held 路径逻辑基线只取本次已消费认证前缀的确定性折叠结果，独立于拉取批次、到达顺序与后续无关提交
-    if (canNormalize) {
+    // 13-3/14-2 held 路径逻辑基线只取本次已消费认证前缀的确定性折叠结果，冻结前沿同样按已认证固定前缀归约
+    if (needNormalize) {
       const tree = await loadEpochTreeAtFrontier({
         remote,
         state,
         session,
         ...(signal ? { signal } : {}),
         admissionState: consumedAdmission,
+        allowFrozen: true,
       });
       const covered = Object.entries(tree.frontier).every(
         ([d, n]) => (seen[d] ?? 0) >= n
