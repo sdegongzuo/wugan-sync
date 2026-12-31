@@ -219,6 +219,23 @@ export class SyncEngine {
       );
     });
   }
+  // 9-17 仅显式人工裁决的删除意图可解除 held 并向远端提交删除
+  pushDeleteResolution(path: string, signal?: AbortSignal) {
+    return this.exclusive(async () => {
+      this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
+      await this.guardWrite?.(signal);
+      return publish(
+        this,
+        { kind: "delete", path: normalizeSyncPath(path).path },
+        signal,
+        true
+      );
+    });
+  }
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
@@ -301,6 +318,7 @@ export class SyncEngine {
         .filter((entry) => entry.mode === "local-held")
         .map((entry) => entry.path)
     );
+    for (const p of await getRetainedUnrecoveredPaths(state)) held.add(p);
     const changes: Change[] = [];
     if (disk.read) {
       for (const path of salvage.affected) {

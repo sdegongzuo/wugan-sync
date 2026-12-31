@@ -12,6 +12,10 @@ import type { PendingResolution } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { shortConflictPath } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
+import {
+  RETAINED_UNRECOVERED_META_KEY,
+  type RetainedUnrecoveredRecord,
+} from "./epoch-join-guard";
 import { blobKey, commitKey, readCommit, required } from "./protocol";
 
 export type ResolveAction =
@@ -271,12 +275,47 @@ function blobRef(data: Bytes, digest: string): BlobRef {
     cipherSize: data.length,
   };
 }
+async function retainedRemovalPatch(state: SyncEngine["state"], path: string) {
+  const raw = await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY);
+  if (!Array.isArray(raw)) return {};
+  const remaining = raw.filter(
+    (x) =>
+      !(
+        x &&
+        typeof x === "object" &&
+        (x as RetainedUnrecoveredRecord).path === path
+      )
+  );
+  if (remaining.length === raw.length) return {};
+  return remaining.length
+    ? { metaPut: { [RETAINED_UNRECOVERED_META_KEY]: remaining } }
+    : { metaDelete: [RETAINED_UNRECOVERED_META_KEY] };
+}
 async function failResolution(
   engine: SyncEngine,
   message: string
 ): Promise<never> {
   await engine.state.commit({ resolution: null });
   throw new Error(message);
+}
+async function ensurePlannedDelete(
+  engine: SyncEngine,
+  path: string,
+  baseSha: string | null
+) {
+  const actual = await engine.disk.read?.(path);
+  const actualSha = actual ? await sha256(actual.data) : null;
+  if (actualSha === null) return;
+  if (actualSha !== baseSha)
+    await failResolution(
+      engine,
+      "冲突解决中断后文件已被再次修改，已保留当前内容，请重新确认解决方式"
+    );
+  await engine.disk.apply(
+    { kind: "delete", path, ...(actual ? {} : {}) },
+    undefined,
+    actualSha
+  );
 }
 async function ensurePlannedDisk(
   engine: SyncEngine,
@@ -305,7 +344,8 @@ async function commitMatches(
   seq: number,
   path: string,
   sha: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  kind: "put" | "delete" = "put"
 ) {
   const obj = await engine.remote.get(
     commitKey(engine.deviceId, seq, engine.session.epochId),
@@ -328,8 +368,10 @@ async function commitMatches(
       "冲突解决提交身份不一致，已保留冲突，请重新确认解决方式"
     );
   }
-  const matched = commit.ops.some(
-    (op) => op.kind === "put" && op.path === path && op.blob.plainSha256 === sha
+  const matched = commit.ops.some((op) =>
+    kind === "delete"
+      ? op.kind === "delete" && op.path === path
+      : op.kind === "put" && op.path === path && op.blob.plainSha256 === sha
   );
   if (!matched)
     return failResolution(
@@ -347,6 +389,23 @@ async function ensurePublished(
   sha: string,
   signal?: AbortSignal
 ) {
+  if (res.mainDeleted) {
+    if (!engine.state.files.has(path)) return;
+    if (await commitMatches(engine, seq, path, sha, signal, "delete")) return;
+    const seen = (await engine.state.getSeen())?.[engine.deviceId] ?? 0;
+    if (seen >= seq || seen + 1 !== seq)
+      await failResolution(
+        engine,
+        "冲突解决提交序号已被其他变更占用，已保留冲突，请重新确认解决方式"
+      );
+    await engine.pushDeleteResolution(path, signal);
+    if (!(await commitMatches(engine, seq, path, sha, signal, "delete")))
+      await failResolution(
+        engine,
+        "冲突解决提交未生成预期内容，已保留冲突，请重新确认解决方式"
+      );
+    return;
+  }
   if (await commitMatches(engine, seq, path, sha, signal)) return;
   const seen = (await engine.state.getSeen())?.[engine.deviceId] ?? 0;
   if (seen >= seq || seen + 1 !== seq)
@@ -373,7 +432,7 @@ async function resumeResolution(
   if ((await state.outbox()).length) await engine.recover(signal, true);
   let res = initial;
   const entry = state.conflicts.get(initial.entryId);
-  if (!entry) {
+  if (!entry && !initial.retainedPath) {
     await state.commit({ resolution: null });
     return { path: initial.path, copyPath: initial.copyPath };
   }
@@ -422,16 +481,24 @@ async function resumeResolution(
   } else if (res.phase === "copying") {
     await persist({ phase: "copy-pushed" });
   }
-  await ensurePlannedDisk(
-    engine,
-    res.path,
-    res.nextBytes,
-    res.mainSha256,
-    res.diskSha256,
-    res.now
-  );
+  if (res.mainDeleted)
+    await ensurePlannedDelete(engine, res.path, res.diskSha256);
+  else
+    await ensurePlannedDisk(
+      engine,
+      res.path,
+      res.nextBytes,
+      res.mainSha256,
+      res.diskSha256,
+      res.now
+    );
   if (res.phase !== "pushing") {
-    if (entry.mode === "local-held" && entry.other.blob && entry.other.seq) {
+    if (
+      entry &&
+      entry.mode === "local-held" &&
+      entry.other.blob &&
+      entry.other.seq
+    ) {
       await state.commit({
         files: [
           {
@@ -463,7 +530,27 @@ async function resumeResolution(
     res.mainSha256,
     signal
   );
-  await state.commit({ removeConflicts: [entry.id], resolution: null });
+  // 9-15 显式人工裁决成功后才原子移除对应持久保全与冲突记录
+  const removeIds = entry
+    ? [entry.id]
+    : [...state.conflicts.values()]
+        .filter((c) => c.path === res.path && c.mode === "local-held")
+        .map((c) => c.id);
+  const otherHeld = [...state.conflicts.values()].some(
+    (c) =>
+      c.path === res.path &&
+      c.mode === "local-held" &&
+      !removeIds.includes(c.id)
+  );
+  const retainedPatch = otherHeld
+    ? {}
+    : await retainedRemovalPatch(state, res.path);
+  await state.commit({
+    ...(removeIds.length ? { removeConflicts: removeIds } : {}),
+    ...(res.mainDeleted ? { removeFiles: [res.path] } : {}),
+    resolution: null,
+    ...retainedPatch,
+  });
   return { path: res.path, copyPath: res.copyPath };
 }
 export async function resumePendingResolution(
@@ -545,6 +632,87 @@ export async function resolveConflict(
     ...(copyPath && copyBytes
       ? { copyPath, copyBytes, copySha256: await sha256(copyBytes) }
       : {}),
+  };
+  checkAbort(signal);
+  await engine.state.commit({ resolution });
+  return resumeResolution(engine, resolution, signal);
+}
+
+// 9-16 显式人工裁决未决物化保全路径：keep-local 保留本地内容/删除意图，take-remote 采用远端或删除本地
+export async function resolveRetainedHeld(
+  engine: SyncEngine,
+  input: string,
+  action: "keep-local" | "take-remote",
+  signal?: AbortSignal
+): Promise<{ path: string; copyPath?: string }> {
+  engine.assertWritable();
+  await engine.guardWrite?.(signal);
+  const path = normalizeSyncPath(input).path;
+  const pending = await engine.state.getResolution();
+  if (pending) {
+    if (pending.path !== path || !pending.retainedPath)
+      throw new Error("有未完成的冲突解决操作，请先重试原冲突");
+    return resumeResolution(engine, pending, signal);
+  }
+  const raw = await engine.state.getMeta<unknown>(
+    RETAINED_UNRECOVERED_META_KEY
+  );
+  const records = Array.isArray(raw)
+    ? raw.filter(
+        (x) =>
+          x &&
+          typeof x === "object" &&
+          (x as RetainedUnrecoveredRecord).path === path
+      )
+    : [];
+  if (!records.length) throw new Error("该路径不存在待裁决的保全记录");
+  const live = (await engine.disk.read?.(path)) ?? null;
+  const liveSha = live ? await sha256(live.data) : null;
+  checkAbort(signal);
+  if (action === "take-remote") {
+    const row = engine.state.files.get(path);
+    const ids = [...engine.state.conflicts.values()]
+      .filter((c) => c.path === path && c.mode === "local-held")
+      .map((c) => c.id);
+    const retainedPatch = await retainedRemovalPatch(engine.state, path);
+    if (row) {
+      const bytes = await loadBlob(engine, row.blob, signal);
+      if ((await sha256(bytes)) !== row.blob.plainSha256)
+        throw new Error("云端版本内容校验失败");
+      const current = engine.disk.read ? await engine.disk.read(path) : null;
+      const currentSha = current ? await sha256(current.data) : null;
+      if (currentSha !== liveSha)
+        throw new Error(
+          "读取云端版本期间文件已被修改，已保留当前内容，请重新确认解决方式"
+        );
+      if (currentSha !== row.blob.plainSha256 || !current)
+        await engine.disk.apply(
+          { kind: "put", path, blob: row.blob, mtimeMs: row.mtimeMs },
+          bytes,
+          currentSha
+        );
+    } else if (live) {
+      await engine.disk.apply({ kind: "delete", path }, undefined, liveSha);
+    }
+    checkAbort(signal);
+    await engine.state.commit({
+      ...(ids.length ? { removeConflicts: ids } : {}),
+      ...(!row ? { removeFiles: [path] } : {}),
+      ...retainedPatch,
+    });
+    return { path };
+  }
+  const nextBytes = live ? live.data : new Uint8Array();
+  const resolution: PendingResolution = {
+    entryId: `retained:${path}`,
+    phase: "prepared",
+    path,
+    nextBytes,
+    diskSha256: liveSha,
+    mainSha256: live ? (liveSha as string) : "0".repeat(64),
+    retainedPath: path,
+    now: Date.now(),
+    ...(!live ? { mainDeleted: true } : {}),
   };
   checkAbort(signal);
   await engine.state.commit({ resolution });

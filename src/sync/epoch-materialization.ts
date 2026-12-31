@@ -75,15 +75,27 @@ export async function freshJournal(state: StateStore) {
   return journal;
 }
 
+// 9-1 统一物化归约器：fresh 日志、同纪元 join 恢复与跨纪元接续共用同一判定
+export type MaterializationOrigin = "target" | "before" | "edited" | "unknown";
+
+export function materializationOrigin(
+  before: string | null,
+  target: string | null,
+  actual: string | null,
+  applied: boolean
+): MaterializationOrigin {
+  if (actual === target) return "target";
+  if (!applied && actual === before) return "before";
+  return applied ? "edited" : "unknown";
+}
+
 export function diskOrigin(
   before: string | null,
   target: string | null,
   actual: string | null,
   done: boolean
-) {
-  if (actual === target) return "target";
-  if (!done && actual === before) return "before";
-  return done ? "edited" : "unknown";
+): MaterializationOrigin {
+  return materializationOrigin(before, target, actual, done);
 }
 
 export async function journalDisk(

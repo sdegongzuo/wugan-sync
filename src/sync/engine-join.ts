@@ -61,6 +61,7 @@ import {
   type EpochJoinReceipt,
   type EpochJoinReceiptsMap,
   getEpochFreshInitMarker,
+  getRetainedUnrecoveredPaths,
   parseEpochJoinMarker,
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
@@ -69,6 +70,7 @@ import {
   diskOrigin,
   FRESH_MATERIALIZATION_KEY,
   freshJournal,
+  materializationOrigin,
 } from "./epoch-materialization";
 import { commitKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import { loadEpochTreeAtFrontier } from "./epoch-root";
@@ -1081,6 +1083,189 @@ async function decideJoinPath(
     },
   };
 }
+// 9-4 同纪元 join 与跨纪元接续共用物化归约；target===expected 时无磁盘物化动作
+function joinPlanOrigin(
+  plan: Pick<JoinPathPlan, "expectedLocalSha256" | "planDiskSha256" | "stage">,
+  actual: string | null
+): "noop" | "target" | "before" | "edited" | "unknown" {
+  const expected = plan.expectedLocalSha256;
+  const target = plan.planDiskSha256;
+  if (expected === target) {
+    if (actual === target) return "target";
+    return plan.stage === "decided" ? "noop" : "edited";
+  }
+  return materializationOrigin(
+    expected,
+    target,
+    actual,
+    plan.stage !== "decided"
+  );
+}
+
+async function buildHeldPlan(
+  deps: DecisionDeps,
+  p: string
+): Promise<JoinPathPlan> {
+  const rd = (await deps.disk.read?.(p)) ?? null;
+  const lSha = rd ? await sha256(rd.data) : null;
+  const bR = deps.tx.rRows[p] ? { ...deps.tx.rRows[p] } : null;
+  return {
+    baseR: bR,
+    rFrontierRef: deps.tx.txId,
+    intent: "keep-conflict",
+    expectedLocalSha256: lSha,
+    planDiskSha256: lSha,
+    ...(rd ? { plannedBytesInlineBase64: encodeBytesBase64(rd.data) } : {}),
+    stage: "done",
+  };
+}
+
+// 9-5 applied 证据存在但磁盘已变：先把 P 推进到 target，再三方对账
+function advancePriorToPlanTarget(
+  deps: DecisionDeps,
+  p: string,
+  plan: JoinPathPlan
+) {
+  const tx = deps.tx;
+  const target = plan.planDiskSha256;
+  if (target === null) {
+    delete tx.priorFiles[p];
+    return;
+  }
+  if (plan.baseR && plan.baseR.blob.plainSha256 === target) {
+    tx.priorFiles[p] = {
+      path: p,
+      plainSha256: target,
+      blob: plan.baseR.blob,
+      mtimeMs: plan.baseR.mtimeMs,
+      lastCommit: { ...plan.baseR.lastCommit },
+    };
+    return;
+  }
+  let size =
+    plan.baseR?.blob.plainSize ?? tx.priorFiles[p]?.blob.plainSize ?? 0;
+  if (plan.plannedBytesInlineBase64) {
+    try {
+      size = decodeBytesBase64(plan.plannedBytesInlineBase64).length;
+    } catch {}
+  }
+  const lastCommit = plan.baseR?.lastCommit ??
+    tx.priorFiles[p]?.lastCommit ?? { deviceId: tx.newDeviceId, seq: 0 };
+  tx.priorFiles[p] = {
+    path: p,
+    plainSha256: target,
+    blob: localBlobStub(target, size, deps.session.epochId),
+    mtimeMs: plan.plannedMtimeMs ?? plan.baseR?.mtimeMs ?? Date.now(),
+    lastCommit: { ...lastCommit },
+  };
+}
+
+// 9-6 物化结果不确定：真实字节或明确删除标记写入持久保留，并标记 held
+async function preserveUnknownJoinPath(args: {
+  tx: EpochJoinTx;
+  deps: DecisionDeps;
+  session: VaultSession;
+  engine: SyncEngine;
+  p: string;
+  save?: () => Promise<void>;
+}): Promise<void> {
+  const { tx, deps, session, p } = args;
+  const state = deps.state;
+  const read = (await deps.disk.read?.(p)) ?? null;
+  const lSha = read ? await sha256(read.data) : null;
+  const remoteRow = tx.rRows[p] ?? null;
+  const now = Date.now();
+  const record: RetainedUnrecoveredRecord = {
+    path: p,
+    txId: tx.txId,
+    recordedAtMs: now,
+    sourceKind: "uncertain-materialization",
+    rawEntries: [
+      JSON.stringify({
+        local: lSha,
+        remote: remoteRow?.blob ?? null,
+        localPresent: !!read,
+        origin: "unknown",
+      }),
+    ],
+    ...(read
+      ? { inlineBytesBase64: encodeBytesBase64(read.data) }
+      : { deleted: true }),
+    unrecovered: false,
+  };
+  tx.retainedExtra = [
+    ...(tx.retainedExtra ?? []).filter(
+      (r) => !(r.path === p && r.sourceKind === "uncertain-materialization")
+    ),
+    record,
+  ];
+  if (read && remoteRow) {
+    const already = [
+      ...state.conflicts.values(),
+      ...deps.extraConflicts.values(),
+    ].some((c) => c.path === p && c.mode === "local-held");
+    if (!already) {
+      let other: ConflictVersion = {
+        blob: remoteRow.blob,
+        deviceId: remoteRow.lastCommit.deviceId,
+        ...(remoteRow.lastCommit.seq > 0
+          ? { seq: remoteRow.lastCommit.seq }
+          : {}),
+        createdAtMs: remoteRow.lastCommit.createdAtMs ?? remoteRow.mtimeMs,
+        plainSha256: remoteRow.blob.plainSha256,
+        plainSize: remoteRow.blob.plainSize,
+      };
+      try {
+        const plain = await fetchBlobPlain({
+          remote: deps.remote,
+          keys: session.keys,
+          vaultId: session.vaultId,
+          blob: remoteRow.blob,
+          epochId: session.epochId,
+          chunkWidth: deps.chunkWidth,
+          signal: deps.signal,
+        });
+        if ((await sha256(plain)) === remoteRow.blob.plainSha256)
+          other = { ...other, inlineBase64: encodeBytesBase64(plain) };
+      } catch {}
+      let cid = conflictId(p, tx.newDeviceId, "edit");
+      if (deps.allConflictsExistingIds.has(cid) || state.conflicts.has(cid))
+        cid = `${cid}-${tx.txId.slice(0, 8)}`;
+      deps.allConflictsExistingIds.add(cid);
+      const entry: ConflictEntry = {
+        id: cid,
+        path: p,
+        kind: "edit",
+        mode: "local-held",
+        baseUnavailable: true,
+        current: {
+          inlineBase64: encodeBytesBase64(read.data),
+          deviceId: tx.newDeviceId,
+          createdAtMs: read.mtimeMs || now,
+          plainSha256: lSha as string,
+          plainSize: read.data.length,
+        },
+        other,
+        detectedAtMs: now,
+      };
+      deps.extraConflicts.set(`${cid}:${p}`, entry);
+      await state.commit({ conflicts: [entry] });
+    }
+  }
+  deps.heldPathSet.add(p);
+  if (!tx.heldConflictPaths.includes(p)) tx.heldConflictPaths.push(p);
+  tx.paths[p] = {
+    baseR: remoteRow ? { ...remoteRow } : null,
+    rFrontierRef: tx.txId,
+    intent: "keep-conflict",
+    expectedLocalSha256: lSha,
+    planDiskSha256: lSha,
+    ...(read ? { plannedBytesInlineBase64: encodeBytesBase64(read.data) } : {}),
+    stage: "done",
+  };
+  if (args.save) await args.save();
+}
+
 function outboxCoversPath(
   row: { blobs: { path: string }[]; ops?: { kind: string }[] | undefined },
   p: string
@@ -1163,6 +1348,7 @@ async function executeJoinLoop(ctx: {
     };
     let receiptDirty = false;
     for (const [p, plan] of Object.entries(tx.paths)) {
+      if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p)) continue;
       if (plan.intent === "skip" && plan.stage !== "done") {
         plan.stage = "done";
         receiptDirty = true;
@@ -1181,6 +1367,15 @@ async function executeJoinLoop(ctx: {
     for (const p of Object.keys(tx.paths).sort()) {
       checkAbort(signal);
       let plan = tx.paths[p];
+      // 9-7 held 优先于所有自动分支（含已保存旧计划与跨纪元保留路径）；
+      // 但新生成的 keep-conflict 计划仍需保留冲突副本落盘流程
+      if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p)) {
+        if (plan.intent !== "keep-conflict") {
+          tx.paths[p] = await buildHeldPlan(deps, p);
+          await save();
+          continue;
+        }
+      }
       if (plan.stage === "done" || plan.intent === "replay-delete") continue;
       if (plan.intent === "skip") {
         plan.stage = "done";
@@ -1222,16 +1417,39 @@ async function executeJoinLoop(ctx: {
           await redecide(p);
           continue;
         }
+        // 9-8 held 路径在恢复分支前再次强制保持
+        if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p)) {
+          tx.paths[p] = await buildHeldPlan(deps, p);
+          await save();
+          break;
+        }
         const curDisk = (await disk.read?.(p)) ?? null;
         const curSha = curDisk ? await sha256(curDisk.data) : null;
 
         if (plan.intent === "clean-align") {
-          if (curSha === plan.planDiskSha256) {
+          const origin = joinPlanOrigin(plan, curSha);
+          if (origin === "target") {
             plan.stage = "done";
             await save();
             break;
           }
-          if (curSha !== plan.expectedLocalSha256) {
+          if (origin === "unknown") {
+            await preserveUnknownJoinPath({
+              tx,
+              deps,
+              session,
+              engine,
+              p,
+              save,
+            });
+            break;
+          }
+          if (origin === "edited") {
+            advancePriorToPlanTarget(deps, p, plan);
+            await redecide(p);
+            continue;
+          }
+          if (origin !== "before") {
             await redecide(p);
             continue;
           }
@@ -1287,14 +1505,29 @@ async function executeJoinLoop(ctx: {
             checkAbort(signal);
             const after = (await disk.read?.(p)) ?? null;
             const afterSha = after ? await sha256(after.data) : null;
-            if (afterSha === plan.planDiskSha256) {
+            const afterOrigin = materializationOrigin(
+              plan.expectedLocalSha256,
+              plan.planDiskSha256,
+              afterSha,
+              false
+            );
+            if (afterOrigin === "target") {
+              plan.stage = "disk-applied";
+              await save();
               plan.stage = "done";
               await save();
               break;
             }
-            if (afterSha !== plan.expectedLocalSha256) {
-              await redecide(p);
-              continue;
+            if (afterOrigin === "unknown" || afterOrigin === "edited") {
+              await preserveUnknownJoinPath({
+                tx,
+                deps,
+                session,
+                engine,
+                p,
+                save,
+              });
+              break;
             }
             throw err;
           }
@@ -1306,34 +1539,84 @@ async function executeJoinLoop(ctx: {
         }
 
         // replay-put
-        if (plan.stage === "decided") {
-          if (curSha !== plan.planDiskSha256) {
-            if (
-              curSha !== plan.expectedLocalSha256 ||
-              !plan.plannedBytesInlineBase64
-            ) {
-              await redecide(p);
-              continue;
-            }
-            const targetSha = plan.planDiskSha256;
-            if (targetSha === null) {
-              await redecide(p);
-              continue;
-            }
-            const bytes = decodeBytesBase64(plan.plannedBytesInlineBase64);
-            await disk.apply(
-              {
-                kind: "put",
-                path: p,
-                blob: localBlobStub(targetSha, bytes.length, session.epochId),
-                mtimeMs: plan.plannedMtimeMs ?? Date.now(),
-              },
-              bytes,
-              plan.expectedLocalSha256
-            );
+        {
+          const origin = joinPlanOrigin(plan, curSha);
+          if (origin === "unknown") {
+            await preserveUnknownJoinPath({
+              tx,
+              deps,
+              session,
+              engine,
+              p,
+              save,
+            });
+            break;
           }
-          plan.stage = "disk-applied";
-          await save();
+          if (origin === "edited") {
+            advancePriorToPlanTarget(deps, p, plan);
+            await redecide(p);
+            continue;
+          }
+          if (origin === "noop") {
+            await redecide(p);
+            continue;
+          }
+          if (plan.stage === "decided") {
+            if (origin === "before") {
+              const targetSha = plan.planDiskSha256;
+              if (targetSha === null || !plan.plannedBytesInlineBase64) {
+                await redecide(p);
+                continue;
+              }
+              const bytes = decodeBytesBase64(plan.plannedBytesInlineBase64);
+              try {
+                await disk.apply(
+                  {
+                    kind: "put",
+                    path: p,
+                    blob: localBlobStub(
+                      targetSha,
+                      bytes.length,
+                      session.epochId
+                    ),
+                    mtimeMs: plan.plannedMtimeMs ?? Date.now(),
+                  },
+                  bytes,
+                  plan.expectedLocalSha256
+                );
+              } catch (err) {
+                checkAbort(signal);
+                const after = (await disk.read?.(p)) ?? null;
+                const afterSha = after ? await sha256(after.data) : null;
+                const afterOrigin = materializationOrigin(
+                  plan.expectedLocalSha256,
+                  plan.planDiskSha256,
+                  afterSha,
+                  false
+                );
+                if (afterOrigin === "target") {
+                  // 已落盘但尚未保存 disk-applied，继续发布流程
+                } else if (
+                  afterOrigin === "unknown" ||
+                  afterOrigin === "edited"
+                ) {
+                  await preserveUnknownJoinPath({
+                    tx,
+                    deps,
+                    session,
+                    engine,
+                    p,
+                    save,
+                  });
+                  break;
+                } else {
+                  throw err;
+                }
+              }
+            }
+            tx.paths[p].stage = "disk-applied";
+            await save();
+          }
         }
 
         // disk-applied 或 replay-queued 且无 Outbox：核对收据与盘 sha 后决定是否补发
@@ -1347,6 +1630,21 @@ async function executeJoinLoop(ctx: {
         plan = tx.paths[p];
         const planSha = plan.planDiskSha256;
         if (curSha2 !== planSha || !curDisk2 || planSha === null) {
+          const origin2 = joinPlanOrigin(plan, curSha2);
+          if (origin2 === "unknown") {
+            await preserveUnknownJoinPath({
+              tx,
+              deps,
+              session,
+              engine,
+              p,
+              save,
+            });
+            break;
+          }
+          if (origin2 === "edited") {
+            advancePriorToPlanTarget(deps, p, plan);
+          }
           await redecide(p);
           continue;
         }
@@ -1387,6 +1685,8 @@ async function executeJoinLoop(ctx: {
     // 4. 统一处理 replay-delete（带 bulk 删除守卫；任何待确认项挂起整个 join）
     const pendingDeletePaths = Object.keys(tx.paths).filter((p) => {
       const plan = tx.paths[p];
+      if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p))
+        return false;
       if (plan.intent !== "replay-delete" || plan.stage === "done")
         return false;
       if (outboxNow.some((r) => outboxCoversPath(r, p))) return false;
@@ -1656,6 +1956,8 @@ async function runEpochJoin(
     const pin = await state.getV2VaultPin();
     const oldOutbox = await state.outbox();
     const oldLocalDeviceId = await state.deviceId();
+    // 9-9 上一纪元遗留的未裁决保全路径在本次 join 中仍为 held
+    const prevRetainedPaths = await getRetainedUnrecoveredPaths(state);
     const prior = args.priorSession;
     const source =
       savedSource === undefined && pin && (pin.epoch ?? 1) < session.epoch
@@ -1761,6 +2063,7 @@ async function runEpochJoin(
       pin.epochId === session.epochId &&
       pin.rootRecordSha256 === session.rootRecordSha256;
     for (const write of fresh?.writes ?? []) {
+      if (prevRetainedPaths.has(write.path)) continue;
       if (
         !sameFresh &&
         (!fresh ||
@@ -1936,6 +2239,8 @@ async function runEpochJoin(
 
     const savedIntents = new Map<string, string>();
     const carriedBaseInline: Record<string, string> = {};
+    // 9-10 跨纪元接续的旧计划也用统一物化归约器分类，未知则进入持久保全
+    const crossBaselineTargets: { p: string; plan: JoinPathPlan }[] = [];
     if (crossEpochPlanIdx) {
       const oldReceipts = crossEpochPlanFull
         ? Object.values(
@@ -1955,6 +2260,7 @@ async function runEpochJoin(
         else delete carriedBaseInline[p];
       };
       for (const [p, oldPlan] of Object.entries(crossEpochPlanIdx.paths)) {
+        if (prevRetainedPaths.has(p)) continue;
         if (
           oldPlan.intent !== "replay-put" &&
           oldPlan.intent !== "replay-delete"
@@ -1962,6 +2268,15 @@ async function runEpochJoin(
           continue;
         const rd = await disk.read?.(p);
         const curSha = rd ? await sha256(rd.data) : null;
+        const oldOrigin = joinPlanOrigin(oldPlan, curSha);
+        if (oldOrigin === "unknown") {
+          uncertainPaths.add(p);
+          continue;
+        }
+        if (oldOrigin === "edited") {
+          crossBaselineTargets.push({ p, plan: oldPlan });
+          continue;
+        }
         const status = replayState(
           p,
           oldPlan,
@@ -2054,10 +2369,14 @@ async function runEpochJoin(
         throw new EpochJoinGateError(
           "容量保全记录字节哈希校验失败，拒绝 join 并保留现场与记录"
         );
-      if (!bindingMatch) staleCapacity = capRaw.entries;
+      if (!bindingMatch)
+        staleCapacity = capRaw.entries.filter(
+          (e) => !prevRetainedPaths.has(normalizeSyncPath(e.path).path)
+        );
       if (bindingMatch) {
         for (const e of capRaw.entries) {
           const p = normalizeSyncPath(e.path).path;
+          if (prevRetainedPaths.has(p)) continue;
           const rd = await disk.read?.(p);
           const curSha = rd ? await sha256(rd.data) : null;
           if (curSha !== (e.deleted ? null : e.localPlainSha256)) {
@@ -2156,7 +2475,9 @@ async function runEpochJoin(
       rootSnapshotSeen: rRes.rootSnapshotSeen,
       rootSnapshotCreatedAtMs: rRes.rootSnapshotCreatedAtMs,
       preservedConflictIds: preservation.preserved.map((c) => c.id),
-      heldConflictPaths: preservation.heldPaths,
+      heldConflictPaths: [
+        ...new Set([...preservation.heldPaths, ...prevRetainedPaths]),
+      ],
       unrecoveredConflictPaths: preservation.unrecoveredPaths,
       unresolvedConflictsRaw: preservation.unresolvedRaw,
       retainedExtra: [],
@@ -2174,11 +2495,14 @@ async function runEpochJoin(
       session,
       ...(args.priorSession ? { priorSession: args.priorSession } : {}),
       chunkWidth: engine.chunkWidth,
-      heldPathSet: new Set(preservation.heldPaths),
+      heldPathSet: new Set([...preservation.heldPaths, ...prevRetainedPaths]),
       extraConflicts: new Map(),
       allConflictsExistingIds: new Set(preservation.preserved.map((c) => c.id)),
       signal,
     };
+    // 9-11 跨纪元接续中已落盘后被编辑的路径：P 推进到旧目标后再三方对账
+    for (const { p, plan } of crossBaselineTargets)
+      advancePriorToPlanTarget(deps, p, plan);
     // P1-6：R 并发幸存版本、未完成远端 pending/冲突 rename、resolution 生成自包含 held 冲突与真实字节保留记录
     const extraSourceConflicts: ConflictEntry[] = [];
     const retainedExtra: RetainedUnrecoveredRecord[] = [];
@@ -2593,27 +2917,28 @@ async function runEpochJoin(
         ...Object.keys(oldScopeSkipped),
         ...unpublishedOutboxPaths,
         ...capacityEntries.keys(),
+        ...prevRetainedPaths,
+        ...uncertainPaths,
+        ...crossBaselineTargets.map((e) => e.p),
       ]),
     ].sort();
     const crossCleanExpected = freshClean;
     if (crossEpochPlanIdx) {
       for (const [p, pi] of Object.entries(crossEpochPlanIdx.paths)) {
-        if (
-          pi.intent !== "clean-align" ||
-          pi.stage !== "decided" ||
-          pi.expectedLocalSha256 === pi.planDiskSha256
-        )
-          continue;
+        if (prevRetainedPaths.has(p)) continue;
+        if (pi.intent !== "clean-align") continue;
+        if (pi.expectedLocalSha256 === pi.planDiskSha256) continue;
         const rd = await disk.read?.(p);
         const curSha = rd ? await sha256(rd.data) : null;
-        const origin = diskOrigin(
+        const origin = materializationOrigin(
           pi.expectedLocalSha256,
           pi.planDiskSha256,
           curSha,
-          false
+          pi.stage !== "decided"
         );
         if (origin === "unknown") uncertainPaths.add(p);
-        if (origin === "before") crossCleanExpected.set(p, curSha);
+        else if (origin === "before") crossCleanExpected.set(p, curSha);
+        else advancePriorToPlanTarget(deps, p, pi);
       }
     }
     const attachCapacityBytes = (p: string) => {
@@ -2630,34 +2955,20 @@ async function runEpochJoin(
     };
     for (const p of allPaths) {
       checkAbort(signal);
+      // 9-12 held 路径优先于 clean-align/crossCleanExpected/容量 overlay/重放
+      if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p)) {
+        tx.paths[p] = await buildHeldPlan(deps, p);
+        continue;
+      }
       if (uncertainPaths.has(p)) {
         const local = await disk.read?.(p);
         const remoteRow = rRows[p];
         const hash = local ? await sha256(local.data) : null;
         if (hash !== (remoteRow?.blob.plainSha256 ?? null)) {
-          if (local && remoteRow) {
-            delete priorFiles[p];
-          } else {
-            retainedExtra.push({
-              path: p,
-              txId,
-              recordedAtMs: Date.now(),
-              sourceKind: "uncertain-materialization",
-              rawEntries: [
-                JSON.stringify({
-                  local: hash,
-                  remote: remoteRow?.blob ?? null,
-                }),
-              ],
-              ...(local
-                ? { inlineBytesBase64: encodeBytesBase64(local.data) }
-                : {}),
-              unrecovered: false,
-            });
-            deps.heldPathSet.add(p);
-            tx.heldConflictPaths.push(p);
-          }
+          await preserveUnknownJoinPath({ tx, deps, session, engine, p });
+          continue;
         }
+        if (local && remoteRow) delete priorFiles[p];
       }
       if (crossCleanExpected.has(p)) {
         const bR = rRows[p] ? { ...rRows[p] } : null;
@@ -2849,6 +3160,17 @@ async function runEpochJoin(
       allConflictsExistingIds: new Set(state.getConflicts().map((c) => c.id)),
       signal,
     };
+    // 9-13 resume 也加载持久保全路径并入 held，并持久化回盒
+    const resumeRetained = await getRetainedUnrecoveredPaths(state);
+    let resumeHeldDirty = false;
+    for (const hp of resumeRetained) {
+      deps.heldPathSet.add(hp);
+      if (!tx.heldConflictPaths.includes(hp)) {
+        tx.heldConflictPaths.push(hp);
+        resumeHeldDirty = true;
+      }
+    }
+    if (resumeHeldDirty) await persistJoinBox(state, boxSess, tx);
   }
 
   const exec = await executeJoinLoop({

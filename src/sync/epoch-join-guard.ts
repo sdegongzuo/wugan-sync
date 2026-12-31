@@ -258,6 +258,7 @@ export type RetainedUnrecoveredRecord = {
   copyPath?: string;
   copyInlineBase64?: string;
   unrecovered?: boolean;
+  deleted?: boolean;
   sourceKind?: string;
 };
 

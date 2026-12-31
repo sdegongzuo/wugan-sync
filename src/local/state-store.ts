@@ -241,6 +241,9 @@ export type PendingResolution = {
   nextBytes: Bytes;
   diskSha256: string | null;
   mainSha256: string;
+  // 9-14 显式人工裁决删除意图：无内容可提交时以删除操作解除 held
+  mainDeleted?: boolean;
+  retainedPath?: string;
   copyPath?: string;
   copyBytes?: Bytes;
   copySha256?: string;

@@ -83,13 +83,23 @@ export class Cycle {
     }
     return this.dirty.size;
   }
-  private async flushPending(signal: AbortSignal, skipped: Set<string>) {
+  private async flushPending(
+    signal: AbortSignal,
+    skipped: Set<string>,
+    held: Set<string>
+  ) {
     const { e } = this;
     for (const row of await e.state.pending()) {
       checkAbort(signal);
       const op = row.op;
       if (op.kind === "rename") {
-        if (skipped.has(op.from) || skipped.has(op.to)) continue;
+        if (
+          held.has(op.from) ||
+          held.has(op.to) ||
+          skipped.has(op.from) ||
+          skipped.has(op.to)
+        )
+          continue;
         const prior = e.state.files.get(op.from);
         if (
           !prior ||
@@ -102,14 +112,14 @@ export class Cycle {
         }
         await e.change({ kind: "rename", from: op.from, to: op.to }, signal);
       } else if (op.kind === "delete") {
-        if (skipped.has(op.path)) continue;
+        if (held.has(op.path) || skipped.has(op.path)) continue;
         if (!e.state.files.has(op.path) || (await this.outOfScope(op.path))) {
           await e.state.commit({ removePending: [row.opId] });
           continue;
         }
         await e.change({ kind: "delete", path: op.path }, signal);
       } else {
-        if (skipped.has(op.path)) continue;
+        if (held.has(op.path) || skipped.has(op.path)) continue;
         await e.state.commit({ removePending: [row.opId] });
         continue;
       }
@@ -258,7 +268,7 @@ export class Cycle {
     this.dirty = new Set();
     this.renames = new Map();
     try {
-      await this.flushPending(signal, skipped);
+      await this.flushPending(signal, skipped, held);
       const force = new Set(dirty);
       const coldStart = this.initial;
       if (this.initial) {

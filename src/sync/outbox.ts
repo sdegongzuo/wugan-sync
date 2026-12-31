@@ -47,6 +47,7 @@ import {
   type EpochJoinReceiptItem,
   type EpochJoinReceiptsMap,
   getEpochJoinMarker,
+  getRetainedUnrecoveredPaths,
 } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
 import {
@@ -304,6 +305,20 @@ async function publishChunk(
   );
   if (targets.some((p) => disk.ignored?.(p) === true))
     throw new Error("Excluded path");
+  // 9-18 未裁决持久保全路径拦截所有普通推送与恢复重放，仅显式人工裁决可放行
+  const retainedPaths = await getRetainedUnrecoveredPaths(state);
+  if (retainedPaths.size) {
+    const pendingResolution = allowPendingResolution
+      ? await state.getResolution()
+      : null;
+    const blocked = targets.find(
+      (p) => retainedPaths.has(p) && pendingResolution?.path !== p
+    );
+    if (blocked !== undefined)
+      throw new Error(
+        `路径处于未裁决保全状态，需显式人工裁决后才能提交: ${blocked}`
+      );
+  }
   let gcEpoch = 0;
   if (!retirementFailure) {
     try {
