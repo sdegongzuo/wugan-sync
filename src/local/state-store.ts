@@ -235,6 +235,17 @@ export function isV2VaultPin(value: unknown): value is V2VaultPin {
   return true;
 }
 
+export type RetainedFinalizePlan = {
+  frontier: Record<string, number>;
+  target: {
+    blob: BlobRef;
+    mtimeMs: number;
+    lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  } | null;
+  beforeSha256: string | null;
+  targetSha256: string | null;
+  done: boolean;
+};
 export type PendingResolution = {
   entryId: string;
   phase: "prepared" | "copying" | "copy-pushed" | "pushing";
@@ -255,6 +266,11 @@ export type PendingResolution = {
   plannedBaseSha256?: string | null;
   mainCommitSha256?: string;
   confirmedRetained?: { key: string; digest: string }[];
+  // 12-1 保全裁决只能按持久化选择恢复，且物化计划必须先于写盘持久化
+  actionKey?: string;
+  retainedAction?: "keep-local" | "take-remote";
+  retainedEpochId?: string;
+  retainedFinalize?: RetainedFinalizePlan;
 };
 type Batch = {
   deviceId?: string;

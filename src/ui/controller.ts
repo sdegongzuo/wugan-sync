@@ -65,6 +65,7 @@ import {
   getEpochReadyForSync,
   hasLocalEpochStateEvidence,
   isReadyForSession,
+  isRetainedHeldRecord,
   type RetainedRecordConfirmation,
   retainedRecordKind,
 } from "../sync/epoch-join-guard";
@@ -1218,6 +1219,8 @@ export class Controller implements Actions {
       new Notice("该冲突已解决");
       return;
     }
+    // 12-9 held 路径不打开普通冲突解决流程，引导到同步状态面板逐条确认保全记录
+    if (this.blockHeldRetained(entry.path)) return;
     new ConflictModal(this.plugin.app, entry, engine.deviceId, {
       load: (item) => {
         const current = this.engine;
@@ -1243,6 +1246,18 @@ export class Controller implements Actions {
       },
       label: (deviceId) => this.deviceLabel(deviceId),
     }).open();
+  }
+  // 12-9 held 路径统一提示并路由到状态面板，避免误走普通覆盖入口
+  private blockHeldRetained(path: string) {
+    const held = this.state
+      .getRetainedUnrecovered()
+      .some((r) => r.path === path && isRetainedHeldRecord(r));
+    if (!held) return false;
+    new Notice(
+      `路径「${path}」处于保全待裁决状态，请在同步状态面板逐条确认保全记录后选择保留本地或采用远端`
+    );
+    this.openStatus();
+    return true;
   }
   prioritize(path: string) {
     if (!this.cycle || !this.scheduler) {
@@ -1550,6 +1565,7 @@ export class Controller implements Actions {
       new Notice("当前文件不在同步范围");
       return;
     }
+    if (this.blockHeldRetained(target)) return;
     const row = this.state.files.get(target);
     const conflict = this.state
       .getConflicts()
@@ -1595,6 +1611,10 @@ export class Controller implements Actions {
       new Notice("当前文件不在同步范围");
       throw new Error("当前文件不在同步范围");
     }
+    if (this.blockHeldRetained(target))
+      throw new Error(
+        "该路径处于保全待裁决状态，请在同步状态面板逐条确认保全记录后裁决"
+      );
     const controller = new AbortController();
     this.manual = controller;
     const progress = new ProgressNotice(`正在拉取「${target}」的云端最新版…`);

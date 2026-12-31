@@ -222,12 +222,6 @@ export class Cycle {
     const skipped = new Set(Object.keys(await e.state.getScopeSkipped()));
     const held = new Set<string>();
     const autoCleared: string[] = [];
-    const rebasedFiles: {
-      path: string;
-      blob: NonNullable<ConflictEntry["other"]["blob"]>;
-      mtimeMs: number;
-      lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-    }[] = [];
     for (const rp of await getRetainedUnrecoveredPaths(e.state)) held.add(rp);
     for (const entry of e.state.conflicts.values()) {
       if (entry.mode !== "local-held") continue;
@@ -240,11 +234,11 @@ export class Cycle {
       }
       const actual = await disk.read(entry.path);
       const currentRow = e.state.files.get(entry.path);
-      // 11-5 仅在远端逻辑基线尚未前进（或恰为 other 版本）时自动清除；绝不把过期 other 回写已推进基线
+      // 12-2 缺行可能来自已认证删除；仅当逻辑行确实等于 other 且磁盘也等于 other 时才自动清除
       const baselineSafe =
-        !currentRow ||
-        (!!entry.other.blob &&
-          currentRow.blob.plainSha256 === entry.other.plainSha256);
+        !!currentRow &&
+        !!entry.other.blob &&
+        currentRow.blob.plainSha256 === entry.other.plainSha256;
       if (
         baselineSafe &&
         actual &&
@@ -252,27 +246,12 @@ export class Cycle {
       ) {
         autoCleared.push(entry.id);
         this.carriedConflicts.delete(entry.id);
-        if (!currentRow && entry.other.blob && entry.other.seq) {
-          rebasedFiles.push({
-            path: entry.path,
-            blob: entry.other.blob,
-            mtimeMs: entry.other.createdAtMs,
-            lastCommit: {
-              deviceId: entry.other.deviceId,
-              seq: entry.other.seq,
-              createdAtMs: entry.other.createdAtMs,
-            },
-          });
-        }
         continue;
       }
       held.add(entry.path);
     }
     if (autoCleared.length)
-      await e.state.commit({
-        files: rebasedFiles,
-        removeConflicts: autoCleared,
-      });
+      await e.state.commit({ removeConflicts: autoCleared });
     const dirty = this.dirty;
     const renames = this.renames;
     this.dirty = new Set();

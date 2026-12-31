@@ -48,6 +48,8 @@ import {
   type EpochJoinReceiptsMap,
   getEpochJoinMarker,
   getRetainedUnrecoveredPaths,
+  isRetainedHeldRecord,
+  matchesRetainedConfirmation,
 } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
 import {
@@ -311,10 +313,35 @@ async function publishChunk(
     const pendingResolution = allowPendingResolution
       ? await state.getResolution()
       : null;
+    // 12-8 held 路径只放行显式 retained keep-local pending，且纪元与已确认记录须恰好覆盖当前 held 记录
+    const pendingAllowsHeld = (p: string) => {
+      if (!pendingResolution || pendingResolution.path !== p) return false;
+      if (!pendingResolution.retainedPath) return false;
+      if (pendingResolution.retainedAction !== "keep-local") return false;
+      if (
+        (pendingResolution.retainedEpochId ?? "") !==
+        (engine.session.epochId ?? "")
+      )
+        return false;
+      const held = state
+        .getRetainedUnrecovered()
+        .filter((r) => r.path === p && isRetainedHeldRecord(r));
+      const confirmed = pendingResolution.confirmedRetained ?? [];
+      if (!held.length || confirmed.length !== held.length) return false;
+      const used = new Set<number>();
+      for (const c of confirmed) {
+        const idx = held.findIndex(
+          (r, i) => !used.has(i) && matchesRetainedConfirmation(r, c)
+        );
+        if (idx < 0) return false;
+        used.add(idx);
+      }
+      return true;
+    };
     const blocked = targets.find(
       (p) =>
         retainedPaths.has(p) &&
-        pendingResolution?.path !== p &&
+        !pendingAllowsHeld(p) &&
         // 10-7 加入事务自身的计划回放只推送本 tx 产出的计划/材料，不被本轮即时持久化的保全记录误拦
         !state
           .getRetainedUnrecovered()

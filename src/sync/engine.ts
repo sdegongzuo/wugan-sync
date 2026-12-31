@@ -49,7 +49,7 @@ import {
   getRetainedUnrecoveredPaths,
 } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY, commitKeyFor } from "./epoch-ns";
-import { ensureEpochRootApplied } from "./epoch-root";
+import { ensureEpochRootApplied, loadEpochTreeAtFrontier } from "./epoch-root";
 import { foldCommits, orderCommits } from "./fold";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import {
@@ -62,6 +62,7 @@ import {
   readHeads,
   supportsHeadLog,
 } from "./head-store";
+import { sameLogicalRow } from "./logical-reduce";
 import { ensureOssHeadLogMigrated } from "./oss-migration";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
@@ -1048,6 +1049,55 @@ export class SyncEngine {
       admissionCursorPut: cursorPut,
       metaPut: { admissionEnabled: true },
     });
+    // 12-3 held 路径逻辑基线只取认证前沿的确定性折叠结果，独立于拉取批次与到达顺序
+    if (
+      adm.state.status === "PUBLISHING" &&
+      session.epochId &&
+      session.rootRecordSha256 &&
+      session.epoch
+    ) {
+      const heldPaths = new Set<string>();
+      for (const c of state.conflicts.values())
+        if (c.mode === "local-held") heldPaths.add(c.path);
+      for (const p of await getRetainedUnrecoveredPaths(state))
+        heldPaths.add(p);
+      if (heldPaths.size) {
+        const tree = await loadEpochTreeAtFrontier({
+          remote,
+          state,
+          session,
+          ...(signal ? { signal } : {}),
+        });
+        const covered = Object.entries(tree.frontier).every(
+          ([d, n]) => (seen[d] ?? 0) >= n
+        );
+        if (covered) {
+          const files: {
+            path: string;
+            blob: BlobRef;
+            mtimeMs: number;
+            lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+          }[] = [];
+          const removeFiles: string[] = [];
+          for (const p of heldPaths) {
+            const canonical = tree.files.get(p);
+            const current = state.files.get(p);
+            if (!canonical) {
+              if (current) removeFiles.push(p);
+            } else if (!sameLogicalRow(current, canonical)) {
+              files.push({
+                path: canonical.path,
+                blob: canonical.blob,
+                mtimeMs: canonical.mtimeMs,
+                lastCommit: { ...canonical.lastCommit },
+              });
+            }
+          }
+          if (files.length || removeFiles.length)
+            await state.commit({ files, removeFiles });
+        }
+      }
+    }
     return {
       commits: count,
       changes: compactActivityChanges([...catchupChanges, ...pulledChanges]),
