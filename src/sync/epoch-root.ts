@@ -493,6 +493,8 @@ export async function loadEpochTreeAtFrontier(args: {
   state: StateStore;
   session: VaultSession;
   signal?: AbortSignal;
+  // 13-3 可选绑定到本次已消费的精确认证前缀快照，不重读可能继续增长的 admission 尾部
+  admissionState?: AdmissionState;
 }): Promise<{
   files: Map<string, EpochTreeFile>;
   concurrentConflicts: { path: string; blobs: BlobRef[] }[];
@@ -519,18 +521,22 @@ export async function loadEpochTreeAtFrontier(args: {
     rootRecordSha256: session.rootRecordSha256,
     signal,
   });
-  const adm = await readAdmission({ remote, state, session }, { signal });
-  if (adm.state.status !== "PUBLISHING")
+  const admState =
+    args.admissionState ??
+    (await readAdmission({ remote, state, session }, { signal })).state;
+  if (admState.epochId !== session.epochId)
+    throw new Error("admission 快照与当前密钥纪元不一致，拒绝计算逻辑树");
+  if (admState.status !== "PUBLISHING")
     throw new Error(
       "目标新纪元 admission 不在 PUBLISHING，拒绝在不明确 frontier 下 join"
     );
-  const frontier: Record<string, number> = { ...adm.state.admittedSeq };
+  const frontier: Record<string, number> = { ...admState.admittedSeq };
   const baseSeen: Record<string, number> = { ...verified.snapshot.seen };
   const commits: Commit[] = [];
   for (const d of Object.keys(frontier).sort()) {
     const to = frontier[d] ?? 0;
     for (
-      let start = Math.max(baseSeen[d] ?? 0, adm.state.floorSeq[d] ?? 0) + 1;
+      let start = Math.max(baseSeen[d] ?? 0, admState.floorSeq[d] ?? 0) + 1;
       start <= to;
       start += 16
     ) {
@@ -543,7 +549,7 @@ export async function loadEpochTreeAtFrontier(args: {
             const obj = await remote.get(ck, { signal });
             if (!obj) throw new Error(`新纪元 admitted commit 缺失: ${ck}`);
             const raw = new Uint8Array(obj.body) as Bytes;
-            const expectedHash = adm.state.admittedHashes.get(
+            const expectedHash = admState.admittedHashes.get(
               admitHashKey(d, n)
             );
             if (!expectedHash || (await sha256(raw)) !== expectedHash)

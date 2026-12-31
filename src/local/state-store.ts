@@ -271,6 +271,9 @@ export type PendingResolution = {
   retainedAction?: "keep-local" | "take-remote";
   retainedEpochId?: string;
   retainedFinalize?: RetainedFinalizePlan;
+  // 13-2 采用当前认证云端状态（含已删除）：授权前像与物化计划，不发布复活提交
+  remoteLatest?: true;
+  remoteFinalize?: RetainedFinalizePlan;
 };
 type Batch = {
   deviceId?: string;

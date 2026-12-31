@@ -22,7 +22,11 @@ import {
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
-import { admitHashKey, EpochFrozenError } from "./admission";
+import {
+  type AdmissionState,
+  admitHashKey,
+  EpochFrozenError,
+} from "./admission";
 import {
   AdmissionBootstrapInProgressError,
   admissionCursorMapKey,
@@ -77,6 +81,8 @@ import {
 import { catchup, createSnapshot } from "./snapshot-manager";
 import { readEffectiveVaultMeta, type VaultSession } from "./vault";
 import { hasV2Genesis, verifyV2WithCachedKeys } from "./vault-v2";
+// 13-3 held 规范化待完成标记：与本次 seen 同事务持久化，规范化写入后原子清除
+export const HELD_CANONICAL_PENDING_META_KEY = "heldCanonicalPendingV1";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
@@ -945,6 +951,19 @@ export class SyncEngine {
         updatedAtMs: Date.now(),
       })
     );
+    // 13-3 固定本次已消费的认证前缀快照，后续规范化不得改用可能继续增长的最新 admission 尾部
+    const consumedAdmission: AdmissionState = {
+      ...st,
+      admittedSeq: { ...st.admittedSeq },
+      floorSeq: { ...st.floorSeq },
+      admittedHashes: new Map(st.admittedHashes),
+      ...(st.frozenFrontier
+        ? { frozenFrontier: { ...st.frozenFrontier } }
+        : {}),
+      ...(st.frozenCommitHashes
+        ? { frozenCommitHashes: new Map(st.frozenCommitHashes) }
+        : {}),
+    };
     const floorGap = frontierHeads.some(
       (h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1
     );
@@ -1043,60 +1062,80 @@ export class SyncEngine {
         metaPut: { admissionEnabled: true },
       });
     }
+    const heldPaths = new Set<string>();
+    for (const c of state.conflicts.values())
+      if (c.mode === "local-held") heldPaths.add(c.path);
+    for (const p of await getRetainedUnrecoveredPaths(state)) heldPaths.add(p);
+    const canNormalize =
+      consumedAdmission.status === "PUBLISHING" &&
+      !!session.epochId &&
+      !!session.rootRecordSha256 &&
+      !!session.epoch &&
+      heldPaths.size > 0;
+    const hadMarker =
+      (await state.getMeta<unknown>(HELD_CANONICAL_PENDING_META_KEY)) != null;
     checkAbort(signal);
+    // 13-3 seen 与待规范化标记同事务落账，规范化完成前不得宣称逻辑基线就绪
     await state.commit({
       seen: { ...seen },
       admissionCursorPut: cursorPut,
-      metaPut: { admissionEnabled: true },
-    });
-    // 12-3 held 路径逻辑基线只取认证前沿的确定性折叠结果，独立于拉取批次与到达顺序
-    if (
-      adm.state.status === "PUBLISHING" &&
-      session.epochId &&
-      session.rootRecordSha256 &&
-      session.epoch
-    ) {
-      const heldPaths = new Set<string>();
-      for (const c of state.conflicts.values())
-        if (c.mode === "local-held") heldPaths.add(c.path);
-      for (const p of await getRetainedUnrecoveredPaths(state))
-        heldPaths.add(p);
-      if (heldPaths.size) {
-        const tree = await loadEpochTreeAtFrontier({
-          remote,
-          state,
-          session,
-          ...(signal ? { signal } : {}),
-        });
-        const covered = Object.entries(tree.frontier).every(
-          ([d, n]) => (seen[d] ?? 0) >= n
-        );
-        if (covered) {
-          const files: {
-            path: string;
-            blob: BlobRef;
-            mtimeMs: number;
-            lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-          }[] = [];
-          const removeFiles: string[] = [];
-          for (const p of heldPaths) {
-            const canonical = tree.files.get(p);
-            const current = state.files.get(p);
-            if (!canonical) {
-              if (current) removeFiles.push(p);
-            } else if (!sameLogicalRow(current, canonical)) {
-              files.push({
-                path: canonical.path,
-                blob: canonical.blob,
-                mtimeMs: canonical.mtimeMs,
-                lastCommit: { ...canonical.lastCommit },
-              });
+      metaPut: {
+        admissionEnabled: true,
+        ...(canNormalize
+          ? {
+              [HELD_CANONICAL_PENDING_META_KEY]: {
+                frontier: { ...consumedAdmission.admittedSeq },
+                paths: [...heldPaths],
+              },
             }
-          }
-          if (files.length || removeFiles.length)
-            await state.commit({ files, removeFiles });
+          : {}),
+      },
+      ...(!canNormalize && hadMarker
+        ? { metaDelete: [HELD_CANONICAL_PENDING_META_KEY] }
+        : {}),
+    });
+    // 13-3 held 路径逻辑基线只取本次已消费认证前缀的确定性折叠结果，独立于拉取批次、到达顺序与后续无关提交
+    if (canNormalize) {
+      const tree = await loadEpochTreeAtFrontier({
+        remote,
+        state,
+        session,
+        ...(signal ? { signal } : {}),
+        admissionState: consumedAdmission,
+      });
+      const covered = Object.entries(tree.frontier).every(
+        ([d, n]) => (seen[d] ?? 0) >= n
+      );
+      if (!covered)
+        throw new Error(
+          "已消费的认证前缀尚未完整落账，held 逻辑基线规范化未完成，请重试拉取"
+        );
+      const files: {
+        path: string;
+        blob: BlobRef;
+        mtimeMs: number;
+        lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+      }[] = [];
+      const removeFiles: string[] = [];
+      for (const p of heldPaths) {
+        const canonical = tree.files.get(p);
+        const current = state.files.get(p);
+        if (!canonical) {
+          if (current) removeFiles.push(p);
+        } else if (!sameLogicalRow(current, canonical)) {
+          files.push({
+            path: canonical.path,
+            blob: canonical.blob,
+            mtimeMs: canonical.mtimeMs,
+            lastCommit: { ...canonical.lastCommit },
+          });
         }
       }
+      await state.commit({
+        ...(files.length ? { files } : {}),
+        ...(removeFiles.length ? { removeFiles } : {}),
+        metaDelete: [HELD_CANONICAL_PENDING_META_KEY],
+      });
     }
     return {
       commits: count,
