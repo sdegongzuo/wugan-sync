@@ -1842,6 +1842,8 @@ export class Controller implements Actions {
     await clearingSecrets;
     this.writeBlockReason = undefined;
     this.loggedWriteBlock = undefined;
+    this.unreadyEpochSession = undefined;
+    this.unreadyEpochRemote = undefined;
     this.syncingText = undefined;
     this.waiting = false;
     this.issue = undefined;
@@ -2422,57 +2424,33 @@ export class Controller implements Actions {
     signal?: AbortSignal
   ): Promise<boolean> {
     try {
-      if (!(await this.trustedDiskScan()).trusted) return false;
-      await e.pull(signal);
-      for (let pass = 0; pass < 3; pass++) {
-        checkAbort(signal);
-        const s = await this.trustedDiskScan();
-        if (!s.trusted) return false;
-        const diskPaths = new Set(s.files.map((f) => f.path));
-        let pushed = 0;
-        for (const f of s.files) {
-          const row = e.state.files.get(f.path);
-          const d = await e.disk.read?.(f.path);
-          if (!d) continue;
-          if (!row || row.blob.plainSha256 !== (await sha256(d.data))) {
-            await e.push(f.path, d.data, d.mtimeMs, signal);
-            pushed++;
-          }
-        }
-        for (const p of e.state.files.keys()) {
-          if (!diskPaths.has(p) && !this.disk.ignored?.(p)) {
-            const row = e.state.files.get(p);
-            await e.change(
-              {
-                kind: "delete",
-                path: p,
-                ...(row ? { baseBlob: row.blob } : {}),
-              },
-              signal
-            );
-            pushed++;
-          }
-        }
-        if (pushed > 0) await e.pull(signal);
-        const sFinal = await this.trustedDiskScan();
-        if (!sFinal.trusted) return false;
-        await assertLocalC7Clean(this.state);
-        if (e.state.files.size !== sFinal.files.length) continue;
-        let allMatch = true;
-        for (const f of sFinal.files) {
-          const row = e.state.files.get(f.path);
-          const d = await e.disk.read?.(f.path);
-          if (!d || !row || row.blob.plainSha256 !== (await sha256(d.data))) {
-            allMatch = false;
-            break;
-          }
-        }
-        if (allMatch) return true;
-      }
-      return false;
-    } catch (err) {
       checkAbort(signal);
-      void err;
+      // C7 纯核验：绝不自动 pull/push/delete，本地未同步或缺失文件交由正常 Cycle 与批量确认处理
+      const s = await this.trustedDiskScan();
+      if (!s.trusted) return false;
+      await assertLocalC7Clean(this.state, {
+        remote: e.remote,
+        session: e.session,
+        ...(signal ? { signal } : {}),
+      });
+      if (Object.keys(await this.state.getScopeSkipped()).length > 0)
+        return false;
+      const diskFiles = s.files.filter((f) => !this.disk.ignored?.(f.path));
+      const diskPaths = new Set(diskFiles.map((f) => f.path));
+      const trackedPaths = [...e.state.files.keys()].filter(
+        (p) => !this.disk.ignored?.(p)
+      );
+      if (trackedPaths.length !== diskFiles.length) return false;
+      for (const f of diskFiles) {
+        checkAbort(signal);
+        const row = e.state.files.get(f.path);
+        if (!row || !diskPaths.has(f.path)) return false;
+        const d = await e.disk.read?.(f.path);
+        if (!d || row.blob.plainSha256 !== (await sha256(d.data))) return false;
+      }
+      return true;
+    } catch {
+      checkAbort(signal);
       return false;
     }
   }
@@ -2709,6 +2687,7 @@ export class Controller implements Actions {
       session: () => session,
       shouldAutoStart: () => false,
     });
+    const joinLockGen = this.lockGeneration;
     const modal = new EpochJoinWizardModal(this.plugin.app, {
       engine: joinEngine,
       ...(opts?.password ? { initialPassword: opts.password } : {}),
@@ -2718,6 +2697,10 @@ export class Controller implements Actions {
       ...(opts?.priorSession ? { priorSession: opts.priorSession } : {}),
       runTask,
       onCompleted: async () => {
+        if (this.locked || this.disposed || this.lockGeneration !== joinLockGen)
+          throw new Error("会话已锁定或已被取代，拒绝启动旧会话，请重新解锁");
+        this.unreadyEpochSession = undefined;
+        this.unreadyEpochRemote = undefined;
         if (onDone) await onDone();
         else await this.startEpochSession(remote, session);
       },
@@ -2728,6 +2711,10 @@ export class Controller implements Actions {
   openEpochJoin = () => {
     const engine = this.engine;
     if (!engine) {
+      if (this.locked) {
+        new Notice("当前处于锁定状态，请先显式解锁后再发起纪元对账");
+        return;
+      }
       if (this.unreadyEpochSession && this.unreadyEpochRemote) {
         void this.openEpochJoinForSession(
           this.unreadyEpochRemote,

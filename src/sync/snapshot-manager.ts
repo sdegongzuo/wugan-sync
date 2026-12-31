@@ -11,7 +11,7 @@ import { happensBefore, mergeMax, type Seen } from "../core/vector";
 import { randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
-import { admissionCursorMapKey } from "./admission-io";
+import { admissionCursorMapKey, isAdmissionActive } from "./admission-io";
 import { applyCommit } from "./apply";
 import { reviewBatch } from "./bulk-guard";
 import { readGcState } from "./devices";
@@ -70,7 +70,11 @@ export async function createSnapshot(
   e.assertWritable();
   if (
     !e.session.epochId &&
-    (await e.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal))
+    (await e.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal)) &&
+    !(await isAdmissionActive(
+      { remote: e.remote, state: e.state, session: e.session },
+      signal
+    ))
   )
     throw new Error("存在未完成的纪元迁移锁，暂不能创建快照");
   const blocked = await snapshotBlockReason(e, pending);

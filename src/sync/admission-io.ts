@@ -221,7 +221,9 @@ async function fullRead(
     expectedEpoch: epoch,
     expectedEpochId: epochId,
   });
-  const logical = await expandAdmissionLines(ctx.remote, lines, opts.signal);
+  const logical = await expandAdmissionLines(ctx.remote, lines, opts.signal, {
+    bypassCache: true,
+  });
   const st = computeAdmissionState(logical);
   const saved = await readSavedCursor(ctx);
   assertCursorPinnedOn(lines, st, saved);
@@ -270,7 +272,8 @@ export async function readAdmission(
       const logical = await expandAdmissionLines(
         ctx.remote,
         lines,
-        opts.signal
+        opts.signal,
+        { bypassCache: true }
       );
       const st = computeAdmissionState(logical);
       assertCursorPinnedOn(lines, st, saved);
@@ -606,28 +609,37 @@ export async function bootstrapEpoch1Admission(
     into.push(bytes);
     prev = await sha256(bytes);
   };
-  await pushRow(
-    {
-      type: "bootstrap",
-      mode: "epoch1-migration",
-      baseFloors: scan.baseFloors,
-    },
-    inlineParts
-  );
-  for (const a of scan.initialAdmits) {
+  let inlineOverflow = false;
+  try {
     await pushRow(
       {
-        type: "admit",
-        deviceId: a.deviceId,
-        seq: a.seq,
-        commitKey: commitKey(a.deviceId, a.seq),
-        commitSha256: a.commitSha256,
+        type: "bootstrap",
+        mode: "epoch1-migration",
+        baseFloors: scan.baseFloors,
       },
       inlineParts
     );
+    for (const a of scan.initialAdmits) {
+      await pushRow(
+        {
+          type: "admit",
+          deviceId: a.deviceId,
+          seq: a.seq,
+          commitKey: commitKey(a.deviceId, a.seq),
+          commitSha256: a.commitSha256,
+        },
+        inlineParts
+      );
+    }
+  } catch (err) {
+    if (!(err instanceof AdmissionCorruptError)) throw err;
+    inlineOverflow = true;
   }
   let initialBytes = concat(...inlineParts);
-  if (initialBytes.byteLength > ADMISSION_BOOTSTRAP_INLINE_MAX_BYTES) {
+  if (
+    inlineOverflow ||
+    initialBytes.byteLength > ADMISSION_BOOTSTRAP_INLINE_MAX_BYTES
+  ) {
     const manifestRef = await uploadInitialAdmitsManifest(
       remote,
       scan.initialAdmits.map((a) => ({
@@ -636,7 +648,8 @@ export async function bootstrapEpoch1Admission(
         commitKey: commitKey(a.deviceId, a.seq),
         commitSha256: a.commitSha256,
       })),
-      args.signal
+      args.signal,
+      scan.baseFloors
     );
     prev = prev0;
     const single: Bytes[] = [];
@@ -644,7 +657,7 @@ export async function bootstrapEpoch1Admission(
       {
         type: "bootstrap",
         mode: "epoch1-migration",
-        baseFloors: scan.baseFloors,
+        baseFloors: {},
         initialAdmitsManifest: manifestRef,
       },
       single
@@ -1204,7 +1217,7 @@ async function readFullAdmissionDirect(
     expectedEpochId: epochId,
     ...(!authKey ? { allowUnverifiedMac: true } : {}),
   });
-  return expandAdmissionLines(remote, physical, signal);
+  return expandAdmissionLines(remote, physical, signal, { bypassCache: true });
 }
 function matchIntentBinding(
   lines: readonly ParsedAdmissionLine[],

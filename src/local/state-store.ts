@@ -1285,6 +1285,8 @@ export class StateStore {
         "ossUnknownVersioningAck",
         "protocolVersion",
         "v2VaultPin",
+        "admissionCursors",
+        "admissionCursor",
         "v2SecretKeyBox",
         "v2SkKey",
         "pendingV2InitBox",

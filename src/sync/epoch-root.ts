@@ -299,20 +299,11 @@ export function foldTreeFromCommits(args: {
   }
   const conflictPaths: string[] = [];
   for (const [p, cs] of touched) {
-    for (let i = 0; i < cs.length; i++) {
-      for (let j = i + 1; j < cs.length; j++) {
-        const a = cs[i];
-        const b = cs[j];
-        if (
-          !versionCovered(b, a.deviceId, a.seq) &&
-          !versionCovered(a, b.deviceId, b.seq)
-        ) {
-          conflictPaths.push(p);
-          i = cs.length;
-          break;
-        }
-      }
-    }
+    // 仅未解决的最大因果 tips 构成并发冲突；已被后续 M 覆盖的历史 A/B 分支不再阻断
+    const tips = cs.filter(
+      (c) => !cs.some((o) => o !== c && versionCovered(o, c.deviceId, c.seq))
+    );
+    if (tips.length > 1) conflictPaths.push(p);
   }
   if (conflictPaths.length) throw new EpochTreeConflictError(conflictPaths);
   const baseMap = new Map<string, FoldFile>();

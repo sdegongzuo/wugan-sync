@@ -475,6 +475,16 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       await pushLocal(v, `b/f${i}.md`, `b${i}`, 1000 + i);
     const act2 = await activateNext(v.remote, v.st, v.session, "pw-e2-sw3");
     const s2 = act2.session;
+    await v.st.commit({
+      metaPut: {
+        epochReadyForSync: {
+          vaultId: s2.vaultId,
+          epoch: s2.epoch,
+          epochId: s2.epochId,
+          rootRecordSha256: s2.rootRecordSha256,
+        },
+      },
+    });
 
     let mode: string = "enabled";
     (

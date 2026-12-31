@@ -23,6 +23,7 @@ const manifestSchema = v.strictObject({
       commitSha256: v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/)),
     })
   ),
+  baseFloors: v.optional(v.record(v.string(), v.number())),
 });
 
 type ManifestAdmit = v.InferOutput<typeof manifestSchema>["admits"][number];
@@ -86,9 +87,19 @@ async function putImmutableManifestChunk(
 export async function uploadInitialAdmitsManifest(
   remote: RemoteStore,
   admits: readonly ManifestAdmit[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  baseFloors?: Record<string, number>
 ): Promise<InitialAdmitsManifestRef> {
-  const raw = utf8(canonicalJson({ version: 1, admits })) as Bytes;
+  const sortedFloors: Record<string, number> = {};
+  for (const k of Object.keys(baseFloors ?? {}).sort())
+    sortedFloors[k] = (baseFloors as Record<string, number>)[k];
+  const raw = utf8(
+    canonicalJson({
+      version: 1,
+      admits,
+      ...(Object.keys(sortedFloors).length ? { baseFloors: sortedFloors } : {}),
+    })
+  ) as Bytes;
   if (raw.byteLength > MANIFEST_MAX_BYTES)
     throw new Error("bootstrap 初始清单超过 256 MiB 上限");
   const manifestSha256 = await sha256(raw);
@@ -118,15 +129,20 @@ export async function uploadInitialAdmitsManifest(
   };
 }
 
-const manifestCache = new Map<string, ManifestAdmit[]>();
+type LoadedManifest = {
+  admits: ManifestAdmit[];
+  baseFloors: Record<string, number>;
+};
+const manifestCache = new Map<string, LoadedManifest>();
 
 async function loadManifestAdmits(
   remote: RemoteStore,
   ref: InitialAdmitsManifestRef,
-  signal?: AbortSignal
-): Promise<ManifestAdmit[]> {
-  if (manifestCache.has(ref.manifestSha256))
-    return manifestCache.get(ref.manifestSha256) as ManifestAdmit[];
+  signal?: AbortSignal,
+  opts: { bypassCache?: boolean } = {}
+): Promise<LoadedManifest> {
+  if (!opts.bypassCache && manifestCache.has(ref.manifestSha256))
+    return manifestCache.get(ref.manifestSha256) as LoadedManifest;
   if (
     ref.manifestBytes <= 0 ||
     ref.manifestBytes > MANIFEST_MAX_BYTES ||
@@ -171,25 +187,37 @@ async function loadManifestAdmits(
     const oldest = manifestCache.keys().next().value;
     if (oldest !== undefined) manifestCache.delete(oldest);
   }
-  manifestCache.set(ref.manifestSha256, sorted);
-  return sorted;
+  const loaded: LoadedManifest = {
+    admits: sorted,
+    baseFloors: parsed.baseFloors ?? {},
+  };
+  manifestCache.set(ref.manifestSha256, loaded);
+  return loaded;
 }
 
 // 2. 将 bootstrap 外部不可变清单展开为虚拟 admit 行；虚拟行 byteLength=0 且 lineSha256/offset 与 bootstrap 边界一致，不改变物理链统计
 export async function expandAdmissionLines(
   remote: RemoteStore,
   physicalLines: readonly ParsedAdmissionLine[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts: { bypassCache?: boolean } = {}
 ): Promise<ParsedAdmissionLine[]> {
   if (!physicalLines.length) return [];
   const first = physicalLines[0];
   if (first.row.type !== "bootstrap" || !first.row.initialAdmitsManifest)
     return [...physicalLines];
   const ref = first.row.initialAdmitsManifest;
-  const admits = await loadManifestAdmits(remote, ref, signal);
-  const baseFloors = first.row.baseFloors;
+  const { admits, baseFloors: manifestFloors } = await loadManifestAdmits(
+    remote,
+    ref,
+    signal,
+    opts
+  );
+  const baseFloors = { ...manifestFloors, ...first.row.baseFloors };
   const expectedNext: Record<string, number> = { ...baseFloors };
-  const logical: ParsedAdmissionLine[] = [first];
+  const logical: ParsedAdmissionLine[] = [
+    { ...first, row: { ...first.row, baseFloors } },
+  ];
   for (const a of admits) {
     const expSeq = (expectedNext[a.deviceId] ?? 0) + 1;
     if (a.seq !== expSeq)

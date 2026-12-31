@@ -5,7 +5,29 @@ import { type Bytes, sha256, utf8 } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
 import { readAdmission } from "./admission-io";
-import { getEpochJoinMarker } from "./epoch-join-guard";
+import {
+  getEpochFreshInitMarker,
+  getEpochJoinMarker,
+  getEpochReadyForSync,
+  isReadyForSession,
+} from "./epoch-join-guard";
+
+async function assertSweepLocalReady(
+  state: StateStore,
+  session: VaultSession
+): Promise<void> {
+  if (await getEpochJoinMarker(state))
+    throw new EpochSweepGateError("本地存在未完成的纪元加入（join），拒绝清扫");
+  if (await getEpochFreshInitMarker(state))
+    throw new EpochSweepGateError(
+      "本地存在未完成的新纪元空库初始化（fresh marker），拒绝清扫"
+    );
+  if (!isReadyForSession(await getEpochReadyForSync(state), session))
+    throw new EpochSweepGateError(
+      "本机尚未完成当前纪元 ready 核对（epochReadyForSync 四元组不匹配），拒绝清扫"
+    );
+}
+
 import {
   admissionKeyFor,
   blobKeyFor,
@@ -263,8 +285,7 @@ export async function preSweepRecheck(args: {
   const { remote, state, session, signal } = args;
   const { retiredEpoch, retiredEpochId } = args;
   await assertBucketDisabled(remote, signal);
-  if (await getEpochJoinMarker(state))
-    throw new EpochSweepGateError("本地存在未完成的纪元加入（join），拒绝清扫");
+  await assertSweepLocalReady(state, session);
   if (!session.epochId)
     throw new EpochSweepGateError(
       "当前会话不在独立新纪元命名空间（epochId 缺失），拒绝清扫退役旧纪元"
@@ -492,8 +513,7 @@ async function recheckBatchLight(args: {
 }): Promise<void> {
   const { remote, state, session, tx, batchKeys, signal } = args;
   await assertBucketDisabled(remote, signal);
-  if (await getEpochJoinMarker(state))
-    throw new EpochSweepGateError("清扫批次间检测到未完成 join，停止删除");
+  await assertSweepLocalReady(state, session);
   const st = await readEffectiveV2(remote, signal);
   if (
     !st ||
@@ -540,6 +560,25 @@ async function recheckBatchLight(args: {
     )
       throw new EpochSweepGateError(`批次 key 超出白名单或命中保护项: ${key}`);
   }
+  // 全量分片复核结束后、发出本批 DELETE 前的最后时点复查：本机 ready、epoch/plan 与桶版控
+  checkAbort(signal);
+  if (!isReadyForSession(await getEpochReadyForSync(state), session))
+    throw new EpochSweepGateError("全量复核后本机 ready 状态已变化，停止删除");
+  if (tx.status !== "active")
+    throw new EpochSweepGateError("清扫事务不再是 active，停止删除");
+  const postSt = await readEffectiveV2(remote, signal);
+  if (
+    !postSt ||
+    v2EffectiveEpoch(postSt) !== tx.certificate.currentEpoch ||
+    postSt.epochId !== tx.certificate.currentEpochId ||
+    postSt.rootRecordSha256 !== tx.certificate.rootRecordSha256 ||
+    v2EffectiveEpoch(postSt) !== (session.epoch ?? 1) ||
+    postSt.epochId !== session.epochId
+  )
+    throw new EpochSweepGateError(
+      "全量复核后当前密钥纪元或认证根已变化，停止删除"
+    );
+  await assertBucketDisabled(remote, signal);
 }
 
 export async function prepareEpochSweepPlan(args: {

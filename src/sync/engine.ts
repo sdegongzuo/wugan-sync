@@ -185,6 +185,10 @@ export class SyncEngine {
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       return publish(
@@ -202,6 +206,10 @@ export class SyncEngine {
   ) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       return publish(
         this,
@@ -214,6 +222,10 @@ export class SyncEngine {
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       return publish(this, op, signal);
@@ -222,6 +234,10 @@ export class SyncEngine {
   applyBatch(changes: Change[], signal?: AbortSignal, onFileDone?: () => void) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
@@ -231,6 +247,10 @@ export class SyncEngine {
   recover(signal?: AbortSignal, resolutionRecovery = false) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.ensureOssMigrated(signal);
@@ -583,6 +603,8 @@ export class SyncEngine {
           ...(permit?.allowFreshInitMarker
             ? { allowFreshInitMarker: true }
             : {}),
+          remote: this.remote,
+          ...(signal ? { signal } : {}),
         });
       }
       const readOnly = !!this.writeBlockedReason;
@@ -676,7 +698,16 @@ export class SyncEngine {
           }
         } else {
           const beforeResume = seen[this.deviceId];
-          if (!readOnly) await resume(this, signal);
+          if (!readOnly)
+            await resume(
+              this,
+              signal,
+              false,
+              undefined,
+              permit?.allowFreshInitMarker
+                ? { allowFreshInitMarker: true }
+                : undefined
+            );
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
           if (seen[this.deviceId] !== beforeResume) continue;
@@ -855,7 +886,15 @@ export class SyncEngine {
     const ctx = { remote, state, session };
     if (!readOnly && !permit?.readOnlyRootLoad) {
       try {
-        await resume(this, signal);
+        await resume(
+          this,
+          signal,
+          false,
+          undefined,
+          permit?.allowFreshInitMarker
+            ? { allowFreshInitMarker: true }
+            : undefined
+        );
       } catch (err) {
         if (!(err instanceof EpochFrozenError)) throw err;
       }

@@ -32,6 +32,7 @@ import {
 } from "../remote/store";
 import {
   ADMISSION_HARD_LIMIT,
+  ADMISSION_NORMAL_LIMIT,
   type AdmissionState,
   admitHashKey,
   buildAdmissionRow,
@@ -316,11 +317,57 @@ export function strictWriteRemote(remote: RemoteStore): RemoteStore {
   });
 }
 
-export async function assertLocalC7Clean(state: StateStore): Promise<void> {
-  if ((await state.outbox()).length)
-    throw new EpochCutoverGateError(
-      "C7 不满足：本机仍存在未发布 Outbox，拒绝切钥"
-    );
+export async function assertLocalC7Clean(
+  state: StateStore,
+  opts?: {
+    remote?: RemoteStore;
+    session?: VaultSession;
+    signal?: AbortSignal;
+  }
+): Promise<void> {
+  const outboxRows = await state.outbox();
+  if (outboxRows.length) {
+    let softLimitPreserved = false;
+    if (opts?.remote && opts?.session) {
+      try {
+        const adm = await readAdmission(
+          { remote: opts.remote, state, session: opts.session },
+          { ...(opts.signal ? { signal: opts.signal } : {}) }
+        );
+        const st = adm.state;
+        const nearMargin = Math.min(
+          256 * 1024,
+          Math.floor(ADMISSION_NORMAL_LIMIT / 4)
+        );
+        const nearSoftLimit =
+          st.lastOffset >= ADMISSION_NORMAL_LIMIT - nearMargin;
+        if (
+          nearSoftLimit &&
+          (st.status === "PUBLISHING" || st.status === "FROZEN")
+        ) {
+          const localDev = await state.deviceId();
+          const sorted = [...outboxRows].sort((a, b) => a.seq - b.seq);
+          let expectedSeq = (st.admittedSeq[localDev] ?? 0) + 1;
+          softLimitPreserved = sorted.every((r) => {
+            const unadmitted =
+              r.commitBytesSha256 &&
+              ((st.admittedSeq[localDev] ?? 0) < r.seq ||
+                st.admittedHashes.get(admitHashKey(localDev, r.seq)) !==
+                  r.commitBytesSha256);
+            const ok = !!unadmitted && r.seq === expectedSeq;
+            expectedSeq++;
+            return ok;
+          });
+        }
+      } catch {
+        softLimitPreserved = false;
+      }
+    }
+    if (!softLimitPreserved)
+      throw new EpochCutoverGateError(
+        "C7 不满足：本机仍存在未发布 Outbox，拒绝切钥"
+      );
+  }
   if ((await state.pending()).length)
     throw new EpochCutoverGateError(
       "C7 不满足：本机仍存在未处理 pending，拒绝切钥"
@@ -528,7 +575,7 @@ export async function prepareEpochCutover(args: {
   targetEpochId?: string;
   rotationId?: string;
   newDeviceId?: string;
-  verifyLocalClean?: () => Promise<boolean>;
+  verifyLocalClean?: (signal?: AbortSignal) => Promise<boolean>;
   signal?: AbortSignal;
 }): Promise<{
   draft: CutoverPublicInfo;
@@ -571,10 +618,14 @@ export async function prepareEpochCutover(args: {
   if (existing.state.lastOffset > ADMISSION_HARD_LIMIT - 256 * 1024)
     throw new EpochCutoverGateError("admission 剩余控制预算不足，拒绝开始冻结");
   requireKeyWrapCapacityReserved(st);
-  await assertLocalC7Clean(state);
-  if (args.verifyLocalClean && !(await args.verifyLocalClean()))
+  await assertLocalC7Clean(state, {
+    remote: args.remote,
+    session: args.session,
+    ...(args.signal ? { signal: args.signal } : {}),
+  });
+  if (args.verifyLocalClean && !(await args.verifyLocalClean(args.signal)))
     throw new EpochCutoverGateError(
-      "本地磁盘存在未同步或未可信扫描的编辑，拒绝发起切钥"
+      "本地磁盘存在未同步或未可信扫描的编辑，拒绝发起切钥；请先执行普通同步并处理批量删除确认后重试"
     );
 
   const prev = await peekEpochCutoverIndex(state);
@@ -650,7 +701,7 @@ export async function freezeEpochCutover(args: {
   sourceSession: VaultSession;
   password: string;
   secretKeyEncoded: string;
-  verifyLocalClean?: () => Promise<boolean>;
+  verifyLocalClean?: (signal?: AbortSignal) => Promise<boolean>;
   signal?: AbortSignal;
 }): Promise<CutoverPublicInfo> {
   const { state, sourceSession, signal } = args;
@@ -679,10 +730,14 @@ export async function freezeEpochCutover(args: {
     throw new EpochCutoverGateError(
       "草稿已离开 prepared 阶段且未记录冻结，请核对 admission"
     );
-  await assertLocalC7Clean(state);
-  if (args.verifyLocalClean && !(await args.verifyLocalClean()))
+  await assertLocalC7Clean(state, {
+    remote: args.remote,
+    session: sourceSession,
+    ...(signal ? { signal } : {}),
+  });
+  if (args.verifyLocalClean && !(await args.verifyLocalClean(signal)))
     throw new EpochCutoverGateError(
-      "C7 不满足：本地磁盘存在未同步或未可信扫描的编辑，拒绝冻结"
+      "C7 不满足：本地磁盘存在未同步或未可信扫描的编辑，拒绝冻结；请先执行普通同步并处理批量删除确认后重试"
     );
   draft.c7CheckedAtMs = Date.now();
   await persistDraft(state, draft, args.password, skE.raw);
@@ -2024,7 +2079,9 @@ export async function recoverCommittingEpoch(args: {
     ...(sourceEpochId ? { expectedEpochId: sourceEpochId } : {}),
     ...(!oldAuthKey ? { allowUnverifiedMac: true } : {}),
   });
-  const logicalLines = await expandAdmissionLines(remote, lines, signal);
+  const logicalLines = await expandAdmissionLines(remote, lines, signal, {
+    bypassCache: true,
+  });
   const s = computeAdmissionState(logicalLines);
   if (s.status !== "COMMITTING" || !s.lastIntent || !s.activeFreeze)
     throw new EpochCutoverGateError(

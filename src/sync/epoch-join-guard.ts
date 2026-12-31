@@ -1,6 +1,7 @@
 import type { BlobRef } from "../core/schema";
 import type { Seen } from "../core/vector";
 import type { EpochReadyForSync, StateStore } from "../local/state-store";
+import type { RemoteStore } from "../remote/store";
 
 export const EPOCH_JOIN_BOX_META_KEY = "epochJoinTxBox";
 export const EPOCH_JOIN_MARKER_META_KEY = "epochJoinMarker";
@@ -118,11 +119,17 @@ export async function assertEpochReadyForSession(
   state: StateStore,
   session: {
     vaultId: string;
+    protocolVersion?: number;
     epoch?: number;
     epochId?: string;
     rootRecordSha256?: string;
   },
-  opts: { allowFreshInitMarker?: boolean; allowJoinMarker?: boolean } = {}
+  opts: {
+    allowFreshInitMarker?: boolean;
+    allowJoinMarker?: boolean;
+    remote?: RemoteStore;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<void> {
   if (!opts.allowJoinMarker && (await getEpochJoinMarker(state)))
     throw new EpochJoinInProgressError();
@@ -135,12 +142,47 @@ export async function assertEpochReadyForSession(
   const freshPermitOk =
     !!opts.allowFreshInitMarker &&
     (await getEpochFreshInitMarker(state)) !== null;
+  const joinPermitOk =
+    !!opts.allowJoinMarker && (await getEpochJoinMarker(state)) !== null;
   if (
     isCrossEpoch &&
     !freshPermitOk &&
+    !joinPermitOk &&
     !isReadyForSession(await getEpochReadyForSync(state), session)
   )
     throw new EpochJoinRequiredError();
+  // E1/E2 会话均需核对本机 pin 与远端 admission 绑定有效纪元，不能因 session.epochId 为空跳过
+  const pin = await state.getV2VaultPin();
+  const pinEpoch = pin?.epoch ?? 1;
+  if (
+    pin &&
+    !joinPermitOk &&
+    (pinEpoch > (session.epoch ?? 1) ||
+      (pinEpoch === (session.epoch ?? 1) &&
+        (pin.epochId ?? undefined) !== (session.epochId ?? undefined)))
+  )
+    throw new Error(
+      "本机已钉扎其他密钥纪元，当前旧会话禁止继续同步或写入，请解锁新纪元"
+    );
+  if (
+    opts.remote &&
+    session.protocolVersion === 2 &&
+    !opts.allowFreshInitMarker &&
+    !opts.allowJoinMarker
+  ) {
+    const { readAdmissionBoundEffectiveV2 } = await import("./vault-v2");
+    const eff = await readAdmissionBoundEffectiveV2({
+      remote: opts.remote,
+      state,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    if (
+      eff &&
+      ((eff.epoch ?? 1) !== (session.epoch ?? 1) ||
+        (eff.epochId ?? undefined) !== (session.epochId ?? undefined))
+    )
+      throw new Error("远端有效密钥纪元已变化，当前会话禁止继续普通同步或写入");
+  }
 }
 
 export async function hasLocalEpochStateEvidence(
@@ -175,10 +217,13 @@ export class EpochJoinCorruptBoxError extends Error {
   }
 }
 
+export const EPOCH_SUPERSEDED_JOIN_BOX_META_KEY = "epochJoinSupersededBox";
+
 export type EpochJoinMarker = {
   txId: string;
   boxDataSha256: string;
   phase: "prepared" | "state-installed";
+  targetEpochId?: string;
 };
 
 export type EpochJoinReceiptItem = {
@@ -224,7 +269,14 @@ export function parseEpochJoinMarker(v: unknown): EpochJoinMarker | null {
     (r.phase !== "prepared" && r.phase !== "state-installed")
   )
     throw new EpochJoinCorruptBoxError("epochJoinMarker 字段无效");
-  return { txId: r.txId, boxDataSha256: r.boxDataSha256, phase: r.phase };
+  return {
+    txId: r.txId,
+    boxDataSha256: r.boxDataSha256,
+    phase: r.phase,
+    ...(typeof r.targetEpochId === "string"
+      ? { targetEpochId: r.targetEpochId }
+      : {}),
+  };
 }
 
 export async function getEpochJoinMarker(

@@ -43,9 +43,11 @@ import {
 } from "./epoch-box";
 import { CUTOVER_BOX_META_KEY, CUTOVER_INDEX_META_KEY } from "./epoch-cutover";
 import {
+  EPOCH_FRESH_INIT_MARKER_META_KEY,
   EPOCH_JOIN_BOX_META_KEY,
   EPOCH_JOIN_MARKER_META_KEY,
   EPOCH_JOIN_RECEIPTS_META_KEY,
+  EPOCH_SUPERSEDED_JOIN_BOX_META_KEY,
   EpochJoinCorruptBoxError,
   EpochJoinInProgressError,
   type EpochJoinReceiptsMap,
@@ -53,14 +55,14 @@ import {
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
 } from "./epoch-join-guard";
-import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
+import { admissionKeyFor, commitKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import { loadEpochTreeAtFrontier } from "./epoch-root";
 import {
   type Change,
   resume as outboxResume,
   publishManyWithPermit,
 } from "./outbox";
-import { blobKey, paths as opPaths } from "./protocol";
+import { blobKey, paths as opPaths, readCommit } from "./protocol";
 import type { VaultSession } from "./vault";
 
 export { EpochJoinCorruptBoxError, EpochJoinInProgressError };
@@ -264,7 +266,12 @@ async function persistJoinBox(
     boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
     boxVal: rec,
     markerMetaKey: EPOCH_JOIN_MARKER_META_KEY,
-    marker: { txId: tx.txId, boxDataSha256: dataHash, phase: tx.phase },
+    marker: {
+      txId: tx.txId,
+      boxDataSha256: dataHash,
+      phase: tx.phase,
+      targetEpochId: tx.targetEpochId,
+    },
     expectedDataSha256: dataHash,
   });
 }
@@ -1326,7 +1333,62 @@ async function runEpochJoin(
     throw new EpochBoxError("join 加密盒需要 16 字节 SK_E 原始秘密解锁");
   if (!disk.read) throw new EpochJoinGateError("join 需要本地磁盘读取能力");
 
-  const existing = await readJoinBoxRaw(state);
+  let existing = await readJoinBoxRaw(state);
+  if (existing) {
+    let crossEpoch =
+      existing.marker.targetEpochId !== undefined &&
+      existing.marker.targetEpochId !== session.epochId;
+    if (existing.marker.targetEpochId === undefined && !mustResume) {
+      try {
+        const kekTry = await deriveEpochBoxKek({
+          password: args.password,
+          secretRaw,
+          saltBox: from64(existing.rec.saltBox),
+          saltKek: from64(existing.rec.saltKek),
+          appId: state.vaultAppId,
+          vaultId: session.vaultId,
+          recordId: existing.marker.txId,
+          purpose: EPOCH_JOIN_PURPOSE,
+        });
+        const txTry = await openEpochBoxWithKek({
+          kek: kekTry,
+          rec: existing.rec,
+          appId: state.vaultAppId,
+          vaultId: session.vaultId,
+          recordId: existing.marker.txId,
+          purpose: EPOCH_JOIN_PURPOSE,
+          validate: validateEpochJoinTxShape,
+        });
+        crossEpoch = txTry.targetEpochId !== session.epochId;
+      } catch (err) {
+        if (err instanceof EpochBoxError) crossEpoch = true;
+        else throw err;
+      }
+    }
+    if (crossEpoch) {
+      if (mustResume)
+        throw new EpochJoinGateError(
+          "本地存在旧纪元的未完成 join 事务，请为新纪元发起新的 join 对账"
+        );
+      // 跨再次切钥接续：归档旧加密盒，原子清旧 join/fresh 事务标记；保留已落盘文件、state.files、Outbox 与冲突材料供新纪元三方裁决
+      await state.commit({
+        metaPut: {
+          [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: {
+            supersededAtMs: Date.now(),
+            fromTargetEpochId: existing.marker.targetEpochId ?? null,
+            marker: existing.marker,
+            rec: existing.rec,
+          },
+        },
+        metaDelete: [
+          EPOCH_JOIN_BOX_META_KEY,
+          EPOCH_JOIN_MARKER_META_KEY,
+          EPOCH_FRESH_INIT_MARKER_META_KEY,
+        ],
+      });
+      existing = null;
+    }
+  }
   let tx: EpochJoinTx;
   let boxSess: BoxSession;
   let deps: DecisionDeps;
@@ -1384,7 +1446,9 @@ async function runEpochJoin(
           }
         );
         oldAdmState = computeAdmissionState(
-          await expandAdmissionLines(remote, phys, signal)
+          await expandAdmissionLines(remote, phys, signal, {
+            bypassCache: true,
+          })
         );
       }
     }
@@ -1398,6 +1462,69 @@ async function runEpochJoin(
         ) === row.commitBytesSha256
       );
     });
+    // P1-3：把已 admit 但断电未落账的旧 Outbox 提交按序折入 P 基线（核验远端 commit 密文哈希与身份），
+    // 避免三方裁决把已确认的旧写入/旧删除误当用户新编辑重放或反向删除 R 新文件。
+    const unpublishedSeqSet = new Set(unpublishedOldOutbox.map((r) => r.seq));
+    const admittedUnapplied = oldOutbox
+      .filter((r) => !unpublishedSeqSet.has(r.seq))
+      .sort((a, b) => a.seq - b.seq);
+    if (admittedUnapplied.length) {
+      if (!args.priorSession)
+        throw new EpochJoinGateError(
+          "存在已 admit 的待落账 Outbox，但缺少旧纪元会话无法恢复 P 基线"
+        );
+      const pMap = new Map<string, PriorJoinFile>(Object.entries(priorFiles));
+      for (const row of admittedUnapplied) {
+        checkAbort(signal);
+        const ck = commitKeyFor(
+          oldLocalDeviceId,
+          row.seq,
+          args.priorSession.epochId
+        );
+        const obj = await remote.get(ck, { ...(signal ? { signal } : {}) });
+        if (!obj || !row.commitBytesSha256)
+          throw new EpochJoinGateError(`已 admit 的旧 commit 对象缺失: ${ck}`);
+        const cbytes = new Uint8Array(obj.body) as Bytes;
+        if ((await sha256(cbytes)) !== row.commitBytesSha256)
+          throw new EpochJoinGateError(`已 admit 的旧 commit 哈希不符: ${ck}`);
+        let commit: Awaited<ReturnType<typeof readCommit>>;
+        try {
+          commit = await readCommit(
+            args.priorSession,
+            cbytes,
+            oldLocalDeviceId,
+            row.seq
+          );
+        } catch (err) {
+          throw new EpochJoinGateError(
+            `已 admit 的旧 commit 解码失败: ${ck}: ${String(err)}`
+          );
+        }
+        for (const op of commit.ops) {
+          if (op.kind === "put") {
+            pMap.set(op.path, {
+              path: op.path,
+              plainSha256: op.blob.plainSha256,
+              blob: op.blob,
+              mtimeMs: op.mtimeMs,
+              lastCommit: {
+                deviceId: oldLocalDeviceId,
+                seq: row.seq,
+                createdAtMs: commit.createdAtMs,
+              },
+            });
+          } else if (op.kind === "delete") {
+            pMap.delete(op.path);
+          } else if (op.kind === "rename") {
+            const prev = pMap.get(op.from);
+            pMap.delete(op.from);
+            if (prev) pMap.set(op.to, { ...prev, path: op.to });
+          }
+        }
+      }
+      for (const k of Object.keys(priorFiles)) delete priorFiles[k];
+      for (const [k, v] of pMap) priorFiles[k] = v;
+    }
 
     const rRes = await loadEpochTreeAtFrontier({
       remote,
@@ -1554,13 +1681,9 @@ async function runEpochJoin(
         chunkWidth: engine.chunkWidth,
         signal,
       });
-      const other = (await rOtherVersion(cc.path)) ?? {
-        inlineBase64: encodeBytesBase64(firstPlain),
-        deviceId: tx.newDeviceId,
-        createdAtMs: Date.now(),
-        plainSha256: await sha256(firstPlain),
-        plainSize: firstPlain.byteLength,
-      };
+      const firstSha = await sha256(firstPlain);
+      const seenPlainSha = new Set<string>([firstSha]);
+      const seenBlobIds = new Set(cc.blobs.map((b) => b.plainSha256));
       for (let bi = 1; bi < cc.blobs.length; bi++) {
         const bp = await fetchBlobPlain({
           remote,
@@ -1571,6 +1694,10 @@ async function runEpochJoin(
           chunkWidth: engine.chunkWidth,
           signal,
         });
+        const bpSha = await sha256(bp);
+        if (seenPlainSha.has(bpSha)) continue;
+        seenPlainSha.add(bpSha);
+        // 每个并发幸存版本必须使用其自身 blob 解密出的真实明文 bp 保全
         pushHeldConflict(
           {
             id: uniqueEntryId(cc.path, `rcon${bi}`),
@@ -1583,23 +1710,46 @@ async function runEpochJoin(
               inlineBase64: encodeBytesBase64(firstPlain),
               deviceId: tx.newDeviceId,
               createdAtMs: Date.now(),
-              plainSha256: await sha256(firstPlain),
+              plainSha256: firstSha,
               plainSize: firstPlain.byteLength,
             },
-            other:
-              bi === 1
-                ? other
-                : {
-                    inlineBase64: encodeBytesBase64(bp),
-                    deviceId: tx.newDeviceId,
-                    createdAtMs: Date.now(),
-                    plainSha256: await sha256(bp),
-                    plainSize: bp.byteLength,
-                  },
+            other: {
+              inlineBase64: encodeBytesBase64(bp),
+              deviceId: tx.newDeviceId,
+              createdAtMs: Date.now(),
+              plainSha256: bpSha,
+              plainSize: bp.byteLength,
+            },
             detectedAtMs: Date.now(),
           },
           [cc.path]
         );
+      }
+      if (rRows[cc.path] && !seenBlobIds.has(rRows[cc.path].blob.plainSha256)) {
+        const rFinalVer = await rOtherVersion(cc.path);
+        if (rFinalVer && !seenPlainSha.has(rFinalVer.plainSha256)) {
+          seenPlainSha.add(rFinalVer.plainSha256);
+          pushHeldConflict(
+            {
+              id: uniqueEntryId(cc.path, "rconFinal"),
+              path: cc.path,
+              kind: "edit",
+              mode: "local-held",
+              baseBlob: rRows[cc.path].blob,
+              baseUnavailable: true,
+              current: {
+                inlineBase64: encodeBytesBase64(firstPlain),
+                deviceId: tx.newDeviceId,
+                createdAtMs: Date.now(),
+                plainSha256: firstSha,
+                plainSize: firstPlain.byteLength,
+              },
+              other: rFinalVer,
+              detectedAtMs: Date.now(),
+            },
+            [cc.path]
+          );
+        }
       }
     }
     const readSourceBlobPlain = async (
@@ -1776,10 +1926,63 @@ async function runEpochJoin(
       ...extraSourceConflicts.map((c) => c.id),
     ];
     const unpublishedOutboxPaths = new Set<string>();
-    for (const r of unpublishedOldOutbox)
-      for (const op of r.ops ?? [])
+    for (const r of unpublishedOldOutbox) {
+      // edit 型 Outbox 的 row.ops 常为空，真实 put/delete 操作在冻结 commitBytes 内
+      let opsList: Op[] = r.ops ?? [];
+      if (r.commitBytes && args.priorSession) {
+        try {
+          const fc = await readCommit(
+            args.priorSession,
+            new Uint8Array(r.commitBytes),
+            oldLocalDeviceId,
+            r.seq
+          );
+          if (fc.ops.length) opsList = fc.ops;
+        } catch {}
+      }
+      for (const op of opsList)
         for (const p of opPaths(op))
           unpublishedOutboxPaths.add(normalizeSyncPath(p).path);
+      // commitEpochJoin 会清空 Outbox 并随盒删除 oldOutbox；将冻结行及其独有 blob 明文存入永久 retainedExtra
+      const rowMeta = JSON.stringify({
+        outboxSeq: r.seq,
+        commitBytesSha256: r.commitBytesSha256 ?? null,
+        ops: opsList,
+      });
+      let anyBytes = false;
+      let missingPut = false;
+      for (const op of opsList) {
+        if (op.kind !== "put") continue;
+        const b = await readSourceBlobPlain(op.blob);
+        if (b) anyBytes = true;
+        else missingPut = true;
+        const p = normalizeSyncPath(op.path).path;
+        retainedExtra.push({
+          path: p,
+          txId: tx.txId,
+          recordedAtMs: Date.now(),
+          rawEntries: [rowMeta],
+          ...(b ? { inlineBytesBase64: encodeBytesBase64(b) } : {}),
+          unrecovered: !b,
+          sourceKind: "unpublishedOutbox-blob",
+        });
+      }
+      if (!anyBytes && !missingPut) {
+        const firstOpPath = opsList.length ? opPaths(opsList[0])[0] : undefined;
+        const candPath =
+          firstOpPath ??
+          unpublishedOutboxPaths.values().next().value ??
+          `outbox-seq-${r.seq}`;
+        retainedExtra.push({
+          path: normalizeSyncPath(candPath).path,
+          txId: tx.txId,
+          recordedAtMs: Date.now(),
+          rawEntries: [rowMeta],
+          unrecovered: false,
+          sourceKind: "unpublishedOutbox-ops",
+        });
+      }
+    }
     const allPaths = [
       ...new Set([
         ...Object.keys(priorFiles),
@@ -1820,7 +2023,12 @@ async function runEpochJoin(
       boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
       boxVal: rec,
       markerMetaKey: EPOCH_JOIN_MARKER_META_KEY,
-      marker: { txId: tx.txId, boxDataSha256: dataHash, phase: tx.phase },
+      marker: {
+        txId: tx.txId,
+        boxDataSha256: dataHash,
+        phase: tx.phase,
+        targetEpochId: tx.targetEpochId,
+      },
       expectedDataSha256: dataHash,
       files: rFileRows,
       conflicts: allConflicts,
@@ -1984,6 +2192,7 @@ async function runEpochJoin(
       "epochCutoverGuard",
       CUTOVER_BOX_META_KEY,
       CUTOVER_INDEX_META_KEY,
+      EPOCH_FRESH_INIT_MARKER_META_KEY,
     ],
     retainedUnrecovered: retainedAll,
     ready: {

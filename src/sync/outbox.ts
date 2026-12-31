@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { canonicalJson } from "../core/canonical";
 import { runBatch } from "../core/concurrency";
 import { assertEpochRefs } from "../core/epoch-refs";
 import {
@@ -11,7 +12,7 @@ import {
 } from "../core/schema";
 import type { Seen } from "../core/vector";
 import { createFileDraft, packFile } from "../crypto/blob";
-import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
+import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
 import type { AdmissionCursorMeta } from "../local/state-store";
 import {
@@ -20,10 +21,15 @@ import {
   isAppendPositionConflict,
   RemoteError,
 } from "../remote/store";
-import { admitHashKey, EpochFrozenError } from "./admission";
+import {
+  ADMISSION_NORMAL_LIMIT,
+  admitHashKey,
+  EpochFrozenError,
+} from "./admission";
 import {
   AdmissionBootstrapInProgressError,
   admissionCursorMapKey,
+  admissionCursorOf,
   admitOutboxCommit,
   convergeEpoch1BootstrapIfLocked,
   ensureAdmissionForWrite,
@@ -33,6 +39,7 @@ import {
 import { readDeviceRetirement, readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import {
+  assertEpochReadyForSession,
   EPOCH_JOIN_RECEIPTS_META_KEY,
   EpochJoinInProgressError,
   type EpochJoinPermit,
@@ -215,6 +222,16 @@ function chunkChanges(changes: Change[]) {
   if (current.length) out.push(current);
   return out;
 }
+export const ADMISSION_PUBLISH_RESERVE_MAX_BYTES = 64 * 1024;
+export class AdmissionSoftLimitReservedError extends Error {
+  constructor() {
+    super(
+      "admission 普通 admit 预留额度不足，请先执行密钥纪元撤销（切钥）腾空日志后再发布新内容"
+    );
+    this.name = "AdmissionSoftLimitReservedError";
+  }
+}
+
 type JoinPublishPermit = EpochJoinPermit & {
   fixedBaseBlobs: Record<string, BlobRef | null>;
   fixedSeen: Seen;
@@ -253,6 +270,11 @@ async function publishChunk(
 ) {
   engine.assertWritable();
   await assertJoinPermitMatches(engine, joinPermit);
+  await assertEpochReadyForSession(engine.state, engine.session, {
+    ...(joinPermit ? { allowJoinMarker: true } : {}),
+    remote: engine.remote,
+    ...(signal ? { signal } : {}),
+  });
   await engine.ensureOssMigrated(signal);
   await ensureAdmissionForWrite(engine, { signal });
   const { state, disk } = engine;
@@ -382,6 +404,37 @@ async function publishChunk(
       : {}),
   };
   checkAbort(signal);
+  if (!joinPermit && (await isAdmissionActive(engine, signal))) {
+    const admSt = (await readAdmission(engine, { signal })).state;
+    if (admSt.status !== "PUBLISHING")
+      throw new EpochFrozenError(
+        admSt.status === "COMMITTING" ? "COMMITTING" : "FROZEN"
+      );
+    // 软限预留前置：在落 Outbox 前确认本行 admit 加上并发余量后仍不越过普通 admit 软限
+    const estBytes =
+      utf8(
+        canonicalJson({
+          v: 1,
+          epoch: admSt.epoch,
+          epochId: admSt.epochId ?? null,
+          opId: "00000000-0000-4000-8000-000000000000",
+          ts: createdAtMs,
+          prevLineSha256: admSt.lastLineSha256,
+          mac: "A".repeat(44),
+          type: "admit",
+          deviceId,
+          seq,
+          commitKey: commitKey(deviceId, seq, engine.session.epochId),
+          commitSha256: "0".repeat(64),
+        })
+      ).byteLength + 2;
+    const reserve = Math.min(
+      ADMISSION_PUBLISH_RESERVE_MAX_BYTES,
+      Math.floor(ADMISSION_NORMAL_LIMIT / 8)
+    );
+    if (admSt.lastOffset + estBytes + reserve > ADMISSION_NORMAL_LIMIT)
+      throw new AdmissionSoftLimitReservedError();
+  }
   await state.commit({ outbox: [row] });
   if (retirementFailure) throw retirementFailure;
   return advance(engine, row, { sources }, signal, onFileDone);
@@ -502,10 +555,17 @@ export async function resume(
   engine: SyncEngine,
   signal?: AbortSignal,
   resolutionRecovery = false,
-  joinPermit?: EpochJoinPermit
+  joinPermit?: EpochJoinPermit,
+  opts?: { allowFreshInitMarker?: boolean }
 ): Promise<void> {
   engine.assertWritable();
   await assertJoinPermitMatches(engine, joinPermit);
+  await assertEpochReadyForSession(engine.state, engine.session, {
+    ...(joinPermit ? { allowJoinMarker: true } : {}),
+    ...(opts?.allowFreshInitMarker ? { allowFreshInitMarker: true } : {}),
+    remote: engine.remote,
+    ...(signal ? { signal } : {}),
+  });
   await engine.ensureOssMigrated(signal);
   const { state, session, disk, remote } = engine;
   const pendingItems = await state.outbox();
@@ -575,7 +635,11 @@ export async function resume(
       row.state = "Preparing";
       for (const blob of row.blobs) blob.uploadedIndices = [];
     }
-    if (row.state === "Preparing" && row.blobs.length) {
+    if (
+      !(await isRowAdmitted(engine, row, signal)) &&
+      row.state === "Preparing" &&
+      row.blobs.length
+    ) {
       if (!disk.read) throw new Error("Recovery requires local file access");
       const found: Bytes[] = [];
       let stale = false;
@@ -748,6 +812,25 @@ async function settleGcBarrier(
   row.gcEpoch = gc.epoch;
   await engine.state.commit({ outbox: [row] });
 }
+async function isRowAdmitted(
+  engine: SyncEngine,
+  row: OutboxEntry,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!row.commitBytesSha256) return false;
+  if (
+    !(await isAdmissionActive(engine, signal)) &&
+    engine.session.epochId === undefined
+  )
+    return false;
+  const st = (await readAdmission(engine, { signal })).state;
+  return (
+    (st.admittedSeq[engine.deviceId] ?? 0) >= row.seq &&
+    st.admittedHashes.get(admitHashKey(engine.deviceId, row.seq)) ===
+      row.commitBytesSha256
+  );
+}
+
 async function advance(
   engine: SyncEngine,
   row: OutboxEntry,
@@ -757,18 +840,19 @@ async function advance(
 ) {
   engine.assertWritable();
   const preAdmissionOn = await isAdmissionActive(engine, signal);
-  let alreadyAdmitted = false;
-  if (
-    (preAdmissionOn || engine.session.epochId !== undefined) &&
-    row.commitBytesSha256
-  ) {
+  const alreadyAdmitted = await isRowAdmitted(engine, row, signal);
+  const assertPublishingBeforeNewWrite = async () => {
+    if (alreadyAdmitted) return;
+    const on = await isAdmissionActive(engine, signal);
+    if (!on && engine.session.epochId === undefined) return;
     const st = (await readAdmission(engine, { signal })).state;
-    alreadyAdmitted =
-      (st.admittedSeq[engine.deviceId] ?? 0) >= row.seq &&
-      st.admittedHashes.get(admitHashKey(engine.deviceId, row.seq)) ===
-        row.commitBytesSha256;
-  }
+    if (st.status !== "PUBLISHING")
+      throw new EpochFrozenError(
+        st.status === "COMMITTING" ? "COMMITTING" : "FROZEN"
+      );
+  };
   if (!alreadyAdmitted) {
+    await assertPublishingBeforeNewWrite();
     const eff =
       engine.session.protocolVersion === 2
         ? await readAdmissionBoundEffectiveV2({
@@ -816,7 +900,7 @@ async function advance(
       throw new Error("Invalid frozen commit");
     c = await readCommit(engine.session, bytes, deviceId, seq);
   }
-  if (row.state === "Preparing") {
+  if (!alreadyAdmitted && row.state === "Preparing") {
     const refs: BlobRef[] = [];
     let checkpoint = Promise.resolve();
     const upload = async (b: number) => {
@@ -837,6 +921,7 @@ async function advance(
           } else draft.targetBlobIds.push(obj.blobId);
           if (draft.uploadedIndices.includes(i)) return;
           checkAbort(signal);
+          await assertPublishingBeforeNewWrite();
           await remote.put(
             blobKey(obj.blobId, engine.session.epochId),
             obj.bytes.buffer,
@@ -920,7 +1005,7 @@ async function advance(
     await persist("BlobsUploaded");
   }
   if (!c || !bytes) throw new Error("Missing frozen commit");
-  if (row.state === "BlobsUploaded") {
+  if (!alreadyAdmitted && row.state === "BlobsUploaded") {
     checkAbort(signal);
     assertEpochRefs(c.ops, engine.session.epochId);
     await waitSweep(engine, signal);
@@ -929,6 +1014,7 @@ async function advance(
       row.commitSent = true;
       await state.commit({ outbox: [row] });
     }
+    await assertPublishingBeforeNewWrite();
     try {
       await remote.put(
         commitKey(deviceId, seq, engine.session.epochId),
@@ -951,13 +1037,13 @@ async function advance(
     }
     await persist("CommitUploaded");
   }
-  await settleGcBarrier(engine, row, c, signal);
+  if (!alreadyAdmitted) await settleGcBarrier(engine, row, c, signal);
   checkAbort(signal);
   await assertActive(engine, signal);
   const key = headKey(deviceId, engine.session.epochId);
   let etag = "";
   const useLog = supportsHeadLog(remote);
-  for (let attempt = 0; ; attempt++) {
+  for (let attempt = 0; !alreadyAdmitted; attempt++) {
     if (attempt >= 8) throw new Error("Remote head update conflict");
     if (attempt > 0) {
       await settleGcBarrier(engine, row, c, signal);
@@ -991,6 +1077,7 @@ async function advance(
         updatedAtMs: Date.now(),
         ...(current?.status ? { status: current.status } : {}),
       });
+      await assertPublishingBeforeNewWrite();
       let outcome: Awaited<ReturnType<typeof appendHeadLog>>;
       try {
         outcome = await appendHeadLog(
@@ -1024,6 +1111,7 @@ async function advance(
       etag = existing.etag;
       break;
     }
+    await assertPublishingBeforeNewWrite();
     const verifyWrite = existing && remote.supportsPutIfMatch === false;
     try {
       etag = (
@@ -1050,9 +1138,11 @@ async function advance(
       throw err;
     }
   }
-  if (!etag) throw new Error("Missing published head");
-  if (row.state === "CommitUploaded") await persist("HeadUploaded");
-  if (row.state === "HeadUploaded") await persist("Ack");
+  if (!etag && !alreadyAdmitted) throw new Error("Missing published head");
+  if (!alreadyAdmitted) {
+    if (row.state === "CommitUploaded") await persist("HeadUploaded");
+    if (row.state === "HeadUploaded") await persist("Ack");
+  }
   checkAbort(signal);
   const skipped = { ...(await state.getScopeSkipped()) };
   let skippedChanged = false;
@@ -1078,7 +1168,9 @@ async function advance(
     | { mapKey: string; cursor: AdmissionCursorMeta }
     | undefined;
   if (admissionActiveNow) {
-    const { cursor } = await admitOutboxCommit(engine, row, signal);
+    const cursor = alreadyAdmitted
+      ? admissionCursorOf((await readAdmission(engine, { signal })).state)
+      : (await admitOutboxCommit(engine, row, signal)).cursor;
     admissionCursorPut = {
       mapKey: await admissionCursorMapKey(engine.state, engine.session),
       cursor,
@@ -1124,7 +1216,9 @@ async function advance(
     ...updates(state, c),
     ...(skippedChanged ? { scopeSkipped: skipped } : {}),
     seen: { ...(await state.getSeen()), [deviceId]: seq },
-    headEtags: { ...(await state.getHeadEtags()), [deviceId]: etag },
+    ...(etag
+      ? { headEtags: { ...(await state.getHeadEtags()), [deviceId]: etag } }
+      : {}),
     removeOutbox: [seq],
     ...(admissionCursorPut ? { admissionCursorPut } : {}),
     ...(Object.keys(metaPutFinal).length ? { metaPut: metaPutFinal } : {}),

@@ -6,7 +6,11 @@ import {
 } from "../core/schema-v2";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
-import { readAdmission } from "../sync/admission-io";
+import {
+  confirmAndBootstrapAdmission,
+  isAdmissionActive,
+  readAdmission,
+} from "../sync/admission-io";
 import type { SyncEngine } from "../sync/engine";
 import {
   EpochJoinInProgressError,
@@ -207,6 +211,8 @@ export class EpochCutoverWizardModal extends Modal {
   private stage1Saved = false;
   private finalSaved = false;
   private c8Checked = false;
+  private c8BootstrapChecked = false;
+  private bootstrapActive: boolean | null = null;
   private busy = false;
   private statusLine = "";
 
@@ -249,6 +255,12 @@ export class EpochCutoverWizardModal extends Modal {
           () => null
         )
       : null;
+    if (session)
+      this.bootstrapActive = await isAdmissionActive({
+        remote: this.deps.remote,
+        state,
+        session,
+      }).catch(() => false);
     if (adm && adm.state.status === "COMMITTING") this.stage = "committing";
     else this.stage = "init";
     this.render();
@@ -260,13 +272,13 @@ export class EpochCutoverWizardModal extends Modal {
     return s;
   }
 
-  private async run(label: string, fn: () => Promise<void>) {
+  private async run(label: string, fn: (signal: AbortSignal) => Promise<void>) {
     if (this.busy) return;
     this.busy = true;
     this.statusLine = label;
     this.render();
     try {
-      await this.deps.runTask(() => fn());
+      await this.deps.runTask((sig) => fn(sig));
     } catch (err) {
       new Notice(message(err), 10000);
       this.statusLine = `未完成：${message(err)}`;
@@ -314,6 +326,19 @@ export class EpochCutoverWizardModal extends Modal {
 
   private renderInit() {
     const { contentEl } = this;
+    if (this.bootstrapActive === false) {
+      contentEl.createEl("p", {
+        text: "当前仓库尚未启用准入协议（admission）。首次切钥前需要先完成一次性准入迁移，这要求所有其他客户端已升级到 0.4.0 或已停用（C8）。",
+      });
+      new Setting(contentEl)
+        .setName("C8：确认其他客户端已升级至 0.4.0 或已停用，启用准入协议")
+        .addToggle((tg) => {
+          tg.setValue(this.c8BootstrapChecked);
+          tg.onChange((v) => {
+            this.c8BootstrapChecked = v;
+          });
+        });
+    }
     new Setting(contentEl).setName("新同步口令").addText((t) => {
       t.inputEl.type = "password";
       t.onChange((v) => {
@@ -342,7 +367,7 @@ export class EpochCutoverWizardModal extends Modal {
         .setCta()
         .setDisabled(this.busy)
         .onClick(() => {
-          void this.run("正在生成并持久化加密草稿…", async () => {
+          void this.run("正在生成并持久化加密草稿…", async (sig) => {
             if (!this.newPw || this.newPw.length < 8)
               throw new Error("新口令至少 8 位字符");
             if (this.newPw !== this.confirmPw)
@@ -350,6 +375,23 @@ export class EpochCutoverWizardModal extends Modal {
             if (!this.stage1Saved)
               throw new Error("请先勾选确认离线备份与撤销范围");
             const session = this.requireSourceSession();
+            if (
+              !(await isAdmissionActive({
+                remote: this.deps.remote,
+                state: this.deps.state,
+                session,
+              }))
+            ) {
+              if (!this.c8BootstrapChecked)
+                throw new Error(
+                  "首次启用准入协议需先勾选确认 C8（其他客户端已升级或停用）"
+                );
+              await confirmAndBootstrapAdmission(
+                { remote: this.deps.remote, state: this.deps.state, session },
+                { signal: sig }
+              );
+              this.bootstrapActive = true;
+            }
             const prep = await prepareEpochCutover({
               remote: this.deps.remote,
               state: this.deps.state,
@@ -359,6 +401,7 @@ export class EpochCutoverWizardModal extends Modal {
               ...(this.deps.verifyLocalClean
                 ? { verifyLocalClean: this.deps.verifyLocalClean }
                 : {}),
+              signal: sig,
             });
             const loaded = await this.reloadDraft(
               this.newPw,
@@ -435,7 +478,7 @@ export class EpochCutoverWizardModal extends Modal {
           .setWarning()
           .setDisabled(this.busy)
           .onClick(() => {
-            void this.run("正在放弃未完成的切钥草稿…", async () => {
+            void this.run("正在放弃未完成的切钥草稿…", async (sig) => {
               const session = this.requireSourceSession();
               await abandonEpochCutover({
                 remote: this.deps.remote,
@@ -444,6 +487,7 @@ export class EpochCutoverWizardModal extends Modal {
                 password: this.pwUnlock,
                 secretKeyEncoded: this.skEInput,
                 reason: "用户在设置页显式放弃未完成切钥",
+                signal: sig,
               });
               this.stage = "done";
               this.statusLine =
@@ -510,40 +554,48 @@ export class EpochCutoverWizardModal extends Modal {
         .setCta()
         .setDisabled(this.busy)
         .onClick(() => {
-          void this.run("正在冻结并构建认证根（请勿关闭窗口）…", async () => {
-            if (!this.stage1Saved)
-              throw new Error("请先确认已离线保存阶段一密钥");
-            const session = this.requireSourceSession();
-            if (draft.phase !== "frozen") {
-              await freezeEpochCutover({
+          void this.run(
+            "正在冻结并构建认证根（请勿关闭窗口）…",
+            async (sig) => {
+              if (!this.stage1Saved)
+                throw new Error("请先确认已离线保存阶段一密钥");
+              const session = this.requireSourceSession();
+              if (draft.phase !== "frozen") {
+                await freezeEpochCutover({
+                  remote: this.deps.remote,
+                  state: this.deps.state,
+                  sourceSession: session,
+                  password: this.newPw,
+                  secretKeyEncoded: draft.secretKeyEncoded,
+                  ...(this.deps.verifyLocalClean
+                    ? { verifyLocalClean: this.deps.verifyLocalClean }
+                    : {}),
+                  signal: sig,
+                });
+              }
+              await buildEpochCutoverRoot({
                 remote: this.deps.remote,
                 state: this.deps.state,
                 sourceSession: session,
                 password: this.newPw,
                 secretKeyEncoded: draft.secretKeyEncoded,
-                ...(this.deps.verifyLocalClean
-                  ? { verifyLocalClean: this.deps.verifyLocalClean }
-                  : {}),
+                signal: sig,
               });
+              const loaded = await this.reloadDraft(
+                this.newPw,
+                draft.secretKeyEncoded
+              );
+              if (!loaded?.draft.finalCard)
+                throw new Error("根构建后未找到最终恢复卡");
+              this.draft = loaded.draft;
+              this.cardJson = JSON.stringify(this.draft.finalCard, null, 2);
+              this.fingerprint = (this.draft.rootRecordSha256 ?? "").slice(
+                0,
+                16
+              );
+              this.stage = "final-card";
             }
-            await buildEpochCutoverRoot({
-              remote: this.deps.remote,
-              state: this.deps.state,
-              sourceSession: session,
-              password: this.newPw,
-              secretKeyEncoded: draft.secretKeyEncoded,
-            });
-            const loaded = await this.reloadDraft(
-              this.newPw,
-              draft.secretKeyEncoded
-            );
-            if (!loaded?.draft.finalCard)
-              throw new Error("根构建后未找到最终恢复卡");
-            this.draft = loaded.draft;
-            this.cardJson = JSON.stringify(this.draft.finalCard, null, 2);
-            this.fingerprint = (this.draft.rootRecordSha256 ?? "").slice(0, 16);
-            this.stage = "final-card";
-          });
+          );
         })
     );
   }
@@ -662,7 +714,7 @@ export class EpochCutoverWizardModal extends Modal {
         .setWarning()
         .setDisabled(this.busy)
         .onClick(() => {
-          void this.run("正在提交 COMMITTING 并发送激活…", async () => {
+          void this.run("正在提交 COMMITTING 并发送激活…", async (sig) => {
             if (!this.c8Checked) throw new Error("请先勾选确认 C8 前置条件");
             const draft = this.draft;
             if (!draft) throw new Error("缺少草稿");
@@ -674,6 +726,7 @@ export class EpochCutoverWizardModal extends Modal {
               password: this.newPw,
               secretKeyEncoded: draft.secretKeyEncoded,
               confirmFinalCardBackedUp: true,
+              signal: sig,
             });
             const out = await sendEpochCutoverActivation({
               remote: this.deps.remote,
@@ -681,6 +734,7 @@ export class EpochCutoverWizardModal extends Modal {
               sourceSession: session,
               password: this.newPw,
               secretKeyEncoded: draft.secretKeyEncoded,
+              signal: sig,
             });
             this.stage = "done";
             await this.deps.onActivated(out.session);
@@ -715,7 +769,7 @@ export class EpochCutoverWizardModal extends Modal {
         .setCta()
         .setDisabled(this.busy)
         .onClick(() => {
-          void this.run("正在续传撤销激活…", async () => {
+          void this.run("正在续传撤销激活…", async (sig) => {
             let cardJson: string | undefined;
             if (this.skEInput) {
               const loaded = await this.reloadDraft(
@@ -737,6 +791,7 @@ export class EpochCutoverWizardModal extends Modal {
               ...(this.deps.getSession()
                 ? { oldSession: this.deps.getSession() as VaultSession }
                 : {}),
+              signal: sig,
             });
             if (!out.activated) throw new Error("撤销尚未完成激活，请稍后重试");
             this.stage = "done";
@@ -788,31 +843,38 @@ export class EpochJoinWizardModal extends Modal {
       const skEVal = this.skE || this.deps.secretKeyEncodedFromCard;
       const priorSession = this.deps.priorSession;
       const runTask = this.deps.runTask;
-      const res = await runTask(async () => {
+      await runTask(async (sig) => {
         const base = {
           engine,
           password: pw,
           ...(skEVal ? { secretKeyEncoded: skEVal } : {}),
           ...(priorSession ? { priorSession } : {}),
           ...(confirmDeletes ? { confirmDeletes: true } : {}),
+          signal: sig,
         };
-        try {
-          return await resumeEpochJoin(base);
-        } catch (err) {
-          if (err instanceof Error && err.name === "EpochJoinCorruptBoxError")
-            throw err;
-          return await joinEpoch(base);
+        const res = await (async () => {
+          try {
+            return await resumeEpochJoin(base);
+          } catch (err) {
+            if (
+              sig.aborted ||
+              (err instanceof Error && err.name === "EpochJoinCorruptBoxError")
+            )
+              throw err;
+            return await joinEpoch(base);
+          }
+        })();
+        if (res.status === "awaiting-delete-confirm") {
+          this.pendingDeletes = res.pendingDeletes;
+          this.status =
+            "对账暂停：以下重放删除需要人工确认后才继续（未确认前普通同步保持关闭）。";
+          return;
         }
-      });
-      if (res.status === "awaiting-delete-confirm") {
-        this.pendingDeletes = res.pendingDeletes;
-        this.status =
-          "对账暂停：以下重放删除需要人工确认后才继续（未确认前普通同步保持关闭）。";
-      } else {
+        if (sig.aborted) throw new Error("对账已中止，停止会话交接");
         this.completed = true;
         this.status = `纪元加入对账完成（本次拉取 ${res.pulledCommits} 个提交）。`;
         await this.deps.onCompleted();
-      }
+      });
     } catch (err) {
       this.status =
         err instanceof EpochJoinInProgressError
@@ -1080,15 +1142,18 @@ export class EpochSweepWizardModal extends Modal {
             try {
               const session = this.deps.getSession();
               if (!session) throw new Error("当前会话已锁定");
-              this.tx = await prepareEpochSweepPlan({
-                remote: this.deps.remote,
-                state: this.deps.state,
-                session,
-                retiredEpoch: opt.retiredEpoch,
-                ...(opt.retiredEpochId
-                  ? { retiredEpochId: opt.retiredEpochId }
-                  : {}),
-              });
+              this.tx = await this.deps.runTask((sig) =>
+                prepareEpochSweepPlan({
+                  remote: this.deps.remote,
+                  state: this.deps.state,
+                  session,
+                  retiredEpoch: opt.retiredEpoch,
+                  ...(opt.retiredEpochId
+                    ? { retiredEpochId: opt.retiredEpochId }
+                    : {}),
+                  signal: sig,
+                })
+              );
               this.showPrepareNew = false;
               this.reviewingNewPlan = true;
               this.status =
@@ -1145,12 +1210,13 @@ export class EpochSweepWizardModal extends Modal {
     this.status = "正在分批删除并逐批复查桶版本控制状态…";
     this.render();
     try {
-      await this.deps.runTask(async () => {
+      await this.deps.runTask(async (sig) => {
         this.tx = await runEpochSweep({
           remote: this.deps.remote,
           state: this.deps.state,
           session,
           planSha256,
+          signal: sig,
         });
       });
       this.showPrepareNew = false;
