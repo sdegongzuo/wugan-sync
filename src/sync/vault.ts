@@ -16,6 +16,10 @@ export type VaultSession = {
   protocolVersion?: 1 | 2;
   authKey?: CryptoKey;
   keyVersion?: number;
+  epoch?: number;
+  epochId?: string;
+  rootRecordKey?: string;
+  rootRecordSha256?: string;
 };
 const path = "wugan/vault.json";
 export const vaultMetaLogPath = "wugan/vault-meta.ndjson";

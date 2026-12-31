@@ -11,7 +11,8 @@ import {
   retiredRoot,
 } from "./devices";
 import type { SyncEngine } from "./engine";
-import { archiveFloor, archives, coversArchive } from "./gc-archive";
+import { gcArchivesRootFor } from "./epoch-ns";
+import { archiveFloor, coversArchive } from "./gc-archive";
 import { inventory } from "./gc-sweep";
 import { listHeadRefs, readHeads } from "./head-store";
 import { blobKey, heads, readCommit, required } from "./protocol";
@@ -80,7 +81,8 @@ async function collectPlan(
   const list = (prefix: string) => remote.list(prefix, { signal });
   const profiles = await list(devicesRoot);
   const retired = await list(retiredRoot);
-  const archived = await list(archives);
+  const archivesRoot = gcArchivesRootFor(session.epochId);
+  const archived = await list(archivesRoot);
   const headRefs = await listHeadRefs(e, { signal, legacy: "missing" });
   const headObjects = headRefs.map((ref) => ({
     key: ref.key,
@@ -300,7 +302,7 @@ async function collectPlan(
       ["wugan/blobs/", objects],
       [devicesRoot, profiles],
       [retiredRoot, retired],
-      [archives, archived],
+      [archivesRoot, archived],
     ]),
     storage,
     devices: [...removedDevices],

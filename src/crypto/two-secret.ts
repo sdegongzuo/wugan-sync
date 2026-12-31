@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { canonicalJson } from "../core/canonical";
 import {
   type KeyWrapV2Crypto,
   KeyWrapV2Crypto as KeyWrapV2CryptoSchema,
@@ -199,6 +200,112 @@ export async function verifyEntryMac(
   e: EntryMacFields & { mac: string }
 ): Promise<void> {
   await hmacVerify(authKey, entryMacBytes(genesisSha256Hex, e), e.mac);
+}
+
+export const WRAP_CHAIN_ORIGIN_TEXT = "wugan-wrap-log-chain-v1";
+export async function wrapChainOriginHex(): Promise<string> {
+  return sha256(utf8(WRAP_CHAIN_ORIGIN_TEXT));
+}
+export async function advanceWrapChain(
+  prevHex: string,
+  rawLineBytes: Bytes
+): Promise<string> {
+  return sha256(concat(unhex(prevHex), rawLineBytes, Uint8Array.of(0x0a)));
+}
+function unhex(hex: string): Bytes {
+  if (!/^[a-f0-9]{64}$/.test(hex)) throw new Error("Invalid chain hash");
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++)
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+export type EntryMacV2Fields = EntryMacFields & {
+  kind: "rewrap" | "epoch-rotate";
+  epoch: number;
+  epochId: string;
+  genesisSha256: string;
+  prevChainSha256: string;
+  rootRecordKey?: string | null;
+  rootRecordSha256?: string | null;
+};
+
+export function entryMacV2Payload(e: EntryMacV2Fields): Bytes {
+  if (e.kind === "epoch-rotate") {
+    if (!e.rootRecordKey || !e.rootRecordSha256)
+      throw new Error("epoch-rotate 缺少 rootRecord 绑定");
+  } else if (e.rootRecordKey != null || e.rootRecordSha256 != null) {
+    throw new Error("rewrap 行不得携带 rootRecord 字段");
+  }
+  if (!Number.isSafeInteger(e.epoch) || e.epoch < 1)
+    throw new Error("Invalid epoch");
+  const payload = {
+    crypto: cryptoTuple(e.crypto),
+    epoch: e.epoch,
+    epochId: e.epochId,
+    genesisSha256: e.genesisSha256,
+    keyVersion: e.keyVersion,
+    kind: e.kind,
+    opId: e.opId,
+    recoveryWrap: recTuple(e.recoveryWrap),
+    rootRecordKey: e.kind === "epoch-rotate" ? e.rootRecordKey : null,
+    rootRecordSha256: e.kind === "epoch-rotate" ? e.rootRecordSha256 : null,
+    updatedAtMs: e.updatedAtMs,
+    updatedByDeviceId: e.updatedByDeviceId,
+    vaultId: e.vaultId,
+    prevChainSha256: e.prevChainSha256,
+  };
+  return utf8(canonicalJson(payload));
+}
+
+export async function computeEntryPrevMacV2(
+  oldAuthKey: CryptoKey,
+  e: EntryMacV2Fields
+): Promise<string> {
+  if (e.kind !== "epoch-rotate") throw new Error("prevMac 仅允许 epoch-rotate");
+  return hmacB64(
+    oldAuthKey,
+    concat(utf8("wugan-wrap-prev-mac-v2\0"), entryMacV2Payload(e))
+  );
+}
+
+export async function verifyEntryPrevMacV2(
+  oldAuthKey: CryptoKey,
+  e: EntryMacV2Fields & { prevMac: string }
+): Promise<void> {
+  if (e.kind !== "epoch-rotate") throw new Error("prevMac 仅允许 epoch-rotate");
+  await hmacVerify(
+    oldAuthKey,
+    concat(utf8("wugan-wrap-prev-mac-v2\0"), entryMacV2Payload(e)),
+    e.prevMac
+  );
+}
+
+export async function computeEntryMacV2(
+  authKey: CryptoKey,
+  e: EntryMacV2Fields & { prevMac?: string }
+): Promise<string> {
+  const body = entryMacV2Payload(e);
+  if (e.kind === "epoch-rotate") {
+    if (!e.prevMac) throw new Error("epoch-rotate 缺少 prevMac");
+    const prevRaw = unb64(e.prevMac);
+    if (prevRaw.length !== 32 || b64(prevRaw) !== e.prevMac)
+      throw new Error("Invalid prevMac encoding");
+    return hmacB64(authKey, concat(utf8("wugan-wrap-mac-v2\0"), body, prevRaw));
+  }
+  if (e.prevMac !== undefined) throw new Error("rewrap 不得携带 prevMac");
+  return hmacB64(authKey, concat(utf8("wugan-wrap-rewrap-mac-v2\0"), body));
+}
+
+export async function verifyEntryMacV2(
+  authKey: CryptoKey,
+  e: EntryMacV2Fields & { mac: string; prevMac?: string }
+): Promise<void> {
+  const expected = await computeEntryMacV2(authKey, e);
+  const a = unb64(expected);
+  const b = unb64(e.mac);
+  if (a.length !== b.length || !a.every((v, i) => v === b[i]))
+    throw new Error("密钥记录认证失败（HMAC 不匹配），拒绝信任远端元数据");
 }
 
 export async function effectiveWrapSha256(

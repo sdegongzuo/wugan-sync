@@ -141,8 +141,10 @@ export function requestRetryPolicy(
   if (["GET", "HEAD", "PROPFIND"].includes(method)) return "read";
   if (
     method === "PUT" &&
-    (/^wugan\/blobs\/[a-f0-9]{64}$/.test(key) ||
-      /^wugan\/snapshots\/[^/]+-[a-f0-9]{64}\.json\.gz\.enc$/.test(key))
+    (/^wugan\/(e\/[a-zA-Z0-9_-]{1,128}\/)?blobs\/[a-f0-9]{64}$/.test(key) ||
+      /^wugan\/(e\/[a-zA-Z0-9_-]{1,128}\/)?snapshots\/[^/]+-[a-f0-9]{64}\.json\.gz\.enc$/.test(
+        key
+      ))
   )
     return "content";
   if (append) return "append";

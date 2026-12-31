@@ -20,6 +20,8 @@ export const SafeIdV2 = v.pipe(
 );
 
 const positiveInt = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
+const hashHex = v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/));
+const objectKeyPath = v.pipe(v.string(), v.minLength(1), v.maxLength(512));
 
 export const IterationsV2 = v.pipe(
   v.number(),
@@ -75,5 +77,52 @@ export const KeyWrapV2Entry = v.strictObject({
   opId: SafeIdV2,
   updatedAtMs: positiveInt,
   updatedByDeviceId: SafeIdV2,
+  macV: v.optional(v.literal(2)),
+  kind: v.optional(v.picklist(["rewrap", "epoch-rotate"])),
+  epoch: v.optional(positiveInt),
+  epochId: v.optional(SafeIdV2),
+  prevChainSha256: v.optional(hashHex),
+  prevMac: v.optional(base64(32)),
+  rootRecordKey: v.optional(objectKeyPath),
+  rootRecordSha256: v.optional(hashHex),
 });
 export type KeyWrapV2Entry = v.InferOutput<typeof KeyWrapV2Entry>;
+
+export const EpochRootRecord = v.strictObject({
+  formatVersion: v.literal(1),
+  vaultId: SafeIdV2,
+  epoch: v.pipe(positiveInt, v.minValue(2)),
+  epochId: SafeIdV2,
+  rotationId: SafeIdV2,
+  genesisSha256: hashHex,
+  fromEpoch: positiveInt,
+  fromEpochId: v.nullable(SafeIdV2),
+  sourceWrapKeyVersion: positiveInt,
+  sourceWrapLogSha256: hashHex,
+  frozenFrontier: v.record(
+    SafeIdV2,
+    v.pipe(v.number(), v.safeInteger(), v.minValue(0))
+  ),
+  snapshotKey: objectKeyPath,
+  snapshotSha256: hashHex,
+  initialCommitKey: objectKeyPath,
+  initialCommitSha256: hashHex,
+  filesManifestSha256: hashHex,
+  fileCount: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
+  createdAtMs: positiveInt,
+  createdByDeviceId: SafeIdV2,
+  authTag: base64(32),
+});
+export type EpochRootRecord = v.InferOutput<typeof EpochRootRecord>;
+
+export const EpochRecoveryCard = v.strictObject({
+  v: v.literal(1),
+  vaultId: SafeIdV2,
+  epoch: v.pipe(positiveInt, v.minValue(2)),
+  epochId: SafeIdV2,
+  genesisSha256: hashHex,
+  rootRecordKey: objectKeyPath,
+  rootRecordSha256: hashHex,
+  secretKeyEncoded: v.pipe(v.string(), v.minLength(1), v.maxLength(256)),
+});
+export type EpochRecoveryCard = v.InferOutput<typeof EpochRecoveryCard>;

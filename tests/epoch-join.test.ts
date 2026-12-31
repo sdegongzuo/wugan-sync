@@ -1,0 +1,762 @@
+import { describe, expect, it } from "vitest";
+import type { ConflictEntry, Op } from "../src/core/schema";
+import type { Bytes } from "../src/crypto/bytes";
+import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { StateStore } from "../src/local/state-store";
+import { FakeRemoteStore } from "../src/remote/fake-store";
+import {
+  confirmAndBootstrapAdmission,
+  readAdmission,
+} from "../src/sync/admission-io";
+import { type Disk, SyncEngine } from "../src/sync/engine";
+import {
+  EpochJoinCorruptBoxError,
+  EpochJoinInProgressError,
+  joinEpoch,
+  readEpochJoinTx,
+  resumeEpochJoin,
+} from "../src/sync/engine-join";
+import {
+  buildEpochCutoverRoot,
+  CUTOVER_BOX_META_KEY,
+  confirmEpochCutoverFinalCard,
+  enterEpochCutoverCommitting,
+  freezeEpochCutover,
+  prepareEpochCutover,
+  sendEpochCutoverActivation,
+} from "../src/sync/epoch-cutover";
+import {
+  EPOCH_JOIN_BOX_META_KEY,
+  EPOCH_JOIN_MARKER_META_KEY,
+  EPOCH_JOIN_RECEIPTS_META_KEY,
+  type EpochJoinReceiptsMap,
+  RETAINED_UNRECOVERED_META_KEY,
+} from "../src/sync/epoch-join-guard";
+import {
+  resume as outboxResume,
+  publish,
+  publishMany,
+} from "../src/sync/outbox";
+import {
+  commitPreparedVaultV2,
+  prepareVaultV2Draft,
+  unlockVaultV2,
+} from "../src/sync/vault-v2";
+
+function ossRemote() {
+  const r = Object.assign(new FakeRemoteStore(), {
+    supportsAppendObject: true,
+    supportsHeadLog: true,
+  });
+  (
+    r as unknown as { bucketVersioning: () => Promise<"disabled"> }
+  ).bucketVersioning = async () => "disabled";
+  return r;
+}
+
+function memDisk(initial?: [string, string][]) {
+  const files = new Map<string, { data: Bytes; mtimeMs: number }>();
+  if (initial)
+    for (const [p, t] of initial)
+      files.set(p, { data: utf8(t), mtimeMs: 1000 });
+  const hooks: { beforeApply?: (op: Op) => Promise<void> } = {};
+  return {
+    files,
+    hooks,
+    ignored: (p: string) => p.startsWith(".obsidian/"),
+    exceedsLimit: (_s: number, _p?: string) => false,
+    size: async (p: string) => files.get(p)?.data.length ?? null,
+    list: () =>
+      [...files.entries()].map(([path, v]) => ({
+        path,
+        size: v.data.length,
+        mtimeMs: v.mtimeMs,
+      })),
+    assertOutboundAllowed: () => {},
+    async read(p: string) {
+      return files.get(p) ?? null;
+    },
+    async apply(op: Op, content?: Bytes, expected?: string | null) {
+      if (expected !== undefined) {
+        const cur = files.get(op.kind === "rename" ? op.to : op.path);
+        const curSha = cur ? await sha256(cur.data) : null;
+        if (curSha !== expected) throw new Error("Local file changed");
+      }
+      await hooks.beforeApply?.(op);
+      if (op.kind === "delete") files.delete(op.path);
+      else if (op.kind === "rename") {
+        const f = files.get(op.from);
+        if (f) {
+          files.delete(op.from);
+          files.set(op.to, f);
+        }
+      } else if (content) {
+        files.set(op.path, { data: content, mtimeMs: op.mtimeMs });
+      }
+    },
+  };
+}
+
+function conflictsPathsHas(st: StateStore, p: string) {
+  return st.getConflicts().some((c) => c.path === p);
+}
+
+function txt(d: ReturnType<typeof memDisk>, p: string) {
+  const f = d.files.get(p);
+  return f ? decode(f.data) : null;
+}
+
+async function pushLocal(
+  v: { engine: SyncEngine; disk: ReturnType<typeof memDisk> },
+  p: string,
+  text: string,
+  mtime: number
+) {
+  const data = utf8(text);
+  v.disk.files.set(p, { data, mtimeMs: mtime });
+  await v.engine.push(p, data, mtime);
+}
+
+async function pushB(
+  B: { engB: SyncEngine; diskB: ReturnType<typeof memDisk> },
+  p: string,
+  text: string,
+  mtime: number
+) {
+  const data = utf8(text);
+  B.diskB.files.set(p, { data, mtimeMs: mtime });
+  await B.engB.push(p, data, mtime);
+}
+
+async function createE1Vault(oldPw = "pw-e1") {
+  const remote = ossRemote();
+  const dbId = `join-e1-${crypto.randomUUID()}`;
+  const st = await StateStore.open(dbId);
+  await prepareVaultV2Draft({
+    state: st,
+    password: oldPw,
+    updateMode: "oss-append-log",
+  });
+  const out = await commitPreparedVaultV2({
+    remote,
+    state: st,
+    password: oldPw,
+  });
+  const session = out.session;
+  await confirmAndBootstrapAdmission({ remote, state: st, session });
+  const disk = memDisk();
+  const engine = await SyncEngine.open(
+    remote,
+    st,
+    session,
+    disk as unknown as Disk,
+    false
+  );
+  return { remote, st, dbId, session, engine, disk, oldPw };
+}
+
+async function activateE2(
+  v: Awaited<ReturnType<typeof createE1Vault>>,
+  newPw = "pw-e2-new"
+) {
+  const prep = await prepareEpochCutover({
+    remote: v.remote,
+    state: v.st,
+    session: v.session,
+    newPassword: newPw,
+    stage1SecretsConfirmed: true,
+  });
+  await freezeEpochCutover({
+    remote: v.remote,
+    state: v.st,
+    sourceSession: v.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  const rb = await buildEpochCutoverRoot({
+    remote: v.remote,
+    state: v.st,
+    sourceSession: v.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  await confirmEpochCutoverFinalCard({
+    state: v.st,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+    confirmedByUser: true,
+  });
+  await enterEpochCutoverCommitting({
+    remote: v.remote,
+    state: v.st,
+    sourceSession: v.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+    confirmFinalCardBackedUp: true,
+  });
+  const act = await sendEpochCutoverActivation({
+    remote: v.remote,
+    state: v.st,
+    sourceSession: v.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  return { act, skE: prep.secretKeyEncoded, finalCardJson: rb.finalCardJson };
+}
+
+async function openDeviceB(
+  remote: FakeRemoteStore,
+  cardJson: string,
+  newPw: string
+) {
+  const stB = await StateStore.open(`join-b-${crypto.randomUUID()}`);
+  const u = await unlockVaultV2({
+    remote,
+    state: stB,
+    password: newPw,
+    recoveryCard: cardJson,
+  });
+  const diskB = memDisk();
+  const engB = await SyncEngine.open(
+    remote,
+    stB,
+    u.session,
+    diskB as unknown as Disk,
+    false
+  );
+  await engB.pull();
+  return { stB, diskB, engB, sessionB: u.session };
+}
+
+describe("joinEpoch 三方对账与单事务恢复", () => {
+  it("覆盖三方表全部分支、固定 rFrontier/baseR 重放、纯新纪元基线与完成清理", async () => {
+    const v = await createE1Vault("pw-e1-main");
+    await pushLocal(v, "clean.md", "same", 1000);
+    await pushLocal(v, "remote-mod.md", "v1", 1001);
+    await pushLocal(v, "local-edit.md", "p-local-edit", 1002);
+    await pushLocal(v, "merge.md", "l1\nl2\nl3\n", 1003);
+    await pushLocal(v, "conflict.md", "base text", 1004);
+    await pushLocal(v, "del-clean.md", "to-delete", 1005);
+    await pushLocal(v, "del-vs-r.md", "d-old", 1006);
+    await pushLocal(v, "rdel-clean.md", "remote-del-clean", 1007);
+    await pushLocal(v, "rdel-mod.md", "rdm-old", 1008);
+    const oldDev = v.engine.deviceId;
+
+    const { act, skE, finalCardJson } = await activateE2(v);
+    const B = await openDeviceB(v.remote, finalCardJson, "pw-e2-new");
+    await pushB(B, "from-b-new.md", "B joined before A", 2000);
+    await pushB(B, "remote-mod.md", "v2-by-B", 2001);
+    await pushB(B, "merge.md", "l1\nl2\nl3-remote\n", 2002);
+    await pushB(B, "conflict.md", "remote conflicting version", 2003);
+    await pushB(B, "collision-new.md", "B remote collision R", 20035);
+    await pushB(B, "del-vs-r.md", "d-new-by-B", 2004);
+    await B.engB.change({ kind: "delete", path: "rdel-clean.md" });
+    await B.engB.change({ kind: "delete", path: "rdel-mod.md" });
+    B.diskB.files.delete("rdel-clean.md");
+    B.diskB.files.delete("rdel-mod.md");
+
+    v.disk.files.set("local-edit.md", {
+      data: utf8("local-l-changed"),
+      mtimeMs: 3001,
+    });
+    v.disk.files.set("merge.md", {
+      data: utf8("l1-local\nl2\nl3\n"),
+      mtimeMs: 3002,
+    });
+    v.disk.files.set("conflict.md", {
+      data: utf8("local conflicting L"),
+      mtimeMs: 3003,
+    });
+    v.disk.files.set("local-new.md", {
+      data: utf8("brand new local"),
+      mtimeMs: 3004,
+    });
+    v.disk.files.set("collision-new.md", {
+      data: utf8("local collision"),
+      mtimeMs: 3005,
+    });
+    v.disk.files.delete("del-clean.md");
+    v.disk.files.delete("del-vs-r.md");
+    v.disk.files.set("rdel-mod.md", {
+      data: utf8("rdm-local-mod"),
+      mtimeMs: 3006,
+    });
+    await v.st.commit({
+      scopeSkipped: { "scope-skip.md": { materializedSha256: null } },
+    });
+
+    const engA2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const res = await joinEpoch({
+      engine: engA2,
+      password: "pw-e2-new",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+    });
+    expect(res.status).toBe("completed");
+
+    expect(await v.st.getMeta(EPOCH_JOIN_MARKER_META_KEY)).toBeUndefined();
+    expect(await v.st.getMeta(EPOCH_JOIN_BOX_META_KEY)).toBeUndefined();
+    expect(await v.st.getMeta(CUTOVER_BOX_META_KEY)).toBeUndefined();
+    expect(await v.st.getMeta("epochCutoverGuard")).toBeUndefined();
+
+    const seenAfter = (await v.st.getSeen()) ?? {};
+    expect(seenAfter[oldDev]).toBeUndefined();
+    expect(await v.st.deviceId()).toBe(engA2.deviceId);
+    for (const row of v.st.files.values())
+      expect(row.blob.epochId).toBe(act.session.epochId);
+    expect(v.st.files.has("scope-skip.md")).toBe(false);
+    expect(await v.st.getScopeSkipped()).toHaveProperty("scope-skip.md");
+
+    expect(txt(v.disk, "clean.md")).toBe("same");
+    expect(txt(v.disk, "remote-mod.md")).toBe("v2-by-B");
+    expect(txt(v.disk, "from-b-new.md")).toBe("B joined before A");
+    expect(txt(v.disk, "local-edit.md")).toBe("local-l-changed");
+    expect(txt(v.disk, "merge.md")).toBe("l1-local\nl2\nl3-remote\n");
+    expect(txt(v.disk, "conflict.md")).toBe("local conflicting L");
+    expect(txt(v.disk, "collision-new.md")).toBe("local collision");
+    expect(conflictsPathsHas(v.st, "collision-new.md")).toBe(true);
+    expect(txt(v.disk, "local-new.md")).toBe("brand new local");
+    expect(txt(v.disk, "del-clean.md")).toBeNull();
+    expect(txt(v.disk, "del-vs-r.md")).toBe("d-new-by-B");
+    expect(txt(v.disk, "rdel-clean.md")).toBeNull();
+    expect(txt(v.disk, "rdel-mod.md")).toBe("rdm-local-mod");
+
+    const conflicts = v.st.getConflicts();
+    expect(
+      conflicts.some((c) => c.path === "conflict.md" && c.mode === "local-held")
+    ).toBe(true);
+    for (const c of conflicts) {
+      expect(c.baseBlob).toBeUndefined();
+      expect(c.current.blob).toBeUndefined();
+      expect(
+        c.other.inlineBase64 || c.other.blob?.epochId === act.session.epochId
+      ).toBeTruthy();
+    }
+    expect(
+      [...v.disk.files.keys()].some(
+        (k) =>
+          k.startsWith("conflict (冲突") &&
+          txt(v.disk, k) === "local conflicting L"
+      )
+    ).toBe(true);
+
+    await B.engB.pull();
+    expect(txt(B.diskB, "local-edit.md")).toBe("local-l-changed");
+    expect(txt(B.diskB, "merge.md")).toBe("l1-local\nl2\nl3-remote\n");
+    expect(txt(B.diskB, "local-new.md")).toBe("brand new local");
+    expect(txt(B.diskB, "collision-new.md")).toBe("B remote collision R");
+    expect(txt(B.diskB, "del-clean.md")).toBeNull();
+    expect(txt(B.diskB, "rdel-mod.md")).toBe("rdm-local-mod");
+
+    const seqBefore = (await v.st.getSeen())?.[engA2.deviceId] ?? 0;
+    await engA2.push("after-join.md", utf8("after join push"), 4000);
+    const admAfterPush = await readAdmission({
+      remote: v.remote,
+      state: v.st,
+      session: act.session,
+    });
+    expect(admAfterPush.state.admittedSeq[engA2.deviceId]).toBe(seqBefore + 1);
+    B.stB.close();
+  }, 120_000);
+
+  it("冲突与不可恢复冲突保全：inline 化旧冲突、unresolvedConflictsRaw 迁移 retainedUnrecoveredConflicts 并防覆盖", async () => {
+    const v = await createE1Vault("pw-e1-conf");
+    await pushLocal(v, "keep-held.md", "base-held", 1000);
+    await pushLocal(v, "unrec.md", "orig-unrec", 1001);
+    const { act, skE, finalCardJson } = await activateE2(v, "pw-e2-conf");
+
+    // 构造两个旧纪元冲突：一个可读完整保全，一个 other.blob 已永久丢失
+    const keepBaseBlob = v.st.files.get("keep-held.md")?.blob;
+    if (!keepBaseBlob) throw new Error("missing baseline");
+    const goodEntry: ConflictEntry = {
+      id: "good-held-1",
+      path: "keep-held.md",
+      kind: "edit",
+      mode: "local-held",
+      baseBlob: keepBaseBlob,
+      current: {
+        deviceId: v.engine.deviceId,
+        createdAtMs: 5001,
+        plainSha256: await sha256(utf8("held-local-version")),
+        plainSize: 18,
+      },
+      other: {
+        blob: keepBaseBlob,
+        deviceId: v.engine.deviceId,
+        seq: 1,
+        createdAtMs: 1000,
+        plainSha256: keepBaseBlob.plainSha256,
+        plainSize: keepBaseBlob.plainSize,
+      },
+      detectedAtMs: 5100,
+    };
+    // current 指向磁盘本地文件（内容 held-local-version 放在盘上）
+    v.disk.files.set("keep-held.md", {
+      data: utf8("held-local-version"),
+      mtimeMs: 5001,
+    });
+    const missingHash = "0".repeat(64);
+    const missingSha = "1".repeat(64);
+    const badEntry: ConflictEntry = {
+      id: "bad-unrec-1",
+      path: "unrec.md",
+      kind: "edit",
+      mode: "local-held",
+      current: {
+        inlineBase64: btoa("local-preserve-raw"),
+        deviceId: v.engine.deviceId,
+        createdAtMs: 5200,
+        plainSha256: await sha256(utf8("local-preserve-raw")),
+        plainSize: 18,
+      },
+      other: {
+        blob: {
+          kind: "single",
+          blobId: missingHash,
+          plainSha256: missingSha,
+          plainSize: 99,
+          cipherSize: 133,
+        },
+        deviceId: "other-dev",
+        seq: 3,
+        createdAtMs: 5201,
+        plainSha256: missingSha,
+        plainSize: 99,
+      },
+      detectedAtMs: 5202,
+    };
+    await v.st.commit({ conflicts: [goodEntry, badEntry] });
+
+    // B 在新纪元推一个修改 unrec.md 的 commit：A join 后 pull 必须被 retainedUnrecoveredConflicts 拦截
+    const B = await openDeviceB(v.remote, finalCardJson, "pw-e2-conf");
+    await pushB(B, "unrec.md", "remote new unrec content", 6000);
+
+    const engA2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const res = await joinEpoch({
+      engine: engA2,
+      password: "pw-e2-conf",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+    });
+    expect(res.status).toBe("completed");
+
+    const kept = v.st.getConflicts().find((c) => c.id === "good-held-1");
+    expect(kept).toBeTruthy();
+    expect(kept?.baseBlob).toBeUndefined();
+    expect(kept?.current.blob).toBeUndefined();
+    expect(kept?.other.blob).toBeUndefined();
+    expect(kept?.other.inlineBase64).toBeTruthy();
+    expect(kept?.baseVersion?.inlineBase64).toBeTruthy();
+    // 不可恢复的 badEntry 绝不写入新纪元 state.conflicts
+    expect(v.st.getConflicts().some((c) => c.id === "bad-unrec-1")).toBe(false);
+    // 已迁移到独立持久人工恢复记录
+    const retained = await v.st.getMeta<
+      { path: string; rawEntries: string[] }[]
+    >(RETAINED_UNRECOVERED_META_KEY);
+    expect(
+      retained?.some((r) => r.path === "unrec.md" && r.rawEntries.length > 0)
+    ).toBe(true);
+    // 普通 pull 不覆盖 unrec.md 本地磁盘文件（当前盘上不是 remote new unrec content）
+    expect(txt(v.disk, "unrec.md")).toBe("orig-unrec");
+    // 也不覆盖 keep-held.md（local-held 保护）
+    expect(txt(v.disk, "keep-held.md")).toBe("held-local-version");
+    B.stB.close();
+  }, 120_000);
+
+  it("join 期间普通 pull/push/resume 与 assertResettable 全部拒绝，permit 内重放正常执行", async () => {
+    const v = await createE1Vault("pw-e1-guard");
+    await pushLocal(v, "guard-local.md", "g0", 1000);
+    await pushLocal(v, "guard-disk-clean.md", "clean-old", 1001);
+    const { act, skE } = await activateE2(v, "pw-e2-guard");
+    v.disk.files.set("guard-local.md", {
+      data: utf8("g-local-changed"),
+      mtimeMs: 2000,
+    });
+
+    const engA2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    let checkedInside = false;
+    const origCommitEpochJoin = v.st.commitEpochJoin.bind(v.st);
+    v.st.commitEpochJoin = async (args) => {
+      await origCommitEpochJoin(args);
+      if (!checkedInside) {
+        checkedInside = true;
+        await expect(engA2.pull()).rejects.toBeInstanceOf(
+          EpochJoinInProgressError
+        );
+        await expect(
+          publish(engA2, {
+            path: "guard-local.md",
+            data: utf8("nope"),
+            mtimeMs: 1,
+          })
+        ).rejects.toBeInstanceOf(EpochJoinInProgressError);
+        await expect(
+          publishMany(engA2, [
+            { path: "guard-local.md", data: utf8("nope"), mtimeMs: 1 },
+          ])
+        ).rejects.toBeInstanceOf(EpochJoinInProgressError);
+        await expect(outboxResume(engA2)).rejects.toBeInstanceOf(
+          EpochJoinInProgressError
+        );
+        await expect(
+          engA2.push("other.md", utf8("x"), Date.now())
+        ).rejects.toThrow();
+        await expect(engA2.recover()).rejects.toThrow();
+        await expect(v.st.assertResettable()).rejects.toThrow(/纪元加入/);
+      }
+    };
+    const res = await joinEpoch({
+      engine: engA2,
+      password: "pw-e2-guard",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+    });
+    expect(res.status).toBe("completed");
+    expect(checkedInside).toBe(true);
+    expect(txt(v.disk, "guard-local.md")).toBe("g-local-changed");
+    expect(txt(v.disk, "guard-disk-clean.md")).toBe("clean-old");
+  }, 120_000);
+
+  it("批量删除待确认时整个 join 挂起且保留 marker，用户确认 confirmDeletes 后续跑完成", async () => {
+    const v = await createE1Vault("pw-e1-bulk");
+    for (let i = 0; i < 20; i++)
+      await pushLocal(v, `bulk/f${i}.md`, `body ${i}`, 1000 + i);
+    const { act, skE } = await activateE2(v, "pw-e2-bulk");
+    // 本地删除其中 6 个（6*5=30 > total 26，触发 bulkGuard）
+    for (let i = 0; i < 6; i++) v.disk.files.delete(`bulk/f${i}.md`);
+
+    const engA2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    engA2.bulkGuard = async () => "pause";
+    const r1 = await joinEpoch({
+      engine: engA2,
+      password: "pw-e2-bulk",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+    });
+    expect(r1.status).toBe("awaiting-delete-confirm");
+    if (r1.status !== "awaiting-delete-confirm")
+      throw new Error("expected awaiting");
+    expect(r1.pendingDeletes.length).toBe(6);
+    // 未完成时 marker 保留、盒保留、远端仍保留这 6 个文件
+    expect(await v.st.getMeta(EPOCH_JOIN_MARKER_META_KEY)).toBeTruthy();
+    await expect(engA2.pull()).rejects.toBeInstanceOf(EpochJoinInProgressError);
+
+    // 不带 confirmDeletes 重入仍挂起（绝不因 tx.awaitingDeleteConfirm 自动放行）
+    engA2.bulkGuard = async () => "pause";
+    const r2 = await resumeEpochJoin({
+      engine: engA2,
+      password: "pw-e2-bulk",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+    });
+    expect(r2.status).toBe("awaiting-delete-confirm");
+
+    const r3 = await resumeEpochJoin({
+      engine: engA2,
+      password: "pw-e2-bulk",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+      confirmDeletes: true,
+    });
+    expect(r3.status).toBe("completed");
+    expect(await v.st.getMeta(EPOCH_JOIN_MARKER_META_KEY)).toBeUndefined();
+    expect(v.st.files.has("bulk/f0.md")).toBe(false);
+  }, 120_000);
+
+  it("断电边界：commit 已落账（收据已写）但路径 stage 仍为 replay-queued 时断电，重启凭收据不重复提交", async () => {
+    const v = await createE1Vault("pw-e1-crash");
+    await pushLocal(v, "p1.md", "p1", 1000);
+    await pushLocal(v, "p2.md", "p2", 1001);
+    const { act, skE } = await activateE2(v, "pw-e2-crash");
+    v.disk.files.set("p1.md", { data: utf8("p1-local-new"), mtimeMs: 2001 });
+    v.disk.files.set("p2.md", { data: utf8("p2-local-new"), mtimeMs: 2002 });
+
+    // 拦截 writeEpochJoinBoxMarker：在 p1.md 已 admit 落账（receipts 出现）之后第一次写盒时模拟断电
+    let armed = false;
+    let crashed = false;
+    const origBoxWrite = v.st.writeEpochJoinBoxMarker.bind(v.st);
+    const origCommit = v.st.commit.bind(v.st);
+    v.st.commit = async (batch) => {
+      await origCommit(batch);
+      if (batch.metaPut?.[EPOCH_JOIN_RECEIPTS_META_KEY]) armed = true;
+    };
+    v.st.writeEpochJoinBoxMarker = async (args) => {
+      if (armed && !crashed) {
+        crashed = true;
+        throw new Error(
+          "simulated power loss after admit settle before done stage"
+        );
+      }
+      return origBoxWrite(args);
+    };
+
+    const engA2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    await expect(
+      joinEpoch({
+        engine: engA2,
+        password: "pw-e2-crash",
+        secretKeyEncoded: skE,
+        priorSession: v.session,
+      })
+    ).rejects.toThrow("simulated power loss");
+    expect(crashed).toBe(true);
+    // 此时 marker/盒仍在，普通同步拒绝
+    await expect(engA2.pull()).rejects.toBeInstanceOf(EpochJoinInProgressError);
+    const receiptsBefore = await v.st.getMeta<EpochJoinReceiptsMap>(
+      EPOCH_JOIN_RECEIPTS_META_KEY
+    );
+    const txCountBefore = Object.keys(
+      Object.values(receiptsBefore ?? {})[0] ?? {}
+    ).length;
+    expect(txCountBefore).toBe(1);
+
+    // 模拟进程重启：同一 DB 重新 open 新 StateStore 实例
+    const stReopen = await StateStore.open(v.dbId);
+    const engReopen = await SyncEngine.open(
+      v.remote,
+      stReopen,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const rec = await resumeEpochJoin({
+      engine: engReopen,
+      password: "pw-e2-crash",
+      secretKeyEncoded: skE,
+      priorSession: v.session,
+    });
+    expect(rec.status).toBe("completed");
+
+    const txAfter = await readEpochJoinTx({
+      state: stReopen,
+      password: "pw-e2-crash",
+      secretKeyEncoded: skE,
+    });
+    expect(txAfter).toBeNull(); // 完成后盒已删除
+    const receiptsAfter = await stReopen.getMeta<EpochJoinReceiptsMap>(
+      EPOCH_JOIN_RECEIPTS_META_KEY
+    );
+    const txId = Object.keys(receiptsAfter ?? {})[0];
+    const receiptsForTx = Object.keys(receiptsAfter?.[txId] ?? {});
+    // p1 没有产生第二个重复 commit；只有 p2 新增一个 commit（总 2 条 join 收据）
+    expect(receiptsForTx.length).toBe(2);
+    const adm = await readAdmission({
+      remote: v.remote,
+      state: stReopen,
+      session: act.session,
+    });
+    // 根初始 commit seq=1，加两条重放 commit seq=2,3；若重复提交 p1 会升到 4
+    expect(adm.state.admittedSeq[engReopen.deviceId]).toBe(3);
+    stReopen.close();
+  }, 120_000);
+
+  it("盒与 marker 缺一、哈希不符、篡改密文一律 fail-closed，绝不猜测恢复", async () => {
+    const v = await createE1Vault("pw-e1-tamper");
+    await pushLocal(v, "t.md", "t0", 1000);
+    await pushLocal(v, "t-clean-dl.md", "t-clean0", 1001);
+    const { act, skE } = await activateE2(v, "pw-e2-tamper");
+    v.disk.files.set("t.md", { data: utf8("t-local"), mtimeMs: 2000 });
+    // 强制让 join 停在挂起状态以保留盒和 marker
+    const engA2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      act.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    engA2.bulkGuard = async () => "pause";
+    // 在第一次上传重放 commit 时中断，确保盒与 marker 已写入但事务未完成
+    let injected = false;
+    const origPut = v.remote.put.bind(v.remote);
+    v.remote.put = async (key, body, ct, opts) => {
+      if (!injected && key.includes("/commits/")) {
+        injected = true;
+        throw new Error("abort-join-midway");
+      }
+      return origPut(key, body, ct, opts);
+    };
+    await expect(
+      joinEpoch({
+        engine: engA2,
+        password: "pw-e2-tamper",
+        secretKeyEncoded: skE,
+        priorSession: v.session,
+      })
+    ).rejects.toThrow();
+    expect(injected).toBe(true);
+    v.remote.put = origPut;
+
+    const box = await v.st.getMeta<{ data: Uint8Array }>(
+      EPOCH_JOIN_BOX_META_KEY
+    );
+    expect(box).toBeTruthy();
+    // 1. 篡改盒密文字节但 marker 不变 → 哈希绑定拒绝
+    if (!box) throw new Error("box missing");
+    const tampered = {
+      ...(box as Record<string, unknown>),
+      data: new Uint8Array(box.data.length),
+    };
+    (tampered.data as Uint8Array).fill(7);
+    await v.st.commit({ metaPut: { [EPOCH_JOIN_BOX_META_KEY]: tampered } });
+    await expect(
+      resumeEpochJoin({
+        engine: engA2,
+        password: "pw-e2-tamper",
+        secretKeyEncoded: skE,
+      })
+    ).rejects.toBeInstanceOf(EpochJoinCorruptBoxError);
+
+    // 2. 删掉 marker 留下孤儿盒 → fail-closed
+    await v.st.commit({ metaDelete: [EPOCH_JOIN_MARKER_META_KEY] });
+    await expect(
+      resumeEpochJoin({
+        engine: engA2,
+        password: "pw-e2-tamper",
+        secretKeyEncoded: skE,
+      })
+    ).rejects.toBeInstanceOf(EpochJoinCorruptBoxError);
+
+    // 3. 外部清空盒只留 marker → fail-closed，普通 pull 也拒绝
+    await v.st.commit({
+      metaDelete: [EPOCH_JOIN_BOX_META_KEY],
+      metaPut: {
+        [EPOCH_JOIN_MARKER_META_KEY]: {
+          txId: "x",
+          boxDataSha256: "0".repeat(64),
+          phase: "state-installed",
+        },
+      },
+    });
+    await expect(engA2.pull()).rejects.toBeInstanceOf(EpochJoinInProgressError);
+  }, 120_000);
+});

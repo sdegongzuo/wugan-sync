@@ -90,15 +90,22 @@ export async function open(key: CryptoKey, id: string, c: Context, b: Bytes) {
   );
 }
 export type MetadataType = 4 | 5 | 6 | 7 | 8 | 9;
+export function aadVaultId(vaultId: string, epochId?: string): string {
+  if (!epochId) return vaultId;
+  if (epochId.includes("|") || vaultId.includes("|"))
+    throw new Error("Invalid epoch namespace separator");
+  return `${vaultId}|e:${epochId}`;
+}
 export async function encodeMetadata(
   key: CryptoKey,
   id: string,
   type: MetadataType,
-  value: unknown
+  value: unknown,
+  epochId?: string
 ) {
   return seal(
     key,
-    id,
+    aadVaultId(id, epochId),
     { type },
     await gzip(utf8(JSON.stringify(value))),
     random(12)
@@ -108,7 +115,10 @@ export async function decodeMetadata(
   key: CryptoKey,
   id: string,
   type: MetadataType,
-  b: Bytes
+  b: Bytes,
+  epochId?: string
 ): Promise<unknown> {
-  return JSON.parse(decode(await gunzip(await open(key, id, { type }, b))));
+  return JSON.parse(
+    decode(await gunzip(await open(key, aadVaultId(id, epochId), { type }, b)))
+  );
 }

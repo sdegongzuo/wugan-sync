@@ -1,6 +1,8 @@
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
+import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
 import type { ConflictEntry } from "../core/schema";
+import { EpochRecoveryCard as EpochRecoveryCardSchema } from "../core/schema-v2";
 import { createScopePolicy } from "../core/scope";
 import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
@@ -39,6 +41,9 @@ import {
   updateOwnName,
 } from "../sync/devices";
 import { SyncEngine } from "../sync/engine";
+import { recoverCommittingEpoch } from "../sync/epoch-cutover";
+import { rootRecordKeyFor } from "../sync/epoch-ns";
+import { getEpochSweepTx } from "../sync/epoch-sweep";
 import { manualGC } from "../sync/gc-manager";
 import {
   deletedHistory,
@@ -67,6 +72,7 @@ import {
   assertNoMixedGenesis,
   changeVaultPasswordV2,
   commitPreparedVaultV2,
+  EpochChangedError,
   hasV1Genesis,
   hasV2Genesis,
   prepareVaultV2Draft,
@@ -76,6 +82,7 @@ import {
   unlockVaultV2,
   V2LogCorruptError,
   type V2OssWriteAuth,
+  v2EffectiveEpoch,
   verifyAndPinV2WithCachedKeys,
   verifyV2WithCachedKeys,
 } from "../sync/vault-v2";
@@ -83,6 +90,13 @@ import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
 import { composeDiagnostics } from "./diagnostics";
+import {
+  EpochCardDisplayModal,
+  EpochCardImportModal,
+  EpochCutoverWizardModal,
+  EpochJoinWizardModal,
+  EpochSweepWizardModal,
+} from "./epoch-security-modal";
 import { HistoryModal } from "./history-modal";
 import {
   type ActivityEntry,
@@ -90,6 +104,7 @@ import {
   type ClassifiedError,
   classifyError,
   connectionError,
+  epochSweepStatusText,
   formatClock,
   message,
   NoticeDeduper,
@@ -447,6 +462,18 @@ export class Controller implements Actions {
             protocolVersion: 2,
             ...(authKey ? { authKey } : {}),
             keyVersion: st.keyVersion,
+            epoch: st.epoch ?? 1,
+            ...(st.epochId !== undefined
+              ? {
+                  epochId: st.epochId,
+                  ...(st.rootRecordKey
+                    ? { rootRecordKey: st.rootRecordKey }
+                    : {}),
+                  ...(st.rootRecordSha256
+                    ? { rootRecordSha256: st.rootRecordSha256 }
+                    : {}),
+                }
+              : {}),
           },
           undefined,
           block
@@ -657,12 +684,20 @@ export class Controller implements Actions {
           throw new Error("远端缺失 v2 创世对象，拒绝降级为 v1 并暂停同步");
         if (st.vaultId !== session.vaultId)
           throw new Error("远端仓库标识与本机会话不一致");
-        await verifyAndPinV2WithCachedKeys({
+        const verifiedSt = await verifyAndPinV2WithCachedKeys({
+          remote,
           state: this.state,
           keys: session.keys,
           st,
           ...(signal ? { signal } : {}),
         });
+        if (
+          (session.epoch ?? 1) !== (verifiedSt.epoch ?? 1) ||
+          (session.epochId ?? undefined) !== (verifiedSt.epochId ?? undefined)
+        )
+          throw new EpochChangedError(
+            "远端密钥纪元与当前同步会话纪元不一致，请重新认证并加入当前纪元"
+          );
       } else {
         if (v1HasV2)
           throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
@@ -2206,6 +2241,358 @@ export class Controller implements Actions {
       "轮换前会先展示新生成的 Recovery Key，请确认已离线备份再点确认；确认后才会写入远端。若提交结果超时未知，请保留新 Recovery Key 并先重新解锁核实，切勿盲目重试。"
     ).open();
   };
+  private makeEpochRunTask(args: {
+    remote: RemoteStore;
+    session: () => VaultSession | null;
+    shouldAutoStart: () => boolean;
+  }) {
+    return async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+      if (this.manual) throw new Error("操作进行中，请稍后再试");
+      const owner = new AbortController();
+      this.manual = owner;
+      const scheduler = this.scheduler;
+      this.scheduler = undefined;
+      let box: { value: T } | undefined;
+      try {
+        await scheduler?.stop();
+        await withLock(this.appId, this.state, owner, async (sig) => {
+          box = { value: await fn(sig) };
+        });
+        if (!box) throw new Error("任务未返回结果");
+        return box.value;
+      } finally {
+        if (this.manual === owner) this.manual = undefined;
+        const s = args.session();
+        if (
+          args.shouldAutoStart() &&
+          !owner.signal.aborted &&
+          !this.disposed &&
+          !this.locked &&
+          !this.scheduler &&
+          s
+        ) {
+          await this.start(
+            args.remote,
+            s,
+            undefined,
+            this.writeBlockReason
+          ).catch((err) => {
+            new Notice(`恢复同步调度失败：${message(err)}`, 8000);
+          });
+        }
+      }
+    };
+  }
+
+  private async startEpochSession(remote: RemoteStore, session: VaultSession) {
+    await this.state.setKeys(session.keys);
+    await this.state.commit({ vaultId: session.vaultId });
+    await this.start(remote, session, undefined, this.writeBlockReason);
+  }
+
+  private promptEpochPassword(
+    title: string,
+    desc: string,
+    submit: (password: string) => Promise<void>
+  ) {
+    new Prompt(
+      this.plugin.app,
+      title,
+      ["对应纪元的同步口令", "再次输入口令确认"],
+      async ([pw, again]) => {
+        if (!pw || pw.length < 8) throw new Error("口令至少 8 位字符");
+        if (pw !== again) throw new Error("两次口令输入不一致");
+        await submit(pw);
+      },
+      desc
+    ).open();
+  }
+
+  openEpochCutover = () => {
+    const engine = this.engine;
+    if (engine?.session.protocolVersion !== 2) {
+      new Notice("请先解锁一个 2SKD 仓库后再进行密钥纪元撤销");
+      return;
+    }
+    if (engine.writeBlockedReason) {
+      new Notice(engine.writeBlockedReason);
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中，请稍后再试");
+      return;
+    }
+    const remote = engine.remote;
+    const origSession: VaultSession = engine.session;
+    let currentSession: VaultSession = origSession;
+    let handedOffToJoin = false;
+    const runTask = this.makeEpochRunTask({
+      remote,
+      session: () => currentSession,
+      shouldAutoStart: () => !handedOffToJoin,
+    });
+    const modal = new EpochCutoverWizardModal(this.plugin.app, {
+      remote,
+      state: this.state,
+      getSession: () => currentSession,
+      runTask,
+      onActivated: async (nextSession) => {
+        handedOffToJoin = true;
+        currentSession = nextSession;
+        await this.state.setKeys(nextSession.keys);
+        await this.state.commit({ vaultId: nextSession.vaultId });
+        const epochCutoverId = nextSession.epochId;
+        window.setTimeout(() => {
+          if (this.disposed || this.locked) return;
+          void this.openEpochJoinForSession(
+            remote,
+            nextSession,
+            undefined,
+            async () => {
+              if (nextSession.epochId === epochCutoverId)
+                await this.startEpochSession(remote, nextSession);
+            }
+          );
+        }, 80);
+      },
+    });
+    modal.onDidClose = () => {
+      if (handedOffToJoin) return;
+      if (
+        !this.disposed &&
+        !this.locked &&
+        !this.scheduler &&
+        !this.manual &&
+        currentSession
+      )
+        void this.start(
+          remote,
+          currentSession,
+          undefined,
+          this.writeBlockReason
+        ).catch((err) => new Notice(message(err)));
+    };
+    modal.open();
+  };
+
+  private async openEpochJoinForSession(
+    remote: RemoteStore,
+    session: VaultSession,
+    opts?: {
+      priorSession?: VaultSession;
+      cardSkEncoded?: string;
+      password?: string;
+    },
+    onDone?: () => Promise<void>
+  ) {
+    const joinEngine = await SyncEngine.open(
+      remote,
+      this.state,
+      session,
+      this.disk,
+      Platform.isMobile
+    );
+    const runTask = this.makeEpochRunTask({
+      remote,
+      session: () => session,
+      shouldAutoStart: () => false,
+    });
+    const modal = new EpochJoinWizardModal(this.plugin.app, {
+      engine: joinEngine,
+      ...(opts?.password ? { initialPassword: opts.password } : {}),
+      ...(opts?.cardSkEncoded
+        ? { secretKeyEncodedFromCard: opts.cardSkEncoded }
+        : {}),
+      ...(opts?.priorSession ? { priorSession: opts.priorSession } : {}),
+      runTask,
+      onCompleted: async () => {
+        if (onDone) await onDone();
+        else await this.startEpochSession(remote, session);
+      },
+    });
+    modal.open();
+  }
+
+  openEpochJoin = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice(
+        "请先解锁；若刚完成密钥撤销尚未并入本机数据，也可用「导入纪元恢复卡 → 本机数据对账并入」继续。"
+      );
+      return;
+    }
+    if (engine.session.epoch === undefined || engine.session.epoch < 2) {
+      new Notice("当前仍处于第 1 纪元，无需执行新纪元加入对账");
+      return;
+    }
+    void this.openEpochJoinForSession(engine.remote, engine.session).catch(
+      (err) => new Notice(message(err), 8000)
+    );
+  };
+
+  importEpochCard = () => {
+    new EpochCardImportModal(this.plugin.app, async (cardJson, mode) => {
+      const card = parse(EpochRecoveryCardSchema, JSON.parse(cardJson));
+      const remote = this.engine?.remote ?? this.store();
+      const priorSession = this.engine?.session;
+      this.promptEpochPassword(
+        mode === "join"
+          ? "本机数据并入新纪元"
+          : mode === "recover-committing"
+            ? "异机续传撤销激活"
+            : "用恢复卡解锁纪元",
+        "口令为恢复卡对应的新纪元密码；解锁过程可随时通过「锁定」中止，不会删除加密盒。",
+        async (password) => {
+          if (mode === "recover-committing") {
+            const runTask = this.makeEpochRunTask({
+              remote,
+              session: () => priorSession ?? null,
+              shouldAutoStart: () => false,
+            });
+            const out = await runTask((signal) =>
+              recoverCommittingEpoch({
+                remote,
+                state: this.state,
+                password,
+                cardJson,
+                ...(priorSession ? { oldSession: priorSession } : {}),
+                signal,
+              })
+            );
+            if (!out.activated) throw new Error("撤销尚未完成激活，请稍后重试");
+            await this.startEpochSession(remote, out.session);
+            new Notice("已续传完成密钥撤销激活并开始同步");
+            return;
+          }
+          const runTask = this.makeEpochRunTask({
+            remote,
+            session: () => priorSession ?? null,
+            shouldAutoStart: () => false,
+          });
+          const u = await runTask((signal) =>
+            unlockVaultV2({
+              remote,
+              state: this.state,
+              password,
+              recoveryCard: cardJson,
+              signal,
+            })
+          );
+          if (u.session.epochId !== card.epochId) {
+            new Notice(
+              "恢复卡纪元与当前已激活远端纪元不一致，请核对最新恢复卡",
+              10000
+            );
+            return;
+          }
+          if (mode === "join") {
+            await this.state.setKeys(u.session.keys);
+            await this.openEpochJoinForSession(remote, u.session, {
+              cardSkEncoded: card.secretKeyEncoded,
+              password,
+              ...(priorSession ? { priorSession } : {}),
+            });
+            return;
+          }
+          await this.startEpochSession(remote, u.session);
+          new Notice("已用恢复卡解锁新纪元并开始同步");
+        }
+      );
+    }).open();
+  };
+
+  showEpochCard = async () => {
+    const engine = this.engine;
+    if (
+      !engine?.session.epochId ||
+      !engine.session.epoch ||
+      engine.session.epoch < 2 ||
+      !engine.session.rootRecordSha256
+    ) {
+      new Notice("当前会话尚未处于独立新纪元，暂无可导出的纪元恢复卡");
+      return;
+    }
+    try {
+      const st = await readEffectiveV2(engine.remote);
+      if (
+        !st ||
+        st.epochId !== engine.session.epochId ||
+        v2EffectiveEpoch(st) !== engine.session.epoch
+      )
+        throw new Error("远端当前纪元与本机会话不一致，请确认已切换到最新纪元");
+      const sk = await this.state.getV2SecretKey({
+        vaultId: engine.session.vaultId,
+        genesisSha256: st.genesisSha256,
+      });
+      if (!sk)
+        throw new Error("本机未保存当前纪元的 Secret Key，无法导出恢复卡");
+      const card = parse(EpochRecoveryCardSchema, {
+        v: 1,
+        vaultId: engine.session.vaultId,
+        epoch: engine.session.epoch,
+        epochId: engine.session.epochId,
+        genesisSha256: st.genesisSha256,
+        rootRecordKey: rootRecordKeyFor(engine.session.epochId),
+        rootRecordSha256: engine.session.rootRecordSha256,
+        secretKeyEncoded: sk,
+      });
+      new EpochCardDisplayModal(
+        this.plugin.app,
+        JSON.stringify(card, null, 2),
+        "当前密钥纪元恢复卡"
+      ).open();
+    } catch (err) {
+      new Notice(message(err), 8000);
+    }
+  };
+
+  openEpochSweep = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁");
+      return;
+    }
+    const session = engine.session;
+    if (!session.epochId || (session.epoch ?? 1) < 2) {
+      new Notice("当前仍处于第 1 纪元，尚无已退役旧纪元可清扫");
+      return;
+    }
+    const runTask = this.makeEpochRunTask({
+      remote: engine.remote,
+      session: () => session,
+      shouldAutoStart: () => true,
+    });
+    new EpochSweepWizardModal(this.plugin.app, {
+      remote: engine.remote,
+      state: this.state,
+      getSession: () => session,
+      runTask,
+    }).open();
+  };
+
+  getEpochSweepStatusSummary = async (): Promise<string> => {
+    try {
+      const tx = await getEpochSweepTx(this.state);
+      if (!tx) return epochSweepStatusText({ kind: "preparing" });
+      if (tx.status === "active")
+        return epochSweepStatusText({
+          kind: "active",
+          retiredEpoch: tx.retiredEpoch,
+          deletedCount: tx.deletedCount,
+          totalCount: tx.candidateKeys.length,
+          planSha256: tx.planSha256,
+        });
+      return epochSweepStatusText({
+        kind: "completed",
+        retiredEpoch: tx.retiredEpoch,
+        deletedCount: tx.deletedCount,
+        planSha256: tx.planSha256,
+      });
+    } catch {
+      return "清扫状态暂不可用";
+    }
+  };
+
   private manualFail(progress: ProgressNotice, err: unknown) {
     const text = actionError(err);
     progress.fail(text);

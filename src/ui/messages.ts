@@ -87,8 +87,62 @@ export function connectionError(err: unknown) {
   return `连接检查失败：${raw}`;
 }
 
+export const EPOCH_SWEEP_KEPT_SUMMARY =
+  "仍保留：不可变创世 vault-v2.json 与历史 key-wrap 包裹行（旧秘密可解出旧数据主密钥本身，但桶内已没有旧主密钥可解的旧文件内容密文）、准入/围栏审计日志（wugan/admission.ndjson 与各退役纪元 admission.ndjson，无密文内容）以及各退役纪元 root.json 审计清单（无密文内容，只含哈希与序号）。";
+
+export const EPOCH_SWEEP_TRUST_BOUNDARY =
+  "被撤销者事先外拷的副本、桶 AK/SK 泄露者、或其仍持桶 AK/SK 写权限重传的垃圾不在此承诺内；建议清扫后同步在对象存储控制台轮换桶 AccessKey/SecretKey。";
+
+export type EpochSweepCopyStatus =
+  | { kind: "preparing" }
+  | {
+      kind: "active";
+      retiredEpoch: number;
+      deletedCount: number;
+      totalCount: number;
+      planSha256: string;
+    }
+  | {
+      kind: "completed";
+      retiredEpoch: number;
+      deletedCount: number;
+      planSha256: string;
+    };
+
+export function epochSweepStatusText(s: EpochSweepCopyStatus): string {
+  if (s.kind === "preparing")
+    return "状态：准备中。尚未开始删除；仅可清扫已被后续认证纪元取代的已激活退役旧纪元固定前缀，绝不删除任何未激活候选前缀。删除前将进行全量分片与全部现存 commit 复核，并在每批删除前强制核对桶版本控制为 disabled。";
+  if (s.kind === "active")
+    return `状态：已激活（清扫计划进行中，可中断恢复）。退役第 ${s.retiredEpoch} 纪元，已删除 ${s.deletedCount}/${s.totalCount} 个候选对象，计划指纹 ${s.planSha256.slice(0, 16)}。恢复时会重新全量复核且只删除原计划清单内项目。`;
+  return `已清扫第 ${s.retiredEpoch} 旧纪元的文件内容密文与旧快照/旧提交密文（限桶 disabled 版控范围，不可恢复；已删除计划内 ${s.deletedCount} 个对象，计划指纹 ${s.planSha256.slice(0, 16)}）。${EPOCH_SWEEP_KEPT_SUMMARY}${EPOCH_SWEEP_TRUST_BOUNDARY}`;
+}
+
 export function classifyError(err: unknown): ClassifiedError {
   const raw = message(err);
+  const errName = err instanceof Error ? err.name : "";
+  if (errName === "EpochFrozenError") {
+    const st = (err as { status?: string }).status;
+    return {
+      kind: "busy",
+      code: "epoch-frozen",
+      userMessage:
+        st === "COMMITTING"
+          ? "仓库正在提交密钥纪元撤销（COMMITTING），普通写入已暂停；请在本页「密钥纪元安全」中继续完成撤销或在新设备导入恢复卡。"
+          : "仓库正在进行密钥撤销冻结（FROZEN），普通写入暂时冻结；若长时间未恢复，可在设置页使用恢复卡恢复或继续切钥流程。",
+      action: "open-settings",
+      notifyInBackground: false,
+    };
+  }
+  if (errName === "EpochJoinInProgressError") {
+    return {
+      kind: "busy",
+      code: "epoch-join-in-progress",
+      userMessage:
+        "本机正在执行新纪元数据对账（join），普通同步已由对账流程接管；请稍候或在设置页「纪元加入对账」查看进度。",
+      action: "open-settings",
+      notifyInBackground: false,
+    };
+  }
   if (raw.startsWith("批量变更已暂停"))
     return {
       kind: "busy",

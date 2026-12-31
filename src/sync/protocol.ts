@@ -4,14 +4,25 @@ import { type Bytes, utf8 } from "../crypto/bytes";
 import { decodeMetadata } from "../crypto/envelope";
 import type { StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
+import {
+  blobKeyFor,
+  commitKeyFor,
+  commitsDirFor,
+  headKeyFor,
+} from "./epoch-ns";
 import type { VaultSession } from "./vault";
 export const heads = "wugan/heads/";
-export const headKey = (id: string) => `${heads}${id}.json`;
-export const blobKey = (hash: string) => `wugan/blobs/${hash}`;
-export const commits = (id: string) => `wugan/commits/${id}/`;
-export function commitKey(id: string, seq: number) {
+export const headsFor = (epochId?: string) =>
+  epochId ? `wugan/e/${epochId}/heads/` : heads;
+export const headKey = (id: string, epochId?: string) =>
+  headKeyFor(id, epochId);
+export const blobKey = (hash: string, epochId?: string) =>
+  blobKeyFor(hash, epochId);
+export const commits = (id: string, epochId?: string) =>
+  commitsDirFor(id, epochId);
+export function commitKey(id: string, seq: number, epochId?: string) {
   if (seq > 999999999999) throw new RangeError("Sequence exhausted");
-  return `${commits(id)}${String(seq).padStart(12, "0")}.json.gz.enc`;
+  return commitKeyFor(id, seq, epochId);
 }
 export async function required(
   remote: RemoteStore,
@@ -31,12 +42,19 @@ export async function readCommit(
 ) {
   const commit = parse(
     Commit,
-    await decodeMetadata(session.keys.metaKey, session.vaultId, 4, bytes)
+    await decodeMetadata(
+      session.keys.metaKey,
+      session.vaultId,
+      4,
+      bytes,
+      session.epochId
+    )
   );
   if (
     commit.deviceId !== deviceId ||
     commit.seq !== seq ||
     commit.vaultId !== session.vaultId ||
+    commit.epochId !== session.epochId ||
     (commit.seen[deviceId] ?? 0) >= seq
   )
     throw new Error("Invalid commit identity");

@@ -8,7 +8,8 @@ import {
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
-import { headKey, heads } from "./protocol";
+import { headLogsRootFor } from "./epoch-ns";
+import { headKey, headsFor } from "./protocol";
 
 export const headLogs = "wugan/heads-log/";
 export let HEAD_LOG_ROTATE_BYTES = 4 * 1024 * 1024;
@@ -16,8 +17,6 @@ export const HEAD_LOG_MAX_LINE_BYTES = 1024;
 export function setHeadLogRotateBytesForTest(bytes: number) {
   HEAD_LOG_ROTATE_BYTES = bytes;
 }
-const headLogPattern =
-  /^wugan\/heads-log\/([a-zA-Z0-9_-]{1,128})\.(\d{6})\.ndjson$/;
 const legacyHeadPattern = /^wugan\/heads\/([a-zA-Z0-9_-]{1,128})\.json$/;
 
 export type HeadLegacyMode = "none" | "when-empty" | "missing";
@@ -44,16 +43,20 @@ export type ReadHead = {
 export type HeadContext = {
   readonly remote: RemoteStore;
   readonly state: StateStore;
+  readonly epochId?: string;
 };
 
-export function headLogKey(deviceId: string, gen: number) {
+export function headLogKey(deviceId: string, gen: number, epochId?: string) {
   if (!Number.isSafeInteger(gen) || gen < 1 || gen > 999999)
     throw new RangeError("Invalid head log generation");
-  return `${headLogs}${deviceId}.${String(gen).padStart(6, "0")}.ndjson`;
+  return `${headLogsRootFor(epochId)}${deviceId}.${String(gen).padStart(6, "0")}.ndjson`;
 }
 
-export function parseHeadLogKey(key: string) {
-  const match = headLogPattern.exec(key);
+const headLogSuffixPattern = /^([a-zA-Z0-9_-]{1,128})\.(\d{6})\.ndjson$/;
+export function parseHeadLogKey(key: string, epochId?: string) {
+  const root = headLogsRootFor(epochId);
+  if (!key.startsWith(root)) return null;
+  const match = headLogSuffixPattern.exec(key.slice(root.length));
   if (!match) return null;
   const gen = Number(match[2]);
   if (gen < 1) return null;
@@ -85,10 +88,12 @@ function legacyRef(
 
 async function listLegacyRefs(
   remote: RemoteStore,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  epochId?: string
 ): Promise<HeadRef[]> {
+  if (epochId) throw new Error("Epoch >= 2 requires head logs");
   const out: HeadRef[] = [];
-  for (const obj of await remote.list(heads, { signal })) {
+  for (const obj of await remote.list(headsFor(epochId), { signal })) {
     const deviceId = parseLegacyHeadKey(obj.key);
     if (!deviceId) continue;
     out.push(legacyRef(deviceId, obj));
@@ -101,12 +106,13 @@ export async function listHeadRefs(
   options: { signal?: AbortSignal; legacy?: HeadLegacyMode | boolean } = {}
 ): Promise<HeadRef[]> {
   const { signal } = options;
-  const legacy = options.legacy ?? false;
+  const legacy = e.epochId ? false : (options.legacy ?? false);
   const { remote } = e;
-  if (!supportsHeadLog(remote)) return listLegacyRefs(remote, signal);
+  if (!supportsHeadLog(remote))
+    return listLegacyRefs(remote, signal, e.epochId);
   const byDevice = new Map<string, HeadRef>();
-  for (const obj of await remote.list(headLogs, { signal })) {
-    const parsed = parseHeadLogKey(obj.key);
+  for (const obj of await remote.list(headLogsRootFor(e.epochId), { signal })) {
+    const parsed = parseHeadLogKey(obj.key, e.epochId);
     if (!parsed) continue;
     const current = byDevice.get(parsed.deviceId);
     if (current && (current.gen ?? 0) >= parsed.gen) continue;
@@ -119,7 +125,7 @@ export async function listHeadRefs(
   }
   const fallback = legacy === "when-empty" || legacy === "missing";
   if (fallback && (legacy === "missing" || byDevice.size === 0)) {
-    for (const ref of await listLegacyRefs(remote, signal)) {
+    for (const ref of await listLegacyRefs(remote, signal, e.epochId)) {
       if (legacy === "missing" && byDevice.has(ref.deviceId)) continue;
       byDevice.set(ref.deviceId, {
         ...ref,
@@ -298,7 +304,10 @@ export async function readHeadRef(
   const obj = await e.remote.get(ref.key, { signal, etag: ref.etag });
   if (!obj) throw new Error("Missing head");
   const head = parse(DeviceHead, JSON.parse(decode(new Uint8Array(obj.body))));
-  if (head.deviceId !== ref.deviceId || obj.key !== headKey(head.deviceId))
+  if (
+    head.deviceId !== ref.deviceId ||
+    obj.key !== headKey(head.deviceId, e.epochId)
+  )
     throw new Error("Invalid head");
   return {
     head,
@@ -476,7 +485,7 @@ export async function appendHeadLog(
         position = 0;
       }
     }
-    const key = headLogKey(deviceId, gen);
+    const key = headLogKey(deviceId, gen, e.epochId);
     try {
       const result = await remote.appendObject(
         key,
