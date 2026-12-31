@@ -5,6 +5,7 @@ import { readGcState, retireDevice, updateGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import { archiveFloor, archiveHead } from "./gc-archive";
 import type { Plan } from "./gc-manager";
+import { supportsHeadLog } from "./head-store";
 import { headKey, heads } from "./protocol";
 import { snapshots } from "./snapshot-manager";
 
@@ -58,6 +59,8 @@ export async function executeSweep(
   onProgress?: (done: number, total: number) => void
 ) {
   const remote = e.remote;
+  if (supportsHeadLog(remote))
+    throw new Error("阿里云 OSS 当前版本仅支持清理预览，暂不支持真实清理");
   const keys = [...plan.commits.map((c) => c.key), ...plan.blobs];
   const total = keys.length + plan.heads.length;
   if (!total) throw new Error("没有可清理的对象");

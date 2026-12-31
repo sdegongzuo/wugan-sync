@@ -89,9 +89,12 @@ flowchart TD
 ```text
 <remoteRoot>/
 └── wugan/
-    ├── vault.json                              # 仓库元数据（含信封加密 wrappedMasterKey 与 keyCheck）
+    ├── vault.json                              # 仓库元数据（含信封加密 wrappedMasterKey 与 keyCheck，创建后不覆盖）
+    ├── vault-meta.ndjson                       # OSS 改密追加日志（仅 AppendObject 后端）
     ├── heads/
-    │   └── <deviceId>.json                     # 每台设备唯一可变的文件（单写者）
+    │   └── <deviceId>.json                     # 旧协议/非追加后端的每设备 Head（单写者）
+    ├── heads-log/
+    │   └── <deviceId>.<000001..999999>.ndjson  # OSS 分代只追加 Head 日志（每设备只认最大代）
     ├── commits/
     │   └── <deviceId>/<000000000123>.json.gz[.enc] # 不可变提交批次（seq 12 位补零）
     ├── blobs/
@@ -100,7 +103,9 @@ flowchart TD
         └── <snapshotId>.json.gz[.enc]          # 不可变全量快照
 ```
 
-为什么把 head 放在 `heads/` 而不是 `devices/<id>/head.json`：List `wugan/heads/` 一次请求就能拿到所有设备的 ETag，不需要为每台设备单独 List 前缀。
+为什么把 head 放在 `heads/` / `heads-log/` 而不是 `devices/<id>/head.json`：List 一次前缀就能拿到所有设备的 Head 引用，不需要为每台设备单独 List 前缀。S3/R2/WebDAV 继续使用 `heads/<deviceId>.json`；OSS 仅支持 AppendObject，因此使用 `heads-log/` 分代日志，避免 PutObject 迟到覆盖。完整协议见 [OSS AppendObject 协议](oss-append-protocol.md)。
+
+**OSS Upload 元数据**：`wugan/vault.json` 创建后永不覆盖；改密时追加 `wugan/vault-meta.ndjson`（每行 `{v:1,keyVersion>=2,meta,opId,updatedAtMs,updatedByDeviceId}`，新行以 `\n` 结尾），读取时先读日志，404 回退 `vault.json`（`keyVersion=1`）。超时后按 `opId` / `keyVersion` 回读核验，不盲重放；并发追加以 `position` CAS 裁决并提示冲突。
 
 ### 5.1 `vault.json` 与空桶防脑裂初始化
 
@@ -131,9 +136,9 @@ interface VaultMeta {
 2. 若后端返回 `412 Precondition Failed` 或 `409 Conflict`（对象已存在），说明另一台设备已抢先初始化，本机立即 `GET wugan/vault.json` 并按云端配置校验口令。
 3. 若后端不支持条件创建头，则降级为「先 `GET` 确认不存在 → `PUT` → 延迟 500ms 再 `GET` 回读校验 `vaultId`」作为最后防线；回读 `vaultId` 与本地不一致时，放弃本地刚生成的密钥并改用云端 `vault.json`。
 
-### 5.2 `head.json`
+### 5.2 设备 Head 与 OSS AppendObject 日志
 
-每台设备只覆盖自己的 head，永远不写其他设备的 head：
+每台设备只写自己的 head，永远不写其他设备的 head：
 
 ```ts
 interface DeviceHead {
@@ -146,7 +151,9 @@ interface DeviceHead {
 }
 ```
 
-其他设备探活只需要 List `heads/` 并比较 ETag，不需要下载任何笔记或日志。
+非追加后端继续使用 `heads/<deviceId>.json`，每次发布写入前校验设备身份、序号与清理边界，并用 `If-Match` 防止覆盖；其他设备探活只需要 List `heads/` 并比较 ETag，不需要下载任何笔记或日志。
+
+OSS 使用 `heads-log/<deviceId>.<000001..999999>.ndjson`：每行是 `{v:1,head,kind:"publish"|"heal"|"migrate",opId,actorDeviceId?}`，单行 ≤ 1024 B 且以 `\n` 结尾，对象类型 `application/octet-stream`、`Accept-Encoding: identity`。每台设备只认最大代，追加时以 `position` 条件写入，迟到旧请求返回 409 被忽略；当前代达到 4 MiB 时切到 `gen+1, position=0`。真实 GC 禁用期间不删除旧代。旧仓库的 `heads/` 不删除，迁移状态机在首次升级时验证候选提交链后追加 `kind:"migrate"` 种子；本地 `seen/files/outbox` 保持不动，不重建也不重传。只读模式（版本控制门禁或只读导出）仍可通过 `legacy:"when-empty"` / `"missing"` 回退读取旧 `heads/` 且不写入日志。Head 回退检测保留：OSS 发起设备向自己最新代追加 `heal` 并回读校验，其他设备拒绝回退；日志被删除或覆盖为非追加对象时保守报错。测试中 `FakeRemoteStore.supportsAppendObject` 默认关闭，仅 OSS 专项测试开启。
 
 ### 5.3 Commit、路径规范与操作
 
@@ -498,7 +505,7 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
    - 解密后校验内容 hash 与 `plainSha256` / `blobId` 对应关系；损坏对象拒绝覆盖本地文件并标记为待恢复；
    - 日常仅将 `extractable: false` 的 `contentKey` / `metaKey` 存入当前 Vault 的 IndexedDB；若老版本 WebView 不支持向 IndexedDB 结构化克隆 `CryptoKey`，则降级为仅内存驻留（重启插件后重新输入口令解锁），锁定/卸载时立即清除。
 6. **零迁移修改密码（自洽无冲突）**：
-   - 修改口令时**强制要求用户输入「旧口令 + 新口令」**：用旧口令临时派生 `oldKek` 解包 `vault.json` 中的 `wrappedMasterKey` 还原内存中的 32B 原始 `vaultMasterKey`，立即用新口令派生的 `newKek` 重新加密包裹写回 `vault.json`，随后立即 `fill(0)` 清零内存中的原始字节；
+   - 修改口令时**强制要求用户输入「旧口令 + 新口令」**：用旧口令临时派生 `oldKek` 解包当前有效元数据中的 `wrappedMasterKey` 还原内存中的 32B 原始 `vaultMasterKey`，立即用新口令派生的 `newKek` 重新加密包裹写回 `vault.json`（S3/R2/WebDAV 使用 `If-Match` 条件覆盖；OSS 追加 `vault-meta.ndjson` 而不覆盖 `vault.json`），随后立即 `fill(0)` 清零内存中的原始字节；
    - 整个过程 **< 100ms 完成，无需重传任何历史 blob 或 commit**，且与日常仅存 `extractable: false` 子密钥完全自洽；
    - **改密边界**：改密只重新包裹 `vaultMasterKey`，不撤销已解锁并持有派生子密钥的其他在线设备（彻底撤销需轮换仓库密钥并重建仓库，暂列为后续加固项）。
 7. **密码丢失不可恢复**：明确提示用户保存恢复密码；不提供后门密钥托管。
@@ -566,10 +573,10 @@ S3 / OSS 兼容适配器（v1 首选）：
 - 传输优先走 Obsidian `requestUrl`，避免浏览器 CORS 问题，且不依赖 Node.js 内置模块。
 - 大文件已拆分为独立 4 MiB 分片对象，无需 S3 Multipart Upload（避开 5 MiB 分片下限与 `requestUrl` OOM）。
 - 支持 SigV4 签名；HTTPS 下可选 `UNSIGNED-PAYLOAD` 减少移动端上传前 SHA-256 计算，网关拒绝时自动回退。
-- 阿里云 OSS（实验性，不计入严格可靠性验收；生产推荐 S3/R2/WebDAV）：默认 Virtual-Hosted Style；`createOnly` 映射为 `x-oss-forbid-overwrite: true`；`DeleteObjects` 必须带 `Content-MD5`；批量删除按 500–1000 个 key 分片。启用写入前需用户显式确认实验性风险且升级后已有配置也需确认一次；测试连接、解锁和首次创建都会通过 `GetBucketVersioning` 核对版本控制，已开启/已暂停桶仅允许只读解锁并暂停一切云端写入，无法核实时拒绝新建仓库，已有仓库需明确确认风险后才可按实验性方式继续。OSS 非内容写入不重试 408/429/503，避免超时后重放旧请求。改密不具备并发安全性，超时后先回读远端 `wrappedMasterKey` 确认实际结果，不自动重放旧请求。
-- 每台设备只发布自己的 head。首次发布使用条件创建，更新前检查设备、序号并保留清理边界。支持条件更新的后端使用 `If-Match`。OSS 的 PutObject 不支持该请求头，日常更新依赖单写者约束，写后回读核对 ETag 再确认 Outbox。回读无法提供原子条件更新，清理操作不得使用此降级路径。重命名由内容寻址保证，无需 `CopyObject`。
-- Head 回退检测与自愈：拉取时若远端 Head 的 `latestSeq` 低于本地已确认 `seen`，接收端保持本地文件、`seen` 与 Outbox 不变并提示同步异常、等待修复；仅发起设备可核对持久化 `deviceId`、仓库身份、退休/归档状态、Head 存在性以及低到高连续 commit 链后，在不超过已确认 `seen` 且不降低 `minRetainedSeq` 的前提下修复自己的 Head，写后回读确认；失败有限退避，不回退本地状态，也不以盲目快照追赶掩盖回退。真实 GC 继续禁用。
-- 对 `wugan/heads/`、`wugan/snapshots/`、`wugan/gc/`、`wugan/retired/`、`wugan/vault.json` 请求以及 `wugan/` 前缀 LIST 带 `Cache-Control: no-cache`，避免自定义域名/CDN 缓存陈旧 ETag 或清单。
+- 阿里云 OSS：默认 Virtual-Hosted Style；`createOnly` 映射为 `x-oss-forbid-overwrite: true`；`DeleteObjects` 必须带 `Content-MD5`；批量删除按 500–1000 个 key 分片。测试连接、解锁和首次创建都会通过 `GetBucketVersioning` 核对版本控制，已开启/已暂停桶仅允许只读解锁并暂停一切云端写入；无法核实时拒绝新建仓库，已有仓库需在解锁时明确确认风险后才可继续（不再有独立的实验性风险确认开关）。Head 使用 `AppendObject` 分代日志（`heads-log/`），改密追加 `vault-meta.ndjson`；AppendObject 请求仅对 429/503 自动重试，408/其他 5xx/网络超时不重放，超时后回读日志按 `opId`/`keyVersion` 核对实际结果。真实 GC 清扫（`executeSweep`）对 OSS 明确拒绝，仅支持 Dry-run 预览与存储分析。
+- 每台设备只发布自己的 head。首次发布使用条件创建，更新前检查设备、序号并保留清理边界。支持条件更新的后端使用 `If-Match`；OSS 使用 `AppendObject` 的 `position` 作为条件写，写后回读校验字节与 ETag 再确认 Outbox。重命名由内容寻址保证，无需 `CopyObject`。
+- Head 回退检测与自愈：拉取时若远端 Head 的 `latestSeq` 低于本地已确认 `seen`，接收端保持本地文件、`seen` 与 Outbox 不变并提示同步异常、等待修复；仅发起设备可核对持久化 `deviceId`、仓库身份、退休/归档状态、Head 存在性以及低到高连续 commit 链后，在不超过已确认 `seen` 且不降低 `minRetainedSeq` 的前提下修复自己的 Head（OSS 向自己最新代日志追加 `kind:"heal"` 并回读确认），失败有限退避，不回退本地状态，也不以盲目快照追赶掩盖回退。真实 GC 继续禁用。
+- 对 `wugan/heads/`、`wugan/heads-log/`、`wugan/snapshots/`、`wugan/gc/`、`wugan/retired/`、`wugan/vault.json`、`wugan/vault-meta.ndjson` 请求以及 `wugan/` 前缀 LIST 带 `Cache-Control: no-cache`，避免自定义域名/CDN 缓存陈旧 ETag 或清单。
 - 重试对 429、503 和网络超时做指数退避并加入抖动。
 - 小文件上传每批最多 16 个。入站仅对本地缺失、范围内的普通小文件预取，每组最多 16 个，明文总预算桌面 4 MiB、移动 2 MiB，仍按操作顺序落盘。
 - 分片上传和下载每批最多桌面 4 片、移动 2 片。按分片索引生成清单和目标 ID，上传完成后串行持久化排好序的断点。同批请求全部结束后才返回错误，防止重试与旧请求交错。

@@ -1,9 +1,8 @@
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
-import { parse } from "valibot";
 import { normalizeSyncPath } from "../core/path";
-import { type ConflictEntry, VaultMeta } from "../core/schema";
+import type { ConflictEntry } from "../core/schema";
 import { createScopePolicy } from "../core/scope";
-import { decode, sha256 } from "../crypto/bytes";
+import { sha256 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
 import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
@@ -44,7 +43,7 @@ import {
   restoreVersion,
 } from "../sync/history";
 import type { Change } from "../sync/outbox";
-import { paths, required } from "../sync/protocol";
+import { paths } from "../sync/protocol";
 import { type RunHooks, Scheduler, withLock } from "../sync/scheduler";
 import {
   createSnapshot,
@@ -55,6 +54,7 @@ import {
 import {
   changeVaultPassword,
   connect,
+  readEffectiveVaultMeta,
   type VaultSession,
   verifyRunningPassword,
 } from "../sync/vault";
@@ -75,8 +75,6 @@ import {
   ProgressNotice,
 } from "./messages";
 import {
-  OSS_RISK_DESCRIPTION,
-  OSS_RISK_TITLE,
   OSS_UNKNOWN_VERSIONING_DESCRIPTION,
   OSS_UNKNOWN_VERSIONING_TITLE,
   ossReadOnlyReason,
@@ -102,11 +100,9 @@ import {
 import { type StatusViewHost, VIEW_TYPE_STATUS } from "./status-view";
 import { showStorage } from "./storage-modal";
 
-const path = "wugan/vault.json";
-
 const providerNames: Record<Settings["provider"], string> = {
   s3: "S3 / MinIO",
-  oss: "阿里云 OSS（实验性）",
+  oss: "阿里云 OSS",
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
@@ -153,10 +149,7 @@ function summaryText(summary?: CycleSummary) {
 }
 
 async function metadata(remote: RemoteStore, signal?: AbortSignal) {
-  return parse(
-    VaultMeta,
-    JSON.parse(decode(await required(remote, path, signal)))
-  );
+  return (await readEffectiveVaultMeta(remote, signal)).meta;
 }
 
 export class Controller implements Actions {
@@ -175,14 +168,8 @@ export class Controller implements Actions {
   private locked = true;
   isLocked = () => this.locked;
   private writeBlockReason?: string;
-  private ossPending?: "risk" | "unknown";
+  private ossPending?: "unknown";
   private loggedWriteBlock?: string;
-  ossRiskAcknowledged = async () => !!(await this.state.getOssRiskAck());
-  acknowledgeOssRisk = async () => {
-    await this.state.setOssRiskAck();
-    if (this.ossPending === "risk") this.ossPending = undefined;
-    this.renderStatus();
-  };
   private syncingText?: string;
   private waiting = false;
   private issue?: ClassifiedError;
@@ -371,14 +358,6 @@ export class Controller implements Actions {
     this.writeBlockReason = undefined;
     this.ossPending = undefined;
     if (this.settings.provider === "oss") {
-      if (!(await this.state.getOssRiskAck())) {
-        this.ossPending = "risk";
-        this.renderStatus();
-        new Notice(
-          "阿里云 OSS（实验性）需确认风险后才能恢复同步，请打开无感同步设置解锁并确认"
-        );
-        return;
-      }
       let versioning: BucketVersioning | undefined;
       try {
         versioning = (await remote.bucketVersioning?.()) ?? "unknown";
@@ -638,12 +617,6 @@ export class Controller implements Actions {
   }
   private statusInfo(): { text: string; title: string; tone: StatusTone } {
     if (this.locked) {
-      if (this.ossPending === "risk")
-        return {
-          text: "⚠ 需确认 OSS 风险",
-          title: "阿里云 OSS（实验性）需确认风险后才能继续同步",
-          tone: "warn",
-        };
       if (this.ossPending === "unknown")
         return {
           text: "⚠ 需确认 OSS 版本控制",
@@ -796,31 +769,7 @@ export class Controller implements Actions {
         },
         "使用本设备已保存的云存储凭据解锁同步仓库"
       ).open();
-    if (this.settings.provider === "oss")
-      void this.ensureOssRiskAck()
-        .then(open)
-        .catch((err) => new Notice(message(err)));
-    else open();
-  }
-  private async ensureOssRiskAck() {
-    if (await this.state.getOssRiskAck()) return;
-    await new Promise<void>((resolve, reject) => {
-      new ConfirmOverwriteModal(this.plugin.app, {
-        title: OSS_RISK_TITLE,
-        description: OSS_RISK_DESCRIPTION,
-        paths: [],
-        confirmText: "我已了解风险并继续",
-        onConfirm: () => {
-          this.state.setOssRiskAck().then(() => {
-            if (this.ossPending === "risk") this.ossPending = undefined;
-            this.renderStatus();
-            resolve();
-          }, reject);
-        },
-        onCancel: () =>
-          reject(new Error("未确认 OSS 实验性风险，已保持同步暂停")),
-      }).open();
-    });
+    open();
   }
   private async confirmUnknownVersioning(
     settings: Settings,
@@ -1329,10 +1278,6 @@ export class Controller implements Actions {
         if (this.engine !== running || this.locked || this.disposed)
           throw new Error("同步会话已变更");
       }
-      if (settings.provider === "oss" && !(await this.state.getOssRiskAck()))
-        throw new Error(
-          "启用阿里云 OSS（实验性）前需先确认实验性风险，请打开无感同步设置解锁并确认"
-        );
       checkAbort(owner.signal);
       await this.pause();
       checkAbort(owner.signal);
@@ -1561,7 +1506,8 @@ export class Controller implements Actions {
               engine.session,
               old,
               next,
-              signal
+              signal,
+              engine.deviceId
             );
             this.recordLog({ level: "info", summary: "同步口令已修改" });
             new Notice("同步口令已修改");
@@ -1569,10 +1515,7 @@ export class Controller implements Actions {
         } finally {
           await this.restart(engine);
         }
-      },
-      this.settings.provider === "oss"
-        ? "请勿在多台设备上同时修改口令。使用阿里云 OSS 时，后一次修改可能覆盖前一次。"
-        : ""
+      }
     ).open();
   };
   private manualFail(progress: ProgressNotice, err: unknown) {

@@ -38,7 +38,7 @@ import {
   message,
   ProgressNotice,
 } from "./messages";
-import { OSS_RISK_DESCRIPTION, OSS_RISK_TITLE } from "./oss-gate";
+import { OSS_ENVIRONMENT_HINT } from "./oss-gate";
 import { ConfirmOverwriteModal } from "./status-modal";
 
 export type { Credentials } from "./credentials";
@@ -446,8 +446,6 @@ export interface Actions {
   unbindRemote: () => Promise<void>;
   desktop: boolean;
   statusSummary: () => string;
-  ossRiskAcknowledged?: () => Promise<boolean>;
-  acknowledgeOssRisk?: () => Promise<void>;
 }
 function scopePrefs(settings: Settings): Partial<Settings> {
   return {
@@ -462,12 +460,12 @@ function scopePrefs(settings: Settings): Partial<Settings> {
   };
 }
 const connectionHint =
-  "只读检查网络、认证和远端状态。请使用 https://（本机自测可用 localhost http）。后端须支持条件创建。阿里云 OSS 为实验性后端，测试连接、解锁与首次创建仓库都会查询版本控制状态：桶版本控制开启或暂停时只能只读解锁、无法写入，版本控制无法核实时创建新仓库会被拒绝，需要 oss:GetBucketVersioning 权限。推荐生产使用 S3 / Cloudflare R2 / WebDAV。";
+  "只读检查网络、认证和远端状态。请使用 https://（本机自测可用 localhost http）。后端须支持条件创建。阿里云 OSS 使用 AppendObject 协议，测试连接、解锁与首次创建仓库都会查询版本控制状态：桶版本控制开启或暂停时只能只读解锁、无法写入，版本控制无法核实时创建新仓库会被拒绝，需要 oss:GetBucketVersioning 权限。";
 const cleanupHint =
   "仅分析云端占用并预览可清理的对象，当前版本不会删除远端数据。";
 const providerOptions: Record<string, string> = {
   s3: "S3 / MinIO",
-  oss: "阿里云 OSS（实验性）",
+  oss: "阿里云 OSS",
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
@@ -685,36 +683,7 @@ export class SettingsTab extends PluginSettingTab {
     }).open();
   }
   private openEnable() {
-    if (this.draft.provider !== "oss" || !this.actions.ossRiskAcknowledged) {
-      this.promptEnable();
-      return;
-    }
-    void this.actions
-      .ossRiskAcknowledged()
-      .then((acknowledged) => {
-        if (acknowledged) {
-          this.promptEnable();
-          return;
-        }
-        new ConfirmOverwriteModal(this.app, {
-          title: OSS_RISK_TITLE,
-          description: OSS_RISK_DESCRIPTION,
-          paths: [],
-          confirmText: "我已了解风险并继续",
-          onConfirm: () => {
-            const acknowledge = this.actions.acknowledgeOssRisk;
-            if (!acknowledge) {
-              this.promptEnable();
-              return;
-            }
-            void acknowledge()
-              .then(() => this.promptEnable())
-              .catch((err: unknown) => new Notice(message(err)));
-          },
-          onCancel: () => new Notice("未确认 OSS 实验性风险，未保存或启用"),
-        }).open();
-      })
-      .catch((err: unknown) => new Notice(message(err)));
+    this.promptEnable();
   }
   private exportConfig() {
     const text = exportConfig(this.draft, this.resolvedCredentials());
@@ -790,8 +759,8 @@ export class SettingsTab extends PluginSettingTab {
         },
       },
       {
-        name: "阿里云 OSS（实验性）风险提示",
-        desc: OSS_RISK_DESCRIPTION,
+        name: "阿里云 OSS 环境要求",
+        desc: OSS_ENVIRONMENT_HINT,
         visible: () => this.draft.provider === "oss",
       },
       {
@@ -1041,7 +1010,7 @@ export class SettingsTab extends PluginSettingTab {
         })
     );
     const ossRiskHint = el.createEl("p", {
-      text: OSS_RISK_DESCRIPTION,
+      text: OSS_ENVIRONMENT_HINT,
       cls: "wugan-log-detail",
     });
     let region: HTMLInputElement;

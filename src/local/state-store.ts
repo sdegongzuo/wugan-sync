@@ -6,7 +6,13 @@ import {
   trimActivityEntry,
 } from "../core/activity";
 import { normalizeSyncPath } from "../core/path";
-import { BlobRef, ConflictEntry, Op, OutboxEntry } from "../core/schema";
+import {
+  BlobRef,
+  ConflictEntry,
+  type DeviceHead,
+  Op,
+  OutboxEntry,
+} from "../core/schema";
 import type { Seen } from "../core/vector";
 import {
   type Bytes,
@@ -49,6 +55,13 @@ export type ScopeSkippedEntry = {
   target?: string;
 };
 export type ScopeSkipped = Record<string, ScopeSkippedEntry>;
+export type HeadLogCacheEntry = {
+  gen: number;
+  offset: number;
+  etag: string;
+  head: DeviceHead;
+};
+export type HeadLogCache = Record<string, HeadLogCacheEntry>;
 export type PendingResolution = {
   entryId: string;
   phase: "prepared" | "copying" | "copy-pushed" | "pushing";
@@ -67,6 +80,8 @@ type Batch = {
   deviceId?: string;
   snapshot?: { seen: Seen; createdAtMs: number };
   headEtags?: Record<string, string>;
+  headLogCache?: HeadLogCache;
+  ossHeadLogMigrated?: boolean;
   files?: Omit<FileRow, "foldPath">[];
   removeFiles?: string[];
   pending?: Pending[];
@@ -307,6 +322,12 @@ export class StateStore {
   }
   getHeadEtags() {
     return this.meta<Record<string, string>>("headEtags");
+  }
+  getHeadLogCache() {
+    return this.meta<HeadLogCache>("headLogCache");
+  }
+  async isOssHeadLogMigrated() {
+    return (await this.meta<boolean>("ossHeadLogMigrated")) === true;
   }
   getVaultId() {
     return this.meta<string>("vaultId");
@@ -714,6 +735,11 @@ export class StateStore {
       if (batch.snapshot) m.put(batch.snapshot, "snapshot");
       if (batch.deviceId) m.put(batch.deviceId, "deviceId");
       if (batch.headEtags) m.put(batch.headEtags, "headEtags");
+      if (batch.headLogCache) m.put(batch.headLogCache, "headLogCache");
+      if (batch.ossHeadLogMigrated !== undefined) {
+        if (batch.ossHeadLogMigrated) m.put(true, "ossHeadLogMigrated");
+        else m.delete("ossHeadLogMigrated");
+      }
       if (batch.vaultId) m.put(batch.vaultId, "vaultId");
       if (batch.salvage === null) m.delete("salvage");
       else if (batch.salvage) m.put(batch.salvage, "salvage");

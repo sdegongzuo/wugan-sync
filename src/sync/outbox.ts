@@ -9,11 +9,17 @@ import {
   OutboxEntry,
 } from "../core/schema";
 import { createFileDraft, packFile } from "../crypto/blob";
-import { type Bytes, decode, sha256 } from "../crypto/bytes";
+import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
 import { checkAbort, delay, RemoteError } from "../remote/store";
 import { readDeviceRetirement, readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
+import {
+  appendHeadLog,
+  listHeadRefs,
+  readHeadLog,
+  supportsHeadLog,
+} from "./head-store";
 import {
   blobId,
   blobKey,
@@ -184,6 +190,7 @@ async function publishChunk(
   onFileDone?: () => void
 ) {
   engine.assertWritable();
+  await engine.ensureOssMigrated(signal);
   const { state, disk } = engine;
   if (!allowPendingResolution && (await state.getResolution()))
     throw new Error("存在未完成的冲突解决操作，请先重试原冲突");
@@ -343,6 +350,7 @@ export async function resume(
   resolutionRecovery = false
 ): Promise<void> {
   engine.assertWritable();
+  await engine.ensureOssMigrated(signal);
   const { state, session, disk } = engine;
   for (const item of await state.outbox()) {
     const row = parse(OutboxEntry, item);
@@ -688,11 +696,62 @@ async function advance(
   await assertActive(engine, signal);
   const key = headKey(deviceId);
   let etag = "";
+  const useLog = supportsHeadLog(remote);
   for (let attempt = 0; ; attempt++) {
     if (attempt >= 8) throw new Error("Remote head update conflict");
     if (attempt > 0) {
       await settleGcBarrier(engine, row, c, signal);
       await assertActive(engine, signal);
+    }
+    if (useLog) {
+      const refs = await listHeadRefs(engine, { signal });
+      const own = refs.find((ref) => ref.deviceId === deviceId && !ref.legacy);
+      let current: DeviceHead | undefined;
+      if (own) {
+        const read = await readHeadLog(engine, own, signal);
+        current = read.head;
+        if (current.deviceId !== deviceId)
+          throw new Error("Remote head identity mismatch");
+        if (current.latestSeq > seq)
+          throw new Error("Remote head ahead of outbox");
+        if (current.latestSeq === seq) {
+          etag = read.etag;
+          break;
+        }
+      } else {
+        const seenNow = (await state.getSeen()) ?? {};
+        if ((seenNow[deviceId] ?? 0) !== 0)
+          throw new Error("缺少本机 Head 日志，拒绝自动重建旧身份");
+      }
+      const head = parse(DeviceHead, {
+        formatVersion: 1,
+        deviceId,
+        latestSeq: seq,
+        minRetainedSeq: current?.minRetainedSeq ?? 1,
+        updatedAtMs: Date.now(),
+        ...(current?.status ? { status: current.status } : {}),
+      });
+      let outcome: Awaited<ReturnType<typeof appendHeadLog>>;
+      try {
+        outcome = await appendHeadLog(
+          engine,
+          deviceId,
+          { head, kind: "publish", opId: randomUUID() },
+          { signal, allowCreate: !own }
+        );
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (err instanceof RemoteError && [409, 412].includes(err.status))
+          continue;
+        throw err;
+      }
+      if (outcome.status === "conflict") {
+        etag = outcome.ref?.etag ?? "";
+        if (!etag) throw new Error("Missing published head");
+        break;
+      }
+      etag = outcome.etag;
+      break;
     }
     const existing = await remote.get(key, { signal });
     const head =

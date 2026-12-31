@@ -12,8 +12,30 @@ export type PutOptions = Options & {
   ifMatch?: string;
   chunk?: boolean;
 };
+export type AppendResult = { etag: string; nextAppendPosition: number };
+export type RangeGetResult = {
+  status: 200 | 206;
+  bytes: Uint8Array;
+  etag: string;
+  rangeStart: number;
+  rangeEnd: number;
+  totalSize: number;
+};
 export interface RemoteStore {
   readonly supportsPutIfMatch?: boolean;
+  readonly supportsAppendObject?: boolean;
+  appendObject?(
+    key: string,
+    position: number,
+    body: Uint8Array,
+    contentType: string,
+    options?: Options
+  ): Promise<AppendResult>;
+  getRange?(
+    key: string,
+    startByte: number,
+    options?: Options
+  ): Promise<RangeGetResult | null>;
   bucketVersioning?(
     signal?: AbortSignal
   ): Promise<BucketVersioning | undefined>;
@@ -36,11 +58,16 @@ export interface RemoteStore {
   deleteMany?(keys: string[], signal?: AbortSignal): Promise<void>;
 }
 export class RemoteError extends Error {
+  readonly headers: Record<string, string>;
   constructor(
     readonly status: number,
-    readonly code = ""
+    readonly code = "",
+    headers?: Record<string, string>
   ) {
     super(`Remote request failed (${status}) ${code}`);
+    this.headers = Object.fromEntries(
+      Object.entries(headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
+    );
   }
 }
 export function checkAbort(signal?: AbortSignal) {
@@ -94,11 +121,12 @@ export function delay(ms: number, signal?: AbortSignal) {
   });
 }
 export type RetryPolicy =
-  "read" | "content" | "write" | "unsafe-write" | "legacy";
+  "read" | "content" | "write" | "unsafe-write" | "append" | "legacy";
 export function requestRetryPolicy(
   method: string,
   key: string,
-  unsafeWrite = false
+  unsafeWrite = false,
+  append = false
 ): RetryPolicy {
   if (["GET", "HEAD", "PROPFIND"].includes(method)) return "read";
   if (
@@ -107,6 +135,7 @@ export function requestRetryPolicy(
       /^wugan\/snapshots\/[^/]+-[a-f0-9]{64}\.json\.gz\.enc$/.test(key))
   )
     return "content";
+  if (append) return "append";
   if (unsafeWrite) return "unsafe-write";
   return "write";
 }
@@ -126,11 +155,13 @@ export async function retry<T>(
       checkAbort(signal);
       const transient =
         e instanceof RemoteError
-          ? (policy !== "write" &&
-              policy !== "unsafe-write" &&
-              e.status === 408) ||
-            (policy !== "unsafe-write" && [429, 503].includes(e.status)) ||
-            (policy === "read" && [500, 502, 504].includes(e.status))
+          ? policy === "append"
+            ? [429, 503].includes(e.status)
+            : (policy !== "write" &&
+                policy !== "unsafe-write" &&
+                e.status === 408) ||
+              (policy !== "unsafe-write" && [429, 503].includes(e.status)) ||
+              (policy === "read" && [500, 502, 504].includes(e.status))
           : policy === "read" &&
             e instanceof Error &&
             /^(Failed to fetch|fetch failed|NetworkError when attempting to fetch resource\.?|net::ERR_(CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_CHANGED|INTERNET_DISCONNECTED))$/i.test(

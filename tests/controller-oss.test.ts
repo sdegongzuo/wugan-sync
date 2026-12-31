@@ -104,9 +104,23 @@ function versioningXml(status: "Enabled" | "Suspended" | "Disabled") {
   return `<VersioningConfiguration><Status>${status}</Status></VersioningConfiguration>`;
 }
 
+function versioningDisabledXml() {
+  return "<VersioningConfiguration></VersioningConfiguration>";
+}
+
 function listXml(key: string, size: number) {
   return `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>${key}</Key><ETag>"vault-etag"</ETag><Size>${size}</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents></ListBucketResult>`;
 }
+
+function isVaultMetaLog(req: { method?: string; url: string }) {
+  const url = new URL(req.url);
+  return (
+    req.method === "GET" && url.pathname.endsWith("/wugan/vault-meta.ndjson")
+  );
+}
+
+const vaultMetaNotFound = () =>
+  response(404, "<Error><Code>NoSuchKey</Code></Error>");
 
 function makeController(
   state: StateStore,
@@ -170,21 +184,27 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("unacknowledged OSS restore pauses without touching remote data or local credentials", async () => {
+test("OSS restore no longer requires removed experimental risk acknowledgement", async () => {
   const state = await StateStore.open(`ctrl-oss-risk-${crypto.randomUUID()}`);
   const { meta } = await seedSession(state);
+  h.request = async (req) => {
+    if (req.method === "GET" && req.url.includes("versioning"))
+      return response(200, versioningDisabledXml());
+    throw new Error(`Unexpected request ${req.url}`);
+  };
   const { controller, internal } = makeController(
     state,
     "ctrl-oss-risk",
     ossSettings
   );
   await internal.restore();
-  expect(h.calls).toEqual([]);
+  expect(internal.engine).toBeDefined();
+  expect(internal.engine?.writeBlockedReason).toBeUndefined();
+  expect(controller.statusSummary()).not.toContain("需确认 OSS 风险");
+  expect(h.calls.some((call) => call.url.includes("versioning"))).toBe(true);
   expect(await state.getKeys()).toBeDefined();
   expect(await state.getCredentials()).toEqual(credentials);
   expect(await state.getVaultId()).toBe(meta.vaultId);
-  expect(controller.statusSummary()).toContain("需确认 OSS 风险");
-  expect(internal.engine).toBeUndefined();
   state.close();
 }, 15000);
 
@@ -193,7 +213,6 @@ test("OSS unknown versioning restore waits for confirmation and preserves state"
     `ctrl-oss-unknown-${crypto.randomUUID()}`
   );
   await seedSession(state);
-  await state.setOssRiskAck();
   h.request = async (req) => {
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
@@ -219,7 +238,6 @@ test("OSS unknown versioning with matching target acknowledgement resumes experi
     `ctrl-oss-unknown-ack-${crypto.randomUUID()}`
   );
   await seedSession(state);
-  await state.setOssRiskAck();
   await state.setOssUnknownVersioningAck(
     ossTargetKey(publicSettings(ossSettings))
   );
@@ -246,7 +264,6 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
       `ctrl-oss-v-${status}-${crypto.randomUUID()}`
     );
     await seedSession(state);
-    await state.setOssRiskAck();
     h.calls.length = 0;
     h.request = async (req) => {
       if (req.method === "GET" && req.url.includes("versioning"))
@@ -273,7 +290,6 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
 test("read-only OSS blocks change password without remote writes or pausing", async () => {
   const state = await StateStore.open(`ctrl-oss-pw-ro-${crypto.randomUUID()}`);
   await seedSession(state);
-  await state.setOssRiskAck();
   h.request = async (req) => {
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(200, versioningXml("Enabled"));
@@ -296,22 +312,36 @@ test("read-only OSS blocks change password without remote writes or pausing", as
   state.close();
 }, 15000);
 
-test("enable rejects unacknowledged OSS before any remote request or credential save", async () => {
+test("enable existing OSS repository no longer requires experimental risk acknowledgement", async () => {
   const state = await StateStore.open(
     `ctrl-oss-enable-risk-${crypto.randomUUID()}`
   );
-  const { controller, plugin } = makeController(
+  const { meta } = await createVault("pw");
+  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
+  h.request = async (req) => {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.searchParams.has("versioning"))
+      return response(200, versioningDisabledXml());
+    if (isVaultMetaLog(req)) return vaultMetaNotFound();
+    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
+      return response(200, metaBytes, {
+        ETag: '"vault-etag"',
+        "Last-Modified": "2026-01-01T00:00:00.000Z",
+      });
+    throw new Error(`Unexpected request ${req.url}`);
+  };
+  const { controller, internal, plugin } = makeController(
     state,
     "ctrl-oss-enable-risk",
     ossSettings
   );
-  await expect(
-    controller.enable(publicSettings(ossSettings), credentials, "pw")
-  ).rejects.toThrow("需先确认实验性风险");
-  expect(h.calls).toEqual([]);
-  expect(plugin.saveData).not.toHaveBeenCalled();
-  expect(await state.getKeys()).toBeUndefined();
-  expect(await state.getCredentials()).toBeUndefined();
+  await controller.enable(publicSettings(ossSettings), credentials, "pw");
+  expect(internal.engine).toBeDefined();
+  expect(internal.engine?.writeBlockedReason).toBeUndefined();
+  expect(plugin.saveData).toHaveBeenCalledTimes(1);
+  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getKeys()).toBeDefined();
+  expect(h.notices.join("")).not.toContain("实验性");
   state.close();
 }, 15000);
 
@@ -319,13 +349,13 @@ test("enable existing OSS repository in versioned bucket unlocks read-only", asy
   const state = await StateStore.open(
     `ctrl-oss-enable-ro-${crypto.randomUUID()}`
   );
-  await state.setOssRiskAck();
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(200, versioningXml("Enabled"));
+    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
       return response(200, metaBytes, {
         ETag: '"vault-etag"',
@@ -351,7 +381,6 @@ test("enable existing OSS repository with unknown versioning requires explicit c
   const state = await StateStore.open(
     `ctrl-oss-enable-unknown-${crypto.randomUUID()}`
   );
-  await state.setOssRiskAck();
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   const size = metaBytes.byteLength;
@@ -359,6 +388,7 @@ test("enable existing OSS repository with unknown versioning requires explicit c
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.searchParams.get("list-type") === "2")
       return response(200, listXml("wugan/vault.json", size));
     if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
@@ -393,7 +423,6 @@ test("cancel unknown versioning confirmation rejects enable without saving state
   const state = await StateStore.open(
     `ctrl-oss-enable-cancel-${crypto.randomUUID()}`
   );
-  await state.setOssRiskAck();
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   const size = metaBytes.byteLength;
@@ -401,6 +430,7 @@ test("cancel unknown versioning confirmation rejects enable without saving state
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.searchParams.get("list-type") === "2")
       return response(200, listXml("wugan/vault.json", size));
     if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
@@ -433,13 +463,13 @@ test("cancel unknown versioning confirmation rejects enable without saving state
 
 test("unknown versioning race after empty probe still requires confirmation and preserves config on cancel", async () => {
   const state = await StateStore.open(`ctrl-oss-race-${crypto.randomUUID()}`);
-  await state.setOssRiskAck();
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
+    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.searchParams.get("list-type") === "2")
       return response(
         200,

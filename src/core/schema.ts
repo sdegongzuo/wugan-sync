@@ -59,6 +59,27 @@ export const DeviceHead = v.pipe(
   v.check((h) => h.minRetainedSeq <= h.latestSeq + 1)
 );
 export type DeviceHead = v.InferOutput<typeof DeviceHead>;
+const opId = v.pipe(v.string(), v.minLength(8), v.maxLength(64));
+export const OssHeadLogEntry = v.pipe(
+  v.strictObject({
+    v: v.literal(1),
+    head: DeviceHead,
+    kind: v.picklist(["publish", "heal", "migrate"]),
+    opId,
+    actorDeviceId: v.optional(id),
+  }),
+  v.check((e) => e.kind === "migrate" || e.actorDeviceId === undefined)
+);
+export type OssHeadLogEntry = v.InferOutput<typeof OssHeadLogEntry>;
+export const OssVaultMetaLogEntry = v.strictObject({
+  v: v.literal(1),
+  keyVersion: int(2),
+  meta: VaultMeta,
+  opId,
+  updatedAtMs: int(),
+  updatedByDeviceId: id,
+});
+export type OssVaultMetaLogEntry = v.InferOutput<typeof OssVaultMetaLogEntry>;
 export const BlobRef = v.pipe(
   v.variant("kind", [
     v.strictObject({

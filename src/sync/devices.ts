@@ -1,11 +1,5 @@
 import { parse } from "valibot";
-import {
-  DeviceHead,
-  DeviceProfile,
-  DeviceRetirement,
-  GcState,
-} from "../core/schema";
-import { decode } from "../crypto/bytes";
+import { DeviceProfile, DeviceRetirement, GcState } from "../core/schema";
 import {
   decodeMetadata,
   encodeMetadata,
@@ -13,7 +7,7 @@ import {
 } from "../crypto/envelope";
 import { RemoteError } from "../remote/store";
 import type { SyncEngine } from "./engine";
-import { headKey, heads } from "./protocol";
+import { listHeadRefs, readHeadRef } from "./head-store";
 
 export const devicesRoot = "wugan/devices/";
 export const retiredRoot = "wugan/retired/";
@@ -286,19 +280,15 @@ export async function listDevices(
     }
     return info;
   };
-  const headObjects = await remote.list(heads, { signal });
-  for (const obj of headObjects) {
-    const id = obj.key.slice(heads.length, -5);
-    if (obj.key !== headKey(id)) continue;
+  const headRefs = await listHeadRefs(e, {
+    signal,
+    legacy: "when-empty",
+  });
+  for (const ref of headRefs) {
     try {
-      const res = await remote.get(obj.key, { signal, etag: obj.etag });
-      if (!res) continue;
-      const head = parse(
-        DeviceHead,
-        JSON.parse(decode(new Uint8Array(res.body)))
-      );
-      if (head.deviceId !== id) continue;
-      const info = ensure(id);
+      const { head } = await readHeadRef(e, ref, signal);
+      if (head.deviceId !== ref.deviceId) continue;
+      const info = ensure(ref.deviceId);
       info.lastActiveAtMs = head.updatedAtMs;
       if (head.status === "retired") info.status = "retired";
     } catch {}

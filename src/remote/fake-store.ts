@@ -1,36 +1,54 @@
 import {
+  type AppendResult,
   type Download,
   type Options,
   type PutOptions,
+  type RangeGetResult,
   RemoteError,
   type RemoteObject,
   type RemoteStore,
+  type RetryPolicy,
   retry,
 } from "./store";
 
 type Call = { method: keyof RemoteStore; key: string; startAfter?: string };
+type Stored = Download & { appendable: boolean };
+export type AppendArgs = {
+  key: string;
+  position: number;
+  body: Uint8Array;
+  contentType: string;
+};
 export class FakeRemoteStore implements RemoteStore {
-  private objects = new Map<string, Download>();
+  private objects = new Map<string, Stored>();
   private revision = 0;
   supportsPutIfMatch?: boolean;
+  supportsAppendObject?: boolean;
   readonly calls: Call[] = [];
   before?: (call: Call) => void;
   after?: (call: Call) => void;
+  appendInterceptor?: (
+    args: AppendArgs,
+    commit: () => AppendResult
+  ) => AppendResult | Promise<AppendResult>;
+  forceFullRange = false;
   private execute<T>(
     call: Call,
     signal: AbortSignal | undefined,
-    run: () => T
+    run: () => T | Promise<T>,
+    policy: RetryPolicy = "legacy"
   ) {
     return retry(
       async () => {
         this.calls.push(call);
         this.before?.(call);
-        const result = run();
+        const result = await run();
         this.after?.(call);
         return result;
       },
       signal,
-      0
+      0,
+      policy
     );
   }
   list(
@@ -63,8 +81,90 @@ export class FakeRemoteStore implements RemoteStore {
       const obj = this.objects.get(key);
       if (!obj) return null;
       if (etag !== undefined && etag !== obj.etag) throw new RemoteError(412);
-      return { ...obj, body: obj.body.slice(0) };
+      const { appendable: _, ...rest } = obj;
+      return { ...rest, body: rest.body.slice(0) };
     });
+  }
+  getRange(key: string, startByte: number, options: Options = {}) {
+    if (!Number.isSafeInteger(startByte) || startByte < 0)
+      return Promise.reject(new RangeError("Invalid range start"));
+    return this.execute<RangeGetResult | null>(
+      { method: "getRange", key },
+      options.signal,
+      () => {
+        const obj = this.objects.get(key);
+        if (!obj) return null;
+        const full = new Uint8Array(obj.body);
+        const size = obj.size;
+        if (this.forceFullRange || startByte >= size || size === 0)
+          return {
+            status: 200,
+            bytes: full,
+            etag: obj.etag,
+            rangeStart: 0,
+            rangeEnd: size - 1,
+            totalSize: size,
+          };
+        return {
+          status: 206,
+          bytes: full.slice(startByte),
+          etag: obj.etag,
+          rangeStart: startByte,
+          rangeEnd: size - 1,
+          totalSize: size,
+        };
+      }
+    );
+  }
+  appendObject(
+    key: string,
+    position: number,
+    body: Uint8Array,
+    contentType: string,
+    options: Options = {}
+  ) {
+    if (!this.supportsAppendObject)
+      return Promise.reject(new Error("AppendObject unsupported"));
+    if (!Number.isSafeInteger(position) || position < 0)
+      return Promise.reject(new RangeError("Invalid append position"));
+    const bytes = new Uint8Array(body);
+    return this.execute<AppendResult>(
+      { method: "appendObject", key },
+      options.signal,
+      () => {
+        const commit = (): AppendResult => {
+          const existing = this.objects.get(key);
+          if (existing && !existing.appendable)
+            throw new RemoteError(409, "ObjectNotAppendable", {
+              "x-oss-next-append-position": String(existing.size),
+            });
+          if ((existing?.size ?? 0) !== position)
+            throw new RemoteError(409, "PositionNotEqualToLength", {
+              "x-oss-next-append-position": String(existing?.size ?? 0),
+            });
+          const offset = existing?.size ?? 0;
+          const merged = new Uint8Array(offset + bytes.byteLength);
+          if (existing) merged.set(new Uint8Array(existing.body), 0);
+          merged.set(bytes, offset);
+          const meta = {
+            key,
+            size: merged.byteLength,
+            modifiedAtMs: Date.now(),
+            etag: `"${++this.revision}"`,
+            appendable: true,
+          };
+          this.objects.set(key, { ...meta, body: merged.buffer });
+          return { etag: meta.etag, nextAppendPosition: meta.size };
+        };
+        return this.appendInterceptor
+          ? this.appendInterceptor(
+              { key, position, body: bytes, contentType },
+              commit
+            )
+          : commit();
+      },
+      "append"
+    );
   }
   put(
     key: string,
@@ -83,7 +183,7 @@ export class FakeRemoteStore implements RemoteStore {
         modifiedAtMs: Date.now(),
         etag: `"${++this.revision}"`,
       };
-      this.objects.set(key, { ...meta, body: copy });
+      this.objects.set(key, { ...meta, body: copy, appendable: false });
       return { ...meta };
     });
   }

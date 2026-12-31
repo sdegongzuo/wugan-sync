@@ -8,7 +8,7 @@ import {
   type Op,
 } from "../core/schema";
 import { happensBefore, mergeMax, type Seen } from "../core/vector";
-import { decode, randomUUID, sha256 } from "../crypto/bytes";
+import { randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
 import { applyCommit } from "./apply";
@@ -16,7 +16,8 @@ import { reviewBatch } from "./bulk-guard";
 import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import { archiveFloor, coversArchive } from "./gc-archive";
-import { commitKey, commits, headKey, required } from "./protocol";
+import { type HeadRef, readHeads } from "./head-store";
+import { commitKey, commits, required } from "./protocol";
 export const snapshots = "wugan/snapshots/";
 const id = DeviceHead.pipe[0].entries.deviceId;
 const num = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
@@ -156,22 +157,6 @@ export function selectSnapshot<
     .filter((a) => !items.some((b) => happensBefore(a.seen, b.seen)))
     .sort(newest)[0];
 }
-export async function readHeads(
-  e: SyncEngine,
-  list: RemoteObject[],
-  signal?: AbortSignal
-) {
-  return Promise.all(
-    list.map(async (obj) => {
-      const h = v.parse(
-        DeviceHead,
-        JSON.parse(decode(await required(e.remote, obj.key, signal, obj.etag)))
-      );
-      if (obj.key !== headKey(h.deviceId)) throw new Error("Invalid head");
-      return h;
-    })
-  );
-}
 async function commitSets(
   e: SyncEngine,
   heads: DeviceHead[],
@@ -221,7 +206,7 @@ export async function validSnapshots(
 }
 export async function catchup(
   e: SyncEngine,
-  list: RemoteObject[],
+  refs: HeadRef[],
   seen: Seen,
   retired: boolean,
   requiredSnapshot: boolean,
@@ -230,7 +215,7 @@ export async function catchup(
 ) {
   const candidates = await e.remote.list(snapshots, { signal });
   const floor = await archiveFloor(e, signal);
-  const heads = await readHeads(e, list, signal);
+  const heads = (await readHeads(e, refs, signal)).map((item) => item.head);
   const sets = await commitSets(e, heads, signal);
   type Choice = Pick<
     Snapshot,
@@ -268,7 +253,7 @@ export async function catchup(
     if (
       requiredSnapshot ||
       !coversArchive(seen, floor) ||
-      (!list.length && candidates.length)
+      (!refs.length && candidates.length)
     )
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return [];

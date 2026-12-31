@@ -1,12 +1,11 @@
-import { parse } from "valibot";
 import { normalizeSyncPath } from "../src/core/path";
-import { VaultMeta } from "../src/core/schema";
-import { type Bytes, decode } from "../src/crypto/bytes";
+import type { Bytes } from "../src/crypto/bytes";
 import { unlock } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import type { RemoteStore } from "../src/remote/store";
 import { SyncEngine } from "../src/sync/engine";
-import { heads, required } from "../src/sync/protocol";
+import { listHeadRefs } from "../src/sync/head-store";
+import { readEffectiveVaultMeta } from "../src/sync/vault";
 
 export function exportPath(path: string) {
   if (
@@ -24,7 +23,8 @@ export function exportPath(path: string) {
   return path;
 }
 export async function restoreFiles(
-  source: Pick<RemoteStore, "get" | "list" | "head">,
+  source: Pick<RemoteStore, "get" | "list" | "head"> &
+    Partial<Pick<RemoteStore, "getRange" | "supportsAppendObject">>,
   password: string
 ) {
   const deny = async () => {
@@ -34,20 +34,21 @@ export async function restoreFiles(
     list: source.list.bind(source),
     get: source.get.bind(source),
     head: source.head.bind(source),
+    ...(source.getRange ? { getRange: source.getRange.bind(source) } : {}),
+    ...(source.supportsAppendObject ? { supportsAppendObject: true } : {}),
     put: deny,
     delete: deny,
   };
-  const meta = parse(
-    VaultMeta,
-    JSON.parse(decode(await required(remote, "wugan/vault.json")))
-  );
+  const { meta } = await readEffectiveVaultMeta(remote);
   const keys = await unlock(meta, password);
   const id = crypto.randomUUID();
   const state = await StateStore.open(id);
   const files = new Map<string, { data: Bytes; mtimeMs: number }>();
   const generation = async () =>
     JSON.stringify(
-      (await remote.list(heads)).map((o) => [o.key, o.etag]).sort()
+      (await listHeadRefs({ remote, state }, { legacy: "when-empty" }))
+        .map((ref) => [ref.key, ref.etag, ref.size])
+        .sort()
     );
   try {
     const start = await generation();
@@ -74,6 +75,7 @@ export async function restoreFiles(
         },
       }
     );
+    engine.writeBlockedReason = "只读导出";
     await engine.pull();
     if (start !== (await generation()))
       throw new Error("远端同步中，请稍后重新导出");

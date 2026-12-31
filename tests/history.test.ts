@@ -175,8 +175,8 @@ test("history pagination and commit index cache", async () => {
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["note.md", "v1"]]));
   for (let n = 1; n <= 4; n++) {
-    a.files.set("note.md", "v" + n);
-    await a.engine.push("note.md", utf8("v" + n), n);
+    a.files.set("note.md", `v${n}`);
+    await a.engine.push("note.md", utf8(`v${n}`), n);
   }
   const all = await pathHistory(a.engine, "note.md");
   expect(all).toHaveLength(4);

@@ -6,10 +6,12 @@ import { base64 } from "../crypto/keys";
 import { Lane } from "./lane";
 import { type Config, sign, validPath } from "./sign";
 import {
+  type AppendResult,
   type BucketVersioning,
   checkAbort,
   type Options,
   type PutOptions,
+  type RangeGetResult,
   RemoteError,
   type RemoteObject,
   type RemoteStore,
@@ -26,6 +28,7 @@ type Request = Options & {
   query?: Fields;
   headers?: Fields;
   body?: ArrayBuffer;
+  append?: boolean;
 };
 function xml(response: Response): Record<string, unknown> {
   const text = decode(new Uint8Array(response.arrayBuffer));
@@ -92,6 +95,9 @@ export class S3Store implements RemoteStore {
   get supportsPutIfMatch() {
     return this.config.provider !== "oss";
   }
+  get supportsAppendObject() {
+    return this.config.provider === "oss";
+  }
   private readonly small = new Lane(16);
   private readonly chunks: Lane;
   private readonly prefix: string;
@@ -110,7 +116,9 @@ export class S3Store implements RemoteStore {
     if ((body?.byteLength ?? 0) > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
     if (
-      /^wugan\/(heads\/|snapshots\/|gc\/|retired\/|vault\.json$)/.test(key) ||
+      /^wugan\/(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|vault\.json$|vault-meta\.ndjson$)/.test(
+        key
+      ) ||
       query.prefix?.startsWith(`${this.prefix}wugan/`)
     )
       headers["cache-control"] = "no-cache";
@@ -160,12 +168,20 @@ export class S3Store implements RemoteStore {
           const code = /<Code>([\w.-]+)<\/Code>/.exec(
             new TextDecoder().decode(response.arrayBuffer)
           )?.[1];
-          throw new RemoteError(status, code);
+          const errorHeaders = Object.fromEntries(
+            new Headers(response.headers).entries()
+          );
+          throw new RemoteError(status, code, errorHeaders);
         }
       },
       signal,
       200,
-      requestRetryPolicy(method, key, this.config.provider === "oss")
+      requestRetryPolicy(
+        method,
+        key,
+        this.config.provider === "oss",
+        options.append === true
+      )
     );
   }
   async list(
@@ -263,6 +279,102 @@ export class S3Store implements RemoteStore {
     const obj = info(key, r, r.arrayBuffer.byteLength);
     if (etag && obj.etag !== etag) throw new RemoteError(412);
     return { ...obj, body: r.arrayBuffer };
+  }
+  async getRange(
+    key: string,
+    startByte: number,
+    options: Options = {}
+  ): Promise<RangeGetResult | null> {
+    if (!key) throw new Error("Empty object key");
+    if (!Number.isSafeInteger(startByte) || startByte < 0)
+      throw new RangeError("Invalid range start");
+    const r = await this.lookup("GET", key, {
+      signal: options.signal,
+      headers: {
+        range: `bytes=${startByte}-`,
+        "accept-encoding": "identity",
+      },
+    });
+    if (!r) return null;
+    if (r.status !== 200 && r.status !== 206)
+      throw new Error("Invalid range response");
+    const headers = new Headers(r.headers);
+    const etag = headers.get("etag");
+    if (!etag) throw new Error("Missing ETag");
+    const bytes = new Uint8Array(r.arrayBuffer);
+    if (r.status === 206) {
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
+        headers.get("content-range") ?? ""
+      );
+      if (!match) throw new Error("Invalid Content-Range");
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      const total = Number(match[3]);
+      if (
+        ![start, end, total].every(Number.isSafeInteger) ||
+        start > end ||
+        end + 1 !== total ||
+        end - start + 1 !== bytes.byteLength
+      )
+        throw new Error("Invalid Content-Range");
+      return {
+        status: 206,
+        bytes,
+        etag,
+        rangeStart: start,
+        rangeEnd: end,
+        totalSize: total,
+      };
+    }
+    return {
+      status: 200,
+      bytes,
+      etag,
+      rangeStart: 0,
+      rangeEnd: bytes.byteLength - 1,
+      totalSize: bytes.byteLength,
+    };
+  }
+  async appendObject(
+    key: string,
+    position: number,
+    body: Uint8Array,
+    contentType: string,
+    options: Options = {}
+  ): Promise<AppendResult> {
+    if (!this.supportsAppendObject)
+      throw new Error("AppendObject is only supported on OSS");
+    if (!key) throw new Error("Empty object key");
+    if (!Number.isSafeInteger(position) || position < 0)
+      throw new RangeError("Invalid append position");
+    const payload = body.buffer.slice(
+      body.byteOffset,
+      body.byteOffset + body.byteLength
+    ) as ArrayBuffer;
+    const r = await this.request("POST", key, {
+      signal: options.signal,
+      body: payload,
+      query: { append: "", position: String(position) },
+      headers: {
+        "content-type": contentType,
+        "accept-encoding": "identity",
+      },
+      append: true,
+    });
+    const headers = new Headers(r.headers);
+    const etag = headers.get("etag");
+    const rawNext = headers.get("x-oss-next-append-position");
+    const next =
+      rawNext !== null && /^\d+$/.test(rawNext) ? Number(rawNext) : undefined;
+    if (!etag || next === undefined) {
+      const head = await this.head(key, options.signal);
+      if (!head) throw new Error("Missing appended object");
+      return {
+        etag: etag ?? head.etag,
+        nextAppendPosition: next ?? head.size,
+      };
+    }
+    return { etag, nextAppendPosition: next };
   }
   put(
     key: string,

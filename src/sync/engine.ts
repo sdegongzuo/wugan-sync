@@ -12,10 +12,9 @@ import {
   DeviceHead,
   type Op,
   type OutboxEntry,
-  VaultMeta,
 } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
-import { type Bytes, decode, sha256 } from "../crypto/bytes";
+import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
 import type { ScopeSkipped, StateStore } from "../local/state-store";
 import { checkAbort, RemoteError, type RemoteStore } from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
@@ -32,6 +31,17 @@ import {
 } from "./devices";
 import { foldCommits, orderCommits } from "./fold";
 import { archiveFloor, coversArchive } from "./gc-archive";
+import {
+  appendHeadLog,
+  type HeadLegacyMode,
+  type HeadRef,
+  listHeadRefs,
+  type ReadHead,
+  readHeadLog,
+  readHeads,
+  supportsHeadLog,
+} from "./head-store";
+import { ensureOssHeadLogMigrated } from "./oss-migration";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
   blobKey,
@@ -39,12 +49,11 @@ import {
   commits,
   headBytes,
   headKey,
-  heads,
   readCommit,
   required,
 } from "./protocol";
-import { catchup, createSnapshot, readHeads } from "./snapshot-manager";
-import type { VaultSession } from "./vault";
+import { catchup, createSnapshot } from "./snapshot-manager";
+import { readEffectiveVaultMeta, type VaultSession } from "./vault";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
@@ -123,6 +132,14 @@ export class SyncEngine {
   assertWritable() {
     if (this.writeBlockedReason) throw new Error(this.writeBlockedReason);
   }
+  async ensureOssMigrated(signal?: AbortSignal) {
+    if (!supportsHeadLog(this.remote)) return;
+    if (await this.state.isOssHeadLogMigrated()) return;
+    await ensureOssHeadLogMigrated(this, signal);
+  }
+  private headLegacy(readOnly: boolean): HeadLegacyMode {
+    return readOnly && supportsHeadLog(this.remote) ? "when-empty" : "none";
+  }
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
@@ -169,6 +186,7 @@ export class SyncEngine {
     return this.exclusive(async () => {
       this.assertWritable();
       if (!resolutionRecovery) await this.requireNoResolution();
+      await this.ensureOssMigrated(signal);
       await this.precheckHeadRollbacks(signal);
       await this.rotateIfRetired(signal);
       if (await this.state.getSalvage()) {
@@ -177,8 +195,8 @@ export class SyncEngine {
       }
       const seen = (await this.state.getSeen()) ?? {};
       if (seen[this.deviceId]) {
-        const list = await this.remote.list(heads, { signal });
-        if (!list.some((o) => o.key === headKey(this.deviceId))) return;
+        const list = await listHeadRefs(this, { signal });
+        if (!list.some((ref) => ref.deviceId === this.deviceId)) return;
       }
       await resume(this, signal, resolutionRecovery);
     });
@@ -258,7 +276,7 @@ export class SyncEngine {
     } catch (err) {
       if (signal?.aborted) throw err;
     }
-    const listHeads = await this.remote.list(heads, { signal });
+    const listHeads = await listHeadRefs(this, { signal });
     const oldOutbox = await this.state.outbox();
     const seen = (await this.state.getSeen()) ?? {};
     const affected = this.affectedPaths(oldOutbox);
@@ -504,7 +522,10 @@ export class SyncEngine {
   pull(signal?: AbortSignal): Promise<PullReport> {
     return this.exclusive(async () => {
       const readOnly = !!this.writeBlockedReason;
-      if (!readOnly) await this.requireNoResolution();
+      if (!readOnly) {
+        await this.ensureOssMigrated(signal);
+        await this.requireNoResolution();
+      }
       const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
@@ -512,9 +533,12 @@ export class SyncEngine {
       let retriedCatchup = false;
       const catchupChanges: SyncActivityChange[] = [];
       for (;;) {
-        const listHeads = await remote.list(heads, { signal });
+        const listHeads = await listHeadRefs(this, {
+          signal,
+          legacy: this.headLegacy(readOnly),
+        });
         const changedHeads = listHeads.filter(
-          (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
+          (ref) => etags[ref.deviceId] !== ref.etag
         );
         const fetched = await readHeads(this, changedHeads, signal);
         if (
@@ -538,12 +562,12 @@ export class SyncEngine {
         const retired =
           !readOnly &&
           !!seen[this.deviceId] &&
-          !listHeads.some((o) => o.key === headKey(this.deviceId));
+          !listHeads.some((ref) => ref.deviceId === this.deviceId);
         const oldOutbox = retired ? await state.outbox() : [];
         const fresh =
           !Object.keys(seen).length &&
           (listHeads.length > 0 || !this.checkedEmptyHeads);
-        const headKeys = new Set(listHeads.map((o) => o.key));
+        const headKeys = new Set(listHeads.map((ref) => ref.key));
         const checkArchives =
           !this.lastHeadKeys ||
           Math.abs(Date.now() - this.archiveCheckedAt) >= 86400000 ||
@@ -555,7 +579,9 @@ export class SyncEngine {
           !coversArchive(seen, await archiveFloor(this, signal));
         const gap =
           archivedGap ||
-          fetched.some((h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1);
+          fetched.some(
+            (h) => (seen[h.head.deviceId] ?? 0) < h.head.minRetainedSeq - 1
+          );
         if (retired) {
           const affected = this.affectedPaths(oldOutbox);
           catchupChanges.push(
@@ -599,26 +625,29 @@ export class SyncEngine {
         const queue: Commit[] = [];
         let changed = false;
         let restartPull = false;
-        for (const obj of listHeads) {
-          const id = obj.key.slice(heads.length, -5);
-          if (etags[id] === obj.etag) continue;
+        for (const ref of listHeads) {
+          const id = ref.deviceId;
+          if (etags[id] === ref.etag) continue;
           const h =
-            fetched.find((x) => x.deviceId === id) ??
-            (await readHeads(this, [obj], signal))[0];
-          if (obj.key !== headKey(h.deviceId))
-            throw new Error("Invalid head identity");
+            fetched.find((x) => x.head.deviceId === id) ??
+            (await readHeads(this, [ref], signal))[0];
+          if (h.head.deviceId !== id) throw new Error("Invalid head identity");
           const current = seen[id] ?? 0;
-          if (current < h.minRetainedSeq - 1)
+          if (current < h.head.minRetainedSeq - 1)
             throw new Error("SNAPSHOT_CATCHUP");
-          if (current > h.latestSeq) {
+          if (current > h.head.latestSeq) {
             const rollback = new RemoteHeadRollback(
               id,
               current,
-              h.latestSeq,
+              h.head.latestSeq,
               id === this.deviceId
             );
             if (id !== this.deviceId) throw rollback;
-            const healed = await this.healOwnHeadRollback(h, current, signal);
+            const healed = await this.healOwnHeadRollback(
+              h.head,
+              current,
+              signal
+            );
             if (healed.restart) {
               restartPull = true;
               break;
@@ -627,21 +656,21 @@ export class SyncEngine {
             changed = true;
             continue;
           }
-          if (current < h.latestSeq) {
+          if (current < h.head.latestSeq) {
             const list = await remote.list(commits(id), {
               signal,
               startAfter: commitKey(id, current),
             });
             for (
               let start = current + 1;
-              start <= h.latestSeq;
+              start <= h.head.latestSeq;
               start += this.chunkWidth
             ) {
               checkAbort(signal);
               const batch = [];
               for (
                 let i = start;
-                i <= h.latestSeq && i < start + this.chunkWidth;
+                i <= h.head.latestSeq && i < start + this.chunkWidth;
                 i++
               ) {
                 const entry = list[i - current - 1];
@@ -664,7 +693,7 @@ export class SyncEngine {
               checkAbort(signal);
             }
           }
-          etags[id] = obj.etag;
+          etags[id] = h.etag;
           changed = true;
         }
         if (restartPull) continue;
@@ -788,13 +817,17 @@ export class SyncEngine {
     }
   }
   async precheckHeadRollbacks(signal?: AbortSignal) {
-    const { remote, state } = this;
+    const { state } = this;
+    if (!this.writeBlockedReason) await this.ensureOssMigrated(signal);
     let seen = (await state.getSeen()) ?? {};
     let etags = (await state.getHeadEtags()) ?? {};
     for (let round = 0; round < 4; round++) {
-      const listHeads = await remote.list(heads, { signal });
+      const listHeads = await listHeadRefs(this, {
+        signal,
+        legacy: this.headLegacy(!!this.writeBlockedReason),
+      });
       const changedHeads = listHeads.filter(
-        (o) => etags[o.key.slice(heads.length, -5)] !== o.etag
+        (ref) => etags[ref.deviceId] !== ref.etag
       );
       const fetched = await readHeads(this, changedHeads, signal);
       if (
@@ -809,26 +842,25 @@ export class SyncEngine {
     throw new Error("同步游标回退：远端 Head 持续变化，稍后自动重试");
   }
   private async checkHeadRollbacks(
-    listHeads: Awaited<ReturnType<RemoteStore["list"]>>,
-    fetched: DeviceHead[],
+    listHeads: HeadRef[],
+    fetched: ReadHead[],
     seen: Record<string, number>,
     etags: Record<string, string>,
     signal?: AbortSignal
   ) {
-    for (const obj of listHeads) {
-      const id = obj.key.slice(heads.length, -5);
-      if (etags[id] === obj.etag) continue;
+    for (const ref of listHeads) {
+      const id = ref.deviceId;
+      if (etags[id] === ref.etag) continue;
       const h =
-        fetched.find((x) => x.deviceId === id) ??
-        (await readHeads(this, [obj], signal))[0];
-      if (obj.key !== headKey(h.deviceId))
-        throw new Error("Invalid head identity");
+        fetched.find((x) => x.head.deviceId === id) ??
+        (await readHeads(this, [ref], signal))[0];
+      if (h.head.deviceId !== id) throw new Error("Invalid head identity");
       const current = seen[id] ?? 0;
-      if (current <= h.latestSeq) continue;
+      if (current <= h.head.latestSeq) continue;
       if (id !== this.deviceId) {
-        throw new RemoteHeadRollback(id, current, h.latestSeq, false);
+        throw new RemoteHeadRollback(id, current, h.head.latestSeq, false);
       }
-      const healed = await this.healOwnHeadRollback(h, current, signal);
+      const healed = await this.healOwnHeadRollback(h.head, current, signal);
       if (!healed.restart) etags[id] = healed.etag;
       return true;
     }
@@ -848,14 +880,28 @@ export class SyncEngine {
       const persisted = await state.deviceId();
       if (persisted !== this.deviceId)
         throw new Error("本机设备身份与持久化记录不一致，拒绝自动修复");
-      const meta = parse(
-        VaultMeta,
-        JSON.parse(decode(await required(remote, "wugan/vault.json", signal)))
-      );
+      const { meta } = await readEffectiveVaultMeta(remote, signal);
       if (meta.vaultId !== session.vaultId)
         throw new Error("仓库标识不一致，拒绝自动修复");
       const key = headKey(this.deviceId);
-      const readFresh = async () => {
+      const useLog = supportsHeadLog(remote);
+      const readFresh = async (): Promise<{
+        head: DeviceHead;
+        etag: string;
+      } | null> => {
+        if (useLog) {
+          const refs = await listHeadRefs(this, { signal });
+          const own = refs.find(
+            (ref) => ref.deviceId === this.deviceId && !ref.legacy
+          );
+          if (!own) throw new Error("缺少本机 Head 日志，拒绝自动重建旧身份");
+          const fresh = await readHeadLog(this, own, signal);
+          if (fresh.head.deviceId !== this.deviceId)
+            throw new Error("远端 Head 身份不一致，拒绝自动修复");
+          if (fresh.head.status === "retired")
+            throw new Error("本机设备已被标记遗失或淘汰，拒绝重建旧身份");
+          return { head: fresh.head, etag: fresh.etag };
+        }
         const obj = await remote.get(key, { signal });
         if (!obj) return null;
         const head = parse(
@@ -902,6 +948,44 @@ export class SyncEngine {
           after.head.minRetainedSeq,
           observed.minRetainedSeq
         );
+        if (useLog) {
+          const head = parse(DeviceHead, {
+            ...after.head,
+            latestSeq: targetSeq,
+            minRetainedSeq,
+            updatedAtMs: Date.now(),
+          });
+          let outcome: Awaited<ReturnType<typeof appendHeadLog>>;
+          try {
+            outcome = await appendHeadLog(
+              this,
+              this.deviceId,
+              { head, kind: "heal", opId: randomUUID() },
+              { signal }
+            );
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            if (
+              err instanceof Error &&
+              err.message === "远端 Head 领先于 Outbox（同一设备存在并发实例）"
+            )
+              return { restart: true };
+            if (err instanceof RemoteError && [409, 412].includes(err.status)) {
+              attempt++;
+              continue;
+            }
+            throw err;
+          }
+          if (outcome.status === "conflict") return { restart: true };
+          const confirmed = await readHeadLog(this, outcome.ref, signal);
+          if (
+            confirmed.head.deviceId !== this.deviceId ||
+            confirmed.head.latestSeq < targetSeq ||
+            confirmed.head.minRetainedSeq < minRetainedSeq
+          )
+            throw new Error("修复后回读校验失败");
+          return { restart: false, etag: confirmed.etag };
+        }
         let writtenEtag: string;
         try {
           const written = await remote.put(

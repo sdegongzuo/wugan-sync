@@ -13,11 +13,11 @@ import {
 import type { SyncEngine } from "./engine";
 import { archiveFloor, archives, coversArchive } from "./gc-archive";
 import { inventory } from "./gc-sweep";
-import { blobKey, headKey, heads, readCommit, required } from "./protocol";
+import { listHeadRefs, readHeads } from "./head-store";
+import { blobKey, heads, readCommit, required } from "./protocol";
 import {
   loadSnapshot,
   newest,
-  readHeads,
   selectSnapshot,
   snapshotBlockReason,
   snapshots,
@@ -81,8 +81,16 @@ async function collectPlan(
   const profiles = await list(devicesRoot);
   const retired = await list(retiredRoot);
   const archived = await list(archives);
-  const headObjects = await list(heads);
-  const owners = await readHeads(e, headObjects, signal);
+  const headRefs = await listHeadRefs(e, { signal, legacy: "when-empty" });
+  const headObjects = headRefs.map((ref) => ({
+    key: ref.key,
+    etag: ref.etag,
+    size: ref.size,
+    modifiedAtMs: ref.modifiedAtMs,
+  }));
+  const owners = (await readHeads(e, headRefs, signal)).map(
+    (item) => item.head
+  );
   const snapshotList = await list(snapshots);
   const history = await list(commitsRoot);
   const drafts = await state.outbox();
@@ -297,8 +305,8 @@ async function collectPlan(
     storage,
     devices: [...removedDevices],
     heads: [...removedDevices]
-      .filter((id) => headObjects.some((o) => o.key === headKey(id)))
-      .map((id) => headKey(id)),
+      .map((id) => headRefs.find((ref) => ref.deviceId === id)?.key)
+      .filter((key): key is string => !!key),
     commits: planCommits,
     headUpdates,
     bytes,

@@ -1,6 +1,6 @@
 import { parse } from "valibot";
-import { VaultMeta } from "../core/schema";
-import { decode, utf8 } from "../crypto/bytes";
+import { OssVaultMetaLogEntry, VaultMeta } from "../core/schema";
+import { decode, randomUUID, utf8 } from "../crypto/bytes";
 import { createVault, type Keys, rekeyMasterKey, unlock } from "../crypto/keys";
 import {
   checkAbort,
@@ -11,6 +11,74 @@ import {
 } from "../remote/store";
 export type VaultSession = { vaultId: string; keys: Keys };
 const path = "wugan/vault.json";
+export const vaultMetaLogPath = "wugan/vault-meta.ndjson";
+export type EffectiveVaultMeta = {
+  meta: VaultMeta;
+  keyVersion: number;
+  position: number;
+  lastOpId?: string;
+};
+async function readVaultJson(remote: RemoteStore, signal?: AbortSignal) {
+  const obj = await remote.get(path, { signal });
+  if (!obj) return null;
+  return parse(VaultMeta, JSON.parse(decode(new Uint8Array(obj.body))));
+}
+export async function readEffectiveVaultMetaOptional(
+  remote: RemoteStore,
+  signal?: AbortSignal
+): Promise<EffectiveVaultMeta | null> {
+  if (remote.supportsAppendObject !== true) {
+    const meta = await readVaultJson(remote, signal);
+    return meta ? { meta, keyVersion: 1, position: 0 } : null;
+  }
+  const log = await remote.get(vaultMetaLogPath, { signal });
+  if (!log) {
+    const meta = await readVaultJson(remote, signal);
+    return meta ? { meta, keyVersion: 1, position: 0 } : null;
+  }
+  const base = await readVaultJson(remote, signal);
+  if (!base) throw new Error("缺少仓库元数据");
+  const bytes = new Uint8Array(log.body);
+  if (!bytes.byteLength || bytes[bytes.byteLength - 1] !== 0x0a)
+    throw new Error("改密日志格式无效");
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("改密日志格式无效");
+  }
+  let last: OssVaultMetaLogEntry | undefined;
+  let keyVersion = 0;
+  for (const line of text.slice(0, -1).split("\n")) {
+    if (!line) throw new Error("改密日志格式无效");
+    let entry: OssVaultMetaLogEntry;
+    try {
+      entry = parse(OssVaultMetaLogEntry, JSON.parse(line));
+    } catch {
+      throw new Error("改密日志格式无效");
+    }
+    if (entry.meta.vaultId !== base.vaultId)
+      throw new Error("改密日志仓库标识不一致");
+    if (entry.keyVersion <= keyVersion) throw new Error("改密日志版本未递增");
+    keyVersion = entry.keyVersion;
+    last = entry;
+  }
+  if (!last) throw new Error("改密日志缺少记录");
+  return {
+    meta: last.meta,
+    keyVersion: last.keyVersion,
+    position: log.size ?? bytes.byteLength,
+    lastOpId: last.opId,
+  };
+}
+export async function readEffectiveVaultMeta(
+  remote: RemoteStore,
+  signal?: AbortSignal
+): Promise<EffectiveVaultMeta> {
+  const result = await readEffectiveVaultMetaOptional(remote, signal);
+  if (!result) throw new Error("Missing object wugan/vault.json");
+  return result;
+}
 async function readMeta(remote: RemoteStore, signal?: AbortSignal) {
   const obj = await remote.get(path, { signal });
   if (!obj) throw new Error("缺少仓库元数据");
@@ -39,14 +107,87 @@ const unknownPasswordState = () =>
   new Error(
     "无法确认远端改密结果，请先锁定并重新解锁验证口令是否已生效（不会自动重放旧改密请求）"
   );
+function concurrentPasswordError() {
+  return new Error(
+    "检测到其他设备刚修改了口令，请重新拉取并输入最新口令后重试"
+  );
+}
 export async function changeVaultPassword(
   remote: RemoteStore,
   session: VaultSession,
   oldPassword: string,
   newPassword: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  updatedByDeviceId?: string
 ): Promise<VaultMeta> {
   checkAbort(signal);
+  if (remote.supportsAppendObject === true) {
+    if (!remote.appendObject)
+      throw new Error("当前 OSS 适配器不支持 AppendObject");
+    const current = await readEffectiveVaultMeta(remote, signal);
+    if (current.meta.vaultId !== session.vaultId)
+      throw new Error("仓库标识不一致");
+    checkAbort(signal);
+    const updated = await rekeyMasterKey(
+      current.meta,
+      oldPassword,
+      newPassword
+    );
+    checkAbort(signal);
+    const opId = randomUUID();
+    const entry = parse(OssVaultMetaLogEntry, {
+      v: 1,
+      keyVersion: current.keyVersion + 1,
+      meta: updated,
+      opId,
+      updatedAtMs: Date.now(),
+      updatedByDeviceId: updatedByDeviceId ?? session.vaultId,
+    });
+    const body = utf8(`${JSON.stringify(entry)}\n`);
+    try {
+      await remote.appendObject(
+        vaultMetaLogPath,
+        current.position,
+        body,
+        "application/octet-stream",
+        { signal }
+      );
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const conflict =
+        err instanceof RemoteError &&
+        (err.status === 409 || err.status === 412);
+      if (!conflict && !ambiguousWriteError(err)) throw err;
+      let probed: EffectiveVaultMeta | null;
+      try {
+        probed = await readEffectiveVaultMetaOptional(remote, signal);
+      } catch {
+        if (conflict) throw concurrentPasswordError();
+        throw unknownPasswordState();
+      }
+      if (probed?.lastOpId === opId) {
+        if (
+          probed.meta.crypto?.wrappedMasterKey ===
+          updated.crypto?.wrappedMasterKey
+        )
+          return probed.meta;
+        throw unknownPasswordState();
+      }
+      if (conflict) throw concurrentPasswordError();
+      if (!probed) throw unknownPasswordState();
+      if (probed.keyVersion > current.keyVersion)
+        throw concurrentPasswordError();
+      if (
+        probed.keyVersion === current.keyVersion &&
+        probed.lastOpId === current.lastOpId
+      )
+        throw new Error(
+          "当前回读仍为旧口令，改密请求未写入远端，可重试（不会自动重放旧改密请求）"
+        );
+      throw unknownPasswordState();
+    }
+    return updated;
+  }
   const { meta: previous, etag } = await (async () => {
     const obj = await remote.get(path, { signal });
     if (!obj) throw new Error("缺少仓库元数据");
@@ -119,22 +260,17 @@ export async function connect(
   password: string,
   signal?: AbortSignal
 ): Promise<VaultSession> {
-  const read = async () => {
-    const obj = await remote.get(path, { signal });
-    return (
-      obj && parse(VaultMeta, JSON.parse(decode(new Uint8Array(obj.body))))
-    );
-  };
+  const read = () => readEffectiveVaultMetaOptional(remote, signal);
   const use = async (meta: VaultMeta) => ({
     vaultId: meta.vaultId,
     keys: await unlock(meta, password),
   });
   const existing = await read();
-  if (existing) return use(existing);
+  if (existing) return use(existing.meta);
   const listOptions = { signal, maxKeys: 1 };
   if ((await remote.list("wugan/", listOptions)).length) {
     const winner = await read();
-    if (winner) return use(winner);
+    if (winner) return use(winner.meta);
     throw new Error("Missing vault metadata in non-empty repository");
   }
   const versioning = await remote.bucketVersioning?.(signal);
@@ -168,8 +304,8 @@ export async function connect(
   await delay(500, signal);
   const actual = await read();
   if (!actual) throw new Error("Vault creation was not confirmed");
-  return actual.vaultId === meta.vaultId &&
-    actual.crypto?.wrappedMasterKey === meta.crypto?.wrappedMasterKey
+  return actual.meta.vaultId === meta.vaultId &&
+    actual.meta.crypto?.wrappedMasterKey === meta.crypto?.wrappedMasterKey
     ? { vaultId: meta.vaultId, keys }
-    : use(actual);
+    : use(actual.meta);
 }
