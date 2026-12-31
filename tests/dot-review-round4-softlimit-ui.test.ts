@@ -1,0 +1,545 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../src/sync/admission", async (orig) => {
+  const m = await orig<typeof import("../src/sync/admission")>();
+  return { ...m, ADMISSION_NORMAL_LIMIT: 64 * 1024 };
+});
+
+const h = vi.hoisted(() => ({
+  controls: [] as Array<Record<string, unknown>>,
+  notices: [] as string[],
+  modals: [] as unknown[],
+}));
+
+vi.mock("obsidian", () => {
+  class FakeEl {
+    children: FakeEl[] = [];
+    textContent = "";
+    type = "";
+    isConnected = true;
+    style: Record<string, string> = {};
+    constructor(public isRoot = false) {}
+    createEl(_tag: string, opts?: { text?: string; cls?: string }) {
+      const c = new FakeEl(false);
+      if (opts?.text) c.textContent = opts.text;
+      this.children.push(c);
+      return c;
+    }
+    createDiv() {
+      const c = new FakeEl(false);
+      this.children.push(c);
+      return c;
+    }
+    createSpan(opts?: { text?: string }) {
+      const c = new FakeEl(false);
+      if (opts?.text) c.textContent = opts.text;
+      this.children.push(c);
+      return c;
+    }
+    empty() {
+      this.children = [];
+      if (this.isRoot) h.controls.length = 0;
+    }
+    setText(t: string) {
+      this.textContent = t;
+    }
+    addClass() {}
+    removeClass() {}
+    setAttribute() {}
+    setAttr() {}
+  }
+
+  class Modal {
+    contentEl = new FakeEl(true);
+    title = "";
+    constructor(_app?: unknown) {
+      h.modals.push(this);
+    }
+    setTitle(t: string) {
+      this.title = t;
+    }
+    open() {
+      this.onOpen();
+    }
+    close() {
+      this.onClose();
+    }
+    onOpen() {}
+    onClose() {}
+  }
+
+  class Notice {
+    constructor(msg?: unknown) {
+      h.notices.push(String(msg));
+    }
+    hide() {}
+    setMessage() {}
+  }
+
+  class Setting {
+    private name = "";
+    constructor(private el: FakeEl) {}
+    setName(n: string) {
+      this.name = String(n);
+      return this;
+    }
+    setDesc(_d?: unknown) {
+      return this;
+    }
+    setHeading() {
+      return this;
+    }
+    addText(cb: (t: unknown) => void) {
+      let onC: (v: string) => void = () => {};
+      const t = {
+        inputEl: { type: "text", value: "", style: {} },
+        onChange(c: (v: string) => void) {
+          onC = c;
+          return t;
+        },
+        setValue(v: string) {
+          t.inputEl.value = v;
+          return t;
+        },
+        setPlaceholder() {
+          return t;
+        },
+      };
+      h.controls.push({
+        kind: "text",
+        name: this.name,
+        change: (v: string) => onC(v),
+      });
+      cb(t);
+      return this;
+    }
+    addToggle(cb: (tg: unknown) => void) {
+      let onC: (v: boolean) => void = () => {};
+      const tg = {
+        onChange(c: (v: boolean) => void) {
+          onC = c;
+          return tg;
+        },
+        setValue(_v: boolean) {
+          return tg;
+        },
+      };
+      h.controls.push({
+        kind: "toggle",
+        name: this.name,
+        set: (v: boolean) => onC(v),
+      });
+      cb(tg);
+      return this;
+    }
+    addButton(cb: (b: unknown) => void) {
+      const rec: Record<string, unknown> = {
+        kind: "button",
+        name: this.name,
+        label: "",
+        disabled: false,
+        click: () => {},
+      };
+      const b = {
+        setButtonText(s: string) {
+          rec.label = s;
+          return b;
+        },
+        setCta() {
+          return b;
+        },
+        setWarning() {
+          return b;
+        },
+        setDisabled(d: boolean) {
+          rec.disabled = d;
+          return b;
+        },
+        onClick(fn: () => void) {
+          rec.click = fn;
+          return b;
+        },
+        setTooltip() {
+          return b;
+        },
+      };
+      h.controls.push(rec);
+      cb(b);
+      return this;
+    }
+    addDropdown() {
+      return this;
+    }
+    addExtraButton() {
+      return this;
+    }
+  }
+
+  return {
+    ItemView: class {},
+    Modal,
+    Notice,
+    Platform: {
+      isDesktop: true,
+      isMobile: false,
+      isWin: true,
+      isMacOS: false,
+      isLinux: false,
+      isIosApp: false,
+      isAndroidApp: false,
+    },
+    Plugin: class {},
+    TFile: class {},
+    PluginSettingTab: class {},
+    Setting,
+    requestUrl: async () => {
+      throw new Error("network disabled in unit test");
+    },
+  };
+});
+
+import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import type { StateStore } from "../src/local/state-store";
+import { readAdmission } from "../src/sync/admission-io";
+import type { SyncEngine } from "../src/sync/engine";
+import {
+  CAPACITY_C7_PRESERVE_META_KEY,
+  prepareEpochCutover,
+} from "../src/sync/epoch-cutover";
+import { AdmissionSoftLimitReservedError } from "../src/sync/outbox";
+import type { VaultSession } from "../src/sync/vault";
+import { Controller } from "../src/ui/controller";
+import {
+  EpochCutoverWizardModal,
+  EpochJoinWizardModal,
+} from "../src/ui/epoch-security-modal";
+import { setupE1Vault } from "./epoch-round2-helpers";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function textControl(namePart: string) {
+  const c = h.controls.find(
+    (x) => x.kind === "text" && String(x.name).includes(namePart)
+  );
+  if (!c)
+    throw new Error(
+      "text control not found: " +
+        namePart +
+        " in " +
+        JSON.stringify(h.controls.map((x) => x.name))
+    );
+  return c as { change: (v: string) => void };
+}
+
+function toggleControl(namePart: string) {
+  const c = h.controls.find(
+    (x) => x.kind === "toggle" && String(x.name).includes(namePart)
+  );
+  if (!c) throw new Error("toggle control not found: " + namePart);
+  return c as { set: (v: boolean) => void };
+}
+
+function buttonControl(labelPart: string) {
+  const c = h.controls.find(
+    (x) => x.kind === "button" && String(x.label).includes(labelPart)
+  );
+  if (!c)
+    throw new Error(
+      "button not found: " +
+        labelPart +
+        " labels=" +
+        JSON.stringify(
+          h.controls.filter((x) => x.kind === "button").map((x) => x.label)
+        )
+    );
+  return c as { click: () => void; disabled: boolean };
+}
+
+async function waitIdle(modal: unknown, timeoutMs = 90000) {
+  const start = Date.now();
+  for (;;) {
+    const m = modal as unknown as Record<string, unknown>;
+    if (!m.busy) {
+      await sleep(15);
+      if (!(modal as unknown as Record<string, unknown>).busy) return;
+    }
+    if (Date.now() - start > timeoutMs) throw new Error("modal busy timeout");
+    await sleep(25);
+  }
+}
+
+function trackWrites(remote: {
+  put: (...a: never[]) => Promise<unknown>;
+  appendObject?: (...a: never[]) => Promise<unknown>;
+  delete: (...a: never[]) => Promise<unknown>;
+}) {
+  const c = { put: 0, append: 0, del: 0 };
+  const op = remote.put.bind(remote) as (...a: never[]) => Promise<unknown>;
+  const oa = remote.appendObject!.bind(remote) as (
+    ...a: never[]
+  ) => Promise<unknown>;
+  const od = remote.delete.bind(remote) as (...a: never[]) => Promise<unknown>;
+  remote.put = (async (...a: never[]) => {
+    c.put++;
+    return op(...a);
+  }) as never;
+  remote.appendObject = (async (...a: never[]) => {
+    c.append++;
+    return oa(...a);
+  }) as never;
+  remote.delete = (async (...a: never[]) => {
+    c.del++;
+    return od(...a);
+  }) as never;
+  return c;
+}
+
+function trustedDisk(disk: unknown) {
+  const d = disk as Record<string, unknown>;
+  d.refreshHidden = async () => {};
+  d.hiddenStatus = () => ({ trusted: true });
+}
+
+type Proto = {
+  c7LocalScanAndSync: (
+    this: unknown,
+    e: SyncEngine,
+    sig?: AbortSignal,
+    preserve?: boolean
+  ) => Promise<boolean>;
+  makeEpochRunTask: (
+    this: unknown,
+    args: Record<string, unknown>
+  ) => <T>(fn: (sig: AbortSignal) => Promise<T>) => Promise<T>;
+  enterEpochAfterAuth: (
+    this: unknown,
+    args: Record<string, unknown>
+  ) => Promise<void>;
+};
+const proto = Controller.prototype as unknown as Proto;
+
+function makeC(state: StateStore, disk: unknown, engine: unknown) {
+  const c = Object.create(Controller.prototype) as Record<string, unknown>;
+  c.state = state;
+  c.disk = disk;
+  c.plugin = { app: {} };
+  c.appId = state.vaultAppId;
+  c.lockGeneration = 0;
+  c.disposed = false;
+  c.locked = false;
+  c.explicitUserLock = false;
+  c.manual = undefined;
+  c.scheduler = undefined;
+  c.ready = false;
+  c.writeBlockReason = undefined;
+  c.pause = async () => {};
+  c.renderStatus = () => {};
+  c.engine = engine;
+  return c;
+}
+
+async function nearSoftLimitWorld(pwE1: string) {
+  const v = await setupE1Vault(pwE1);
+  const A = utf8("SOFT-LIMIT-COMMITTED-A");
+  v.disk.files.set("doc.md", { data: A, mtimeMs: 1 });
+  await v.engine.push("doc.md", A, 1);
+  let loopRejected = false;
+  for (let i = 0; i < 400 && !loopRejected; i++) {
+    const data = utf8("seed-body-" + i);
+    try {
+      await v.engine.push("seed-" + i + ".md", data, 2000 + i);
+      v.disk.files.set("seed-" + i + ".md", { data, mtimeMs: 2000 + i });
+    } catch (err) {
+      expect(err).toBeInstanceOf(AdmissionSoftLimitReservedError);
+      loopRejected = true;
+    }
+  }
+  expect(loopRejected).toBe(true);
+  const adm = (
+    await readAdmission({
+      remote: v.remote,
+      state: v.st,
+      session: v.session,
+    })
+  ).state;
+  expect(adm.lastOffset).toBeGreaterThanOrEqual(49500);
+  expect(adm.lastOffset).toBeLessThan(64 * 1024);
+  expect(adm.status).toBe("PUBLISHING");
+  const B = utf8("SOFT-LIMIT-UNCOMMITTED-B");
+  v.disk.files.set("doc.md", { data: B, mtimeMs: 9001 });
+  let rejected = false;
+  try {
+    await v.engine.push("doc.md", B, 9001);
+  } catch (err) {
+    expect(err).toBeInstanceOf(AdmissionSoftLimitReservedError);
+    rejected = true;
+  }
+  expect(rejected).toBe(true);
+  expect(await v.st.outbox()).toHaveLength(0);
+  return { v, A, B, adm };
+}
+
+describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保留（64 KiB mock 软限）", () => {
+  beforeEach(() => {
+    h.controls.length = 0;
+    h.notices.length = 0;
+    h.modals.length = 0;
+    if (!(globalThis as unknown as Record<string, unknown>).window)
+      (globalThis as unknown as Record<string, unknown>).window = globalThis;
+    const nav = globalThis.navigator as unknown as Record<string, unknown>;
+    if (!nav || typeof nav !== "object") return;
+    try {
+      Object.defineProperty(nav, "locks", {
+        configurable: true,
+        value: {
+          request: async (
+            _name: string,
+            _opts: unknown,
+            cb: (lock: { name: string }) => Promise<unknown>
+          ) => cb({ name: _name }),
+        },
+      });
+    } catch {}
+  });
+  it("严格 C7 拒绝保留：不勾保全时 c7 返回 false、prepare 拒绝且不写保全记录", async () => {
+    const { v } = await nearSoftLimitWorld("pw-r4-sl-strict-e1");
+    trustedDisk(v.disk);
+    const c = makeC(v.st, v.disk, v.engine);
+    expect(await proto.c7LocalScanAndSync.call(c, v.engine)).toBe(false);
+    expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
+    await expect(
+      prepareEpochCutover({
+        remote: v.remote,
+        state: v.st,
+        session: v.session,
+        newPassword: "pw-r4-sl-strict-e2",
+        stage1SecretsConfirmed: true,
+        verifyLocalClean: (sig) =>
+          proto.c7LocalScanAndSync.call(c, v.engine, sig),
+      })
+    ).rejects.toThrow(/请先执行普通同步/);
+    expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
+    expect(await v.st.outbox()).toHaveLength(0);
+  }, 180_000);
+
+  it("真实 EpochCutoverWizardModal 显式保全切钥：Outbox=0、磁盘 B、切钥成功并可恢复 B", async () => {
+    const pwE2 = "pw-r4-sl-ui-e2";
+    const { v, B } = await nearSoftLimitWorld("pw-r4-sl-ui-e1");
+    trustedDisk(v.disk);
+    const c = makeC(v.st, v.disk, v.engine);
+    let handedOff = false;
+    let startCalls = 0;
+    let currentSession: VaultSession = v.session;
+    c.start = async () => {
+      startCalls++;
+      c.locked = false;
+      c.explicitUserLock = false;
+      c.scheduler = {
+        start: () => {},
+        stop: async () => {},
+      };
+    };
+    const runTask = proto.makeEpochRunTask.call(c, {
+      remote: v.remote,
+      session: () => currentSession,
+      shouldAutoStart: () => !handedOff,
+    });
+    const modal = new EpochCutoverWizardModal({} as never, {
+      remote: v.remote,
+      state: v.st,
+      getSession: () => currentSession,
+      runTask,
+      verifyLocalClean: (sig, preserve) =>
+        proto.c7LocalScanAndSync.call(c, v.engine, sig, preserve),
+      onActivated: async (nextSession: VaultSession) => {
+        handedOff = true;
+        currentSession = nextSession;
+        await proto.enterEpochAfterAuth.call(c, {
+          remote: v.remote,
+          session: nextSession,
+          priorSession: v.session,
+          existingOwner: c.manual,
+        });
+      },
+    });
+    await (modal as unknown as { init: () => Promise<void> }).init();
+    for (let i = 0; i < 300; i++) {
+      if (
+        h.controls.some(
+          (x) =>
+            x.kind === "button" &&
+            String(x.label).includes("生成新纪元密钥草稿")
+        )
+      )
+        break;
+      await sleep(15);
+    }
+    toggleControl("容量接近软限保全切钥").set(true);
+    textControl("新同步口令").change(pwE2);
+    textControl("确认新口令").change(pwE2);
+    toggleControl("我已理解撤销范围").set(true);
+    buttonControl("生成新纪元密钥草稿").click();
+    await waitIdle(modal as unknown, 60000);
+    const recModal = modal as unknown as Record<string, unknown>;
+    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
+      "draft"
+    );
+    const draft = recModal.draft as { secretKeyEncoded?: string } | undefined;
+    const skE = draft?.secretKeyEncoded;
+    expect(skE).toBeTruthy();
+    const preserve = await v.st.getMeta<{
+      entries: { path: string; localBytesBase64: string }[];
+    }>(CAPACITY_C7_PRESERVE_META_KEY);
+    expect(preserve).toBeTruthy();
+    const entry = preserve!.entries.find((e) => e.path === "doc.md");
+    expect(entry).toBeTruthy();
+    expect(
+      decode(
+        Uint8Array.from(atob(entry!.localBytesBase64), (ch) => ch.charCodeAt(0))
+      )
+    ).toBe(decode(B));
+    expect(await v.st.outbox()).toHaveLength(0);
+
+    toggleControl("已离线保存上述 SK_E 与 Recovery Key").set(true);
+    buttonControl("冻结旧纪元并构建认证新根").click();
+    await waitIdle(modal as unknown, 120000);
+    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
+      "final-card"
+    );
+    const fp = String(recModal.fingerprint ?? "");
+    expect(fp.length).toBe(16);
+    textControl("回填 16 位指纹核对").change(fp);
+    toggleControl("我已离线备份最终恢复卡").set(true);
+    buttonControl("确认最终恢复卡，进入撤销提交确认").click();
+    await waitIdle(modal as unknown, 60000);
+    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("c8");
+    toggleControl("我已确认上述 C8 前置条件与不可逆后果").set(true);
+    buttonControl("提交撤销并发送激活（不可逆）").click();
+    await waitIdle(modal as unknown, 120000);
+    expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("done");
+
+    const joinModal = h.modals.find((m) => m instanceof EpochJoinWizardModal) as
+      | EpochJoinWizardModal
+      | undefined;
+    expect(joinModal).toBeTruthy();
+    (joinModal as unknown as { render: () => void }).render();
+    textControl("加入恢复卡对应的新密码").change(pwE2);
+    textControl("新 Secret Key").change(String(skE));
+    buttonControl("开始 / 继续数据对账").click();
+    for (let i = 0; i < 6000 && startCalls === 0; i++) await sleep(15);
+    await waitIdle(joinModal as unknown, 120000);
+    const jr = joinModal as unknown as Record<string, unknown>;
+    expect(
+      startCalls,
+      "status=" + String(jr.status) + " notices=" + JSON.stringify(h.notices)
+    ).toBeGreaterThan(0);
+    expect(await v.st.getMeta("epochReadyForSync")).toBeTruthy();
+    expect(v.disk.files.get("doc.md")).toBeTruthy();
+    expect(decode(v.disk.files.get("doc.md")!.data)).toBe(
+      "SOFT-LIMIT-UNCOMMITTED-B"
+    );
+    expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(B));
+    expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
+    expect(await v.st.outbox()).toHaveLength(0);
+  }, 240_000);
+});

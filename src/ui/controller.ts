@@ -20,7 +20,9 @@ import {
   type RemoteStore,
 } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
+import { readAdmission } from "../sync/admission-io";
 import {
+  encodeBytesBase64,
   loadConflict,
   overwriteFileFromRemote,
   type ResolveAction,
@@ -43,6 +45,10 @@ import {
 import { SyncEngine } from "../sync/engine";
 import {
   assertLocalC7Clean,
+  CAPACITY_C7_PRESERVE_META_KEY,
+  type CapacityC7PreserveRecord,
+  type CapacityPreservedEdit,
+  isNearAdmissionSoftLimitState,
   recoverCommittingEpoch,
 } from "../sync/epoch-cutover";
 import {
@@ -240,6 +246,7 @@ export class Controller implements Actions {
   private disposed = false;
   private ready = false;
   private locked = true;
+  private explicitUserLock = true;
   private lockGeneration = 0;
   private unreadyEpochSession?: VaultSession;
   private unreadyEpochRemote?: RemoteStore;
@@ -499,6 +506,7 @@ export class Controller implements Actions {
           if (!isReadyForSession(ready, restoreSession) || joinM || freshM) {
             if (this.disposed || this.lockGeneration !== restoreGen) return;
             this.locked = true;
+            this.explicitUserLock = false;
             this.unreadyEpochSession = restoreSession;
             this.unreadyEpochRemote = remote;
             this.writeBlockReason =
@@ -514,6 +522,7 @@ export class Controller implements Actions {
         });
       } catch (err) {
         this.locked = true;
+        this.explicitUserLock = true;
         this.issue = classifyError(err);
         this.recordLog({
           level: "error",
@@ -563,6 +572,7 @@ export class Controller implements Actions {
     this.engine = engine;
     this.applyDiskScope();
     this.locked = false;
+    this.explicitUserLock = false;
     if (writeBlockReason) {
       if (this.loggedWriteBlock !== writeBlockReason) {
         this.loggedWriteBlock = writeBlockReason;
@@ -1630,6 +1640,7 @@ export class Controller implements Actions {
       ? { secretKeyText: options.secretKeyText.trim() }
       : {};
     if (this.manual || this.disposed) throw new Error("操作进行中");
+    this.lockGeneration++;
     const owner = new AbortController();
     const enableGen = this.lockGeneration;
     this.manual = owner;
@@ -1836,6 +1847,7 @@ export class Controller implements Actions {
   async lock() {
     this.lockGeneration++;
     this.locked = true;
+    this.explicitUserLock = true;
     this.manual?.abort();
     const clearingSecrets = this.state.lock();
     await this.pause();
@@ -1914,6 +1926,7 @@ export class Controller implements Actions {
         );
       await this.pause();
       this.locked = true;
+      this.explicitUserLock = true;
       this.renderStatus();
       await this.exclusive(async () => {
         await this.state.unbindRemote();
@@ -1941,6 +1954,8 @@ export class Controller implements Actions {
   };
   async dispose() {
     this.lockGeneration++;
+    this.locked = true;
+    this.explicitUserLock = true;
     this.disposed = true;
     this.statusListeners.clear();
     this.manual?.abort();
@@ -2201,6 +2216,7 @@ export class Controller implements Actions {
             throw new Error(cancelledMsg);
           if (holdLockedForUnknown) {
             this.locked = true;
+            this.explicitUserLock = true;
             await this.state.lock();
             throw new Error(
               "口令已在远端重置（新口令已生效），但桶版本控制无法核实（unknown）且本目标无既有风险授权，已保持锁定、未启动任何云端写入；请核对版本控制或授权风险后用新口令解锁"
@@ -2309,7 +2325,15 @@ export class Controller implements Actions {
     session: () => VaultSession | null;
     shouldAutoStart: () => boolean;
   }) {
+    const taskLockGen = this.lockGeneration;
+    const assertWizardLive = () => {
+      if (this.disposed || this.lockGeneration !== taskLockGen)
+        throw new Error(
+          "向导已过期（会话已锁定、重置或被取代），请关闭后重新打开"
+        );
+    };
     return async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+      assertWizardLive();
       if (this.manual) throw new Error("操作进行中，请稍后再试");
       const owner = new AbortController();
       this.manual = owner;
@@ -2318,30 +2342,47 @@ export class Controller implements Actions {
       let box: { value: T } | undefined;
       try {
         await scheduler?.stop();
+        assertWizardLive();
         await withLock(this.appId, this.state, owner, async (sig) => {
+          assertWizardLive();
           box = { value: await fn(sig) };
         });
         if (!box) throw new Error("任务未返回结果");
         return box.value;
       } finally {
-        if (this.manual === owner) this.manual = undefined;
-        const s = args.session();
-        if (
-          args.shouldAutoStart() &&
-          !owner.signal.aborted &&
-          !this.disposed &&
-          !this.locked &&
-          !this.scheduler &&
-          s
-        ) {
-          await this.start(
-            args.remote,
-            s,
-            undefined,
-            this.writeBlockReason
-          ).catch((err) => {
-            new Notice(`恢复同步调度失败：${message(err)}`, 8000);
-          });
+        try {
+          const s = args.session();
+          if (
+            args.shouldAutoStart() &&
+            !owner.signal.aborted &&
+            !this.disposed &&
+            !this.locked &&
+            !this.explicitUserLock &&
+            this.lockGeneration === taskLockGen &&
+            !this.scheduler &&
+            s
+          ) {
+            await this.start(
+              args.remote,
+              s,
+              owner.signal,
+              this.writeBlockReason,
+              () => {
+                if (
+                  this.disposed ||
+                  owner.signal.aborted ||
+                  this.lockGeneration !== taskLockGen ||
+                  this.manual !== owner
+                )
+                  throw new Error("自动恢复同步启动已被锁定或新操作取代");
+              }
+            ).catch((err) => {
+              if (!this.disposed)
+                new Notice(`恢复同步调度失败：${message(err)}`, 8000);
+            });
+          }
+        } finally {
+          if (this.manual === owner) this.manual = undefined;
         }
       }
     };
@@ -2421,12 +2462,18 @@ export class Controller implements Actions {
 
   private async c7LocalScanAndSync(
     e: SyncEngine,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    preserveSoftLimit = false
   ): Promise<boolean> {
     try {
       checkAbort(signal);
       const s = await this.trustedDiskScan();
       if (!s.trusted) return false;
+      const adm = await readAdmission(
+        { remote: e.remote, state: this.state, session: e.session },
+        { ...(signal ? { signal } : {}) }
+      );
+      const nearSoftLimit = isNearAdmissionSoftLimitState(adm.state);
       await assertLocalC7Clean(this.state, {
         remote: e.remote,
         session: e.session,
@@ -2439,6 +2486,53 @@ export class Controller implements Actions {
       const trackedPaths = [...e.state.files.keys()].filter(
         (p) => !this.disk.ignored?.(p)
       );
+      if (preserveSoftLimit && nearSoftLimit) {
+        const missingTracked = trackedPaths.filter((p) => !diskPaths.has(p));
+        if (missingTracked.length > 0) return false;
+        const entries: CapacityPreservedEdit[] = [];
+        for (const p of trackedPaths) {
+          checkAbort(signal);
+          const row = e.state.files.get(p);
+          if (!row) return false;
+          const d = await e.disk.read?.(p);
+          if (!d) return false;
+          const sha = await sha256(d.data);
+          if (sha === row.blob.plainSha256) continue;
+          entries.push({
+            path: p,
+            priorBlob: row.blob,
+            priorMtimeMs: row.mtimeMs,
+            priorLastCommit: { ...row.lastCommit },
+            localPlainSha256: sha,
+            localBytesBase64: encodeBytesBase64(d.data),
+            localMtimeMs: d.mtimeMs,
+          });
+        }
+        for (const f of diskFiles) {
+          checkAbort(signal);
+          if (e.state.files.has(f.path)) continue;
+          const d = await e.disk.read?.(f.path);
+          if (!d) return false;
+          const sha = await sha256(d.data);
+          entries.push({
+            path: f.path,
+            localPlainSha256: sha,
+            localBytesBase64: encodeBytesBase64(d.data),
+            localMtimeMs: d.mtimeMs,
+          });
+        }
+        await this.state.commit({
+          metaPut: {
+            [CAPACITY_C7_PRESERVE_META_KEY]: {
+              version: 1,
+              recordedAtMs: Date.now(),
+              admissionLastOffset: adm.state.lastOffset,
+              entries,
+            } satisfies CapacityC7PreserveRecord,
+          },
+        });
+        return true;
+      }
       if (trackedPaths.length !== diskFiles.length) return false;
       for (const f of diskFiles) {
         checkAbort(signal);
@@ -2493,7 +2587,7 @@ export class Controller implements Actions {
       await this.state.setKeys(session.keys);
       await this.state.commit({ vaultId: session.vaultId });
       assertLive();
-      // 未就绪期间保持 locked=true，禁止后台 scheduler 在 join/fresh 前启动
+      this.explicitUserLock = false;
       this.locked = true;
       this.renderStatus();
 
@@ -2629,7 +2723,8 @@ export class Controller implements Actions {
       state: this.state,
       getSession: () => currentSession,
       runTask,
-      verifyLocalClean: (sig) => this.c7LocalScanAndSync(engine, sig),
+      verifyLocalClean: (sig, preserve) =>
+        this.c7LocalScanAndSync(engine, sig, preserve),
       onActivated: async (nextSession) => {
         handedOffToJoin = true;
         currentSession = nextSession;
@@ -2696,7 +2791,11 @@ export class Controller implements Actions {
       ...(opts?.priorSession ? { priorSession: opts.priorSession } : {}),
       runTask,
       onCompleted: async () => {
-        if (this.locked || this.disposed || this.lockGeneration !== joinLockGen)
+        if (
+          this.explicitUserLock ||
+          this.disposed ||
+          this.lockGeneration !== joinLockGen
+        )
           throw new Error("会话已锁定或已被取代，拒绝启动旧会话，请重新解锁");
         this.unreadyEpochSession = undefined;
         this.unreadyEpochRemote = undefined;
@@ -2710,7 +2809,7 @@ export class Controller implements Actions {
   openEpochJoin = () => {
     const engine = this.engine;
     if (!engine) {
-      if (this.locked) {
+      if (this.explicitUserLock) {
         new Notice("当前处于锁定状态，请先显式解锁后再发起纪元对账");
         return;
       }
@@ -2748,6 +2847,7 @@ export class Controller implements Actions {
             : "用恢复卡解锁纪元",
         "口令为恢复卡对应的新纪元密码；解锁过程可随时通过「锁定」中止，不会删除加密盒。",
         async (password) => {
+          this.lockGeneration++;
           await this.runOwnedEpochHandoff(async (owner, _gen, assertLive) => {
             const preAuthPin = await this.state.getV2VaultPin();
             const preAuthEvidence = await hasLocalEpochStateEvidence(

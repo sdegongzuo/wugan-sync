@@ -41,7 +41,12 @@ import {
   openEpochBoxWithKek,
   sealEpochBoxWithKek,
 } from "./epoch-box";
-import { CUTOVER_BOX_META_KEY, CUTOVER_INDEX_META_KEY } from "./epoch-cutover";
+import {
+  CAPACITY_C7_PRESERVE_META_KEY,
+  type CapacityC7PreserveRecord,
+  CUTOVER_BOX_META_KEY,
+  CUTOVER_INDEX_META_KEY,
+} from "./epoch-cutover";
 import {
   EPOCH_FRESH_INIT_MARKER_META_KEY,
   EPOCH_JOIN_BOX_META_KEY,
@@ -68,6 +73,24 @@ import type { VaultSession } from "./vault";
 export { EpochJoinCorruptBoxError, EpochJoinInProgressError };
 
 export const EPOCH_JOIN_PURPOSE = "epoch-join" as const;
+export const EPOCH_JOIN_PLAN_INDEX_KEY = "epochJoinPlanIndexV1" as const;
+
+type JoinPlanIndexRecord = {
+  version: 1;
+  txId: string;
+  targetEpochId: string;
+  boxDataSha256: string;
+  recordedAtMs: number;
+  paths: Record<
+    string,
+    {
+      intent: JoinIntent;
+      expectedLocalSha256: string | null;
+      planDiskSha256: string | null;
+      stage: JoinStage;
+    }
+  >;
+};
 export class EpochJoinGateError extends Error {
   constructor(message: string) {
     super(message);
@@ -273,6 +296,24 @@ async function persistJoinBox(
       targetEpochId: tx.targetEpochId,
     },
     expectedDataSha256: dataHash,
+    planIndex: {
+      version: 1,
+      txId: tx.txId,
+      targetEpochId: tx.targetEpochId,
+      boxDataSha256: dataHash,
+      recordedAtMs: tx.createdAtMs,
+      paths: Object.fromEntries(
+        Object.entries(tx.paths).map(([p, pl]) => [
+          p,
+          {
+            intent: pl.intent,
+            expectedLocalSha256: pl.expectedLocalSha256,
+            planDiskSha256: pl.planDiskSha256,
+            stage: pl.stage,
+          },
+        ])
+      ),
+    } satisfies JoinPlanIndexRecord,
   });
 }
 
@@ -1334,6 +1375,17 @@ async function runEpochJoin(
   if (!disk.read) throw new EpochJoinGateError("join 需要本地磁盘读取能力");
 
   let existing = await readJoinBoxRaw(state);
+  let crossEpochArchive:
+    | {
+        supersededAtMs: number;
+        fromTargetEpochId: string | null;
+        marker: NonNullable<
+          Awaited<ReturnType<typeof readJoinBoxRaw>>
+        >["marker"];
+        rec: EpochBoxRecord;
+      }
+    | undefined;
+  let crossEpochPlanIdx: JoinPlanIndexRecord | undefined;
   if (existing) {
     let crossEpoch =
       existing.marker.targetEpochId !== undefined &&
@@ -1370,21 +1422,76 @@ async function runEpochJoin(
         throw new EpochJoinGateError(
           "本地存在旧纪元的未完成 join 事务，请为新纪元发起新的 join 对账"
         );
-      await state.commit({
-        metaPut: {
-          [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: {
-            supersededAtMs: Date.now(),
-            fromTargetEpochId: existing.marker.targetEpochId ?? null,
-            marker: existing.marker,
+      if (existing.marker.phase === "state-installed") {
+        let oldTx: EpochJoinTx | null = null;
+        try {
+          const oldKek = await deriveEpochBoxKek({
+            password: args.password,
+            secretRaw,
+            saltBox: from64(existing.rec.saltBox),
+            saltKek: from64(existing.rec.saltKek),
+            appId: state.vaultAppId,
+            vaultId: session.vaultId,
+            recordId: existing.marker.txId,
+            purpose: EPOCH_JOIN_PURPOSE,
+          });
+          oldTx = await openEpochBoxWithKek({
+            kek: oldKek,
             rec: existing.rec,
-          },
-        },
-        metaDelete: [
-          EPOCH_JOIN_BOX_META_KEY,
-          EPOCH_JOIN_MARKER_META_KEY,
-          EPOCH_FRESH_INIT_MARKER_META_KEY,
-        ],
-      });
+            appId: state.vaultAppId,
+            vaultId: session.vaultId,
+            recordId: existing.marker.txId,
+            purpose: EPOCH_JOIN_PURPOSE,
+            validate: validateEpochJoinTxShape,
+          });
+        } catch (err) {
+          if (!(err instanceof EpochBoxError)) throw err;
+        }
+        if (oldTx) {
+          crossEpochPlanIdx = {
+            version: 1,
+            txId: oldTx.txId,
+            targetEpochId: oldTx.targetEpochId,
+            boxDataSha256: existing.marker.boxDataSha256,
+            recordedAtMs: oldTx.createdAtMs,
+            paths: Object.fromEntries(
+              Object.entries(oldTx.paths).map(([p, pl]) => [
+                p,
+                {
+                  intent: pl.intent,
+                  expectedLocalSha256: pl.expectedLocalSha256,
+                  planDiskSha256: pl.planDiskSha256,
+                  stage: pl.stage,
+                },
+              ])
+            ),
+          };
+        } else {
+          const rawIdx = await state.getMeta<unknown>(
+            EPOCH_JOIN_PLAN_INDEX_KEY
+          );
+          if (
+            isRecord(rawIdx) &&
+            rawIdx.version === 1 &&
+            rawIdx.txId === existing.marker.txId &&
+            rawIdx.targetEpochId === existing.marker.targetEpochId &&
+            rawIdx.boxDataSha256 === existing.marker.boxDataSha256 &&
+            isRecord(rawIdx.paths)
+          ) {
+            crossEpochPlanIdx = rawIdx as unknown as JoinPlanIndexRecord;
+          } else {
+            throw new EpochJoinGateError(
+              "旧 join 事务已安装基线但旧盒无法用当前凭据解密且缺少与 marker 绑定的原子路径计划索引，无法区分未落盘干净对齐与本地新编辑；旧事务盒与 marker 已原样保留，请先恢复旧纪元会话完成或取消旧 join 后重试"
+            );
+          }
+        }
+      }
+      crossEpochArchive = {
+        supersededAtMs: Date.now(),
+        fromTargetEpochId: existing.marker.targetEpochId ?? null,
+        marker: existing.marker,
+        rec: existing.rec,
+      };
       existing = null;
     }
   }
@@ -1430,7 +1537,6 @@ async function runEpochJoin(
     const oldResolution = await state.getResolution();
     const oldScopeSkipped = await state.getScopeSkipped();
     const oldLocalDeviceId = await state.deviceId();
-    // P1-6：按来源核对旧 admission，已 admit 的 Outbox 不当新用户编辑重推
     let oldAdmState: ReturnType<typeof computeAdmissionState> | null = null;
     if (args.priorSession && (args.priorSession.epoch ?? 1) < session.epoch) {
       const aKey = admissionKeyFor(args.priorSession.epochId);
@@ -1451,16 +1557,42 @@ async function runEpochJoin(
         );
       }
     }
-    const unpublishedOldOutbox = oldOutbox.filter((row) => {
-      if (!oldAdmState || !row.commitBytesSha256) return true;
+    const outboxClassBySeq = new Map<
+      number,
+      "admitted" | "unpublished" | "unknown"
+    >();
+    for (const row of oldOutbox) {
+      if (!row.commitBytesSha256) {
+        outboxClassBySeq.set(row.seq, "unpublished");
+        continue;
+      }
+      if (!oldAdmState) {
+        outboxClassBySeq.set(row.seq, "unknown");
+        continue;
+      }
       const cur = oldAdmState.admittedSeq[oldLocalDeviceId] ?? 0;
-      return !(
-        cur >= row.seq &&
-        oldAdmState.admittedHashes.get(
-          admitHashKey(oldLocalDeviceId, row.seq)
-        ) === row.commitBytesSha256
+      const hash = oldAdmState.admittedHashes.get(
+        admitHashKey(oldLocalDeviceId, row.seq)
       );
-    });
+      if (cur >= row.seq && hash && hash === row.commitBytesSha256) {
+        outboxClassBySeq.set(row.seq, "admitted");
+      } else if (hash && hash !== row.commitBytesSha256) {
+        outboxClassBySeq.set(row.seq, "unknown");
+      } else {
+        outboxClassBySeq.set(row.seq, "unpublished");
+      }
+    }
+    const unknownOutboxRows = oldOutbox.filter(
+      (r) => outboxClassBySeq.get(r.seq) === "unknown"
+    );
+    if (unknownOutboxRows.length) {
+      throw new EpochJoinGateError(
+        `有 ${unknownOutboxRows.length} 条本地 Outbox 记录无法核实是否已在旧纪元 admit（缺少可验证的旧纪元会话/admission 或哈希不一致）；已挂起并完整保留 Outbox 与现场，请提供旧纪元会话 priorSession 核验后再 join`
+      );
+    }
+    const unpublishedOldOutbox = oldOutbox.filter(
+      (row) => outboxClassBySeq.get(row.seq) === "unpublished"
+    );
     const unpublishedSeqSet = new Set(unpublishedOldOutbox.map((r) => r.seq));
     const admittedUnapplied = oldOutbox
       .filter((r) => !unpublishedSeqSet.has(r.seq))
@@ -1478,12 +1610,32 @@ async function runEpochJoin(
           row.seq,
           args.priorSession.epochId
         );
-        const obj = await remote.get(ck, { ...(signal ? { signal } : {}) });
-        if (!obj || !row.commitBytesSha256)
-          throw new EpochJoinGateError(`已 admit 的旧 commit 对象缺失: ${ck}`);
-        const cbytes = new Uint8Array(obj.body) as Bytes;
-        if ((await sha256(cbytes)) !== row.commitBytesSha256)
-          throw new EpochJoinGateError(`已 admit 的旧 commit 哈希不符: ${ck}`);
+        if (!row.commitBytesSha256)
+          throw new EpochJoinGateError(
+            `已 admit 的旧 commit 缺少冻结哈希: ${ck}`
+          );
+        let cbytes: Bytes | undefined;
+        if (row.commitBytes) {
+          const localRaw = new Uint8Array(row.commitBytes as Uint8Array);
+          if (
+            localRaw.byteLength > 0 &&
+            (await sha256(localRaw)) === row.commitBytesSha256
+          )
+            cbytes = localRaw as Bytes;
+        }
+        if (!cbytes) {
+          const obj = await remote.get(ck, { ...(signal ? { signal } : {}) });
+          if (!obj)
+            throw new EpochJoinGateError(
+              `已 admit 的旧 commit 对象缺失: ${ck}`
+            );
+          const remoteBytes = new Uint8Array(obj.body) as Bytes;
+          if ((await sha256(remoteBytes)) !== row.commitBytesSha256)
+            throw new EpochJoinGateError(
+              `已 admit 的旧 commit 哈希不符: ${ck}`
+            );
+          cbytes = remoteBytes;
+        }
         let commit: Awaited<ReturnType<typeof readCommit>>;
         try {
           commit = await readCommit(
@@ -1521,6 +1673,47 @@ async function runEpochJoin(
       }
       for (const k of Object.keys(priorFiles)) delete priorFiles[k];
       for (const [k, v] of pMap) priorFiles[k] = v;
+    }
+
+    const capRaw = await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY);
+    if (
+      isRecord(capRaw) &&
+      capRaw.version === 1 &&
+      Array.isArray(capRaw.entries)
+    ) {
+      for (const rawE of capRaw.entries) {
+        if (!isRecord(rawE) || typeof rawE.path !== "string") continue;
+        const ePath = normalizeSyncPath(rawE.path).path;
+        if (
+          isRecord(rawE.priorBlob) &&
+          typeof rawE.priorBlob.plainSha256 === "string"
+        ) {
+          const pb = rawE.priorBlob as unknown as BlobRef;
+          priorFiles[ePath] = {
+            path: ePath,
+            plainSha256: pb.plainSha256,
+            blob: pb,
+            mtimeMs:
+              typeof rawE.priorMtimeMs === "number"
+                ? rawE.priorMtimeMs
+                : Date.now(),
+            lastCommit:
+              isRecord(rawE.priorLastCommit) &&
+              typeof rawE.priorLastCommit.deviceId === "string" &&
+              typeof rawE.priorLastCommit.seq === "number"
+                ? {
+                    deviceId: rawE.priorLastCommit.deviceId,
+                    seq: rawE.priorLastCommit.seq,
+                    ...(typeof rawE.priorLastCommit.createdAtMs === "number"
+                      ? { createdAtMs: rawE.priorLastCommit.createdAtMs }
+                      : {}),
+                  }
+                : { deviceId: oldLocalDeviceId, seq: 0 },
+          };
+        } else {
+          delete priorFiles[ePath];
+        }
+      }
     }
 
     const rRes = await loadEpochTreeAtFrontier({
@@ -1986,8 +2179,46 @@ async function runEpochJoin(
         ...unpublishedOutboxPaths,
       ]),
     ].sort();
+    const crossCleanExpected = new Map<string, string | null>();
+    if (crossEpochPlanIdx) {
+      for (const [p, pi] of Object.entries(crossEpochPlanIdx.paths)) {
+        if (
+          pi.intent !== "clean-align" ||
+          pi.expectedLocalSha256 === pi.planDiskSha256
+        )
+          continue;
+        const rd = await disk.read?.(p);
+        const curSha = rd ? await sha256(rd.data) : null;
+        if (curSha === pi.expectedLocalSha256)
+          crossCleanExpected.set(p, curSha);
+      }
+    }
     for (const p of allPaths) {
       checkAbort(signal);
+      if (crossCleanExpected.has(p)) {
+        const bR = rRows[p] ? { ...rRows[p] } : null;
+        const expected = crossCleanExpected.get(p) ?? null;
+        tx.paths[p] = bR
+          ? {
+              baseR: bR,
+              rFrontierRef: tx.txId,
+              intent: "clean-align",
+              expectedLocalSha256: expected,
+              planDiskSha256: bR.blob.plainSha256,
+              plannedMtimeMs: bR.mtimeMs,
+              stage: "decided",
+            }
+          : {
+              baseR: null,
+              rFrontierRef: tx.txId,
+              intent: "clean-align",
+              expectedLocalSha256: expected,
+              planDiskSha256: null,
+              ...(priorFiles[p] ? { deleteBaseBlob: priorFiles[p].blob } : {}),
+              stage: "decided",
+            };
+        continue;
+      }
       const d = await decideJoinPath(deps, p);
       tx.paths[p] = d.plan;
     }
@@ -2036,6 +2267,32 @@ async function runEpochJoin(
         mapKey: await admissionCursorMapKey(state, session),
         cursor: admissionCursorOf(adm.state),
       },
+      planIndex: {
+        version: 1,
+        txId: tx.txId,
+        targetEpochId: tx.targetEpochId,
+        boxDataSha256: dataHash,
+        recordedAtMs: Date.now(),
+        paths: Object.fromEntries(
+          Object.entries(tx.paths).map(([p, pl]) => [
+            p,
+            {
+              intent: pl.intent,
+              expectedLocalSha256: pl.expectedLocalSha256,
+              planDiskSha256: pl.planDiskSha256,
+              stage: pl.stage,
+            },
+          ])
+        ),
+      } satisfies JoinPlanIndexRecord,
+      ...(crossEpochArchive
+        ? {
+            extraMetaPut: {
+              [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: crossEpochArchive,
+            },
+          }
+        : {}),
+      extraMetaDelete: [EPOCH_FRESH_INIT_MARKER_META_KEY],
     });
     // 首次落盘后回读并用重新派生的 KEK 解密断言，证明跨重启可解
     const persistedRec = await readJoinBoxRaw(state);
@@ -2187,6 +2444,8 @@ async function runEpochJoin(
       CUTOVER_BOX_META_KEY,
       CUTOVER_INDEX_META_KEY,
       EPOCH_FRESH_INIT_MARKER_META_KEY,
+      EPOCH_JOIN_PLAN_INDEX_KEY,
+      CAPACITY_C7_PRESERVE_META_KEY,
     ],
     retainedUnrecovered: retainedAll,
     ready: {

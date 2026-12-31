@@ -1394,11 +1394,14 @@ export class StateStore {
     markerMetaKey: string;
     marker: unknown;
     expectedDataSha256: string;
+    planIndex?: unknown;
   }): Promise<void> {
     await write(this.db, ["meta"], (tx) => {
       const m = tx.objectStore("meta");
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
+      if (args.planIndex !== undefined)
+        m.put(args.planIndex, "epochJoinPlanIndexV1");
     });
     await this.verifyEpochJoinBoxPersisted(
       args.boxMetaKey,
@@ -1427,6 +1430,9 @@ export class StateStore {
     scopeSkipped: ScopeSkipped;
     admissionCursor?: unknown;
     admissionCursorPut?: AdmissionCursorPut;
+    planIndex?: unknown;
+    extraMetaPut?: Record<string, unknown>;
+    extraMetaDelete?: string[];
   }): Promise<void> {
     const rows = args.files.map((f) => ({
       path: normalizeSyncPath(f.path).path,
@@ -1475,6 +1481,10 @@ export class StateStore {
         m.put(args.admissionCursor, "admissionCursor");
       if (args.admissionCursorPut)
         applyCursorMergeInTx(m, args.admissionCursorPut);
+      if (args.planIndex !== undefined)
+        m.put(args.planIndex, "epochJoinPlanIndexV1");
+      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) m.put(v, k);
+      for (const k of args.extraMetaDelete ?? []) m.delete(k);
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
     });

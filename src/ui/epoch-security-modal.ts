@@ -20,10 +20,12 @@ import {
 import {
   abandonEpochCutover,
   buildEpochCutoverRoot,
+  CAPACITY_C7_PRESERVE_META_KEY,
   confirmEpochCutoverFinalCard,
   type EpochCutoverDraft,
   enterEpochCutoverCommitting,
   freezeEpochCutover,
+  isCapacityPreserveRecord,
   loadEpochCutoverDraft,
   peekEpochCutoverIndex,
   prepareEpochCutover,
@@ -212,6 +214,7 @@ export class EpochCutoverWizardModal extends Modal {
   private finalSaved = false;
   private c8Checked = false;
   private c8BootstrapChecked = false;
+  softLimitPreserveChecked = false;
   private bootstrapActive: boolean | null = null;
   private busy = false;
   private statusLine = "";
@@ -223,7 +226,10 @@ export class EpochCutoverWizardModal extends Modal {
       state: StateStore;
       getSession: () => VaultSession | null;
       runTask: RunExclusiveTask;
-      verifyLocalClean?: (signal?: AbortSignal) => Promise<boolean>;
+      verifyLocalClean?: (
+        signal?: AbortSignal,
+        preserveSoftLimit?: boolean
+      ) => Promise<boolean>;
       onActivated: (session: VaultSession) => Promise<void>;
     }
   ) {
@@ -264,6 +270,13 @@ export class EpochCutoverWizardModal extends Modal {
     if (adm && adm.state.status === "COMMITTING") this.stage = "committing";
     else this.stage = "init";
     this.render();
+  }
+
+  private async isSoftLimitPreserveActive(): Promise<boolean> {
+    if (this.softLimitPreserveChecked) return true;
+    return isCapacityPreserveRecord(
+      await this.deps.state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY)
+    );
   }
 
   private requireSourceSession(): VaultSession {
@@ -352,6 +365,17 @@ export class EpochCutoverWizardModal extends Modal {
       });
     });
     new Setting(contentEl)
+      .setName("容量接近软限保全切钥（普通同步因软限被拒时使用）")
+      .setDesc(
+        "仅当 admission 接近软限且普通 push 被容量预留拒绝时生效：先把本地未同步修改的路径与原始基线/本地字节持久化到本机保全记录（不推送旧纪元），切钥后通过 join 三方重放或冲突保全恢复。普通洁净检查不放宽。"
+      )
+      .addToggle((tg) => {
+        tg.setValue(this.softLimitPreserveChecked);
+        tg.onChange((v) => {
+          this.softLimitPreserveChecked = v;
+        });
+      });
+    new Setting(contentEl)
       .setName("我已理解撤销范围并确认离线备份")
       .setDesc(
         "撤销后旧口令与旧 Secret Key 将无法解锁新纪元数据；历史已退役纪元需手动清扫后才无法再用旧密钥读取（本流程绝不自动后台清扫）。"
@@ -392,15 +416,21 @@ export class EpochCutoverWizardModal extends Modal {
               );
               this.bootstrapActive = true;
             }
+            const preserveCap = await this.isSoftLimitPreserveActive();
+            const verifyClean = this.deps.verifyLocalClean;
             const prep = await prepareEpochCutover({
               remote: this.deps.remote,
               state: this.deps.state,
               session,
               newPassword: this.newPw,
               stage1SecretsConfirmed: true,
-              ...(this.deps.verifyLocalClean
-                ? { verifyLocalClean: this.deps.verifyLocalClean }
+              ...(verifyClean
+                ? {
+                    verifyLocalClean: (s?: AbortSignal) =>
+                      verifyClean(s, preserveCap),
+                  }
                 : {}),
+              allowCapacitySoftLimitLocalEdits: preserveCap,
               signal: sig,
             });
             const loaded = await this.reloadDraft(
@@ -561,15 +591,21 @@ export class EpochCutoverWizardModal extends Modal {
                 throw new Error("请先确认已离线保存阶段一密钥");
               const session = this.requireSourceSession();
               if (draft.phase !== "frozen") {
+                const preserveCap = await this.isSoftLimitPreserveActive();
+                const verifyClean = this.deps.verifyLocalClean;
                 await freezeEpochCutover({
                   remote: this.deps.remote,
                   state: this.deps.state,
                   sourceSession: session,
                   password: this.newPw,
                   secretKeyEncoded: draft.secretKeyEncoded,
-                  ...(this.deps.verifyLocalClean
-                    ? { verifyLocalClean: this.deps.verifyLocalClean }
+                  ...(verifyClean
+                    ? {
+                        verifyLocalClean: (s?: AbortSignal) =>
+                          verifyClean(s, preserveCap),
+                      }
                     : {}),
+                  allowCapacitySoftLimitLocalEdits: preserveCap,
                   signal: sig,
                 });
               }

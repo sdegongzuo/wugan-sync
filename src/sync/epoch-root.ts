@@ -570,8 +570,11 @@ export async function loadEpochTreeAtFrontier(args: {
           mtimeMs: op.mtimeMs,
           lastCommit,
         });
-      else if (op.kind === "delete") baseRows.delete(op.path);
-      else {
+      else if (op.kind === "delete") {
+        const cur = baseRows.get(op.path);
+        if (!cur || cur.blob.plainSha256 === (op.baseBlob?.plainSha256 ?? null))
+          baseRows.delete(op.path);
+      } else {
         const prev = baseRows.get(op.from);
         baseRows.delete(op.from);
         if (prev)

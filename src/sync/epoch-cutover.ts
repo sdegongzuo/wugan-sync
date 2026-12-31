@@ -317,6 +317,64 @@ export function strictWriteRemote(remote: RemoteStore): RemoteStore {
   });
 }
 
+export const CAPACITY_C7_PRESERVE_META_KEY =
+  "epochCapacityPreserveC7V1" as const;
+
+export type CapacityPreservedEdit = {
+  path: string;
+  priorBlob?: import("../core/schema").BlobRef;
+  priorMtimeMs?: number;
+  priorLastCommit?: { deviceId: string; seq: number; createdAtMs?: number };
+  localPlainSha256: string;
+  localBytesBase64: string;
+  localMtimeMs: number;
+};
+
+export type CapacityC7PreserveRecord = {
+  version: 1;
+  recordedAtMs: number;
+  admissionLastOffset: number;
+  entries: CapacityPreservedEdit[];
+};
+
+export function isNearAdmissionSoftLimitState(st: {
+  status: string;
+  lastOffset: number;
+}): boolean {
+  const nearMargin = Math.min(
+    256 * 1024,
+    Math.floor(ADMISSION_NORMAL_LIMIT / 4)
+  );
+  return (
+    (st.status === "PUBLISHING" || st.status === "FROZEN") &&
+    st.lastOffset >= ADMISSION_NORMAL_LIMIT - nearMargin
+  );
+}
+
+export function isCapacityPreserveRecord(
+  v: unknown
+): v is CapacityC7PreserveRecord {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const r = v as Record<string, unknown>;
+  if (
+    r.version !== 1 ||
+    !Array.isArray(r.entries) ||
+    typeof r.recordedAtMs !== "number" ||
+    typeof r.admissionLastOffset !== "number"
+  )
+    return false;
+  return r.entries.every((e) => {
+    if (!e || typeof e !== "object") return false;
+    const x = e as Record<string, unknown>;
+    return (
+      typeof x.path === "string" &&
+      typeof x.localPlainSha256 === "string" &&
+      typeof x.localBytesBase64 === "string" &&
+      x.localBytesBase64.length > 0
+    );
+  });
+}
+
 export async function assertLocalC7Clean(
   state: StateStore,
   opts?: {
@@ -576,6 +634,7 @@ export async function prepareEpochCutover(args: {
   rotationId?: string;
   newDeviceId?: string;
   verifyLocalClean?: (signal?: AbortSignal) => Promise<boolean>;
+  allowCapacitySoftLimitLocalEdits?: boolean;
   signal?: AbortSignal;
 }): Promise<{
   draft: CutoverPublicInfo;
@@ -627,6 +686,21 @@ export async function prepareEpochCutover(args: {
     throw new EpochCutoverGateError(
       "本地磁盘存在未同步或未可信扫描的编辑，拒绝发起切钥；请先执行普通同步并处理批量删除确认后重试"
     );
+  if (args.allowCapacitySoftLimitLocalEdits) {
+    const capAdm = await readAdmission(
+      { remote, state, session },
+      { ...(args.signal ? { signal: args.signal } : {}) }
+    );
+    if (
+      isNearAdmissionSoftLimitState(capAdm.state) &&
+      !isCapacityPreserveRecord(
+        await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY)
+      )
+    )
+      throw new EpochCutoverGateError(
+        "容量保全切钥缺少已持久化的本地未同步修改保全记录，拒绝切钥"
+      );
+  }
 
   const prev = await peekEpochCutoverIndex(state);
   if (prev && prev.phase !== "aborted")
@@ -702,6 +776,7 @@ export async function freezeEpochCutover(args: {
   password: string;
   secretKeyEncoded: string;
   verifyLocalClean?: (signal?: AbortSignal) => Promise<boolean>;
+  allowCapacitySoftLimitLocalEdits?: boolean;
   signal?: AbortSignal;
 }): Promise<CutoverPublicInfo> {
   const { state, sourceSession, signal } = args;
@@ -739,6 +814,17 @@ export async function freezeEpochCutover(args: {
     throw new EpochCutoverGateError(
       "C7 不满足：本地磁盘存在未同步或未可信扫描的编辑，拒绝冻结；请先执行普通同步并处理批量删除确认后重试"
     );
+  if (args.allowCapacitySoftLimitLocalEdits) {
+    if (
+      isNearAdmissionSoftLimitState(adm0.state) &&
+      !isCapacityPreserveRecord(
+        await state.getMeta<unknown>(CAPACITY_C7_PRESERVE_META_KEY)
+      )
+    )
+      throw new EpochCutoverGateError(
+        "容量保全切钥缺少已持久化的本地未同步修改保全记录，拒绝冻结"
+      );
+  }
   draft.c7CheckedAtMs = Date.now();
   await persistDraft(state, draft, args.password, skE.raw);
   if (adm0.state.status !== "PUBLISHING")
