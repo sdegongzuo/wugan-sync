@@ -36,6 +36,8 @@ test("OSS unsafe-write disables timeout and 429/503 retries", async () => {
   for (const [method, key] of [
     ["PUT", "wugan/vault.json"],
     ["PUT", "wugan/heads/device.json"],
+    ["PUT", "wugan/vault-v2.json"],
+    ["PUT", "wugan/key-wrap-v2.json"],
     ["DELETE", "wugan/heads/device.json"],
     ["POST", ""],
   ] as const) {

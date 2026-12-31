@@ -454,3 +454,59 @@ test("partial migration read-only pull and export merge legacy heads per device"
   a.state.close();
   b.state.close();
 }, 15000);
+
+test("migration never appends migrate after device writes publish during verifyCommits", async () => {
+  const remote = oldRemote();
+  const a = await oldDevice(remote, "kind-a");
+  const b = await oldDevice(remote, "kind-b");
+  await b.engine.push("b1.md", utf8("b1"), 1);
+  await b.engine.push("b2.md", utf8("b2"), 2);
+  const deviceB = b.engine.deviceId;
+  await a.engine.pull();
+  await remote.delete(headKey(deviceB));
+
+  const headA = parse(DeviceHead, {
+    formatVersion: 1,
+    deviceId: deviceB,
+    latestSeq: 1,
+    minRetainedSeq: 1,
+    updatedAtMs: 2000,
+  });
+  await remote.put(
+    headKey(deviceB),
+    utf8(JSON.stringify(headA)).buffer as ArrayBuffer,
+    "application/json"
+  );
+  remote.supportsAppendObject = true;
+
+  let injected = false;
+  const origList = remote.list.bind(remote);
+  vi.spyOn(remote, "list").mockImplementation(async (prefix, options) => {
+    const res = await origList(prefix, options);
+    if (!injected && prefix === `wugan/commits/${deviceB}/`) {
+      injected = true;
+      const own = await appendHeadLog(
+        { remote, state: b.state },
+        deviceB,
+        {
+          head: { ...headA, latestSeq: 2 },
+          kind: "publish",
+          opId: "self-publish-race-1",
+        },
+        { allowCreate: true }
+      );
+      expect(own.status).toBe("appended");
+    }
+    return res;
+  });
+
+  await a.engine.ensureOssMigrated();
+  expect(injected).toBe(true);
+  const lines = await logLines(
+    remote,
+    `wugan/heads-log/${deviceB}.000001.ndjson`
+  );
+  expect(lines.map((l) => l.kind)).toEqual(["publish"]);
+  a.state.close();
+  b.state.close();
+}, 15000);

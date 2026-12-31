@@ -146,3 +146,4 @@ export function rekeyMasterKey(
     protect(id, newPassword, master, keys)
   );
 }
+export { derive as deriveMasterKeys };

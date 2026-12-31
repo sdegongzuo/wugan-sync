@@ -62,6 +62,35 @@ export type HeadLogCacheEntry = {
   head: DeviceHead;
 };
 export type HeadLogCache = Record<string, HeadLogCacheEntry>;
+
+export type V2VaultPin = {
+  version: 1;
+  vaultId: string;
+  genesisSha256: string;
+  minKeyVersion: number;
+  effectiveWrapSha256: string;
+};
+export type V2InitDraft = {
+  vaultId: string;
+  genesisJson: string;
+  secretKeyEncoded: string;
+  recoveryKeyEncoded: string | null;
+};
+
+export function isV2VaultPin(value: unknown): value is V2VaultPin {
+  if (typeof value !== "object" || value === null) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    r.version === 1 &&
+    typeof r.vaultId === "string" &&
+    typeof r.genesisSha256 === "string" &&
+    typeof r.minKeyVersion === "number" &&
+    Number.isSafeInteger(r.minKeyVersion) &&
+    r.minKeyVersion >= 1 &&
+    typeof r.effectiveWrapSha256 === "string"
+  );
+}
+
 export type PendingResolution = {
   entryId: string;
   phase: "prepared" | "copying" | "copy-pushed" | "pushing";
@@ -186,6 +215,9 @@ function clearBlockReason(key: string, value: unknown): string | undefined {
 async function secretId(appId: string) {
   return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-creds`;
 }
+async function v2SecretStoreId(appId: string) {
+  return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-v2sk`;
+}
 function credAad(appId: string) {
   return utf8(`wugan-cred-v1:${appId}`);
 }
@@ -197,7 +229,15 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
     const backup = meta.getAllKeys();
     backup.onsuccess = () => {
       for (const k of backup.result) {
-        if (k === "keys" || k === "credentials" || k === "credKey") continue;
+        if (
+          k === "keys" ||
+          k === "credentials" ||
+          k === "credKey" ||
+          k === "v2SecretKeyBox" ||
+          k === "v2SkKey" ||
+          k === "pendingV2InitBox"
+        )
+          continue;
         const entry = meta.get(k) as IDBRequest<unknown>;
         entry.onsuccess = () => meta.put(entry.result, ["backup-v1", k]);
       }
@@ -227,6 +267,14 @@ export class StateStore {
   private readonly rows = new Map<string, FileRow>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
   private volatileKeys?: Keys;
+  private volatileV2SecretKey?: {
+    vaultId: string;
+    genesisSha256: string;
+    encoded: string;
+  };
+  private volatileDraft?: V2InitDraft;
+  private volatileV2AuthKey?: CryptoKey;
+  private v2SkKeyResolved?: CryptoKey;
   private volatileCredentials?: Credentials;
   private constructor(
     private db: IDBDatabase,
@@ -633,6 +681,315 @@ export class StateStore {
       if (reason) throw new Error(reason);
     }
   }
+  async getV2VaultPin(): Promise<V2VaultPin | undefined> {
+    const raw = await this.meta<unknown>("v2VaultPin");
+    return isV2VaultPin(raw) ? raw : undefined;
+  }
+  commitV2Pin(input: {
+    vaultId: string;
+    genesisSha256: string;
+    keyVersion: number;
+    effectiveWrapSha256: string;
+  }): Promise<V2VaultPin> {
+    return new Promise<V2VaultPin>((resolve, reject) => {
+      const tx = this.db.transaction("meta", "readwrite");
+      const store = tx.objectStore("meta");
+      let failure: Error | undefined;
+      let next: V2VaultPin | undefined;
+      tx.oncomplete = () => {
+        if (next) resolve(next);
+        else reject(failure ?? new Error("钉扎更新未生效"));
+      };
+      tx.onabort = () =>
+        reject(failure ?? tx.error ?? new Error("钉扎事务已中止"));
+      tx.onerror = () => {
+        failure = failure ?? tx.error ?? new Error("钉扎持久化失败");
+      };
+      const abortWith = (msg: string) => {
+        failure = new Error(msg);
+        tx.abort();
+      };
+      const r1 = store.get("v2VaultPin");
+      r1.onsuccess = () => {
+        const existing = isV2VaultPin(r1.result) ? r1.result : undefined;
+        const r2 = store.get("vaultId");
+        r2.onsuccess = () => {
+          const bound = r2.result as string | undefined;
+          if (bound && bound !== input.vaultId)
+            return abortWith("本机已绑定其他仓库标识，拒绝写入钉扎");
+          if (existing) {
+            if (
+              existing.vaultId !== input.vaultId ||
+              existing.genesisSha256 !== input.genesisSha256
+            )
+              return abortWith(
+                "创世指纹与本地钉扎不一致（疑似仓库被替换），已停止"
+              );
+            if (input.keyVersion < existing.minKeyVersion)
+              return abortWith(
+                "密钥版本低于本地已确认版本（疑似回滚），已停止"
+              );
+            if (
+              input.keyVersion === existing.minKeyVersion &&
+              input.effectiveWrapSha256 !== existing.effectiveWrapSha256
+            )
+              return abortWith("同一密钥版本对应内容不一致，拒绝接受");
+          }
+          next = {
+            version: 1,
+            vaultId: input.vaultId,
+            genesisSha256: input.genesisSha256,
+            minKeyVersion: Math.max(
+              existing?.minKeyVersion ?? 1,
+              input.keyVersion
+            ),
+            effectiveWrapSha256: input.effectiveWrapSha256,
+          };
+          store.put(next, "v2VaultPin");
+        };
+      };
+    });
+  }
+  getProtocolVersion() {
+    return this.meta<number>("protocolVersion");
+  }
+  setProtocolVersion(v: 1 | 2) {
+    return write(this.db, ["meta"], (tx) =>
+      tx.objectStore("meta").put(v, "protocolVersion")
+    );
+  }
+  private async v2SkBoxKey(create: boolean): Promise<CryptoKey | undefined> {
+    const existing = await this.meta<unknown>("v2SkKey");
+    if (isAesKey(existing)) return existing;
+    if (!create) return undefined;
+    const key = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = this.db.transaction("meta", "readwrite");
+        const store = tx.objectStore("meta");
+        let chosen: CryptoKey = key;
+        tx.oncomplete = () => {
+          this.v2SkKeyResolved = chosen;
+          resolve();
+        };
+        tx.onabort = () => reject(tx.error ?? new Error("v2SkKey 事务中止"));
+        const r = store.get("v2SkKey");
+        r.onsuccess = () => {
+          if (isAesKey(r.result)) chosen = r.result;
+          else store.put(key, "v2SkKey");
+        };
+      });
+      return this.v2SkKeyResolved ?? key;
+    } catch (e) {
+      if ((e as { name?: unknown } | null)?.name === "DataCloneError")
+        return key;
+      throw e;
+    }
+  }
+  private async encryptV2Text(aad: Bytes, text: string) {
+    const key = await this.v2SkBoxKey(true);
+    if (!key) throw new Error("缺少本地加密密钥");
+    const iv = random(12);
+    const data = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: aad },
+        key,
+        utf8(text)
+      )
+    );
+    return { iv, data };
+  }
+  private async decryptV2Text(aad: Bytes, box: { iv: Bytes; data: Bytes }) {
+    const key = await this.v2SkBoxKey(false);
+    if (!key) throw new Error("缺少本地解密密钥");
+    return decode(
+      new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: box.iv, additionalData: aad },
+          key,
+          box.data
+        )
+      )
+    );
+  }
+  private skAad(vaultId: string, genesisSha256: string) {
+    return utf8(
+      `wugan-v2-sk-box-v1:${this.appId}:${vaultId}:${genesisSha256}:sk`
+    );
+  }
+  async setV2SecretKey(
+    encoded: string,
+    pin: { vaultId: string; genesisSha256: string }
+  ): Promise<void> {
+    const payload = JSON.stringify({ v: 1, ...pin, encoded });
+    if (this.secrets) {
+      try {
+        this.secrets.setSecret(await v2SecretStoreId(this.appId), payload);
+        await write(this.db, ["meta"], (tx) =>
+          tx.objectStore("meta").delete("v2SecretKeyBox")
+        );
+        this.volatileV2SecretKey = undefined;
+        return;
+      } catch {}
+    }
+    try {
+      const box = await this.encryptV2Text(
+        this.skAad(pin.vaultId, pin.genesisSha256),
+        payload
+      );
+      await write(this.db, ["meta"], (tx) =>
+        tx
+          .objectStore("meta")
+          .put({ v: 1, vaultId: pin.vaultId, ...box }, "v2SecretKeyBox")
+      );
+      this.volatileV2SecretKey = undefined;
+    } catch {
+      this.volatileV2SecretKey = { ...pin, encoded };
+    }
+  }
+  async getV2SecretKey(pin: {
+    vaultId: string;
+    genesisSha256: string;
+  }): Promise<string | undefined> {
+    if (
+      this.volatileV2SecretKey &&
+      this.volatileV2SecretKey.vaultId === pin.vaultId &&
+      this.volatileV2SecretKey.genesisSha256 === pin.genesisSha256
+    )
+      return this.volatileV2SecretKey.encoded;
+    const validPayload = (text: string) => {
+      try {
+        const o = JSON.parse(text) as Record<string, unknown>;
+        if (
+          o.v === 1 &&
+          o.vaultId === pin.vaultId &&
+          o.genesisSha256 === pin.genesisSha256 &&
+          typeof o.encoded === "string"
+        )
+          return o.encoded;
+      } catch {}
+      return undefined;
+    };
+    if (this.secrets) {
+      try {
+        const raw = this.secrets.getSecret(await v2SecretStoreId(this.appId));
+        if (raw) {
+          const hit = validPayload(raw);
+          if (hit) return hit;
+        }
+      } catch {}
+    }
+    const rawBox = await this.meta<unknown>("v2SecretKeyBox");
+    if (typeof rawBox !== "object" || rawBox === null) return undefined;
+    const r = rawBox as Record<string, unknown>;
+    if (
+      r.v !== 1 ||
+      r.vaultId !== pin.vaultId ||
+      !(r.iv instanceof Uint8Array) ||
+      !(r.data instanceof Uint8Array)
+    )
+      return undefined;
+    try {
+      const text = await this.decryptV2Text(
+        this.skAad(pin.vaultId, pin.genesisSha256),
+        {
+          iv: new Uint8Array(r.iv as Uint8Array),
+          data: new Uint8Array(r.data as Uint8Array),
+        }
+      );
+      return validPayload(text);
+    } catch {
+      return undefined;
+    }
+  }
+  async setV2InitDraft(draft: V2InitDraft): Promise<void> {
+    try {
+      const box = await this.encryptV2Text(
+        utf8(`wugan-v2-init-draft-v1:${this.appId}:${draft.vaultId}`),
+        JSON.stringify(draft)
+      );
+      await write(this.db, ["meta"], (tx) =>
+        tx
+          .objectStore("meta")
+          .put({ v: 1, vaultId: draft.vaultId, ...box }, "pendingV2InitBox")
+      );
+      this.volatileDraft = undefined;
+    } catch {
+      this.volatileDraft = draft;
+    }
+  }
+  async getV2InitDraft(): Promise<V2InitDraft | undefined> {
+    if (this.volatileDraft) return this.volatileDraft;
+    const raw = await this.meta<unknown>("pendingV2InitBox");
+    if (typeof raw !== "object" || raw === null) return undefined;
+    const r = raw as Record<string, unknown>;
+    if (
+      r.v !== 1 ||
+      typeof r.vaultId !== "string" ||
+      !(r.iv instanceof Uint8Array) ||
+      !(r.data instanceof Uint8Array)
+    )
+      return undefined;
+    try {
+      const text = await this.decryptV2Text(
+        utf8(`wugan-v2-init-draft-v1:${this.appId}:${r.vaultId}`),
+        {
+          iv: new Uint8Array(r.iv as Uint8Array),
+          data: new Uint8Array(r.data as Uint8Array),
+        }
+      );
+      const o = JSON.parse(text) as V2InitDraft;
+      if (
+        o &&
+        o.vaultId === r.vaultId &&
+        typeof o.genesisJson === "string" &&
+        typeof o.secretKeyEncoded === "string"
+      )
+        return o;
+    } catch {}
+    return undefined;
+  }
+  async clearV2InitDraft(): Promise<void> {
+    this.volatileDraft = undefined;
+    await write(this.db, ["meta"], (tx) =>
+      tx.objectStore("meta").delete("pendingV2InitBox")
+    );
+  }
+  async setV2AuthKey(key: CryptoKey | null): Promise<void> {
+    if (!key) {
+      this.volatileV2AuthKey = undefined;
+      await write(this.db, ["meta"], (tx) =>
+        tx.objectStore("meta").delete("v2AuthKey")
+      );
+      return;
+    }
+    if (key.extractable || key.algorithm.name !== "HMAC")
+      throw new Error("v2AuthKey 必须为非导出 HMAC 密钥");
+    try {
+      await write(this.db, ["meta"], (tx) =>
+        tx.objectStore("meta").put(key, "v2AuthKey")
+      );
+      this.volatileV2AuthKey = undefined;
+    } catch {
+      this.volatileV2AuthKey = key;
+    }
+  }
+  async getV2AuthKey(): Promise<CryptoKey | undefined> {
+    return this.volatileV2AuthKey ?? this.meta<CryptoKey>("v2AuthKey");
+  }
+  private async clearV2LocalSecrets() {
+    this.volatileV2SecretKey = undefined;
+    this.volatileDraft = undefined;
+    if (this.secrets) {
+      try {
+        this.secrets.setSecret(await v2SecretStoreId(this.appId), "");
+      } catch {}
+    }
+  }
   async resetSyncIndex() {
     await this.clearLocalState(
       new Set([
@@ -647,6 +1004,12 @@ export class StateStore {
         "activityLog",
         "ossRiskAck",
         "ossUnknownVersioningAck",
+        "protocolVersion",
+        "v2VaultPin",
+        "v2SecretKeyBox",
+        "v2SkKey",
+        "pendingV2InitBox",
+        "v2AuthKey",
       ])
     );
   }
@@ -654,6 +1017,7 @@ export class StateStore {
     await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]));
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
+    await this.clearV2LocalSecrets();
   }
   async deviceId() {
     let id: string = "";
@@ -672,9 +1036,12 @@ export class StateStore {
   }
   async lock() {
     this.volatileKeys = undefined;
-    await write(this.db, ["meta"], (tx) =>
-      tx.objectStore("meta").delete("keys")
-    );
+    this.volatileV2AuthKey = undefined;
+    await write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      m.delete("keys");
+      m.delete("v2AuthKey");
+    });
   }
   async setKeys(keys: Keys) {
     for (const key of [keys.contentKey, keys.metaKey]) {

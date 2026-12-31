@@ -443,6 +443,35 @@ test("stale seq plan after higher seq already landed never forms 1 -> 3 -> 2 log
   state.close();
 });
 
+test("rotation branch still enforces tail monotonicity and same-seq idempotency before opening new gen", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-rot-guard-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  await appendHeadLog(e, "devA", entry("devA", 1), { allowCreate: true });
+  await appendHeadLog(e, "devA", entry("devA", 3), { allowCreate: false });
+  const obj1 = await remote.get(headLogKey("devA", 1));
+  setHeadLogRotateBytesForTest(obj1?.size ?? 1);
+
+  await expect(
+    appendHeadLog(e, "devA", entry("devA", 2), { allowCreate: false })
+  ).rejects.toThrow("远端 Head 领先于 Outbox");
+  expect((await listHeadRefs(e)).map((r) => r.gen)).toEqual([1]);
+
+  const same = await appendHeadLog(e, "devA", entry("devA", 3), {
+    allowCreate: false,
+  });
+  expect(same.status).toBe("conflict");
+  expect((await listHeadRefs(e)).map((r) => r.gen)).toEqual([1]);
+  expect(await remote.get(headLogKey("devA", 2))).toBeNull();
+
+  const next = await appendHeadLog(e, "devA", entry("devA", 4), {
+    allowCreate: false,
+  });
+  expect(next.status).toBe("appended");
+  expect((await listHeadRefs(e)).map((r) => r.gen)).toEqual([2]);
+  state.close();
+});
+
 test("in-flight delayed append racing higher seq re-checks tail after 409", async () => {
   const remote = ossRemote();
   const state = await StateStore.open(`head-p0-race-${crypto.randomUUID()}`);

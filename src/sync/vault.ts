@@ -10,7 +10,13 @@ import {
   type RemoteStore,
   withTimeout,
 } from "../remote/store";
-export type VaultSession = { vaultId: string; keys: Keys };
+export type VaultSession = {
+  vaultId: string;
+  keys: Keys;
+  protocolVersion?: 1 | 2;
+  authKey?: CryptoKey;
+  keyVersion?: number;
+};
 const path = "wugan/vault.json";
 export const vaultMetaLogPath = "wugan/vault-meta.ndjson";
 export type EffectiveVaultMeta = {
@@ -267,10 +273,15 @@ export async function connect(
   password: string,
   signal?: AbortSignal
 ): Promise<VaultSession> {
+  if (await remote.head("wugan/vault-v2.json", signal))
+    throw new Error(
+      "目标前缀存在 v2 双秘密仓库（vault-v2.json），请使用双秘密解锁流程或升级到新版本，拒绝按 v1 读取或写入"
+    );
   const read = () => readEffectiveVaultMetaOptional(remote, signal);
   const use = async (meta: VaultMeta) => ({
     vaultId: meta.vaultId,
     keys: await unlock(meta, password),
+    protocolVersion: 1 as const,
   });
   const existing = await read();
   if (existing) return use(existing.meta);
@@ -313,6 +324,6 @@ export async function connect(
   if (!actual) throw new Error("Vault creation was not confirmed");
   return actual.meta.vaultId === meta.vaultId &&
     actual.meta.crypto?.wrappedMasterKey === meta.crypto?.wrappedMasterKey
-    ? { vaultId: meta.vaultId, keys }
+    ? { vaultId: meta.vaultId, keys, protocolVersion: 1 as const }
     : use(actual.meta);
 }

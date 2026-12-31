@@ -147,6 +147,12 @@ export function requestRetryPolicy(
     return "content";
   if (append) return "append";
   if (unsafeWrite) return "unsafe-write";
+  if (
+    method === "PUT" &&
+    (/^wugan\/vault-v2\.json$/.test(key) ||
+      /^wugan\/key-wrap-v2\.json$/.test(key))
+  )
+    return "unsafe-write";
   return "write";
 }
 export async function retry<T>(

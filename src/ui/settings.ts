@@ -59,6 +59,7 @@ export type Settings = Omit<
     mobileMaxTextKb?: number;
     mobileMaxAttachmentMb?: number;
     syncObsidianConfig?: boolean;
+    vaultMode?: "2skd" | "password-only";
   };
 const scopeDefaults = {
   maxFileSizeMb: 100,
@@ -127,12 +128,24 @@ export function publicSettings(c: Partial<Settings>): Settings {
     confirmIncomingDeletes: c.confirmIncomingDeletes !== false,
     virtualHost: c.virtualHost === true,
     ...scopeSettings(c),
+    vaultMode: c.vaultMode === "password-only" ? "password-only" : "2skd",
   };
 }
 export type PromptField =
-  string | { label: string; secret?: boolean; placeholder?: string };
+  | string
+  | {
+      label: string;
+      secret?: boolean;
+      placeholder?: string;
+      optional?: boolean;
+    };
 
-type ResolvedField = { label: string; secret: boolean; placeholder?: string };
+type ResolvedField = {
+  label: string;
+  secret: boolean;
+  placeholder?: string;
+  optional: boolean;
+};
 
 export class Prompt extends Modal {
   constructor(
@@ -149,11 +162,12 @@ export class Prompt extends Modal {
     const fields = this.fields.map(
       (field): ResolvedField =>
         typeof field === "string"
-          ? { label: field, secret: true }
+          ? { label: field, secret: true, optional: false }
           : {
               label: field.label,
               secret: field.secret !== false,
               placeholder: field.placeholder,
+              optional: field.optional === true,
             }
     );
     const values = fields.map(() => "");
@@ -162,7 +176,9 @@ export class Prompt extends Modal {
     let busy = false;
     const submit = async () => {
       if (busy) return;
-      const empty = fields.findIndex((_, i) => !values[i]);
+      const empty = fields.findIndex(
+        (_, i) => !values[i] && !fields[i].optional
+      );
       if (empty >= 0) {
         new Notice(`请填写「${fields[empty].label}」`);
         inputs[empty]?.focus();
@@ -431,7 +447,8 @@ export interface Actions {
   enable: (
     settings: Settings,
     credentials: Credentials,
-    password: string
+    password: string,
+    options?: { secretKeyText?: string }
   ) => Promise<void>;
   testConnection: (
     settings: Settings,
@@ -439,6 +456,8 @@ export interface Actions {
   ) => Promise<{ ok: boolean; message: string }>;
   lock: () => Promise<void>;
   changePassword: () => void;
+  recoverPasswordV2?: () => void;
+  rotateRecoveryKeyV2?: () => void;
   clean: () => void;
   applyScope: (settings: Settings) => Promise<void>;
   clearIsolationBlock: () => Promise<void>;
@@ -565,6 +584,7 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "region") return this.draft.region;
     if (key === "bucket") return this.draft.bucket;
     if (key === "root") return this.draft.root;
+    if (key === "vaultMode") return this.draft.vaultMode ?? "2skd";
     if (key === "virtualHost") return this.draft.virtualHost;
     if (key === "background") return this.draft.background;
     if (key === "confirmIncomingDeletes")
@@ -597,6 +617,11 @@ export class SettingsTab extends PluginSettingTab {
     }
     if (key === "virtualHost") {
       this.draft.virtualHost = value === true;
+      return;
+    }
+    if (key === "vaultMode") {
+      this.draft.vaultMode =
+        value === "password-only" ? "password-only" : "2skd";
       return;
     }
     if (key === "background") {
@@ -668,19 +693,39 @@ export class SettingsTab extends PluginSettingTab {
   }
   private promptEnable() {
     const a = this.actions;
-    new Prompt(this.app, "解锁或创建仓库", ["同步口令"], async ([password]) => {
-      const progress = new ProgressNotice("正在验证连接与口令…");
-      try {
-        await a.enable({ ...this.draft }, this.resolvedCredentials(), password);
-        progress.done("已解锁并开始同步");
-        this.resetDraft();
-        this.refresh();
-      } catch (err) {
-        const text = `${classifyError(err).userMessage}${a.isLocked() ? "。当前同步已锁定，请检查配置并重新解锁。" : ""}`;
-        progress.fail(text);
-        throw new Error(text);
-      }
-    }).open();
+    new Prompt(
+      this.app,
+      "解锁或创建仓库",
+      [
+        "同步口令",
+        {
+          label: "Secret Key（2SKD 新设备首次解锁必填，本机已保存可留空）",
+          placeholder: "WGN1-…（本机已保存或创建新仓库可留空）",
+          optional: true,
+        },
+      ],
+      async ([password, secretKey]) => {
+        const progress = new ProgressNotice("正在验证连接与口令…");
+        try {
+          await a.enable(
+            { ...this.draft },
+            this.resolvedCredentials(),
+            password,
+            {
+              ...(secretKey?.trim() ? { secretKeyText: secretKey.trim() } : {}),
+            }
+          );
+          progress.done("已解锁并开始同步");
+          this.resetDraft();
+          this.refresh();
+        } catch (err) {
+          const text = `${classifyError(err).userMessage}${a.isLocked() ? "。当前同步已锁定，请检查配置并重新解锁。" : ""}`;
+          progress.fail(text);
+          throw new Error(text);
+        }
+      },
+      "空前缀默认创建 2SKD 双秘密仓库（需先在弹窗备份恢复卡并回填 Secret Key 末组字符）。连接已有 2SKD 仓库且本机首次使用时需填入 Secret Key；经典 v1 仓库只需口令。"
+    ).open();
   }
   private openEnable() {
     this.promptEnable();
@@ -917,8 +962,20 @@ export class SettingsTab extends PluginSettingTab {
         },
       },
       {
+        name: "新建仓库密钥协议",
+        desc: "仅对空前缀新建仓库生效：2SKD 使用口令 + Secret Key 双秘密派生，并生成恢复卡。已有远端仓库按其创世协议识别，绝不自动切换或降级。",
+        control: {
+          type: "dropdown",
+          key: "vaultMode",
+          options: {
+            "2skd": "2SKD 双秘密派生（推荐，新建默认）",
+            "password-only": "经典单口令 v1（仅兼容旧库）",
+          },
+        },
+      },
+      {
         name: "端到端加密",
-        desc: "连接配置修改后请保存并解锁以生效。首次连接空桶将创建加密仓库并开始双向同步。请妥善保存口令，遗失无法恢复。",
+        desc: "连接配置修改后请保存并解锁以生效。2SKD 仓库首次解锁后本机会加密保存 Secret Key；恢复卡须离线保管，不要与云存储 AK 放在一起。2SKD 是双秘密密钥派生，不是多因素身份认证（MFA）。",
         render: (setting) => {
           setting.addButton((b) =>
             b
@@ -940,6 +997,28 @@ export class SettingsTab extends PluginSettingTab {
                 void this.lockNow();
               })
             );
+        },
+      },
+      {
+        name: "2SKD 密钥恢复",
+        desc: "忘记口令时用 Recovery Key + Secret Key 重置新口令；轮换恢复密钥会同时更新当前口令的密钥包裹并递增密钥版本（旧恢复卡随之失效）。仅对 2SKD 仓库可用。",
+        visible: () =>
+          Boolean(
+            this.actions.recoverPasswordV2 || this.actions.rotateRecoveryKeyV2
+          ),
+        render: (setting) => {
+          if (this.actions.recoverPasswordV2) {
+            const recover = this.actions.recoverPasswordV2;
+            setting.addButton((b) =>
+              b.setButtonText("忘记口令恢复").onClick(() => recover())
+            );
+          }
+          if (this.actions.rotateRecoveryKeyV2) {
+            const rotate = this.actions.rotateRecoveryKeyV2;
+            setting.addButton((b) =>
+              b.setButtonText("轮换恢复密钥").onClick(() => rotate())
+            );
+          }
         },
       },
       {

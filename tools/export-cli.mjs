@@ -21,6 +21,7 @@ async function main() {
     WUGAN_USER: accessKeyId,
     WUGAN_SECRET: secretAccessKey,
     WUGAN_PASSWORD: password,
+    WUGAN_SECRET_KEY: secretKeyText,
   } = process.env;
   if (
     !configPath ||
@@ -30,7 +31,7 @@ async function main() {
     !password
   )
     throw new Error(
-      "用法 node dist/export.mjs data.json 新目录，需设置 WUGAN_USER、WUGAN_SECRET 和 WUGAN_PASSWORD"
+      "用法 node dist/export.mjs data.json 新目录，需设置 WUGAN_USER、WUGAN_SECRET 和 WUGAN_PASSWORD（2SKD v2 仓库另需 WUGAN_SECRET_KEY）"
     );
   const config = {
     ...JSON.parse(await readFile(configPath, "utf8")),
@@ -43,7 +44,11 @@ async function main() {
     config.provider === "webdav"
       ? new WebDavStore(config, send)
       : new S3Store(config, send);
-  const files = await restoreFiles(remote, password);
+  const files = await restoreFiles(
+    remote,
+    password,
+    secretKeyText ? { secretKeyText } : undefined
+  );
   const output = resolve(destination);
   await mkdir(output, { mode: 0o700 });
   const dirs = new Set();

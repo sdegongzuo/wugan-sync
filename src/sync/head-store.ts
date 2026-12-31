@@ -409,7 +409,11 @@ export async function appendHeadLog(
   e: HeadContext,
   deviceId: string,
   entry: Omit<OssHeadLogEntry, "head" | "v"> & { head: DeviceHead },
-  options: { signal?: AbortSignal; allowCreate?: boolean } = {}
+  options: {
+    signal?: AbortSignal;
+    allowCreate?: boolean;
+    expectedTailKind?: OssHeadLogEntry["kind"];
+  } = {}
 ): Promise<AppendOutcome> {
   const { remote, state } = e;
   const getRange = remote.getRange?.bind(remote);
@@ -440,35 +444,36 @@ export async function appendHeadLog(
         current.size,
         options.signal
       );
+      gen = current.gen ?? 1;
+      position = tailWindow.endOffset;
+      const prevHead = tailWindow.last.head;
+      beforeHead = prevHead;
+      const conflictRef: HeadRef = {
+        ...current,
+        etag: tailWindow.etag || current.etag,
+        size: position,
+        gen,
+      };
+      if (
+        options.expectedTailKind &&
+        tailWindow.last.kind !== options.expectedTailKind
+      )
+        return { status: "conflict", ref: conflictRef, tail: tailWindow.last };
+      if (entry.head.latestSeq < prevHead.latestSeq)
+        throw new Error("远端 Head 领先于 Outbox（同一设备存在并发实例）");
+      if (
+        entry.head.minRetainedSeq < prevHead.minRetainedSeq ||
+        (prevHead.status === "retired" && entry.head.status !== "retired")
+      )
+        throw new Error("远端 Head 状态领先，拒绝追加降级记录");
+      if (entry.head.latestSeq === prevHead.latestSeq)
+        return { status: "conflict", ref: conflictRef, tail: tailWindow.last };
       if (
         tailWindow.endOffset >= HEAD_LOG_ROTATE_BYTES ||
         current.size >= HEAD_LOG_ROTATE_BYTES
       ) {
         gen = (current.gen ?? 1) + 1;
-      } else {
-        gen = current.gen ?? 1;
-        position = tailWindow.endOffset;
-        const prevHead = tailWindow.last.head;
-        beforeHead = prevHead;
-        if (entry.head.latestSeq < prevHead.latestSeq)
-          throw new Error("远端 Head 领先于 Outbox（同一设备存在并发实例）");
-        if (
-          entry.head.minRetainedSeq < prevHead.minRetainedSeq ||
-          (prevHead.status === "retired" && entry.head.status !== "retired")
-        )
-          throw new Error("远端 Head 状态领先，拒绝追加降级记录");
-        if (entry.head.latestSeq === prevHead.latestSeq) {
-          return {
-            status: "conflict",
-            ref: {
-              ...current,
-              etag: tailWindow.etag || current.etag,
-              size: position,
-              gen,
-            },
-            tail: tailWindow.last,
-          };
-        }
+        position = 0;
       }
     }
     const key = headLogKey(deviceId, gen);

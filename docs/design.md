@@ -508,7 +508,7 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
    - 修改口令时**强制要求用户输入「旧口令 + 新口令」**：用旧口令临时派生 `oldKek` 解包当前有效元数据中的 `wrappedMasterKey` 还原内存中的 32B 原始 `vaultMasterKey`，立即用新口令派生的 `newKek` 重新加密包裹写回 `vault.json`（S3/R2/WebDAV 使用 `If-Match` 条件覆盖；OSS 追加 `vault-meta.ndjson` 而不覆盖 `vault.json`），随后立即 `fill(0)` 清零内存中的原始字节；
    - 整个过程 **< 100ms 完成，无需重传任何历史 blob 或 commit**，且与日常仅存 `extractable: false` 子密钥完全自洽；
    - **改密边界（改密不是访问撤销）**：改密只重新包裹而不轮换 `vaultMasterKey`，不撤销已解锁并持有派生子密钥的其他在线设备。OSS 后端 `vault.json` 创建后永不覆盖、`vault-meta.ndjson` 只追加不删除，**所有历史 `wrappedMasterKey` 永久保留在桶内**；因此知道旧口令且能读取桶对象的人，可从 `vault.json` 或任一历史日志行解包出同一个 `vaultMasterKey`，进而解密新旧全部数据（S3/R2/WebDAV 条件覆盖 `vault.json` 也不阻止旧口令持有者在此前已备份元数据后解包同一主密钥）。口令泄露后的彻底撤销必须轮换仓库主密钥并用新主密钥重新加密数据/重建新仓库（暂列为后续加固项），仅改密或删除日志均不构成访问撤销。
-7. **密码丢失不可恢复**：明确提示用户保存恢复密码；不提供后门密钥托管。
+7. **密码丢失与恢复（v1 / v2 区分）**：v1 仓库密码丢失不可恢复、不提供后门托管；v0.4.0 起新建的 **v2 2SKD 仓库**额外提供高权限离线恢复卡（Recovery Key + Secret Key），忘记口令时可在本地与远端完成口令重置（见第 15 节），同样不提供服务端托管。
 
 ## 9. 调度与无感体验
 
@@ -622,3 +622,79 @@ WebDAV 实现同一 `RemoteStore` 接口。服务地址指向已有的 HTTPS 集
 6. 加密模式不做跨设备内容去重，也不维护跨周期 `blobsMeta` 表；重命名/移动仍零正文流量。
 7. 并发删除与修改遵循 **Modify > Delete（编辑优先）**；中文长段落启用无 lookbehind 的 L2 句/词级二次合并与语法安全护栏。
 8. 日常同步保持只增不删。桌面端显式确认的手动清扫见 6.7。以下为 v2 自动清理的独立实验设计，与 #03B 手动清扫分开。实验构建在桌面端显式授权后，复用单库同步锁和全量扫描。授权、上次检查时间和候选摘要存入本机 meta。要求有效快照、存在 Head、无未发布提交和本地积压。两次相隔至少 24 小时的候选清单一致后重新生成计划，逐对象复查并带 If-Match 删除超过 37 天的孤立 blob。自动流程不清理 Head 或 commit。尚未发布且超过 30 天的 Outbox 恢复时重新上传分片，避免引用已被清理的对象。
+
+## 15. v2 仓库与 2SKD 双秘密密钥派生（0.4.0 起默认新建）
+
+### 15.1 定位与边界（诚实声明）
+
+- **2SKD（Two-Secret Key Derivation）是双秘密密钥派生，不是 MFA（多因素身份认证）**：日常解锁需要「同步口令 + Secret Key」两个秘密因子共同参与 KEK 派生。它不替代系统账户认证，也不改变云存储授权模型。
+- **v1 与 v2 完全隔离、同一前缀绝不混用**：v1 老仓库继续使用 `wugan/vault.json` + `wugan/vault-meta.ndjson`（OSS）/ `If-Match` 覆盖（S3/R2），代码路径、18B 信封、HKDF 子密钥（`wugan-content-v1` / `wugan-meta-v1`）与 IndexedDB 五张表全部不变，且 v1 正常运行不产生任何 v2 对象。
+- **新建默认 v2，但不自动迁移旧库**：空目标前缀且未显式选择「经典单口令 v1」时创建 v2；已存在 v1 仓库的前缀绝不因升级自动变成 v2，已绑定 v1 的本机也不因远端出现 v2 对象而自动切换。
+- **全新无指纹设备只提供首次认证信任（TOFU）**：已钉扎设备能检测创世替换、回滚与同版本分叉；从未见过该仓库的新设备在首次输入口令 + SK 解锁时建立信任并落本地钉扎，恢复卡与确认弹窗展示 `vaultId` 与创世 `genesisSha256`（原始 JSON 字节 SHA-256 hex）供交叉核对。
+
+### 15.2 远端对象与互斥规则
+
+v2 密钥元数据与数据加密信封解耦（数据 blob/commit 仍用第 5.4 节 18B 信封与 `contentKey`/`metaKey`）：
+
+- `wugan/vault-v2.json`：不可变创世（`VaultV2Genesis`，`v.strictObject`）：`formatVersion: 2`、`updateMode`（`oss-append-log` | `if-match-object`）、`vaultId`、`keyVersion: 1`、`crypto`（`KeyWrapV2Crypto`）、`recoveryWrap`（`RecoveryWrapV2 | null`）、`genesisMac`（base64 32B HMAC）、`createdAtMs`、`createdByDeviceId`。所有后端均通过原子条件创建写入（OSS `x-oss-forbid-overwrite: true` 且桶版本控制核实未开启/暂停；S3/R2 `If-None-Match: *`），不支持条件创建的后端拒绝创建 v2。
+- `wugan/key-wrap-v2.ndjson`：仅 `updateMode = "oss-append-log"` 使用。每行一个 `KeyWrapV2Entry`（strictObject：`v:1`、`vaultId`、`keyVersion >= 2`、`crypto`、`recoveryWrap`、`mac`、`opId`、`updatedAtMs`、`updatedByDeviceId`），UTF-8 无缩进 JSON 以 `\n` 结尾。上限：4 MiB、10,000 行、单行 8192B；`keyVersion` 从 2 起严格 `+1` 连续递增。必须整文件以换行符结尾，**残尾即 `V2LogCorruptError` fail-closed**，绝不盲目追加或截断重写；因 OSS 不支持原地截断，损坏时提示用户在本地明文备份后用新桶/新前缀重建新仓库。
+- `wugan/key-wrap-v2.json`：仅 `updateMode = "if-match-object"` 使用，存放单条 `KeyWrapV2Entry`。首次更新必须 `createOnly`（`If-None-Match: *`），后续更新必须携带最新读取的 `ETag` 走 `If-Match`。**仅当适配器显式声明 `supportsPutIfMatch === true` 时才允许写 v2 密钥更新**（WebDAV 默认只读；遇 501/NotImplemented 直接拒绝，绝不回退无条件 PUT）。读取时 `key-wrap-v2.json` 缺失表示仍是创世 `keyVersion=1`，存在时要求其 `ETag` 非空。
+- **互斥检查**：解锁、连接、启动恢复、游标自愈前均检查 `vault.json` 与 `vault-v2.json` 是否共存——共存立即 fail-closed。v1 `connect()` 发现 `vault-v2.json` 直接拒绝。本机已钉扎 v2（或 `protocolVersion === 2`）而远端缺失 `vault-v2.json` 时，绝不回退读取 v1，报错并暂停同步。
+
+### 15.3 Secret Key、Recovery Key 与密码学公式
+
+编码统一使用 Crockford Base32（字符集 `0123456789ABCDEFGHJKMNPQRSTVWXYZ`，解析容错大小写与连字符空白，并将 `O→0`、`I/L→1`）：
+
+- **Secret Key**（128-bit CSPRNG `rawSK` + 12-bit 校验位 = 140 bit → 28 个字符）：校验位取 `SHA-256(utf8("wugan-sk-v1") || rawSK)` 的前 12 bit，格式 `WGN1-` + 7 组 4 字符。`secretKeyId` 为 `base64(SHA-256("wugan-sk-id-v1" || rawSK)[0..8])`。
+- **Recovery Key**（256-bit CSPRNG `rawRK` + 14-bit 校验位 = 270 bit → 54 个字符）：校验位取 `SHA-256(utf8("wugan-rk-v1") || rawRK)` 的前 14 bit，格式 `WGR1-` + 9 组 6 字符。`recoveryKeyId` 同理取 `"wugan-rk-id-v1"` 摘要前 8 字节。口令按 UTF-8 原样编码，**不做 NFC 归一化**，与 v1 一致。
+
+主密钥 `master`（`vaultMasterKey`，32B）仍用与 v1 相同的 HKDF 域派生 `contentKey` 与 `metaKey`（`deriveMasterKeys`），数据面加密格式与 v1 逐字节一致：
+
+- 正常包裹（`KeyWrapV2Crypto`，`kdf = "2skd-pbkdf2-sha256"`）：
+  1. `saltEff = HKDF-SHA256(rawSK, salt16, "wugan-2skd-salt-v1:" + vaultId)`
+  2. `kpw = PBKDF2-SHA256(passwordUtf8, saltEff, iterations)`（`iterations` 默认 600,000，schema 限定整数 `600,000..2,000,000`）
+  3. `KEK = HKDF-SHA256(kpw || rawSK, salt16, "wugan-2skd-kek-v1:" + vaultId + ":v" + keyVersion)`
+  4. `wrappedMasterKey` = AES-256-GCM（12B nonce，密文 32B + tag 16B + nonce 12B = 60B base64），AAD = `"wugan-wrap-v2|" + vaultId + "|" + keyVersion + "|2skd-pbkdf2-sha256|" + iterations + "|" + b64(salt) + "|" + secretKeyId`
+  5. `keyCheck` 与 v1 相同：用 `metaKey` 加密常量 `"wugan-key-check-v1"`（AAD = `vaultId`，46B base64）。
+- 恢复包裹（`RecoveryWrapV2`，`kdf = "hkdf-sha256"`）：
+  - `recKEK = HKDF-SHA256(rawRK, recSalt16, "wugan-recovery-kek-v1:" + vaultId + ":rv" + recoveryVersion)`
+  - AAD = `"wugan-recovery-v1|" + vaultId + "|" + recoveryVersion + "|" + b64(recSalt) + "|" + recoveryKeyId`，同样包裹 32B `master` 与 `keyCheck`。
+- **记录认证 HMAC（防篡改、防拼接旧行伪造高版本）**：由 `master` 派生非导出 HMAC-SHA256 密钥：
+  - `authKey = HKDF-SHA256(master, emptySalt, utf8("wugan-v2-record-auth-v1"))`（仅存于内存/IDB 非导出 CryptoKey，不进 `data.json` 或远端）。
+  - `genesisMac` 的输入为 `JSON.stringify(["wugan-genesis-v2-mac-v1", vaultId, updateMode, keyVersion, cryptoTuple, recTuple, createdAtMs, createdByDeviceId])`（`cryptoTuple` = `[algorithm, kdf, iterations, salt, secretKeyId, wrappedMasterKey, keyCheck]`，`recTuple` 为 `[v, recoveryVersion, kdf, salt, recoveryKeyId, wrappedMasterKey, keyCheck]` 或 `null`）。
+  - 每条更新记录 `mac` 输入为 `JSON.stringify(["wugan-key-wrap-entry-mac-v1", genesisSha256Hex, vaultId, keyVersion, cryptoTuple, recTuple, opId, updatedAtMs, updatedByDeviceId])`，其中 `genesisSha256Hex` 是远端原始 `vault-v2.json` 字节的 SHA-256 hex。脱离本创世复制的历史包裹或日志行会因 MAC 不符被拒绝，不能拼接伪造高 `keyVersion`。
+  - `effectiveWrapSha256 = SHA256Hex(JSON.stringify([vaultId, keyVersion, cryptoTuple, recTuple]))`。
+
+### 15.4 本地钉扎（Pin）与秘密生命周期
+
+- **本地钉扎记录 `v2VaultPin`** 存于 IndexedDB `meta` 表（不新增表）：`{ version: 1, vaultId, genesisSha256, minKeyVersion, effectiveWrapSha256 }`。
+- **原子事务推进**：`StateStore.commitV2Pin` 在**单个 IndexedDB `meta` readwrite 事务**内读取旧 pin 与已绑定 `vaultId`，校验单调（`vaultId`/`genesisSha256` 必须一致；`keyVersion` 不得低于 `minKeyVersion`；相等 `keyVersion` 时 `effectiveWrapSha256` 必须一致；与已绑定 `vaultId` 不串库）后写入，随事务 `oncomplete` 才算成功。只有在写远端成功并回读验证 MAC 与 `opId`/哈希匹配、或通过口令/缓存密钥完成全部认证后才调用它。
+- **验证与覆盖时机**：
+  - 口令解锁（`unlockVaultV2`）：先 `assertPinCompatible`，再验口令+SK 解包、genesis `keyCheck` + `keyCheck`、创世 MAC 与全部记录 MAC，通过后才推进 pin、保存加密 Secret Key（优先 `SecretStore`；不支持时 AES-GCM 加密盒存 `meta`，密钥非导出且 AAD 绑定 `appId + vaultId + genesisSha256 + 用途`，绝不写明文降级）、保存 `authKey`、设置 `protocolVersion = 2`。
+  - 缓存密钥启动（`restore()`）与**每个 v2 同步周期前置检查**（`verifyV2WithCachedKeys`）：用本地 `authKey` 验证远端创世与全部记录 MAC、验证缓存 `metaKey` 与当前 `keyCheck` 匹配、校验并推进 pin。任何失败都抛错暂停同步；`restore()` 校验失败则不启动 engine 并提示重新口令解锁。引擎游标自愈（`engine.ts`）同样先执行该验证。
+- **持久化与清除边界**：`resetSyncIndex` 与 IndexedDB 升级备份保留 `v2VaultPin` 和本地加密 Secret Key；`lock()` 清内存/IDB `keys` 与 `v2AuthKey`（故手动锁定后重启缓存恢复会要求重新口令解锁）；`unbindRemote` 连同 SecretStore、加密盒、草稿、pin、`authKey` 一并彻底清除。所有 v2 秘密都不进入 `data.json`、配置导出包或 `backup-v1` 备份。
+- **创世两段式（防崩溃丢 SK）**：`prepareVaultV2Draft` 生成 SK/RK、`crypto`、`recoveryWrap` 与 `genesisMac` 后，**先把含两把秘密编码的草稿 AES-GCM 加密持久化到 `pendingV2InitBox`**，再弹恢复卡确认窗口。用户必须复制/下载离线恢复卡并回填 Secret Key 最后一组字符确认后，才调用 `commitPreparedVaultV2` 写远端；取消或冲突败方清理草稿且不保存自己的 SK 到已绑定状态。超时或 409 时按本地草稿精确 `genesisSha256` 回读：远端已是同一草稿创世则直接收尾，绝不重抽 SK；不是本草稿则清草稿并报前缀已被占用。
+
+### 15.5 统一整记录密钥元数据更新与超时确认
+
+所有 v2 密钥元数据更新都是**递增 `keyVersion` 并重新生成当版本 `crypto` 正常包裹**的原子整记录事务（KEK 与 AAD 绑定 `keyVersion`，不能只换 `recoveryWrap` 而沿用旧版本 `crypto`）：
+
+| 操作              | `keyVersion` | 正常包裹 `crypto`                              | `recoveryWrap` / `recoveryVersion`          | 前置秘密要求                                                                                 |
+| ----------------- | ------------ | ---------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 普通改密          | `+1`         | 新随机 salt + 新口令 + 同一 SK 重包 `master`   | **保留原样**                                | 当前口令 + SK（解包 `master` 并验 `keyCheck`/MAC）                                           |
+| 轮换 Recovery Key | `+1`         | 新随机 salt + 当前口令 + 当前 SK 重包 `master` | 新随机 salt + 新 RK + `recoveryVersion + 1` | 当前口令 + SK；UI 先展示新 RK 恢复卡并要求确认备份后才写远端                                 |
+| 忘记口令恢复      | `+1`         | 新随机 salt + 新口令 + 同一 SK 重包 `master`   | **保留原样**                                | Recovery Key（解 `recoveryWrap`）+ 当前 SK（校验 `secretKeyId` 一致，拒绝静默换 SK）+ 新口令 |
+
+- **CAS 写入与超时/并发语义**：OSS 走 `key-wrap-v2.ndjson` `appendObject(position)` 追加；S3/R2 走 `key-wrap-v2.json` `createOnly` 或 `If-Match` PUT。底层传输层对这两类条件 PUT 标记为 `unsafe-write`（不对 408/429/503 盲目重放），统一由协议层处理：遇并发冲突（409 position / 412）或超时/5xx/网络错误后回读远端并用 `authKey` 验全部 MAC，只有最新状态 `opId` 与 `effectiveWrapSha256` 均匹配本次提交时才判定成功并推进 pin；若远端已被其他合法更新推进则报并发冲突；若回读未变则报「结果不确定/迟到请求仍可能占用原位置」，提示保留新旧口令与新恢复密钥、稍后锁定重新解锁核实，**绝不自动重放旧写请求或立即换另一新口令重试**。残尾损坏抛专门不可原地修复错误。
+
+### 15.6 密钥撤销边界（必须向用户明示）
+
+1. **普通改密**：DMK（`vaultMasterKey`）不变，`contentKey`/`metaKey` 不变。当 **Secret Key 未泄露** 时，新口令包裹生效后仅知道旧口令的人无法解开当前 `crypto.wrappedMasterKey`；但 OSS 是只追加日志，若攻击者此前已保存含旧口令包裹的历史行**且同时掌握 SK**，仍可解出同一 DMK；**已解锁并持有派生子密钥的设备不因改密失效**。
+2. **轮换 Recovery Key**：新 `recoveryVersion` 生效、旧 RK 不能解开新恢复包裹，但 OSS 日志历史行仍含旧 `recoveryWrap`；对掌握旧 RK 且能读取历史行的攻击者不构成密码学撤销（其可直接解开旧行得到同一 DMK）。正常改密/轮换 RK 均不影响当前口令+SK 解锁。
+3. **Recovery Key 忘口令恢复**：只重置口令包裹，不换 DMK 与 SK；其他已解锁设备可继续同步。
+4. **真正撤销泄露的 SK / RK / DMK 或已解锁设备**：必须生成**新 SK + 新 DMK**（新仓库身份），在新的空桶/新空前缀创建全新 v2 仓库并从本地明文重新加密上传。本版本提供非破坏性手动迁移路径（见运维文档），**禁止自动删除或覆盖旧前缀、旧桶中的任何对象**。
+
+### 15.7 迁移、只读后端与导出
+
+- 不做旧库原地「自动升级 v2」或半成品自动切换器：切换本地绑定到新 v2 前缀前必须已完成同步（`unbindRemote` 检查无未上传 Outbox、`assertResettable` 无未解决冲突/恢复事务），通过显式「解绑远端」清理本机 `vaultId`/`seen`/`files`/`deviceId`/旧密钥后，在新空前缀创建新 v2 仓库（新 `deviceId`、新 DMK、新 SK）重新上传本地明文；旧远端目录永不自动删除。
+- 不支持 `If-Match`（`supportsPutIfMatch !== true`）的后端上，`if-match-object` v2 仓库允许**只读连接**（拉取/导出笔记），禁止密钥元数据写；UI 在 `writeBlockReason` 中明确提示原因。导出工具（`tools/export.ts` / CLI 环境变量 `WUGAN_SECRET_KEY`）支持 v2 在纯内存中解包并用 `authKey` 验证全部 MAC 后只读导出，不持久化 SK。

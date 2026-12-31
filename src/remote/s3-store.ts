@@ -116,7 +116,7 @@ export class S3Store implements RemoteStore {
     if ((body?.byteLength ?? 0) > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
     if (
-      /^wugan\/(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|vault\.json$|vault-meta\.ndjson$)/.test(
+      /^wugan\/(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|vault\.json$|vault-meta\.ndjson$|vault-v2\.json$|key-wrap-v2\.json$|key-wrap-v2\.ndjson$)/.test(
         key
       ) ||
       query.prefix?.startsWith(`${this.prefix}wugan/`)

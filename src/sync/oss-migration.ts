@@ -82,7 +82,7 @@ async function migrateDevice(
             opId: randomUUID(),
             actorDeviceId: e.deviceId,
           },
-          { signal, allowCreate: false }
+          { signal, allowCreate: false, expectedTailKind: "migrate" }
         );
         if (outcome.status === "conflict") {
           if (outcome.tail && outcome.tail.head.latestSeq >= candidate) return;
@@ -112,7 +112,7 @@ async function migrateDevice(
           opId: randomUUID(),
           actorDeviceId: e.deviceId,
         },
-        { signal, allowCreate: true }
+        { signal, allowCreate: true, expectedTailKind: "migrate" }
       );
       if (outcome.status === "conflict") {
         if (outcome.tail && outcome.tail.head.latestSeq >= candidate) return;

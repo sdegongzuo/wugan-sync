@@ -2,8 +2,9 @@ import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { normalizeSyncPath } from "../core/path";
 import type { ConflictEntry } from "../core/schema";
 import { createScopePolicy } from "../core/scope";
-import { sha256 } from "../crypto/bytes";
+import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
+import { formatRecoveryKey } from "../crypto/secret-key";
 import type { StateStore } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
@@ -58,6 +59,17 @@ import {
   type VaultSession,
   verifyRunningPassword,
 } from "../sync/vault";
+import {
+  changeVaultPasswordV2,
+  commitPreparedVaultV2,
+  hasV1Genesis,
+  hasV2Genesis,
+  prepareVaultV2Draft,
+  recoverPasswordV2 as recoverPasswordV2Vault,
+  rotateRecoveryKeyV2 as rotateRecoveryKeyV2Vault,
+  unlockVaultV2,
+  verifyV2WithCachedKeys,
+} from "../sync/vault-v2";
 import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
@@ -80,6 +92,10 @@ import {
   ossReadOnlyReason,
   ossTargetKey,
 } from "./oss-gate";
+import {
+  type RecoveryCardInfo,
+  RecoveryCardModal,
+} from "./recovery-card-modal";
 import { RecycleModal } from "./recycle-modal";
 import { sameTarget } from "./same-target";
 import {
@@ -152,6 +168,16 @@ async function metadata(remote: RemoteStore, signal?: AbortSignal) {
   return (await readEffectiveVaultMeta(remote, signal)).meta;
 }
 
+function v2IfMatchReadOnlyReason(
+  st: { updateMode: string },
+  remote: RemoteStore
+): string | undefined {
+  return st.updateMode === "if-match-object" &&
+    remote.supportsPutIfMatch !== true
+    ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读，已禁止远端写入"
+    : undefined;
+}
+
 export class Controller implements Actions {
   desktop = Platform.isDesktop;
   settings: Settings = publicSettings({});
@@ -166,6 +192,10 @@ export class Controller implements Actions {
   private disposed = false;
   private ready = false;
   private locked = true;
+  confirmV2RecoveryCard = (info: RecoveryCardInfo) =>
+    new Promise<boolean>((resolve) => {
+      new RecoveryCardModal(this.plugin.app, info, resolve).open();
+    });
   isLocked = () => this.locked;
   private writeBlockReason?: string;
   private ossPending?: "unknown";
@@ -378,14 +408,60 @@ export class Controller implements Actions {
         }
       }
     }
-    await this.start(remote, { keys, vaultId });
+    const pin = await this.state.getV2VaultPin();
+    const proto = await this.state.getProtocolVersion();
+    if (pin || proto === 2) {
+      try {
+        const st = await verifyV2WithCachedKeys({
+          remote,
+          state: this.state,
+          keys,
+        });
+        if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
+        const authKey = await this.state.getV2AuthKey();
+        const block =
+          this.writeBlockReason ?? v2IfMatchReadOnlyReason(st, remote);
+        await this.start(
+          remote,
+          {
+            keys,
+            vaultId,
+            protocolVersion: 2,
+            ...(authKey ? { authKey } : {}),
+            keyVersion: st.keyVersion,
+          },
+          undefined,
+          block
+        );
+      } catch (err) {
+        this.locked = true;
+        this.issue = classifyError(err);
+        this.recordLog({
+          level: "error",
+          summary: "2SKD 完整性或钉扎校验未通过，已暂停同步",
+          detail: message(err),
+        });
+        new Notice(
+          `2SKD 完整性或钉扎校验未通过，已暂停同步：${actionError(err)}`
+        );
+        this.renderStatus();
+      }
+      return;
+    }
+    await this.start(remote, { keys, vaultId, protocolVersion: 1 });
   }
   private async start(
     remote: RemoteStore,
-    session: VaultSession,
+    initialSession: VaultSession,
     signal?: AbortSignal,
     writeBlockReason = this.writeBlockReason
   ) {
+    const session: VaultSession = {
+      ...initialSession,
+      protocolVersion:
+        initialSession.protocolVersion ??
+        ((await this.state.getProtocolVersion()) === 2 ? 2 : 1),
+    };
     const engine = await SyncEngine.open(
       remote,
       this.state,
@@ -429,11 +505,24 @@ export class Controller implements Actions {
         this.waiting = false;
         this.issue = undefined;
         this.renderStatus();
-        if (!verified) {
-          const meta = await metadata(remote, signal);
-          if (meta.vaultId !== session.vaultId)
-            throw new Error("仓库标识不一致");
-          await verifyKeys(meta, session.keys);
+        if (!verified || session.protocolVersion === 2) {
+          if (session.protocolVersion === 2) {
+            const st = await verifyV2WithCachedKeys({
+              remote,
+              state: this.state,
+              keys: session.keys,
+              signal,
+            });
+            if (st.vaultId !== session.vaultId)
+              throw new Error("仓库标识不一致");
+          } else {
+            if (await hasV2Genesis(remote, signal))
+              throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
+            const meta = await metadata(remote, signal);
+            if (meta.vaultId !== session.vaultId)
+              throw new Error("仓库标识不一致");
+            await verifyKeys(meta, session.keys);
+          }
           verified = true;
         }
         await this.disk.refreshHidden();
@@ -755,11 +844,20 @@ export class Controller implements Actions {
       new Prompt(
         this.plugin.app,
         "解锁同步",
-        ["同步口令"],
-        async ([password]) => {
+        [
+          "同步口令",
+          {
+            label: "Secret Key（2SKD 新设备首次解锁必填，本机已保存可留空）",
+            placeholder: "WGN1-…（本机已保存或经典 v1 仓库可留空）",
+            optional: true,
+          },
+        ],
+        async ([password, secretKey]) => {
           const progress = new ProgressNotice("正在验证连接与口令…");
           try {
-            await this.enable(this.settings, this.credentials, password);
+            await this.enable(this.settings, this.credentials, password, {
+              ...(secretKey?.trim() ? { secretKeyText: secretKey.trim() } : {}),
+            });
             progress.done("已解锁并开始同步");
           } catch (err) {
             const text = classifyError(err).userMessage;
@@ -767,7 +865,7 @@ export class Controller implements Actions {
             throw new Error(text);
           }
         },
-        "使用本设备已保存的云存储凭据解锁同步仓库"
+        "2SKD 双秘密仓库需要同步口令 + Secret Key（本机已保存 Secret Key 时只需口令）。"
       ).open();
     open();
   }
@@ -1256,7 +1354,15 @@ export class Controller implements Actions {
       window.clearTimeout(timer);
     }
   }
-  async enable(settings: Settings, credentials: Credentials, password: string) {
+  async enable(
+    settings: Settings,
+    credentials: Credentials,
+    password: string,
+    options?: { secretKeyText?: string }
+  ) {
+    const skOpt = options?.secretKeyText?.trim()
+      ? { secretKeyText: options.secretKeyText.trim() }
+      : {};
     if (this.manual || this.disposed) throw new Error("操作进行中");
     const owner = new AbortController();
     this.manual = owner;
@@ -1267,13 +1373,23 @@ export class Controller implements Actions {
         !this.locked &&
         sameTarget(this.settings, settings, this.credentials, credentials)
       ) {
-        const meta = await metadata(running.remote, owner.signal);
-        await verifyRunningPassword(
-          meta,
-          running.session.vaultId,
-          password,
-          owner.signal
-        );
+        if (running.session.protocolVersion === 2) {
+          await unlockVaultV2({
+            remote: running.remote,
+            state: this.state,
+            password,
+            ...skOpt,
+            signal: owner.signal,
+          });
+        } else {
+          const meta = await metadata(running.remote, owner.signal);
+          await verifyRunningPassword(
+            meta,
+            running.session.vaultId,
+            password,
+            owner.signal
+          );
+        }
         checkAbort(owner.signal);
         if (this.engine !== running || this.locked || this.disposed)
           throw new Error("同步会话已变更");
@@ -1289,8 +1405,22 @@ export class Controller implements Actions {
       await this.exclusive(async (signal) => {
         checkAbort(signal);
         const existing = await this.state.getVaultId();
-        if (existing && (await metadata(remote, signal)).vaultId !== existing)
-          throw new Error("仓库标识不一致");
+        const pin = await this.state.getV2VaultPin();
+        const proto = await this.state.getProtocolVersion();
+        const v2Exists = await hasV2Genesis(remote, signal);
+        const v1Exists = await hasV1Genesis(remote, signal);
+        if (v2Exists && v1Exists)
+          throw new Error(
+            "远端同时存在 v1（vault.json）与 v2（vault-v2.json）创世文件，拒绝混用或降级连接"
+          );
+        if ((pin || proto === 2) && !v2Exists)
+          throw new Error(
+            "本机已钉扎 v2 双秘密仓库，但远端缺少 vault-v2.json，疑似删除或降级回滚，拒绝回退 v1"
+          );
+        if (pin && existing && pin.vaultId !== existing)
+          throw new Error(
+            "本机绑定仓库与 2SKD 钉扎标识不一致，请检查远端目录前缀"
+          );
         let versioning: BucketVersioning | undefined;
         if (settings.provider === "oss") {
           versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
@@ -1304,7 +1434,70 @@ export class Controller implements Actions {
           }
         }
         checkAbort(signal);
-        const session = await connect(remote, password, signal);
+        let session: VaultSession;
+        if (v2Exists) {
+          const out = await unlockVaultV2({
+            remote,
+            state: this.state,
+            password,
+            ...skOpt,
+            signal,
+          });
+          session = out.session;
+          writeBlock = v2IfMatchReadOnlyReason(out.effective, remote);
+        } else if (v1Exists) {
+          session = await connect(remote, password, signal);
+        } else if (settings.vaultMode === "password-only") {
+          session = await connect(remote, password, signal);
+        } else {
+          if (existing)
+            throw new Error(
+              "本机已绑定旧仓库标识，不能在空前缀直接另建 2SKD 仓库；请先在「高级：本地恢复」解绑远端并确认新前缀后再创建"
+            );
+          if (
+            settings.provider === "oss" &&
+            (versioning === "enabled" || versioning === "suspended")
+          )
+            throw new Error(
+              "OSS 桶版本控制已开启或暂停，防覆盖保护无效，拒绝初始化 2SKD 仓库。请使用从未开启版本控制的桶"
+            );
+          const updateMode =
+            settings.provider === "oss" || remote.supportsAppendObject === true
+              ? "oss-append-log"
+              : "if-match-object";
+          if (
+            updateMode === "if-match-object" &&
+            remote.supportsPutIfMatch !== true
+          )
+            throw new Error(
+              "当前存储不支持原子条件写（If-Match），拒绝创建无法安全并发改密的 2SKD 仓库"
+            );
+          const { draft } = await prepareVaultV2Draft({
+            state: this.state,
+            password,
+            updateMode,
+            deviceId: await this.state.deviceId(),
+          });
+          const confirmed = await this.confirmV2RecoveryCard({
+            title: "备份 2SKD 恢复卡后再创建仓库",
+            vaultId: draft.vaultId,
+            genesisSha256: await sha256(utf8(draft.genesisJson)),
+            secretKey: draft.secretKeyEncoded,
+            recoveryKey: draft.recoveryKeyEncoded,
+          });
+          checkAbort(signal);
+          if (!confirmed) {
+            await this.state.clearV2InitDraft();
+            throw new Error("已取消创建 2SKD 仓库，未向远端写入任何数据");
+          }
+          const out = await commitPreparedVaultV2({
+            remote,
+            state: this.state,
+            password,
+            signal,
+          });
+          session = out.session;
+        }
         checkAbort(signal);
         if (existing && session.vaultId !== existing)
           throw new Error("仓库标识不一致");
@@ -1321,7 +1514,7 @@ export class Controller implements Actions {
           settings.provider === "oss" &&
           (versioning === "enabled" || versioning === "suspended")
         )
-          writeBlock = ossReadOnlyReason(versioning);
+          writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
         this.settings = publicSettings(settings);
         this.credentials = { ...credentials };
         this.applyDiskScope();
@@ -1332,6 +1525,7 @@ export class Controller implements Actions {
         await this.state.commit({ vaultId: session.vaultId });
         checkAbort(signal);
         const mode = await this.state.setKeys(session.keys);
+        await this.state.setProtocolVersion(session.protocolVersion ?? 1);
         if (signal.aborted) {
           await this.state.lock();
           checkAbort(signal);
@@ -1411,6 +1605,10 @@ export class Controller implements Actions {
     try {
       if (this.manual) throw new Error("操作进行中，请稍后再试");
       await this.state.assertResettable();
+      if ((await this.state.outbox()).length)
+        throw new Error(
+          "仍有未上传的 Outbox 变更，请完成同步（或先离线备份本地笔记）后再解绑"
+        );
       await this.pause();
       this.locked = true;
       this.renderStatus();
@@ -1490,25 +1688,52 @@ export class Controller implements Actions {
       new Notice(engine.writeBlockedReason);
       return;
     }
+    const isV2 = engine.session.protocolVersion === 2;
     new Prompt(
       this.plugin.app,
       "修改同步口令",
-      ["旧口令", "新口令", "确认新口令"],
-      async ([old, next, again]) => {
+      isV2
+        ? [
+            "旧口令",
+            "新口令",
+            "确认新口令",
+            {
+              label: "Secret Key（本机已保存可留空）",
+              placeholder: "WGN1-…（本机已保存可留空）",
+              optional: true,
+            },
+          ]
+        : ["旧口令", "新口令", "确认新口令"],
+      async ([old, next, again, secretKey]) => {
         if (next !== again) throw new Error("两次口令不一致");
         if (engine !== this.engine) throw new Error("请重新解锁");
         engine.assertWritable();
+        const skOpt = secretKey?.trim()
+          ? { secretKeyText: secretKey.trim() }
+          : {};
         await this.pause();
         try {
           await this.exclusive(async (signal) => {
-            await changeVaultPassword(
-              engine.remote,
-              engine.session,
-              old,
-              next,
-              signal,
-              engine.deviceId
-            );
+            if (isV2) {
+              await changeVaultPasswordV2({
+                remote: engine.remote,
+                state: this.state,
+                password: old,
+                newPassword: next,
+                ...skOpt,
+                updatedByDeviceId: engine.deviceId,
+                signal,
+              });
+            } else {
+              await changeVaultPassword(
+                engine.remote,
+                engine.session,
+                old,
+                next,
+                signal,
+                engine.deviceId
+              );
+            }
             this.recordLog({ level: "info", summary: "同步口令已修改" });
             new Notice("同步口令已修改");
           });
@@ -1516,7 +1741,150 @@ export class Controller implements Actions {
           await this.restart(engine);
         }
       },
-      "改密只更换主密钥的包裹口令，不轮换主密钥，也不撤销知道旧口令者的解密能力（OSS 改密日志会永久保留历史包裹记录）。如需撤销访问请重建仓库。"
+      isV2
+        ? "2SKD 改密会递增密钥版本并重新生成「口令 + Secret Key」包裹，Recovery Key 保持不变。若 Secret Key 未泄露，单纯旧口令泄露随之失效；但本操作不更换数据主密钥，也不撤销已泄密的 Secret Key、Recovery Key 或已解锁设备（历史日志仍保留旧包裹）。改密超时请勿立即换另一新口令重试。"
+        : "改密只更换主密钥的包裹口令，不轮换主密钥，也不撤销知道旧口令者的解密能力（OSS 改密日志会永久保留历史包裹记录）。如需撤销访问请重建仓库。"
+    ).open();
+  };
+  recoverPasswordV2 = () => {
+    const settings = this.settings;
+    if (!settings.endpoint) {
+      new Notice("请先在设置中配置远端存储连接");
+      return;
+    }
+    const remote: RemoteStore = this.engine?.remote ?? this.store();
+    new Prompt(
+      this.plugin.app,
+      "忘记口令恢复（2SKD）",
+      [
+        "Recovery Key（WGR1-…）",
+        "新口令",
+        "确认新口令",
+        {
+          label: "Secret Key（本机已保存可留空）",
+          placeholder: "WGN1-…（本机已保存可留空）",
+          optional: true,
+        },
+      ],
+      async ([rk, next, again, secretKey]) => {
+        if (next !== again) throw new Error("两次口令不一致");
+        const skOpt = secretKey?.trim()
+          ? { secretKeyText: secretKey.trim() }
+          : {};
+        await this.pause();
+        let nextSession: VaultSession | undefined;
+        let nextEffectiveUpdateMode:
+          | "oss-append-log"
+          | "if-match-object"
+          | undefined;
+        try {
+          await this.exclusive(async (signal) => {
+            const out = await recoverPasswordV2Vault({
+              remote,
+              state: this.state,
+              recoveryKeyText: rk.trim(),
+              newPassword: next,
+              ...skOpt,
+              signal,
+            });
+            nextSession = out.session;
+            nextEffectiveUpdateMode = out.effective.updateMode;
+            await this.state.setKeys(out.session.keys);
+            await this.state.commit({ vaultId: out.session.vaultId });
+          });
+        } catch (err) {
+          new Notice(
+            "恢复未完成：" +
+              actionError(err) +
+              "。若你之前已解锁但重置失败，请用原口令重新解锁。"
+          );
+          throw err;
+        }
+        if (!nextSession) throw new Error("恢复会话未生成");
+        let writeBlock =
+          nextEffectiveUpdateMode === "if-match-object" &&
+          remote.supportsPutIfMatch !== true
+            ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读"
+            : this.writeBlockReason;
+        if (settings.provider === "oss") {
+          const versioning = (await remote.bucketVersioning?.()) ?? "unknown";
+          if (versioning === "enabled" || versioning === "suspended")
+            writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
+        }
+        this.writeBlockReason = writeBlock;
+        this.recordLog({
+          level: "info",
+          summary: "已通过 Recovery Key 重置同步口令",
+        });
+        new Notice("已重置同步口令并开始同步");
+        await this.start(remote, nextSession, undefined, writeBlock);
+      },
+      "恢复会用 Recovery Key + Secret Key 重置口令并递增密钥版本（不更换数据主密钥，其他已解锁设备仍可继续同步）。若恢复结果不确定，请保留新旧口令与恢复卡并稍后重新解锁核实。"
+    ).open();
+  };
+  rotateRecoveryKeyV2 = () => {
+    const engine = this.engine;
+    if (engine?.session.protocolVersion !== 2) {
+      new Notice("请先解锁一个 2SKD 仓库");
+      return;
+    }
+    if (engine.writeBlockedReason) {
+      new Notice(engine.writeBlockedReason);
+      return;
+    }
+    new Prompt(
+      this.plugin.app,
+      "轮换恢复密钥（Recovery Key）",
+      [
+        "当前同步口令",
+        {
+          label: "Secret Key（本机已保存可留空）",
+          placeholder: "WGN1-…（本机已保存可留空）",
+          optional: true,
+        },
+      ],
+      async ([old, secretKey]) => {
+        const pin = await this.state.getV2VaultPin();
+        const localSk = pin ? await this.state.getV2SecretKey(pin) : undefined;
+        const skText = secretKey?.trim() || localSk || undefined;
+        if (!skText)
+          throw new Error("本机未保存 Secret Key，请在输入框中填写后再轮换");
+        const nextRaw = random(32);
+        const nextEncoded = await formatRecoveryKey(nextRaw);
+        const confirmed = await this.confirmV2RecoveryCard({
+          title: "备份新恢复密钥后再提交轮换",
+          vaultId: engine.session.vaultId,
+          genesisSha256: pin?.genesisSha256 ?? "",
+          secretKey: skText,
+          recoveryKey: nextEncoded,
+        });
+        if (!confirmed) {
+          new Notice("已取消轮换，远端密钥未改动");
+          return;
+        }
+        await this.pause();
+        try {
+          await this.exclusive(async (signal) => {
+            await rotateRecoveryKeyV2Vault({
+              remote: engine.remote,
+              state: this.state,
+              password: old,
+              secretKeyText: skText,
+              newRecoveryKeyRaw: nextRaw,
+              updatedByDeviceId: engine.deviceId,
+              signal,
+            });
+            this.recordLog({
+              level: "info",
+              summary: "2SKD 恢复密钥已轮换",
+            });
+            new Notice("恢复密钥已轮换，旧恢复卡中的 Recovery Key 已失效");
+          });
+        } finally {
+          await this.restart(engine);
+        }
+      },
+      "轮换前会先展示新生成的 Recovery Key，请确认已离线备份再点确认；确认后才会写入远端。若提交结果超时未知，请保留新 Recovery Key 并先重新解锁核实，切勿盲目重试。"
     ).open();
   };
   private manualFail(progress: ProgressNotice, err: unknown) {

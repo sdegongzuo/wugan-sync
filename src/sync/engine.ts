@@ -59,6 +59,7 @@ import {
 } from "./protocol";
 import { catchup, createSnapshot } from "./snapshot-manager";
 import { readEffectiveVaultMeta, type VaultSession } from "./vault";
+import { hasV2Genesis, verifyV2WithCachedKeys } from "./vault-v2";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
@@ -885,8 +886,18 @@ export class SyncEngine {
       const persisted = await state.deviceId();
       if (persisted !== this.deviceId)
         throw new Error("本机设备身份与持久化记录不一致，拒绝自动修复");
-      const { meta } = await readEffectiveVaultMeta(remote, signal);
-      if (meta.vaultId !== session.vaultId)
+      const metaVaultId =
+        session.protocolVersion === 2 || (await hasV2Genesis(remote, signal))
+          ? (
+              await verifyV2WithCachedKeys({
+                remote,
+                state,
+                keys: session.keys,
+                signal,
+              })
+            ).vaultId
+          : (await readEffectiveVaultMeta(remote, signal)).meta.vaultId;
+      if (metaVaultId !== session.vaultId)
         throw new Error("仓库标识不一致，拒绝自动修复");
       const key = headKey(this.deviceId);
       const useLog = supportsHeadLog(remote);

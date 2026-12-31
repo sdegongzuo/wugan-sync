@@ -188,6 +188,7 @@ test("OSS restore no longer requires removed experimental risk acknowledgement",
   const state = await StateStore.open(`ctrl-oss-risk-${crypto.randomUUID()}`);
   const { meta } = await seedSession(state);
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(200, versioningDisabledXml());
     throw new Error(`Unexpected request ${req.url}`);
@@ -214,6 +215,7 @@ test("OSS unknown versioning restore waits for confirmation and preserves state"
   );
   await seedSession(state);
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
     throw new Error(`Unexpected request ${req.url}`);
@@ -242,6 +244,7 @@ test("OSS unknown versioning with matching target acknowledgement resumes experi
     ossTargetKey(publicSettings(ossSettings))
   );
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
     throw new Error(`Unexpected request ${req.url}`);
@@ -266,6 +269,7 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
     await seedSession(state);
     h.calls.length = 0;
     h.request = async (req) => {
+      if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
       if (req.method === "GET" && req.url.includes("versioning"))
         return response(200, versioningXml(status));
       throw new Error(`Unexpected request ${req.url}`);
@@ -291,6 +295,7 @@ test("read-only OSS blocks change password without remote writes or pausing", as
   const state = await StateStore.open(`ctrl-oss-pw-ro-${crypto.randomUUID()}`);
   await seedSession(state);
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(200, versioningXml("Enabled"));
     throw new Error(`Unexpected request ${req.url}`);
@@ -319,6 +324,7 @@ test("enable existing OSS repository no longer requires experimental risk acknow
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(200, versioningDisabledXml());
@@ -352,6 +358,7 @@ test("enable existing OSS repository in versioned bucket unlocks read-only", asy
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(200, versioningXml("Enabled"));
@@ -385,6 +392,7 @@ test("enable existing OSS repository with unknown versioning requires explicit c
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   const size = metaBytes.byteLength;
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
@@ -427,6 +435,7 @@ test("cancel unknown versioning confirmation rejects enable without saving state
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   const size = metaBytes.byteLength;
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
@@ -466,6 +475,7 @@ test("unknown versioning race after empty probe still requires confirmation and 
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
+    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");

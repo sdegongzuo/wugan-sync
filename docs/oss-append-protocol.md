@@ -236,3 +236,23 @@ interface RemoteStore {
 8. 并发改密：双设备同时首次改密（position=0）与二次改密（position=P），恰好一端成功一端 409；超时已落地按 opId 确认；新设备读取最新 keyVersion；旧 OSS 仓库首次改密无需迁移。
 9. 回归：S3/R2/WebDAV 原条件写与 `vault.json` 改密不变；快照、设备管理、GC Dry-run、只读导出、真实 GC 保持禁用；全套 `pnpm typecheck && pnpm check && pnpm test && pnpm build` 通过。
 10. 真机冒烟：真实 OSS 上验证 OSS4-HMAC-SHA256 的 `?append&position=` 签名、AppendObject 200/409 头、Range 206/200、application/octet-stream 不丢 ETag、Obsidian requestUrl 透传响应头。
+
+## 10. 2SKD v2 密钥元数据协议（`vault-v2.json` 与 `key-wrap-v2.ndjson`）
+
+自 0.4.0 起，新建 OSS v2（2SKD）仓库不再写入 `wugan/vault.json` 或 `wugan/vault-meta.ndjson`（两者与 v2 创世互斥，共存即 fail-closed）。数据面 Head 日志、commit、blob、snapshot 协议与第 2–9 节完全一致。
+
+### 10.1 `wugan/vault-v2.json`（不可变创世）
+
+- Content-Type `application/json`，无缩进 UTF-8 JSON（`VaultV2Genesis`，`v.strictObject` 拒绝未知字段），字段：`formatVersion: 2`、`updateMode: "oss-append-log"`、`vaultId`、`keyVersion: 1`、`crypto`（`KeyWrapV2Crypto`）、`recoveryWrap`（`RecoveryWrapV2 | null`）、`genesisMac`（base64 32B HMAC-SHA256）、`createdAtMs`、`createdByDeviceId`。请求带 `cache-control: no-cache`。
+- 只能以 `put(..., { createOnly: true })`（OSS `x-oss-forbid-overwrite: true`）创建，且创建前必须确认桶版本控制未开启/暂停。创建后任何协议流程都不覆盖或删除该对象；`key-wrap-v2.ndjson` 未写入时有效状态即创世 `keyVersion = 1`。非空 `wugan/` 目录或已存在 `vault.json` 时拒绝初始化 v2。
+- 非 OSS 后端使用 `updateMode: "if-match-object"` 时，创世仍是不可变 `vault-v2.json`，更新写入独立的 `wugan/key-wrap-v2.json`（首次 `createOnly` / `If-None-Match: *`，后续 `If-Match` 最新 ETag；仅 `supportsPutIfMatch === true` 的适配器可写，否则只读）。
+
+### 10.2 `wugan/key-wrap-v2.ndjson`（密钥更新追加日志）
+
+- 每条记录 `KeyWrapV2Entry`（strictObject）：`v: 1`、`vaultId`、`keyVersion`（从 2 起连续严格 `+1`）、`crypto`（重新生成的当版本正常包裹）、`recoveryWrap`、`mac`（base64 32B HMAC）、`opId`、`updatedAtMs`、`updatedByDeviceId`。每行以单个 `\n` 结尾。请求带 `cache-control: no-cache` 与 `Accept-Encoding: identity`（读取时按字节偏移/全文读取，不做分代轮转）。
+- 读取约束：对象总大小 `0 < size <= 4 MiB`，行数 `1..10,000`，单行字节数 `<= 8192`，必须 UTF-8 严格解码且最后一字节为 `0x0a`；所有行 `vaultId === genesis.vaultId` 且 `keyVersion` 从 2 逐行递增 1。违反任一条件抛 `V2LogCorruptError`（或 schema 错误），拒绝按最后一行或前缀截断容错读取。
+- `genesisMac` 与每行 `mac` 使用由 `master` 经 `HKDF-SHA256(master, emptySalt, "wugan-v2-record-auth-v1")` 派生的 HMAC-SHA256 密钥计算；每行 MAC 绑定创世对象原始字节哈希 `genesisSha256Hex` 与完整包裹字段，杜绝拼接历史包裹伪造高 `keyVersion`。
+- 写入条件：先 `assertPinCompatible` 并确认本地缓存 `authKey` 与当前口令/SK 派生的 `authKey` 一致，再 `appendObject(keyWrapV2LogPath, st.position, body, "application/octet-stream")`。`st.position` 为本次已认证日志对象的完整字节长度（无日志时为 0）。
+- 冲突、超时与残尾处理：
+  - 409 position 冲突、409 `ObjectNotAppendable`/`FileAlreadyExists` 或超时/408/5xx 分类处理：`ObjectNotAppendable` 直接报「对象被外部覆盖、停止改密」；position 冲突与模糊错误均**回读整份日志并用 `authKey` 验全部 MAC** 后判断：最新行 `opId` 且 `effectiveWrapSha256` 与本条完全匹配时视为已提交成功并原子推进本地 pin；若已被他人更高 `keyVersion` 占用或 position 冲突则报并发冲突；若回读未变则报「结果不确定/迟到请求仍可能占用原位置」，提示保留新旧口令/恢复密钥稍后锁定重新解锁核实，绝不自动重放。
+  - 若回读发现残尾（`V2LogCorruptError`），立即抛「OSS 追加对象不支持原地截断修复，请在新前缀/新桶用本地明文重建」错误，**绝不向残尾后继续追加**。正常返回 200 后同样回读确认 `opId` 生效再推进 pin。

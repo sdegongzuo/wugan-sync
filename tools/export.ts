@@ -1,11 +1,17 @@
 import { normalizeSyncPath } from "../src/core/path";
 import type { Bytes } from "../src/crypto/bytes";
 import { unlock } from "../src/crypto/keys";
+import { parseSecretKey } from "../src/crypto/secret-key";
+import {
+  verifyKeyCheckValue,
+  withUnlockedMasterV2,
+} from "../src/crypto/two-secret";
 import { StateStore } from "../src/local/state-store";
 import type { RemoteStore } from "../src/remote/store";
 import { SyncEngine } from "../src/sync/engine";
 import { listHeadRefs } from "../src/sync/head-store";
 import { readEffectiveVaultMeta } from "../src/sync/vault";
+import { readEffectiveV2, verifyV2StateMacs } from "../src/sync/vault-v2";
 
 export function exportPath(path: string) {
   if (
@@ -25,7 +31,8 @@ export function exportPath(path: string) {
 export async function restoreFiles(
   source: Pick<RemoteStore, "get" | "list" | "head"> &
     Partial<Pick<RemoteStore, "getRange" | "supportsAppendObject">>,
-  password: string
+  password: string,
+  options?: { secretKeyText?: string }
 ) {
   const deny = async () => {
     throw new Error("Read-only export");
@@ -39,8 +46,41 @@ export async function restoreFiles(
     put: deny,
     delete: deny,
   };
-  const { meta } = await readEffectiveVaultMeta(remote);
-  const keys = await unlock(meta, password);
+  let vaultId: string;
+  let keys: { contentKey: CryptoKey; metaKey: CryptoKey };
+  const isV2 = (await remote.head("wugan/vault-v2.json")) !== null;
+  if (isV2) {
+    if (await remote.head("wugan/vault.json"))
+      throw new Error("远端 v1 与 v2 创世文件共存，拒绝导出");
+    const st = await readEffectiveV2(remote);
+    if (!st) throw new Error("远端缺少 v2 创世对象");
+    if (!options?.secretKeyText?.trim())
+      throw new Error("导出 2SKD 仓库必须提供 Secret Key（WUGAN_SECRET_KEY）");
+    const sk = await parseSecretKey(options.secretKeyText.trim());
+    keys = await withUnlockedMasterV2(
+      {
+        password,
+        secretKeyRaw: sk.raw,
+        crypto: st.crypto,
+        vaultId: st.vaultId,
+        keyVersion: st.keyVersion,
+      },
+      async (_master, derived, authKey) => {
+        await verifyKeyCheckValue(
+          derived.metaKey,
+          st.vaultId,
+          st.genesis.crypto.keyCheck
+        );
+        await verifyV2StateMacs(authKey, st);
+        return derived;
+      }
+    );
+    vaultId = st.vaultId;
+  } else {
+    const { meta } = await readEffectiveVaultMeta(remote);
+    keys = await unlock(meta, password);
+    vaultId = meta.vaultId;
+  }
   const id = crypto.randomUUID();
   const state = await StateStore.open(id);
   const files = new Map<string, { data: Bytes; mtimeMs: number }>();
@@ -55,7 +95,11 @@ export async function restoreFiles(
     const engine = await SyncEngine.open(
       remote,
       state,
-      { keys, vaultId: meta.vaultId },
+      {
+        keys,
+        vaultId,
+        protocolVersion: isV2 ? (2 as const) : (1 as const),
+      },
       {
         async read(path) {
           return files.get(path) ?? null;
