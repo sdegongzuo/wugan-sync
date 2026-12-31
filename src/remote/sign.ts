@@ -85,7 +85,10 @@ export async function sign(
   headers[`${prefix}-date`] = time;
   headers[`${prefix}-content-sha256`] = payload;
   const fields: Fields = { ...headers, host: url.host };
-  const names = Object.keys(fields).sort();
+  // 1. accept-encoding 常被 HTTP 栈改写（如 identity, identity），OSS V4 不纳入签名头，请求头照常发送。
+  const names = Object.keys(fields)
+    .filter((k) => !oss || k !== "accept-encoding")
+    .sort();
   const signed = names
     .filter(
       (k) =>

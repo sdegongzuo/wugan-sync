@@ -808,3 +808,44 @@ describe("S3Store + OSS protocol integration simulations", () => {
     expect([triedA, triedB].filter(Boolean)).toHaveLength(1);
   }, 20000);
 });
+
+describe("OSS V4 accept-encoding 不纳入签名头（真实 HTTP 栈改写免疫）", () => {
+  test("签名不受 accept-encoding 改写/缺省影响，仍保护 range 与 cache-control，发送头保留 accept-encoding", async () => {
+    const at = new Date("2026-12-31T05:00:00.000Z");
+    const mk = (extra: Record<string, string>) =>
+      sign(
+        ossConfig,
+        "GET",
+        "wugan/heads-log/a.000001.ndjson",
+        {},
+        extra,
+        "UNSIGNED-PAYLOAD",
+        at
+      );
+    const base = await mk({ range: "bytes=10-", "cache-control": "no-cache" });
+    const withIdentity = await mk({
+      range: "bytes=10-",
+      "cache-control": "no-cache",
+      "accept-encoding": "identity",
+    });
+    const withMerged = await mk({
+      range: "bytes=10-",
+      "cache-control": "no-cache",
+      "accept-encoding": "identity, identity",
+    });
+    expect(withIdentity.headers["accept-encoding"]).toBe("identity");
+    expect(withIdentity.headers.authorization).toBe(base.headers.authorization);
+    expect(withMerged.headers.authorization).toBe(base.headers.authorization);
+    const auth = withIdentity.headers.authorization;
+    const additional = /AdditionalHeaders=([^,]+)/.exec(auth)?.[1] ?? "";
+    expect(additional.split(";")).toEqual(["cache-control", "host", "range"]);
+    const diffRange = await mk({
+      range: "bytes=11-",
+      "cache-control": "no-cache",
+      "accept-encoding": "identity",
+    });
+    expect(diffRange.headers.authorization).not.toBe(
+      base.headers.authorization
+    );
+  });
+});
