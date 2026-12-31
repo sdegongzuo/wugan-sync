@@ -398,3 +398,21 @@ test("connection inspection bounds OSS listing to one page and checks vault meta
   expect(query.get("max-keys")).toBe("1");
   expect(query.get("prefix")).toBe("wugan/");
 });
+
+test("OSS/S3 get requests accept-encoding identity to prevent gzip-stripped ETag on text objects", async () => {
+  const seen: { acceptEncoding: string | null; ifMatch: string | null }[] = [];
+  const remote = new S3Store({ ...config, provider: "oss" }, async (req) => {
+    const h = new Headers(req.headers as Record<string, string>);
+    seen.push({
+      acceptEncoding: h.get("accept-encoding"),
+      ifMatch: h.get("if-match"),
+    });
+    return response(200, '{"ok":1}');
+  });
+  const obj = await remote.get("wugan/e/ep1/root.json");
+  expect(new Headers({ ETag: '"abc"' }).get("etag")).toBe('"abc"');
+  expect(obj?.etag).toBe('"abc"');
+  await remote.get("wugan/e/ep1/root.json", { etag: '"abc"' });
+  expect(seen[0]).toEqual({ acceptEncoding: "identity", ifMatch: null });
+  expect(seen[1]).toEqual({ acceptEncoding: "identity", ifMatch: '"abc"' });
+});

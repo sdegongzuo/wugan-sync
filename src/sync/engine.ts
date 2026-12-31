@@ -22,6 +22,15 @@ import {
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
+import { admitHashKey, EpochFrozenError } from "./admission";
+import {
+  AdmissionBootstrapInProgressError,
+  admissionCursorMapKey,
+  admissionCursorOf,
+  convergeEpoch1BootstrapIfLocked,
+  isAdmissionActive,
+  readAdmission,
+} from "./admission-io";
 import { applyCommit, type PullReport } from "./apply";
 import {
   type BulkGuard,
@@ -34,6 +43,13 @@ import {
   readDeviceRetirement,
   writeOwnProfile,
 } from "./devices";
+import {
+  assertEpochReadyForSession,
+  assertNoEpochJoinInProgress,
+  getRetainedUnrecoveredPaths,
+} from "./epoch-join-guard";
+import { ADMISSION_BOOTSTRAP_LOCK_KEY, commitKeyFor } from "./epoch-ns";
+import { ensureEpochRootApplied } from "./epoch-root";
 import { foldCommits, orderCommits } from "./fold";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import {
@@ -104,6 +120,9 @@ export class SyncEngine {
   get chunkWidth(): 2 | 4 {
     return this.mobile ? 2 : 4;
   }
+  get epochId(): string | undefined {
+    return this.session.epochId;
+  }
   static async open(
     remote: RemoteStore,
     state: StateStore,
@@ -140,9 +159,25 @@ export class SyncEngine {
     if (this.writeBlockedReason) throw new Error(this.writeBlockedReason);
   }
   async ensureOssMigrated(signal?: AbortSignal) {
+    await this.ensureMigrationBarrier(signal);
     if (!supportsHeadLog(this.remote)) return;
     if (await this.state.isOssHeadLogMigrated()) return;
     await ensureOssHeadLogMigrated(this, signal);
+  }
+  // P0-1 补充条款：锁存在且 admission 未建时，普通 pull/migration/旧发布确认先收敛迁移屏障
+  private async ensureMigrationBarrier(signal?: AbortSignal) {
+    if (this.session.epochId !== undefined) return;
+    if (this.session.protocolVersion !== 2 || !this.session.authKey) return;
+    const ctx = {
+      remote: this.remote,
+      state: this.state,
+      session: this.session,
+    };
+    if (await isAdmissionActive(ctx, signal)) return;
+    if (!(await this.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal))) return;
+    await convergeEpoch1BootstrapIfLocked(this, signal);
+    if (!(await isAdmissionActive(ctx, signal)))
+      throw new AdmissionBootstrapInProgressError();
   }
   private headLegacy(readOnly: boolean): HeadLegacyMode {
     return readOnly && supportsHeadLog(this.remote) ? "missing" : "none";
@@ -150,6 +185,10 @@ export class SyncEngine {
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       return publish(
@@ -167,6 +206,10 @@ export class SyncEngine {
   ) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       return publish(
         this,
@@ -179,6 +222,10 @@ export class SyncEngine {
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       return publish(this, op, signal);
@@ -187,6 +234,10 @@ export class SyncEngine {
   applyBatch(changes: Change[], signal?: AbortSignal, onFileDone?: () => void) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
@@ -196,6 +247,10 @@ export class SyncEngine {
   recover(signal?: AbortSignal, resolutionRecovery = false) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
       await this.guardWrite?.(signal);
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.ensureOssMigrated(signal);
@@ -334,6 +389,7 @@ export class SyncEngine {
           .filter((entry) => entry.mode === "local-held")
           .map((entry) => entry.path)
       );
+      for (const p of await getRetainedUnrecoveredPaths(state)) held.add(p);
       const conflicts: ConflictEntry[] = [];
       const local: { path: string; mtimeMs: number; size: number }[] = [];
       const toDelete: { path: string; expected: string | null }[] = [];
@@ -373,8 +429,9 @@ export class SyncEngine {
           session.keys,
           session.vaultId,
           row.blob,
-          (hash) => required(remote, blobKey(hash), signal),
-          this.chunkWidth
+          (hash) => required(remote, blobKey(hash, session.epochId), signal),
+          this.chunkWidth,
+          session.epochId
         );
         checkAbort(signal);
         const checked = await readSafe(row.path, row.blob.plainSize);
@@ -532,14 +589,35 @@ export class SyncEngine {
       return restored;
     });
   }
-  pull(signal?: AbortSignal): Promise<PullReport> {
+  pull(
+    signal?: AbortSignal,
+    permit?: {
+      allowFreshInitMarker?: boolean;
+      readOnlyRootLoad?: boolean;
+    }
+  ): Promise<PullReport> {
     return this.exclusive(async () => {
+      if (!permit?.readOnlyRootLoad) {
+        await assertNoEpochJoinInProgress(this.state);
+        await assertEpochReadyForSession(this.state, this.session, {
+          ...(permit?.allowFreshInitMarker
+            ? { allowFreshInitMarker: true }
+            : {}),
+          remote: this.remote,
+          ...(signal ? { signal } : {}),
+        });
+      }
       const readOnly = !!this.writeBlockedReason;
+      const { remote, state, session } = this;
+      if (await isAdmissionActive({ remote, state, session }, signal))
+        return await this.pullFromAdmission(signal, readOnly, permit);
+      await this.ensureMigrationBarrier(signal);
+      if (await isAdmissionActive({ remote, state, session }, signal))
+        return await this.pullFromAdmission(signal, readOnly, permit);
       if (!readOnly) {
         await this.ensureOssMigrated(signal);
         await this.requireNoResolution();
       }
-      const { remote, state, session } = this;
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
       let rotated = readOnly;
@@ -620,7 +698,16 @@ export class SyncEngine {
           }
         } else {
           const beforeResume = seen[this.deviceId];
-          if (!readOnly) await resume(this, signal);
+          if (!readOnly)
+            await resume(
+              this,
+              signal,
+              false,
+              undefined,
+              permit?.allowFreshInitMarker
+                ? { allowFreshInitMarker: true }
+                : undefined
+            );
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
           if (seen[this.deviceId] !== beforeResume) continue;
@@ -670,9 +757,9 @@ export class SyncEngine {
             continue;
           }
           if (current < h.head.latestSeq) {
-            const list = await remote.list(commits(id), {
+            const list = await remote.list(commits(id, session.epochId), {
               signal,
-              startAfter: commitKey(id, current),
+              startAfter: commitKey(id, current, session.epochId),
             });
             for (
               let start = current + 1;
@@ -687,7 +774,7 @@ export class SyncEngine {
                 i++
               ) {
                 const entry = list[i - current - 1];
-                if (entry?.key !== commitKey(id, i))
+                if (entry?.key !== commitKey(id, i, session.epochId))
                   throw new Error("Missing commit in sequence");
                 batch.push({ entry, seq: i });
               }
@@ -790,6 +877,167 @@ export class SyncEngine {
       }
     });
   }
+  private async pullFromAdmission(
+    signal: AbortSignal | undefined,
+    readOnly: boolean,
+    permit?: { allowFreshInitMarker?: boolean; readOnlyRootLoad?: boolean }
+  ): Promise<PullReport> {
+    const { remote, state, session } = this;
+    const ctx = { remote, state, session };
+    if (!readOnly && !permit?.readOnlyRootLoad) {
+      try {
+        await resume(
+          this,
+          signal,
+          false,
+          undefined,
+          permit?.allowFreshInitMarker
+            ? { allowFreshInitMarker: true }
+            : undefined
+        );
+      } catch (err) {
+        if (!(err instanceof EpochFrozenError)) throw err;
+      }
+    }
+    let adm = await readAdmission(ctx, { signal });
+    let st = adm.state;
+    let seen = (await state.getSeen()) ?? {};
+    if (!readOnly || permit?.readOnlyRootLoad) {
+      await ensureEpochRootApplied(this, signal);
+      seen = (await state.getSeen()) ?? {};
+    }
+    for (const [d, n] of Object.entries(seen)) {
+      if (!(d in st.floorSeq) && !(d in st.admittedSeq))
+        throw new Error(
+          `本地 seen 设备 ${d} 不在 admission frontier 中，拒绝混读`
+        );
+      if (n > (st.admittedSeq[d] ?? 0))
+        throw new Error(
+          `admission frontier 小于本地已确认 seen（${d}: ${st.admittedSeq[d] ?? 0} < ${n}），疑似回退`
+        );
+    }
+    const ids = Object.keys({ ...st.floorSeq, ...st.admittedSeq }).sort();
+    const frontierHeads: DeviceHead[] = ids.map((d) =>
+      parse(DeviceHead, {
+        formatVersion: 1,
+        deviceId: d,
+        latestSeq: st.admittedSeq[d] ?? 0,
+        minRetainedSeq: (st.floorSeq[d] ?? 0) + 1,
+        updatedAtMs: Date.now(),
+      })
+    );
+    const floorGap = frontierHeads.some(
+      (h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1
+    );
+    const fresh =
+      Object.keys(seen).length === 0 &&
+      frontierHeads.some((h) => h.latestSeq > 0);
+    const catchupChanges: SyncActivityChange[] = [];
+    if (fresh || floorGap) {
+      catchupChanges.push(
+        ...(await catchup(this, [], seen, false, floorGap, signal, undefined, {
+          heads: frontierHeads,
+          cursor: admissionCursorOf(st),
+        }))
+      );
+      seen = (await state.getSeen()) ?? {};
+      st = (await readAdmission(ctx, { signal })).state;
+    }
+    const queue: Commit[] = [];
+    for (const h of frontierHeads) {
+      const d = h.deviceId;
+      const from = Math.max(seen[d] ?? 0, st.floorSeq[d] ?? 0) + 1;
+      const to = h.latestSeq;
+      for (let start = from; start <= to; start += this.chunkWidth) {
+        checkAbort(signal);
+        const jobs: Promise<Commit>[] = [];
+        for (let n = start; n <= to && n < start + this.chunkWidth; n++) {
+          jobs.push(
+            (async () => {
+              const ck = commitKeyFor(d, n, session.epochId);
+              const obj = await remote.get(ck, { signal });
+              if (!obj) throw new Error(`Admitted commit missing: ${ck}`);
+              const raw = new Uint8Array(obj.body) as Bytes;
+              const expectedHash = st.admittedHashes.get(admitHashKey(d, n));
+              if (!expectedHash || (await sha256(raw)) !== expectedHash)
+                throw new Error(
+                  `Admitted commit ciphertext hash mismatch: ${ck}`
+                );
+              return readCommit(session, raw, d, n);
+            })()
+          );
+        }
+        queue.push(...(await runBatch(jobs)));
+        checkAbort(signal);
+      }
+    }
+    adm = await readAdmission(ctx, { signal });
+    const cursorMeta = admissionCursorOf(adm.state);
+    const cursorPut = {
+      mapKey: await admissionCursorMapKey(state, session),
+      cursor: cursorMeta,
+    };
+    const count = queue.length;
+    const ordered = orderCommits(queue, seen);
+    const folded = foldCommits(ordered, state.files);
+    if (this.bulkGuard)
+      await reviewBatch(
+        this,
+        ordered.flatMap((c) =>
+          (folded.get(c) ?? []).filter((op) => op.kind === "delete")
+        ),
+        true,
+        signal
+      );
+    const merged = new Set<string>();
+    const pulledChanges: SyncActivityChange[] = [];
+    const conflicts = new Map<string, ConflictEntry>();
+    const resolvedConflicts = new Set<string>();
+    for (const c of ordered) {
+      const ops = folded.get(c) ?? [];
+      if (!ops.length) {
+        seen[c.deviceId] = c.seq;
+        continue;
+      }
+      const applied = await applyCommit(this, { ...c, ops }, signal);
+      pulledChanges.push(...applied.changes);
+      for (const p of applied.merged) merged.add(p);
+      for (const id of applied.removeConflicts) {
+        conflicts.delete(id);
+        resolvedConflicts.add(id);
+      }
+      for (const record of applied.conflicts) {
+        resolvedConflicts.delete(record.id);
+        conflicts.set(record.id, record);
+      }
+      seen[c.deviceId] = c.seq;
+      checkAbort(signal);
+      await state.commit({
+        files: applied.files,
+        removeFiles: applied.removeFiles,
+        pending: applied.pending,
+        conflicts: applied.conflicts,
+        removeConflicts: applied.removeConflicts,
+        ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
+        seen: { ...seen },
+        admissionCursorPut: cursorPut,
+        metaPut: { admissionEnabled: true },
+      });
+    }
+    checkAbort(signal);
+    await state.commit({
+      seen: { ...seen },
+      admissionCursorPut: cursorPut,
+      metaPut: { admissionEnabled: true },
+    });
+    return {
+      commits: count,
+      changes: compactActivityChanges([...catchupChanges, ...pulledChanges]),
+      merged: [...merged],
+      conflicts: [...conflicts.values()],
+      resolvedConflicts: [...resolvedConflicts],
+    };
+  }
   private async verifyCommitChain(
     startSeq: number,
     endSeq: number,
@@ -798,9 +1046,9 @@ export class SyncEngine {
     if (endSeq <= startSeq) return;
     const { remote, session } = this;
     const id = this.deviceId;
-    const list = await remote.list(commits(id), {
+    const list = await remote.list(commits(id, session.epochId), {
       signal,
-      startAfter: commitKey(id, startSeq),
+      startAfter: commitKey(id, startSeq, session.epochId),
     });
     if (list.length < endSeq - startSeq) throw new Error("远端提交序列不完整");
     for (let start = startSeq + 1; start <= endSeq; start += this.chunkWidth) {
@@ -812,7 +1060,7 @@ export class SyncEngine {
         seq++
       ) {
         const entry = list[seq - startSeq - 1];
-        if (entry?.key !== commitKey(id, seq))
+        if (entry?.key !== commitKey(id, seq, session.epochId))
           throw new Error("远端提交序列不连续");
         batch.push({ entry, seq });
       }
@@ -906,7 +1154,7 @@ export class SyncEngine {
           : (await readEffectiveVaultMeta(remote, signal)).meta.vaultId;
       if (metaVaultId !== session.vaultId)
         throw new Error("仓库标识不一致，拒绝自动修复");
-      const key = headKey(this.deviceId);
+      const key = headKey(this.deviceId, session.epochId);
       const useLog = supportsHeadLog(remote);
       const readFresh = async (): Promise<{
         head: DeviceHead;

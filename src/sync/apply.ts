@@ -18,6 +18,7 @@ import {
   supersededConflicts,
 } from "./conflicts";
 import type { SyncEngine } from "./engine";
+import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
 
 export interface PullReport {
@@ -93,8 +94,9 @@ export async function applyCommit(
       session.keys,
       session.vaultId,
       blob,
-      (hash) => required(remote, blobKey(hash), signal),
-      engine.chunkWidth
+      (hash) => required(remote, blobKey(hash, session.epochId), signal),
+      engine.chunkWidth,
+      session.epochId
     );
   function recordConflict(entry: ConflictEntry) {
     removeConflicts.delete(entry.id);
@@ -130,7 +132,10 @@ export async function applyCommit(
   }
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   const prefetched = new Map<Op, Bytes>();
+  const retainedPaths = await getRetainedUnrecoveredPaths(state);
   for (const [index, op] of c.ops.entries()) {
+    if (retainedPaths.size && paths(op).some((p) => retainedPaths.has(p)))
+      continue;
     if (index % 16 === 0 && disk.size) {
       prefetched.clear();
       let remaining = engine.chunkWidth * 1024 * 1024;

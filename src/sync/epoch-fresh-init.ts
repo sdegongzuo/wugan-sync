@@ -1,0 +1,146 @@
+import { sha256 } from "../crypto/bytes";
+import type { SyncEngine } from "./engine";
+import {
+  EPOCH_FRESH_INIT_MARKER_META_KEY,
+  EPOCH_READY_FOR_SYNC_META_KEY,
+  type EpochFreshInitMarker,
+  getEpochFreshInitMarker,
+  getEpochJoinMarker,
+  hasLocalEpochStateEvidence,
+} from "./epoch-join-guard";
+import { ensureEpochRootApplied, verifyAndDecodeEpochRoot } from "./epoch-root";
+import { readAdmissionBoundEffectiveV2 } from "./vault-v2";
+
+export class EpochFreshInitRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EpochFreshInitRefusedError";
+  }
+}
+
+// P0-3 严格 fresh 空库分阶段初始化：
+// 持久化 marker（含认证根 rootSeen）→ 按 rootSeen 装载根到磁盘并核对 → 消费后续 admitted commit → 原子清 marker 写 ready
+export async function initFreshEpochDevice(args: {
+  engine: SyncEngine;
+  verifyLocalDiskEmpty: () => Promise<boolean>;
+  signal?: AbortSignal;
+}): Promise<{ ready: true; resumed: boolean }> {
+  const { engine, verifyLocalDiskEmpty, signal } = args;
+  const { state, session } = engine;
+  const epoch = session.epoch ?? 0;
+  if (!session.epochId || epoch < 2 || !session.rootRecordSha256)
+    throw new EpochFreshInitRefusedError(
+      "fresh 初始化只适用于已认证的 E2+ 新纪元会话"
+    );
+  if (!engine.disk.read || !engine.disk.apply)
+    throw new EpochFreshInitRefusedError(
+      "fresh 初始化需要可信磁盘读写以完成基线对账"
+    );
+
+  const eff = await readAdmissionBoundEffectiveV2({
+    remote: engine.remote,
+    state,
+    ...(signal ? { signal } : {}),
+  });
+  if (
+    !eff ||
+    (eff.epoch ?? 1) !== epoch ||
+    eff.epochId !== session.epochId ||
+    eff.rootRecordSha256 !== session.rootRecordSha256
+  )
+    throw new EpochFreshInitRefusedError(
+      "远端有效密钥纪元/root 已变化，拒绝按过期会话初始化，请重新认证后加入"
+    );
+
+  const existingMarker = await getEpochFreshInitMarker(state);
+  let resumed = false;
+  if (existingMarker) {
+    if (
+      existingMarker.vaultId !== session.vaultId ||
+      existingMarker.epoch !== epoch ||
+      existingMarker.epochId !== session.epochId ||
+      existingMarker.rootRecordSha256 !== session.rootRecordSha256
+    )
+      throw new EpochFreshInitRefusedError(
+        "存在属于其他纪元的未完成 fresh 初始化 marker，须按原事务恢复，不能覆盖"
+      );
+    resumed = true;
+  } else {
+    if (await getEpochJoinMarker(state))
+      throw new EpochFreshInitRefusedError(
+        "已存在 epochJoinMarker，必须执行 join"
+      );
+    if (await hasLocalEpochStateEvidence(state))
+      throw new EpochFreshInitRefusedError(
+        "IDB 存在旧历史状态证据，必须执行 join"
+      );
+    if (!(await verifyLocalDiskEmpty()))
+      throw new EpochFreshInitRefusedError(
+        "本地磁盘非可信空库（存在待同步文件或扫描状态未知），必须执行 join"
+      );
+  }
+
+  const vr = await verifyAndDecodeEpochRoot({
+    remote: engine.remote,
+    metaKey: session.keys.metaKey,
+    ...(session.authKey ? { authKey: session.authKey } : {}),
+    vaultId: session.vaultId,
+    epoch,
+    epochId: session.epochId,
+    rootRecordSha256: session.rootRecordSha256,
+    ...(session.rootRecordKey ? { rootRecordKey: session.rootRecordKey } : {}),
+    signal,
+  });
+
+  if (!resumed) {
+    const marker: EpochFreshInitMarker = {
+      vaultId: session.vaultId,
+      epoch,
+      epochId: session.epochId,
+      rootRecordSha256: session.rootRecordSha256,
+      rootSeen: { ...vr.snapshot.seen },
+      phase: "prepared",
+    };
+    await state.commit({
+      metaPut: { [EPOCH_FRESH_INIT_MARKER_META_KEY]: marker },
+    });
+  }
+
+  const reconcileDiskToStateFiles = async () => {
+    for (const [p, row] of state.files) {
+      const d = await engine.disk.read?.(p);
+      if (!d || (await sha256(d.data)) !== row.blob.plainSha256)
+        throw new Error(`fresh 初始化磁盘落盘对账失败: ${p}`);
+    }
+  };
+
+  // 1) 按认证根真实 rootSeen 装载根并完成磁盘落盘核对
+  await ensureEpochRootApplied(engine, signal);
+  await reconcileDiskToStateFiles();
+  await state.commit({
+    metaPut: {
+      [EPOCH_FRESH_INIT_MARKER_META_KEY]: {
+        ...(await getEpochFreshInitMarker(state))!,
+        phase: "disk-applied",
+      } satisfies EpochFreshInitMarker,
+    },
+  });
+
+  // 2) 消费获准的后续 admitted commit（内部 permit 放行本 fresh marker，普通入口仍拒绝）
+  await engine.pull(signal, { allowFreshInitMarker: true });
+  await reconcileDiskToStateFiles();
+
+  // 3) 单个 IDB 事务原子清 marker 并写精确四元组 ready
+  await state.commit({
+    metaDelete: [EPOCH_FRESH_INIT_MARKER_META_KEY],
+    metaPut: {
+      [EPOCH_READY_FOR_SYNC_META_KEY]: {
+        vaultId: session.vaultId,
+        epoch,
+        epochId: session.epochId,
+        rootRecordSha256: session.rootRecordSha256,
+      },
+    },
+  });
+  return { ready: true, resumed };
+}

@@ -458,6 +458,12 @@ export interface Actions {
   changePassword: () => void;
   recoverPasswordV2?: () => void;
   rotateRecoveryKeyV2?: () => void;
+  openEpochCutover?: () => void;
+  importEpochCard?: () => void;
+  showEpochCard?: () => void;
+  openEpochJoin?: () => void;
+  openEpochSweep?: () => void;
+  getEpochSweepStatusSummary?: () => Promise<string>;
   clean: () => void;
   applyScope: (settings: Settings) => Promise<void>;
   clearIsolationBlock: () => Promise<void>;
@@ -1022,6 +1028,70 @@ export class SettingsTab extends PluginSettingTab {
         },
       },
       {
+        name: "密钥纪元安全（密钥撤销 / 恢复卡 / 对账）",
+        desc: "Secret Key 泄露时普通改密不可撤销其解密能力，需执行密钥纪元撤销（更换数据主密钥与 Secret Key）。其他设备需导入新纪元恢复卡并完成对账。",
+        visible: () =>
+          Boolean(
+            this.actions.openEpochCutover ||
+              this.actions.importEpochCard ||
+              this.actions.showEpochCard ||
+              this.actions.openEpochJoin
+          ),
+        render: (setting) => {
+          if (this.actions.openEpochCutover) {
+            const fn = this.actions.openEpochCutover;
+            setting.addButton((b) =>
+              b.setButtonText("密钥撤销（切新纪元）").onClick(() => fn())
+            );
+          }
+          if (this.actions.importEpochCard) {
+            const fn = this.actions.importEpochCard;
+            setting.addButton((b) =>
+              b.setButtonText("导入纪元恢复卡").onClick(() => fn())
+            );
+          }
+          if (this.actions.showEpochCard) {
+            const fn = this.actions.showEpochCard;
+            setting.addButton((b) =>
+              b.setButtonText("导出当前纪元恢复卡").onClick(() => fn())
+            );
+          }
+          if (this.actions.openEpochJoin) {
+            const fn = this.actions.openEpochJoin;
+            setting.addButton((b) =>
+              b.setButtonText("纪元加入对账（join）").onClick(() => fn())
+            );
+          }
+        },
+      },
+      {
+        name: "旧纪元数据清扫（手动）",
+        desc: "手动清扫已被后续纪元取代的旧纪元固定前缀密文（唯一允许远端 DELETE 的功能；绝不删除未激活候选前缀，需桶版本控制 disabled）。被撤销者外拷副本与桶 AK/SK 泄露者不在承诺内。",
+        visible: () => Boolean(this.actions.openEpochSweep),
+        render: (setting) => {
+          const summaryEl = setting.descEl.createEl("p", {
+            text: "正在读取清扫状态…",
+          });
+          void this.actions.getEpochSweepStatusSummary?.().then(
+            (text) => {
+              summaryEl.textContent = text;
+            },
+            () => {
+              summaryEl.textContent = "清扫状态读取失败";
+            }
+          );
+          if (this.actions.openEpochSweep) {
+            const fn = this.actions.openEpochSweep;
+            setting.addButton((b) =>
+              b
+                .setButtonText("手动清扫旧纪元")
+                .setWarning()
+                .onClick(() => fn())
+            );
+          }
+        },
+      },
+      {
         name: "高级：本地恢复",
         desc: "仅清理本机同步元数据，绝不删除本地笔记或云端数据。",
         render: (setting) => {
@@ -1307,6 +1377,49 @@ export class SettingsTab extends PluginSettingTab {
           void this.lockNow();
         })
       );
+    if (a.openEpochCutover || a.importEpochCard || a.openEpochJoin) {
+      const sec = new Setting(el)
+        .setName("密钥纪元安全（撤销 / 恢复卡 / 对账）")
+        .setDesc(
+          "Secret Key 泄露需做密钥纪元撤销（更换数据主密钥）；其他设备导入新纪元恢复卡并完成对账。"
+        );
+      if (a.openEpochCutover)
+        sec.addButton((b) =>
+          b.setButtonText("密钥撤销").onClick(() => a.openEpochCutover?.())
+        );
+      if (a.importEpochCard)
+        sec.addButton((b) =>
+          b.setButtonText("导入纪元恢复卡").onClick(() => a.importEpochCard?.())
+        );
+      if (a.showEpochCard)
+        sec.addButton((b) =>
+          b.setButtonText("导出恢复卡").onClick(() => a.showEpochCard?.())
+        );
+      if (a.openEpochJoin)
+        sec.addButton((b) =>
+          b.setButtonText("纪元加入对账").onClick(() => a.openEpochJoin?.())
+        );
+    }
+    if (a.openEpochSweep) {
+      const sw = new Setting(el)
+        .setName("旧纪元数据清扫（手动）")
+        .setDesc(
+          "仅清扫已被后续纪元取代的退役旧纪元固定前缀（需桶 disabled 版控，PreSweepRecheck 全量复核）。"
+        );
+      const stEl = sw.descEl.createEl("p", { text: "" });
+      void a.getEpochSweepStatusSummary?.().then(
+        (t) => {
+          stEl.textContent = t;
+        },
+        () => undefined
+      );
+      sw.addButton((b) =>
+        b
+          .setButtonText("手动清扫旧纪元")
+          .setWarning()
+          .onClick(() => a.openEpochSweep?.())
+      );
+    }
     new Setting(el)
       .setName("配置迁移")
       .setDesc(

@@ -1,0 +1,325 @@
+import type { BlobRef } from "../core/schema";
+import type { Seen } from "../core/vector";
+import type { EpochReadyForSync, StateStore } from "../local/state-store";
+import type { RemoteStore } from "../remote/store";
+
+export const EPOCH_JOIN_BOX_META_KEY = "epochJoinTxBox";
+export const EPOCH_JOIN_MARKER_META_KEY = "epochJoinMarker";
+export const RETAINED_UNRECOVERED_META_KEY = "retainedUnrecoveredConflicts";
+export const EPOCH_JOIN_RECEIPTS_META_KEY = "epochJoinReceipts";
+export const EPOCH_FRESH_INIT_MARKER_META_KEY = "epochFreshInitMarker";
+export const EPOCH_READY_FOR_SYNC_META_KEY = "epochReadyForSync";
+
+export class EpochJoinRequiredError extends Error {
+  constructor(
+    message = "本机尚未完成对当前密钥纪元的对账并入，请先完成纪元加入对账"
+  ) {
+    super(message);
+    this.name = "EpochJoinRequiredError";
+  }
+}
+
+export type EpochFreshInitMarker = {
+  vaultId: string;
+  epoch: number;
+  epochId: string;
+  rootRecordSha256: string;
+  rootSeen: Record<string, number>;
+  phase: "prepared" | "disk-applied";
+};
+
+export function parseEpochFreshInitMarker(
+  v: unknown
+): EpochFreshInitMarker | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "object" || Array.isArray(v))
+    throw new EpochJoinCorruptBoxError("epochFreshInitMarker 结构损坏");
+  const r = v as Record<string, unknown>;
+  if (
+    typeof r.vaultId !== "string" ||
+    typeof r.epoch !== "number" ||
+    !Number.isSafeInteger(r.epoch) ||
+    r.epoch < 2 ||
+    typeof r.epochId !== "string" ||
+    !r.epochId ||
+    typeof r.rootRecordSha256 !== "string" ||
+    !r.rootSeen ||
+    typeof r.rootSeen !== "object" ||
+    (r.phase !== "prepared" && r.phase !== "disk-applied")
+  )
+    throw new EpochJoinCorruptBoxError("epochFreshInitMarker 字段无效");
+  const rootSeen: Record<string, number> = {};
+  for (const [k, n] of Object.entries(r.rootSeen as Record<string, unknown>)) {
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)
+      throw new EpochJoinCorruptBoxError("epochFreshInitMarker rootSeen 非法");
+    rootSeen[k] = n;
+  }
+  return {
+    vaultId: r.vaultId,
+    epoch: r.epoch,
+    epochId: r.epochId,
+    rootRecordSha256: r.rootRecordSha256,
+    rootSeen,
+    phase: r.phase,
+  };
+}
+
+export async function getEpochFreshInitMarker(
+  state: StateStore
+): Promise<EpochFreshInitMarker | null> {
+  return parseEpochFreshInitMarker(
+    await state.getMeta<unknown>(EPOCH_FRESH_INIT_MARKER_META_KEY)
+  );
+}
+
+export async function getEpochReadyForSync(
+  state: StateStore
+): Promise<EpochReadyForSync | null> {
+  const raw = await state.getMeta<unknown>(EPOCH_READY_FOR_SYNC_META_KEY);
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw))
+    throw new EpochJoinCorruptBoxError("epochReadyForSync 结构损坏");
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.vaultId !== "string" ||
+    typeof r.epoch !== "number" ||
+    !Number.isSafeInteger(r.epoch) ||
+    typeof r.epochId !== "string" ||
+    typeof r.rootRecordSha256 !== "string"
+  )
+    throw new EpochJoinCorruptBoxError("epochReadyForSync 字段无效");
+  return {
+    vaultId: r.vaultId,
+    epoch: r.epoch,
+    epochId: r.epochId,
+    rootRecordSha256: r.rootRecordSha256,
+  };
+}
+
+export function isReadyForSession(
+  ready: EpochReadyForSync | null,
+  session: {
+    vaultId: string;
+    epoch?: number;
+    epochId?: string;
+    rootRecordSha256?: string;
+  }
+): boolean {
+  return (
+    !!ready &&
+    ready.vaultId === session.vaultId &&
+    ready.epoch === (session.epoch ?? 1) &&
+    ready.epochId === (session.epochId ?? "") &&
+    ready.rootRecordSha256 === session.rootRecordSha256
+  );
+}
+
+// 3. 普通同步引擎核心门禁：未完成 marker 一律拒绝；跨纪元必须精确匹配 ready 四元组
+export async function assertEpochReadyForSession(
+  state: StateStore,
+  session: {
+    vaultId: string;
+    protocolVersion?: number;
+    epoch?: number;
+    epochId?: string;
+    rootRecordSha256?: string;
+  },
+  opts: {
+    allowFreshInitMarker?: boolean;
+    allowJoinMarker?: boolean;
+    remote?: RemoteStore;
+    signal?: AbortSignal;
+  } = {}
+): Promise<void> {
+  if (!opts.allowJoinMarker && (await getEpochJoinMarker(state)))
+    throw new EpochJoinInProgressError();
+  if (!opts.allowFreshInitMarker && (await getEpochFreshInitMarker(state)))
+    throw new EpochJoinInProgressError(
+      "新纪元空库初始化尚未完成，请完成恢复后再同步"
+    );
+  const isCrossEpoch =
+    session.epochId !== undefined || (session.epoch ?? 1) >= 2;
+  const freshPermitOk =
+    !!opts.allowFreshInitMarker &&
+    (await getEpochFreshInitMarker(state)) !== null;
+  const joinPermitOk =
+    !!opts.allowJoinMarker && (await getEpochJoinMarker(state)) !== null;
+  if (
+    isCrossEpoch &&
+    !freshPermitOk &&
+    !joinPermitOk &&
+    !isReadyForSession(await getEpochReadyForSync(state), session)
+  )
+    throw new EpochJoinRequiredError();
+  const pin = await state.getV2VaultPin();
+  const pinEpoch = pin?.epoch ?? 1;
+  if (
+    pin &&
+    !joinPermitOk &&
+    (pinEpoch > (session.epoch ?? 1) ||
+      (pinEpoch === (session.epoch ?? 1) &&
+        (pin.epochId ?? undefined) !== (session.epochId ?? undefined)))
+  )
+    throw new Error(
+      "本机已钉扎其他密钥纪元，当前旧会话禁止继续同步或写入，请解锁新纪元"
+    );
+  if (
+    opts.remote &&
+    session.protocolVersion === 2 &&
+    !opts.allowFreshInitMarker &&
+    !opts.allowJoinMarker
+  ) {
+    const { readAdmissionBoundEffectiveV2 } = await import("./vault-v2");
+    const eff = await readAdmissionBoundEffectiveV2({
+      remote: opts.remote,
+      state,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    if (
+      eff &&
+      ((eff.epoch ?? 1) !== (session.epoch ?? 1) ||
+        (eff.epochId ?? undefined) !== (session.epochId ?? undefined))
+    )
+      throw new Error("远端有效密钥纪元已变化，当前会话禁止继续普通同步或写入");
+  }
+}
+
+export async function hasLocalEpochStateEvidence(
+  state: StateStore
+): Promise<boolean> {
+  if (state.files.size > 0 || state.conflicts.size > 0) return true;
+  if ((await state.outbox()).length > 0 || (await state.pending()).length > 0)
+    return true;
+  if ((await state.getResolution()) != null) return true;
+  const seen = (await state.getSeen()) ?? {};
+  if (Object.values(seen).some((n) => n > 0)) return true;
+  const appliedRoot = await state.getMeta<string>("appliedRootSha256");
+  if (typeof appliedRoot === "string" && appliedRoot.length > 0) return true;
+  const snap = await state.lastSnapshot();
+  if (snap?.seen && Object.values(snap.seen).some((n) => n > 0)) return true;
+  return false;
+}
+
+export class EpochJoinInProgressError extends Error {
+  constructor(
+    message = "存在未完成的密钥纪元加入事务，须先完成 joinEpoch 恢复后才能进行普通同步"
+  ) {
+    super(message);
+    this.name = "EpochJoinInProgressError";
+  }
+}
+
+export class EpochJoinCorruptBoxError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EpochJoinCorruptBoxError";
+  }
+}
+
+export const EPOCH_SUPERSEDED_JOIN_BOX_META_KEY = "epochJoinSupersededBox";
+
+export type EpochJoinMarker = {
+  txId: string;
+  boxDataSha256: string;
+  phase: "prepared" | "state-installed";
+  targetEpochId?: string;
+};
+
+export type EpochJoinReceiptItem = {
+  path: string;
+  kind: "put" | "delete";
+  plainSha256?: string;
+};
+
+export type EpochJoinReceipt = {
+  txId: string;
+  deviceId: string;
+  seq: number;
+  commitSha256: string;
+  commitKey: string;
+  items: EpochJoinReceiptItem[];
+  recordedAtMs: number;
+};
+
+export type EpochJoinReceiptsMap = Record<
+  string,
+  Record<string, EpochJoinReceipt>
+>;
+export type RetainedUnrecoveredRecord = {
+  path: string;
+  txId: string;
+  recordedAtMs: number;
+  rawEntries: string[];
+  inlineBytesBase64?: string;
+  copyPath?: string;
+  copyInlineBase64?: string;
+  unrecovered?: boolean;
+  sourceKind?: string;
+};
+
+export function parseEpochJoinMarker(v: unknown): EpochJoinMarker | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "object")
+    throw new EpochJoinCorruptBoxError("epochJoinMarker 结构损坏");
+  const r = v as Record<string, unknown>;
+  if (
+    typeof r.txId !== "string" ||
+    typeof r.boxDataSha256 !== "string" ||
+    (r.phase !== "prepared" && r.phase !== "state-installed")
+  )
+    throw new EpochJoinCorruptBoxError("epochJoinMarker 字段无效");
+  return {
+    txId: r.txId,
+    boxDataSha256: r.boxDataSha256,
+    phase: r.phase,
+    ...(typeof r.targetEpochId === "string"
+      ? { targetEpochId: r.targetEpochId }
+      : {}),
+  };
+}
+
+export async function getEpochJoinMarker(
+  state: StateStore
+): Promise<EpochJoinMarker | null> {
+  const raw = await state.getMeta<unknown>(EPOCH_JOIN_MARKER_META_KEY);
+  if (raw === undefined || raw === null) return null;
+  return parseEpochJoinMarker(raw);
+}
+
+export async function assertNoEpochJoinInProgress(
+  state: StateStore
+): Promise<void> {
+  if ((await state.getMeta<unknown>(EPOCH_JOIN_MARKER_META_KEY)) != null)
+    throw new EpochJoinInProgressError();
+}
+
+export function extractRetainedUnrecoveredPaths(v: unknown): Set<string> {
+  const out = new Set<string>();
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as { path?: unknown }).path === "string"
+      )
+        out.add((item as { path: string }).path);
+    }
+  }
+  return out;
+}
+
+export async function getRetainedUnrecoveredPaths(
+  state: StateStore
+): Promise<Set<string>> {
+  return extractRetainedUnrecoveredPaths(
+    await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY)
+  );
+}
+
+export type EpochJoinPermit = {
+  txId: string;
+  epochId: string;
+  deviceId: string;
+  fixedBaseBlobs?: Record<string, BlobRef | null>;
+  fixedSeen?: Seen;
+};

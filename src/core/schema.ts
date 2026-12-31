@@ -88,6 +88,7 @@ export const BlobRef = v.pipe(
       plainSha256: hash,
       plainSize: int(0, CHUNK_SIZE),
       cipherSize: int(),
+      epochId: v.optional(id),
     }),
     v.strictObject({
       kind: v.literal("chunked"),
@@ -96,6 +97,7 @@ export const BlobRef = v.pipe(
       plainSize: int(CHUNK_SIZE + 1),
       chunkSize: v.literal(CHUNK_SIZE),
       chunkCount: int(2, 0xffffffff),
+      epochId: v.optional(id),
     }),
   ]),
   v.check((b) =>
@@ -122,6 +124,7 @@ export const Commit = v.pipe(
   v.strictObject({
     formatVersion,
     vaultId: id,
+    epochId: v.optional(id),
     deviceId: id,
     seq: int(1),
     seen: v.record(id, int()),
@@ -195,6 +198,9 @@ export const OutboxEntry = v.pipe(
     ops: v.optional(v.pipe(v.array(Op), v.maxLength(256))),
     createdAtMs: int(),
     gcEpoch: v.optional(int(0)),
+    joinTxId: v.optional(id),
+    fixedBase: v.optional(v.boolean()),
+    fixedSeen: v.optional(v.record(v.string(), int(0))),
   }),
   v.check((e) => {
     if (e.state === "Preparing") return true;
@@ -257,6 +263,8 @@ export const ConflictEntry = v.strictObject({
   kind: v.picklist(["edit", "rename-target", "rename-source"]),
   mode: v.picklist(["local-held", "converged"]),
   baseBlob,
+  baseVersion: v.optional(ConflictVersion),
+  baseUnavailable: v.optional(v.literal(true)),
   current: ConflictVersion,
   other: ConflictVersion,
   detectedAtMs: int(),

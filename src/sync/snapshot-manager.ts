@@ -11,14 +11,18 @@ import { happensBefore, mergeMax, type Seen } from "../core/vector";
 import { randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
+import { admissionCursorMapKey, isAdmissionActive } from "./admission-io";
 import { applyCommit } from "./apply";
 import { reviewBatch } from "./bulk-guard";
 import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
+import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import { type HeadRef, readHeads } from "./head-store";
 import { commitKey, commits, required } from "./protocol";
 export const snapshots = "wugan/snapshots/";
+export const snapshotsRootFor = (epochId?: string) =>
+  epochId ? `wugan/e/${epochId}/snapshots/` : snapshots;
 const id = DeviceHead.pipe[0].entries.deviceId;
 const num = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
 const row = v.object({
@@ -39,10 +43,15 @@ const schema = v.object({
   seen: v.record(id, num),
   files: v.array(row),
   guard: v.optional(v.literal("strict-v1")),
+  epochId: v.optional(id),
+  baseRootSha256: v.optional(v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/))),
 });
+export const SnapshotSchema = schema;
 export type Snapshot = v.InferOutput<typeof schema> & { contentHash: string };
-function key(s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash">) {
-  return `${snapshots}${s.createdAtMs}-${s.deviceId}-${s.contentHash}.json.gz.enc`;
+function key(
+  s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash" | "epochId">
+) {
+  return `${snapshotsRootFor(s.epochId)}${s.createdAtMs}-${s.deviceId}-${s.contentHash}.json.gz.enc`;
 }
 export async function snapshotBlockReason(e: SyncEngine, pending = 0) {
   if ((await e.state.outbox()).length) return "存在待发布的本地变更";
@@ -59,6 +68,15 @@ export async function createSnapshot(
   pending = 0
 ) {
   e.assertWritable();
+  if (
+    !e.session.epochId &&
+    (await e.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal)) &&
+    !(await isAdmissionActive(
+      { remote: e.remote, state: e.state, session: e.session },
+      signal
+    ))
+  )
+    throw new Error("存在未完成的纪元迁移锁，暂不能创建快照");
   const blocked = await snapshotBlockReason(e, pending);
   if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
   const { state, deviceId, session, remote } = e;
@@ -72,12 +90,17 @@ export async function createSnapshot(
     seen,
     files: [...state.files.values()],
     guard: "strict-v1",
+    ...(session.epochId ? { epochId: session.epochId } : {}),
+    ...(session.epochId && session.rootRecordSha256
+      ? { baseRootSha256: session.rootRecordSha256 }
+      : {}),
   });
   const bytes = await encodeMetadata(
     session.keys.metaKey,
     session.vaultId,
     5,
-    snapshot
+    snapshot,
+    session.epochId
   );
   const name = key({ ...snapshot, contentHash: await sha256(bytes) });
   const { sweep } = (await readGcState(e, signal)).state;
@@ -116,10 +139,19 @@ export async function loadSnapshot(
   const contentHash = await sha256(bytes);
   const { keys, vaultId } = e.session;
   const s = {
-    ...v.parse(schema, await decodeMetadata(keys.metaKey, vaultId, 5, bytes)),
+    ...v.parse(
+      schema,
+      await decodeMetadata(keys.metaKey, vaultId, 5, bytes, e.session.epochId)
+    ),
     contentHash,
   };
-  if (s.vaultId !== vaultId || key(s) !== obj.key)
+  if (
+    s.vaultId !== vaultId ||
+    key(s) !== obj.key ||
+    s.epochId !== e.session.epochId ||
+    (s.baseRootSha256 !== undefined &&
+      s.baseRootSha256 !== e.session.rootRecordSha256)
+  )
     throw new Error("Invalid snapshot identity");
   const paths = new Set<string>();
   for (const f of s.files) {
@@ -167,7 +199,11 @@ async function commitSets(
     sets.set(
       h.deviceId,
       new Set(
-        (await e.remote.list(commits(h.deviceId), { signal })).map((o) => o.key)
+        (
+          await e.remote.list(commits(h.deviceId, e.session.epochId), {
+            signal,
+          })
+        ).map((o) => o.key)
       )
     );
   return sets;
@@ -175,9 +211,16 @@ async function commitSets(
 function snapshotValid(
   s: Pick<Snapshot, "seen" | "guard">,
   heads: DeviceHead[],
-  sets: Map<string, Set<string>>
+  sets: Map<string, Set<string>>,
+  epochId?: string,
+  strictFrontier = false
 ) {
   if (s.guard !== "strict-v1") return false;
+  if (epochId !== undefined || strictFrontier) {
+    const allowed = new Set(heads.map((h) => h.deviceId));
+    for (const [d, n] of Object.entries(s.seen))
+      if (n !== 0 && !allowed.has(d)) return false;
+  }
   return heads.every((h) => {
     const d = h.deviceId;
     const seq = s.seen[d] ?? 0;
@@ -188,7 +231,7 @@ function snapshotValid(
     )
       return false;
     for (let n = seq + 1; n <= h.latestSeq; n++)
-      if (!sets.get(d)?.has(commitKey(d, n))) return false;
+      if (!sets.get(d)?.has(commitKey(d, n, epochId))) return false;
     return true;
   });
 }
@@ -201,7 +244,9 @@ export async function validSnapshots(
   const sets = await commitSets(e, heads, signal);
   const floor = await archiveFloor(e, signal);
   return all.filter(
-    (s) => coversArchive(s.seen, floor) && snapshotValid(s, heads, sets)
+    (s) =>
+      coversArchive(s.seen, floor) &&
+      snapshotValid(s, heads, sets, e.session.epochId)
   );
 }
 export async function catchup(
@@ -211,12 +256,41 @@ export async function catchup(
   retired: boolean,
   requiredSnapshot: boolean,
   signal?: AbortSignal,
-  salvage?: { affected: string[]; oldSeqs: number[] }
+  salvage?: { affected: string[]; oldSeqs: number[] },
+  admission?: {
+    heads: DeviceHead[];
+    cursor: {
+      offset: number;
+      lastLineSha256: string;
+      bootstrapLineSha256: string;
+    };
+  }
 ) {
-  const candidates = await e.remote.list(snapshots, { signal });
-  const floor = await archiveFloor(e, signal);
-  const heads = (await readHeads(e, refs, signal)).map((item) => item.head);
-  const sets = await commitSets(e, heads, signal);
+  const candidates = await e.remote.list(snapshotsRootFor(e.session.epochId), {
+    signal,
+  });
+  const floor = admission
+    ? Object.fromEntries(
+        admission.heads.map((h) => [h.deviceId, h.minRetainedSeq - 1])
+      )
+    : await archiveFloor(e, signal);
+  const heads = admission
+    ? admission.heads
+    : (await readHeads(e, refs, signal)).map((item) => item.head);
+  const sets = admission
+    ? new Map(
+        admission.heads.map((h) => [
+          h.deviceId,
+          new Set(
+            Array.from(
+              { length: Math.max(0, h.latestSeq - h.minRetainedSeq + 1) },
+              (_, i) =>
+                commitKey(h.deviceId, h.minRetainedSeq + i, e.session.epochId)
+            )
+          ),
+        ])
+      )
+    : await commitSets(e, heads, signal);
   type Choice = Pick<
     Snapshot,
     "createdAtMs" | "deviceId" | "contentHash" | "seen" | "guard"
@@ -227,8 +301,14 @@ export async function catchup(
     try {
       const snapshot = await loadSnapshot(e, obj, signal);
       if (
+        e.session.epochId &&
+        e.session.rootRecordSha256 &&
+        snapshot.baseRootSha256 !== e.session.rootRecordSha256
+      )
+        continue;
+      if (
         !coversArchive(snapshot.seen, floor) ||
-        !snapshotValid(snapshot, heads, sets)
+        !snapshotValid(snapshot, heads, sets, e.session.epochId, !!admission)
       )
         continue;
       valid.push({
@@ -337,9 +417,20 @@ export async function catchup(
     ...(removeConflicts.length ? { removeConflicts } : {}),
     seen: mergeMax(seen, picked.seen),
     headEtags: {},
+    ...(admission
+      ? {
+          admissionCursorPut: {
+            mapKey: await admissionCursorMapKey(e.state, e.session),
+            cursor: admission.cursor,
+          },
+          metaPut: { admissionEnabled: true },
+        }
+      : {}),
     deviceId,
     ...(retired && salvage ? { salvage } : {}),
   });
   e.deviceId = deviceId;
   return activity;
 }
+
+export const snapshotObjectKey = key;

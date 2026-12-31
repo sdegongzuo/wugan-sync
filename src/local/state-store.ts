@@ -70,7 +70,63 @@ export type V2VaultPin = {
   minKeyVersion: number;
   effectiveWrapSha256: string;
   wrapHistory?: Record<string, string>;
+  epoch?: number;
+  epochId?: string;
+  epochStartKeyVersion?: number;
+  epochStartMac?: string;
+  rootRecordSha256?: string;
+  chainHistory?: Record<string, string>;
 };
+
+export type AdmissionCursorMeta = {
+  offset: number;
+  lastLineSha256: string;
+  bootstrapLineSha256: string;
+  epochKey?: string;
+};
+export type AdmissionCursorPut = {
+  mapKey: string;
+  cursor: AdmissionCursorMeta;
+};
+export type EpochReadyForSync = {
+  vaultId: string;
+  epoch: number;
+  epochId: string;
+  rootRecordSha256: string;
+};
+
+// 游标 map 单调合并：offset 只增不减；同 offset 链哈希冲突或 bootstrap 哈希不符直接拒绝
+export function mergeAdmissionCursorMaps(
+  current: unknown,
+  put: AdmissionCursorPut
+): Record<string, AdmissionCursorMeta> {
+  const base: Record<string, AdmissionCursorMeta> =
+    current && typeof current === "object" && !Array.isArray(current)
+      ? { ...(current as Record<string, AdmissionCursorMeta>) }
+      : {};
+  const prev = base[put.mapKey];
+  if (!prev) {
+    base[put.mapKey] = { ...put.cursor };
+    return base;
+  }
+  if (prev.bootstrapLineSha256 !== put.cursor.bootstrapLineSha256)
+    throw new Error("admission 游标 bootstrap 链起点哈希冲突");
+  if (put.cursor.offset > prev.offset) {
+    base[put.mapKey] = { ...put.cursor };
+  } else if (
+    put.cursor.offset === prev.offset &&
+    prev.lastLineSha256 !== put.cursor.lastLineSha256
+  ) {
+    throw new Error("admission 游标同 offset 尾部哈希不一致");
+  }
+  return base;
+}
+function applyCursorMergeInTx(m: IDBObjectStore, put: AdmissionCursorPut) {
+  const req = m.get("admissionCursors") as IDBRequest<unknown>;
+  req.onsuccess = () => {
+    m.put(mergeAdmissionCursorMaps(req.result, put), "admissionCursors");
+  };
+}
 export type V2InitDraft = {
   vaultId: string;
   genesisJson: string;
@@ -96,7 +152,13 @@ function samePinSnapshot(a: V2VaultPin | undefined, b: V2VaultPin | undefined) {
     a.genesisSha256 === b.genesisSha256 &&
     a.minKeyVersion === b.minKeyVersion &&
     a.effectiveWrapSha256 === b.effectiveWrapSha256 &&
-    sameWrapHistory(a.wrapHistory, b.wrapHistory)
+    sameWrapHistory(a.wrapHistory, b.wrapHistory) &&
+    a.epoch === b.epoch &&
+    a.epochId === b.epochId &&
+    a.epochStartKeyVersion === b.epochStartKeyVersion &&
+    a.epochStartMac === b.epochStartMac &&
+    a.rootRecordSha256 === b.rootRecordSha256 &&
+    sameWrapHistory(a.chainHistory, b.chainHistory)
   );
 }
 
@@ -112,15 +174,37 @@ export function isV2VaultPin(value: unknown): value is V2VaultPin {
     r.minKeyVersion >= 1 &&
     typeof r.effectiveWrapSha256 === "string";
   if (!baseOk) return false;
-  if (r.wrapHistory === undefined) return true;
-  return (
-    typeof r.wrapHistory === "object" &&
-    r.wrapHistory !== null &&
-    !Array.isArray(r.wrapHistory) &&
-    Object.entries(r.wrapHistory as Record<string, unknown>).every(
-      ([k, v]) => /^\d+$/.test(k) && typeof v === "string"
-    )
-  );
+  const strMapOk = (val: unknown) =>
+    val === undefined ||
+    (typeof val === "object" &&
+      val !== null &&
+      !Array.isArray(val) &&
+      Object.entries(val as Record<string, unknown>).every(
+        ([k, v]) => /^\d+$/.test(k) && typeof v === "string"
+      ));
+  if (!strMapOk(r.wrapHistory) || !strMapOk(r.chainHistory)) return false;
+  if (
+    r.epoch !== undefined &&
+    (typeof r.epoch !== "number" ||
+      !Number.isSafeInteger(r.epoch) ||
+      r.epoch < 1)
+  )
+    return false;
+  if (r.epochId !== undefined && typeof r.epochId !== "string") return false;
+  if (
+    r.epochStartKeyVersion !== undefined &&
+    (typeof r.epochStartKeyVersion !== "number" ||
+      !Number.isSafeInteger(r.epochStartKeyVersion))
+  )
+    return false;
+  if (r.epochStartMac !== undefined && typeof r.epochStartMac !== "string")
+    return false;
+  if (
+    r.rootRecordSha256 !== undefined &&
+    typeof r.rootRecordSha256 !== "string"
+  )
+    return false;
+  return true;
 }
 
 export type PendingResolution = {
@@ -157,6 +241,11 @@ type Batch = {
   bulkRestore?: string[] | null;
   resolution?: PendingResolution | null;
   scopeSkipped?: ScopeSkipped;
+  metaPut?: Record<string, unknown>;
+  metaDelete?: string[];
+  admissionCursorPut?: AdmissionCursorPut;
+  replaceFiles?: boolean;
+  clearTextBaseCache?: boolean;
 };
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
@@ -237,6 +326,12 @@ function isAesKey(value: unknown): value is CryptoKey {
   );
 }
 function clearBlockReason(key: string, value: unknown): string | undefined {
+  if (key === "epochJoinMarker" && value != null)
+    return "存在未完成的纪元加入事务，必须先完成迁移或按其恢复流程处理后再重置或解绑";
+  if (key === "epochFreshInitMarker" && value != null)
+    return "存在未完成的新纪元空库初始化事务，必须先完成恢复后再重置或解绑";
+  if (key === "epochCutoverGuard" && value != null)
+    return "密钥撤销处于不可逆提交阶段，禁止清除本地状态";
   if ((key === "resolution" || key === "salvage") && value != null)
     return "存在未完成的冲突解决或数据恢复事务，请先完成同步恢复后再重置或解绑";
   if (key === "bulkRestore" && Array.isArray(value) && value.length)
@@ -403,6 +498,24 @@ export class StateStore {
   }
   private meta<T>(key: string): Promise<T | undefined> {
     return request(this.db.transaction("meta").objectStore("meta").get(key));
+  }
+  get vaultAppId(): string {
+    return this.appId;
+  }
+
+  async getMeta<T>(key: string): Promise<T | undefined> {
+    return this.meta<T>(key);
+  }
+  async getAdmissionCursors(): Promise<Record<string, AdmissionCursorMeta>> {
+    const raw = await this.meta<unknown>("admissionCursors");
+    return raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, AdmissionCursorMeta>)
+      : {};
+  }
+  updateAdmissionCursor(put: AdmissionCursorPut): Promise<void> {
+    return write(this.db, ["meta"], (tx) => {
+      applyCursorMergeInTx(tx.objectStore("meta"), put);
+    });
   }
   getSeen() {
     return this.meta<Seen>("seen");
@@ -735,6 +848,9 @@ export class StateStore {
       ["salvage", await this.getSalvage()],
       ["bulkRestore", await this.getBulkRestore()],
       ["conflicts", await this.meta<unknown>("conflicts")],
+      ["epochJoinMarker", await this.getMeta("epochJoinMarker")],
+      ["epochFreshInitMarker", await this.getMeta("epochFreshInitMarker")],
+      ["epochCutoverGuard", await this.getMeta("epochCutoverGuard")],
     ];
     for (const [key, value] of entries) {
       const reason = clearBlockReason(key, value);
@@ -751,6 +867,12 @@ export class StateStore {
     keyVersion: number;
     effectiveWrapSha256: string;
     wrapHistory?: Record<string, string>;
+    epoch?: number;
+    epochId?: string;
+    epochStartKeyVersion?: number;
+    epochStartMac?: string;
+    rootRecordSha256?: string;
+    chainHistory?: Record<string, string>;
     expectedPrior?: V2VaultPin | null;
   }): Promise<V2VaultPin> {
     return new Promise<V2VaultPin>((resolve, reject) => {
@@ -821,6 +943,52 @@ export class StateStore {
             const h = mergedHistory[k];
             if (h !== undefined) sortedHistory[k] = h;
           }
+          const priorEpoch = existing?.epoch ?? 1;
+          if (input.epoch !== undefined && input.epoch < priorEpoch)
+            return abortWith(
+              "密钥纪元低于本地已钉扎纪元（疑似回退），拒绝接受"
+            );
+          if (
+            existing &&
+            input.epoch !== undefined &&
+            input.epoch === priorEpoch &&
+            existing.epochId !== undefined &&
+            input.epochId !== undefined &&
+            existing.epochId !== input.epochId
+          )
+            return abortWith("同一纪元出现不同 epochId，拒绝接受");
+          if (
+            existing?.epochStartMac !== undefined &&
+            input.epochStartMac !== undefined &&
+            existing.epoch !== undefined &&
+            input.epoch === existing.epoch &&
+            existing.epochStartMac !== input.epochStartMac
+          )
+            return abortWith("同纪元起始记录 MAC 与已钉扎值不符，拒绝接受");
+          const mergedChain: Record<string, string> = {
+            ...(existing?.chainHistory ?? {}),
+          };
+          for (const [k, v] of Object.entries(input.chainHistory ?? {})) {
+            const prior = mergedChain[k];
+            if (prior !== undefined && prior !== v)
+              return abortWith(
+                "密钥日志滚动链哈希与本地已钉扎历史不符，拒绝覆盖"
+              );
+            mergedChain[k] = v;
+          }
+          const sortedChain: Record<string, string> = {};
+          for (const k of Object.keys(mergedChain).sort(
+            (a, b) => Number(a) - Number(b)
+          )) {
+            const h = mergedChain[k];
+            if (h !== undefined) sortedChain[k] = h;
+          }
+          const epochVal = input.epoch ?? existing?.epoch;
+          const epochIdVal = input.epochId ?? existing?.epochId;
+          const eskvVal =
+            input.epochStartKeyVersion ?? existing?.epochStartKeyVersion;
+          const esmVal = input.epochStartMac ?? existing?.epochStartMac;
+          const rrsVal = input.rootRecordSha256 ?? existing?.rootRecordSha256;
           next = {
             version: 1,
             vaultId: input.vaultId,
@@ -832,6 +1000,14 @@ export class StateStore {
             effectiveWrapSha256: input.effectiveWrapSha256,
             ...(Object.keys(sortedHistory).length
               ? { wrapHistory: sortedHistory }
+              : {}),
+            ...(epochVal !== undefined ? { epoch: epochVal } : {}),
+            ...(epochIdVal !== undefined ? { epochId: epochIdVal } : {}),
+            ...(eskvVal !== undefined ? { epochStartKeyVersion: eskvVal } : {}),
+            ...(esmVal !== undefined ? { epochStartMac: esmVal } : {}),
+            ...(rrsVal !== undefined ? { rootRecordSha256: rrsVal } : {}),
+            ...(Object.keys(sortedChain).length
+              ? { chainHistory: sortedChain }
               : {}),
           };
           store.put(next, "v2VaultPin");
@@ -1109,6 +1285,8 @@ export class StateStore {
         "ossUnknownVersioningAck",
         "protocolVersion",
         "v2VaultPin",
+        "admissionCursors",
+        "admissionCursor",
         "v2SecretKeyBox",
         "v2SkKey",
         "pendingV2InitBox",
@@ -1191,6 +1369,177 @@ export class StateStore {
       this.db.transaction("outbox").objectStore("outbox").getAll()
     );
   }
+  private async verifyEpochJoinBoxPersisted(
+    boxMetaKey: string,
+    markerMetaKey: string,
+    expectedDataSha256: string
+  ) {
+    const box = await this.getMeta<{ data?: unknown }>(boxMetaKey);
+    const marker = await this.getMeta<{ boxDataSha256?: string }>(
+      markerMetaKey
+    );
+    if (
+      !box ||
+      !(box.data instanceof Uint8Array) ||
+      !marker ||
+      marker.boxDataSha256 !== expectedDataSha256 ||
+      (await sha256(new Uint8Array(box.data))) !== expectedDataSha256
+    )
+      throw new Error("纪元加入加密盒或 marker 未原子持久化，拒绝继续");
+  }
+
+  async writeEpochJoinBoxMarker(args: {
+    boxMetaKey: string;
+    boxVal: unknown;
+    markerMetaKey: string;
+    marker: unknown;
+    expectedDataSha256: string;
+    planIndex?: unknown;
+  }): Promise<void> {
+    await write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      m.put(args.boxVal, args.boxMetaKey);
+      m.put(args.marker, args.markerMetaKey);
+      if (args.planIndex !== undefined)
+        m.put(args.planIndex, "epochJoinPlanIndexV1");
+    });
+    await this.verifyEpochJoinBoxPersisted(
+      args.boxMetaKey,
+      args.markerMetaKey,
+      args.expectedDataSha256
+    );
+  }
+
+  async commitEpochJoin(args: {
+    boxMetaKey: string;
+    boxVal: unknown;
+    markerMetaKey: string;
+    marker: unknown;
+    expectedDataSha256: string;
+    files: {
+      path: string;
+      blob: BlobRef;
+      mtimeMs: number;
+      lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+    }[];
+    conflicts: ConflictEntry[];
+    seen: Seen;
+    deviceId: string;
+    snapshotCreatedAtMs: number;
+    rootRecordSha256: string;
+    scopeSkipped: ScopeSkipped;
+    admissionCursor?: unknown;
+    admissionCursorPut?: AdmissionCursorPut;
+    planIndex?: unknown;
+    extraMetaPut?: Record<string, unknown>;
+    extraMetaDelete?: string[];
+  }): Promise<void> {
+    const rows = args.files.map((f) => ({
+      path: normalizeSyncPath(f.path).path,
+      foldPath: normalizeSyncPath(f.path).foldPath,
+      mtimeMs: f.mtimeMs,
+      blob: parse(BlobRef, f.blob),
+      lastCommit: { ...f.lastCommit },
+    }));
+    const conflictMap = new Map<string, ConflictEntry>();
+    for (const entry of args.conflicts) {
+      const parsed = parse(ConflictEntry, {
+        ...entry,
+        path: normalizeSyncPath(entry.path).path,
+      });
+      conflictMap.set(parsed.id, parsed);
+    }
+    const nextConflicts = [...conflictMap.values()];
+    await write(this.db, stores, (tx) => {
+      const files = tx.objectStore("files");
+      files.clear();
+      for (const row of rows) files.put(row);
+      tx.objectStore("outbox").clear();
+      tx.objectStore("pending").clear();
+      tx.objectStore("textBaseCache").clear();
+      const m = tx.objectStore("meta");
+      m.put(args.seen, "seen");
+      m.put(
+        { seen: args.seen, createdAtMs: args.snapshotCreatedAtMs },
+        "snapshot"
+      );
+      m.put(args.deviceId, "deviceId");
+      m.put({}, "headEtags");
+      m.put({}, "headLogCache");
+      m.put(true, "ossHeadLogMigrated");
+      if (Object.keys(args.scopeSkipped).length)
+        m.put(args.scopeSkipped, "scopeSkipped");
+      else m.delete("scopeSkipped");
+      m.delete("bulkRestore");
+      m.delete("salvage");
+      m.delete("resolution");
+      m.put(nextConflicts, "conflicts");
+      m.put(args.rootRecordSha256, "appliedRootSha256");
+      m.put(true, "admissionEnabled");
+      m.delete("admissionCursor");
+      if (args.admissionCursor !== undefined)
+        m.put(args.admissionCursor, "admissionCursor");
+      if (args.admissionCursorPut)
+        applyCursorMergeInTx(m, args.admissionCursorPut);
+      if (args.planIndex !== undefined)
+        m.put(args.planIndex, "epochJoinPlanIndexV1");
+      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) m.put(v, k);
+      for (const k of args.extraMetaDelete ?? []) m.delete(k);
+      m.put(args.boxVal, args.boxMetaKey);
+      m.put(args.marker, args.markerMetaKey);
+    });
+    this.rows.clear();
+    for (const row of rows) this.rows.set(row.path, row);
+    this.conflictRows.clear();
+    for (const entry of nextConflicts) this.conflictRows.set(entry.id, entry);
+    await this.verifyEpochJoinBoxPersisted(
+      args.boxMetaKey,
+      args.markerMetaKey,
+      args.expectedDataSha256
+    );
+  }
+
+  async completeEpochJoin(args: {
+    boxMetaKey: string;
+    markerMetaKey: string;
+    extraMetaDelete?: string[];
+    retainedUnrecovered?: unknown;
+    conflicts?: ConflictEntry[];
+    ready?: EpochReadyForSync;
+    admissionCursorPut?: AdmissionCursorPut;
+  }): Promise<void> {
+    const nextConflicts = args.conflicts
+      ? args.conflicts.map((entry) =>
+          parse(ConflictEntry, {
+            ...entry,
+            path: normalizeSyncPath(entry.path).path,
+          })
+        )
+      : undefined;
+    await write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      m.delete(args.markerMetaKey);
+      m.delete(args.boxMetaKey);
+      for (const k of args.extraMetaDelete ?? []) m.delete(k);
+      if (args.retainedUnrecovered !== undefined) {
+        if (
+          Array.isArray(args.retainedUnrecovered) &&
+          args.retainedUnrecovered.length
+        )
+          m.put(args.retainedUnrecovered, "retainedUnrecoveredConflicts");
+        else m.delete("retainedUnrecoveredConflicts");
+      }
+      if (nextConflicts) m.put(nextConflicts, "conflicts");
+      if (args.ready !== undefined) m.put(args.ready, "epochReadyForSync");
+      if (args.admissionCursorPut)
+        applyCursorMergeInTx(m, args.admissionCursorPut);
+    });
+    if (nextConflicts) {
+      this.conflictRows.clear();
+      for (const entry of nextConflicts) this.conflictRows.set(entry.id, entry);
+    }
+  }
+
   async commit(batch: Batch) {
     const remove = (batch.removeFiles ?? []).map(
       (p) => normalizeSyncPath(p).path
@@ -1216,8 +1565,12 @@ export class StateStore {
         nextConflicts.set(parsed.id, parsed);
       }
     }
-    await write(this.db, stores.slice(0, 4), (tx) => {
+    const touchedStores = batch.clearTextBaseCache
+      ? [...stores]
+      : stores.slice(0, 4);
+    await write(this.db, touchedStores, (tx) => {
       const files = tx.objectStore("files");
+      if (batch.replaceFiles) files.clear();
       for (const path of remove) files.delete(path);
       for (const row of rows) files.put(row);
       const pending = tx.objectStore("pending");
@@ -1249,8 +1602,14 @@ export class StateStore {
           m.put(batch.scopeSkipped, "scopeSkipped");
         else m.delete("scopeSkipped");
       }
+      if (batch.clearTextBaseCache) tx.objectStore("textBaseCache").clear();
+      for (const key of batch.metaDelete ?? []) m.delete(key);
+      for (const [k, v] of Object.entries(batch.metaPut ?? {})) m.put(v, k);
       if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
+      if (batch.admissionCursorPut)
+        applyCursorMergeInTx(m, batch.admissionCursorPut);
     });
+    if (batch.replaceFiles) this.rows.clear();
     for (const path of remove) this.rows.delete(path);
     for (const row of rows) this.rows.set(row.path, row);
     if (nextConflicts) {

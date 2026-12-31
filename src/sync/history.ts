@@ -4,9 +4,8 @@ import { unpackFile } from "../crypto/blob";
 import { type Bytes, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
 import type { SyncEngine } from "./engine";
+import { commitsRootFor } from "./epoch-ns";
 import { blobKey, readCommit, required } from "./protocol";
-
-const commitsRoot = "wugan/commits/";
 
 export type HistoryKind = "put" | "rename" | "delete";
 export type HistoryVersion = {
@@ -52,7 +51,10 @@ function stamp(ms: number) {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 async function loadIndexedCommits(engine: SyncEngine, signal?: AbortSignal) {
-  const list = await engine.remote.list(commitsRoot, { signal });
+  const list = await engine.remote.list(
+    commitsRootFor(engine.session.epochId),
+    { signal }
+  );
   const items: { deviceId: string; seq: number; key: string; etag: string }[] =
     [];
   for (const obj of list) {
@@ -376,8 +378,10 @@ export function readVersion(
     engine.session.keys,
     engine.session.vaultId,
     blob,
-    (hash) => required(engine.remote, blobKey(hash), signal),
-    engine.chunkWidth
+    (hash) =>
+      required(engine.remote, blobKey(hash, engine.session.epochId), signal),
+    engine.chunkWidth,
+    engine.session.epochId
   );
 }
 async function taken(engine: SyncEngine, name: string) {

@@ -7,18 +7,21 @@ import {
 } from "../crypto/envelope";
 import { RemoteError } from "../remote/store";
 import type { SyncEngine } from "./engine";
+import { devicesRootFor, gcStateKeyFor, retiredRootFor } from "./epoch-ns";
 import { listHeadRefs, readHeadRef } from "./head-store";
 
 export const devicesRoot = "wugan/devices/";
 export const retiredRoot = "wugan/retired/";
 export const gcStateKey = "wugan/gc/state.json.gz.enc";
-export const deviceProfileKey = (id: string) =>
-  `${devicesRoot}${id}.json.gz.enc`;
-export const retiredKey = (id: string) => `${retiredRoot}${id}.json.gz.enc`;
-const profilePattern =
-  /^wugan\/devices\/([a-zA-Z0-9_-]{1,128})\.json\.gz\.enc$/;
-const retiredPattern =
-  /^wugan\/retired\/([a-zA-Z0-9_-]{1,128})\.json\.gz\.enc$/;
+export const deviceProfileKey = (id: string, epochId?: string) =>
+  `${devicesRootFor(epochId)}${id}.json.gz.enc`;
+export const retiredKey = (id: string, epochId?: string) =>
+  `${retiredRootFor(epochId)}${id}.json.gz.enc`;
+const profileSuffixPattern = /^([a-zA-Z0-9_-]{1,128})\.json\.gz\.enc$/;
+function matchNsSuffix(key: string, root: string) {
+  if (!key.startsWith(root)) return null;
+  return profileSuffixPattern.exec(key.slice(root.length))?.[1] ?? null;
+}
 const binary = "application/octet-stream";
 export type DeviceStatus = "active" | "retired";
 export type DeviceInfo = {
@@ -71,7 +74,8 @@ async function readEncrypted(
     e.session.keys.metaKey,
     e.session.vaultId,
     type,
-    new Uint8Array(obj.body)
+    new Uint8Array(obj.body),
+    e.session.epochId
   );
 }
 export async function readDeviceProfile(
@@ -79,7 +83,12 @@ export async function readDeviceProfile(
   deviceId: string,
   signal?: AbortSignal
 ) {
-  const raw = await readEncrypted(e, deviceProfileKey(deviceId), 6, signal);
+  const raw = await readEncrypted(
+    e,
+    deviceProfileKey(deviceId, e.session.epochId),
+    6,
+    signal
+  );
   if (raw === null) return null;
   const profile = parse(DeviceProfile, raw);
   if (
@@ -95,7 +104,12 @@ export async function readDeviceRetirement(
   deviceId: string,
   signal?: AbortSignal
 ) {
-  const raw = await readEncrypted(e, retiredKey(deviceId), 7, signal);
+  const raw = await readEncrypted(
+    e,
+    retiredKey(deviceId, e.session.epochId),
+    7,
+    signal
+  );
   if (raw === null) return null;
   const retired = parse(DeviceRetirement, raw);
   if (
@@ -108,11 +122,13 @@ export async function readDeviceRetirement(
 }
 export async function listRetirements(e: SyncEngine, signal?: AbortSignal) {
   const out: DeviceRetirement[] = [];
-  for (const obj of await e.remote.list(retiredRoot, { signal })) {
-    const match = retiredPattern.exec(obj.key);
-    if (!match) continue;
+  for (const obj of await e.remote.list(retiredRootFor(e.session.epochId), {
+    signal,
+  })) {
+    const id = matchNsSuffix(obj.key, retiredRootFor(e.session.epochId));
+    if (!id) continue;
     try {
-      const retired = await readDeviceRetirement(e, match[1], signal);
+      const retired = await readDeviceRetirement(e, id, signal);
       if (retired) out.push(retired);
     } catch {}
   }
@@ -140,11 +156,17 @@ export async function writeOwnProfile(
     e.session.keys.metaKey,
     e.session.vaultId,
     6,
-    profile
+    profile,
+    e.session.epochId
   );
-  await e.remote.put(deviceProfileKey(e.deviceId), bytes.buffer, binary, {
-    signal,
-  });
+  await e.remote.put(
+    deviceProfileKey(e.deviceId, e.session.epochId),
+    bytes.buffer,
+    binary,
+    {
+      signal,
+    }
+  );
   return profile;
 }
 export async function ensureOwnProfile(
@@ -183,13 +205,19 @@ export async function retireDevice(
     e.session.keys.metaKey,
     e.session.vaultId,
     7,
-    retirement
+    retirement,
+    e.session.epochId
   );
   try {
-    await e.remote.put(retiredKey(targetId), bytes.buffer, binary, {
-      signal,
-      createOnly: true,
-    });
+    await e.remote.put(
+      retiredKey(targetId, e.session.epochId),
+      bytes.buffer,
+      binary,
+      {
+        signal,
+        createOnly: true,
+      }
+    );
     return retirement;
   } catch (err) {
     if (!(err instanceof RemoteError && [409, 412].includes(err.status)))
@@ -204,7 +232,7 @@ export async function readGcState(
   e: SyncEngine,
   signal?: AbortSignal
 ): Promise<GcStateRecord> {
-  const obj = await e.remote.get(gcStateKey, { signal });
+  const obj = await e.remote.get(gcStateKeyFor(e.session.epochId), { signal });
   if (obj && (!obj.etag || obj.etag.startsWith("W/")))
     throw new Error("清理状态缺少强 ETag");
   if (!obj)
@@ -222,7 +250,8 @@ export async function readGcState(
       e.session.keys.metaKey,
       e.session.vaultId,
       8,
-      new Uint8Array(obj.body)
+      new Uint8Array(obj.body),
+      e.session.epochId
     )
   );
   if (state.vaultId !== e.session.vaultId) throw new Error("Invalid GC state");
@@ -238,12 +267,18 @@ export async function writeGcState(
     e.session.keys.metaKey,
     e.session.vaultId,
     8,
-    state
+    state,
+    e.session.epochId
   );
-  const result = await e.remote.put(gcStateKey, bytes.buffer, binary, {
-    signal,
-    ...(etag ? { ifMatch: etag } : { createOnly: true }),
-  });
+  const result = await e.remote.put(
+    gcStateKeyFor(e.session.epochId),
+    bytes.buffer,
+    binary,
+    {
+      signal,
+      ...(etag ? { ifMatch: etag } : { createOnly: true }),
+    }
+  );
   return result.etag;
 }
 export async function updateGcState(
@@ -293,12 +328,14 @@ export async function listDevices(
       if (head.status === "retired") info.status = "retired";
     } catch {}
   }
-  const profiles = await remote.list(devicesRoot, { signal });
+  const profiles = await remote.list(devicesRootFor(e.session.epochId), {
+    signal,
+  });
   for (const obj of profiles) {
-    const match = profilePattern.exec(obj.key);
-    if (!match) continue;
+    const id = matchNsSuffix(obj.key, devicesRootFor(e.session.epochId));
+    if (!id) continue;
     try {
-      const profile = await readDeviceProfile(e, match[1], signal);
+      const profile = await readDeviceProfile(e, id, signal);
       if (!profile) continue;
       const info = ensure(profile.deviceId);
       if (profile.name) info.name = profile.name;
@@ -307,12 +344,14 @@ export async function listDevices(
         info.lastSeenAtMs = profile.lastSeenAtMs;
     } catch {}
   }
-  const retirements = await remote.list(retiredRoot, { signal });
+  const retirements = await remote.list(retiredRootFor(e.session.epochId), {
+    signal,
+  });
   for (const obj of retirements) {
-    const match = retiredPattern.exec(obj.key);
-    if (!match) continue;
+    const id = matchNsSuffix(obj.key, retiredRootFor(e.session.epochId));
+    if (!id) continue;
     try {
-      const retired = await readDeviceRetirement(e, match[1], signal);
+      const retired = await readDeviceRetirement(e, id, signal);
       if (!retired) continue;
       const info = ensure(retired.deviceId);
       info.status = "retired";

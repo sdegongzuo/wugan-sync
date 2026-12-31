@@ -137,8 +137,10 @@ async function loadBlob(
     engine.session.keys,
     engine.session.vaultId,
     blob,
-    (hash) => required(engine.remote, blobKey(hash), signal),
-    engine.chunkWidth
+    (hash) =>
+      required(engine.remote, blobKey(hash, engine.session.epochId), signal),
+    engine.chunkWidth,
+    engine.session.epochId
   );
 }
 export async function loadVersionBytes(
@@ -182,6 +184,28 @@ function tryDecodeText(path: string, bytes: Bytes) {
     return;
   }
 }
+export async function loadConflictBaseBytes(
+  engine: SyncEngine,
+  entry: ConflictEntry,
+  signal?: AbortSignal
+): Promise<Bytes | null> {
+  try {
+    if (entry.baseVersion)
+      return await loadVersionBytes(
+        engine,
+        entry.path,
+        entry.baseVersion,
+        false,
+        signal
+      );
+    if (!entry.baseUnavailable && entry.baseBlob)
+      return await loadBlob(engine, entry.baseBlob, signal);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function loadConflict(
   engine: SyncEngine,
   entry: ConflictEntry,
@@ -283,9 +307,12 @@ async function commitMatches(
   sha: string,
   signal?: AbortSignal
 ) {
-  const obj = await engine.remote.get(commitKey(engine.deviceId, seq), {
-    signal,
-  });
+  const obj = await engine.remote.get(
+    commitKey(engine.deviceId, seq, engine.session.epochId),
+    {
+      signal,
+    }
+  );
   if (!obj) return false;
   let commit: Commit;
   try {

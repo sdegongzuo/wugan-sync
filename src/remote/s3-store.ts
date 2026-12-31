@@ -116,7 +116,7 @@ export class S3Store implements RemoteStore {
     if ((body?.byteLength ?? 0) > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
     if (
-      /^wugan\/(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|vault\.json$|vault-meta\.ndjson$|vault-v2\.json$|key-wrap-v2\.json$|key-wrap-v2\.ndjson$)/.test(
+      /^wugan\/(e\/[a-zA-Z0-9_-]{1,128}\/)?(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|devices\/|admission\.ndjson$)|^wugan\/(vault\.json$|vault-meta\.ndjson$|vault-v2\.json$|key-wrap-v2\.json$|key-wrap-v2\.ndjson$|admission\.ndjson$|admission-bootstrap\.lock$)/.test(
         key
       ) ||
       query.prefix?.startsWith(`${this.prefix}wugan/`)
@@ -273,7 +273,10 @@ export class S3Store implements RemoteStore {
   async get(key: string, { signal, etag }: Options & { etag?: string } = {}) {
     const r = await this.lookup("GET", key, {
       signal,
-      headers: etag ? { "if-match": etag } : {},
+      headers: {
+        "accept-encoding": "identity",
+        ...(etag ? { "if-match": etag } : {}),
+      },
     });
     if (!r) return null;
     const obj = info(key, r, r.arrayBuffer.byteLength);

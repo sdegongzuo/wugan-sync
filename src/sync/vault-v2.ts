@@ -1,5 +1,7 @@
 import { parse } from "valibot";
 import {
+  type EpochRecoveryCard,
+  EpochRecoveryCard as EpochRecoveryCardSchema,
   type KeyWrapV2Crypto,
   KeyWrapV2Entry,
   type RecoveryWrapV2,
@@ -21,19 +23,26 @@ import {
   parseSecretKey,
 } from "../crypto/secret-key";
 import {
+  advanceWrapChain,
   buildKeyWrapV2,
   buildRecoveryWrapV2,
   computeEntryMac,
+  computeEntryMacV2,
+  computeEntryPrevMacV2,
   computeGenesisMac,
   deriveV2AuthKey,
+  type EntryMacV2Fields,
   effectiveWrapSha256,
   verifyEntryMac,
+  verifyEntryMacV2,
+  verifyEntryPrevMacV2,
   verifyGenesisMac,
   verifyKeyCheckValue,
   withRecoveryMasterV2,
   withUnlockedMasterV2,
+  wrapChainOriginHex,
 } from "../crypto/two-secret";
-import type { StateStore } from "../local/state-store";
+import type { StateStore, V2VaultPin } from "../local/state-store";
 import {
   type BucketVersioning,
   checkAbort,
@@ -41,6 +50,12 @@ import {
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
+import { AdmissionCorruptError, EpochFrozenError } from "./admission";
+import {
+  readAdmission,
+  verifyEpochRotateAdmissionBinding,
+} from "./admission-io";
+import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import type { VaultSession } from "./vault";
 
 export const vaultV2GenesisPath = "wugan/vault-v2.json";
@@ -67,7 +82,21 @@ export type V2Effective = {
   etag?: string;
   entries: KeyWrapV2Entry[];
   effectiveWrapSha256: string;
+  epoch?: number;
+  epochId?: string;
+  rootRecordKey?: string;
+  rootRecordSha256?: string;
+  epochStartKeyVersion?: number;
+  epochStartMac?: string;
+  chainHistory?: Record<string, string>;
+  hasMacV2?: boolean;
+  wrapLineSpans?: { offset: number; byteLength: number }[];
+  rawWrapLogBytes?: Bytes;
 };
+
+export function v2EffectiveEpoch(st: V2Effective): number {
+  return st.epoch ?? 1;
+}
 
 export type V2UnlockResult = {
   session: VaultSession & { protocolVersion: 2 };
@@ -143,10 +172,20 @@ export async function readEffectiveV2(
   const { genesis, genesisSha256 } = g;
   if (genesis.updateMode === "oss-append-log") {
     const entries: KeyWrapV2Entry[] = [];
+    const lineSpans: { offset: number; byteLength: number }[] = [];
+    const chainHistory: Record<string, string> = {};
     let position = 0;
+    let rawLog: Bytes | undefined;
+    let chain = await wrapChainOriginHex();
+    let macV2Started = false;
+    let curEpoch = 1;
+    let curEpochId: string | undefined;
+    let lastRotate: KeyWrapV2Entry | undefined;
+    const usedEpochIds = new Set<string>();
     const log = await remote.get(keyWrapV2LogPath, { signal });
     if (log) {
-      const raw = new Uint8Array(log.body);
+      const raw = new Uint8Array(log.body) as Bytes;
+      rawLog = raw;
       if (!raw.byteLength || raw.byteLength > MAX_WRAP_LOG_BYTES)
         throw new V2LogCorruptError("v2 密钥日志为空或超出大小上限");
       if (raw[raw.byteLength - 1] !== 0x0a)
@@ -163,6 +202,7 @@ export async function readEffectiveV2(
       if (lines.length > MAX_WRAP_LOG_ROWS)
         throw new V2LogCorruptError("v2 密钥日志行数超出上限");
       let expected = 2;
+      let offset = 0;
       for (const line of lines) {
         if (!line || utf8(line).byteLength > MAX_WRAP_LINE_BYTES)
           throw new V2LogCorruptError("v2 密钥日志行长度非法");
@@ -179,6 +219,80 @@ export async function readEffectiveV2(
             "v2 密钥日志 keyVersion 不连续或未严格递增"
           );
         expected++;
+        const lineBytes = utf8(line);
+        const byteLength = lineBytes.byteLength + 1;
+        lineSpans.push({ offset, byteLength });
+        offset += byteLength;
+
+        if (row.macV === 2) {
+          macV2Started = true;
+          if (
+            !row.kind ||
+            row.epoch === undefined ||
+            !row.epochId ||
+            !row.prevChainSha256
+          )
+            throw new V2LogCorruptError(
+              "macV:2 行缺少 kind/epoch/epochId/prevChainSha256"
+            );
+          if (row.prevChainSha256 !== chain)
+            throw new V2LogCorruptError(
+              `v2 密钥日志第 ${row.keyVersion} 行 prevChainSha256 与滚动链不符`
+            );
+          if (row.kind === "rewrap") {
+            if (
+              row.prevMac !== undefined ||
+              row.rootRecordKey !== undefined ||
+              row.rootRecordSha256 !== undefined
+            )
+              throw new V2LogCorruptError(
+                "macV:2 rewrap 行禁止携带 prevMac/rootRecord 字段"
+              );
+            if (
+              curEpochId === undefined ||
+              row.epoch !== curEpoch ||
+              row.epochId !== curEpochId
+            )
+              throw new V2LogCorruptError(
+                "macV:2 rewrap 的 epoch/epochId 必须等于当前已激活纪元"
+              );
+          } else if (row.kind === "epoch-rotate") {
+            if (!row.prevMac || !row.rootRecordKey || !row.rootRecordSha256)
+              throw new V2LogCorruptError(
+                "macV:2 epoch-rotate 行缺少 prevMac/rootRecord 绑定"
+              );
+            if (row.epoch !== curEpoch + 1 || row.epoch < 2)
+              throw new V2LogCorruptError(
+                "epoch-rotate 的 epoch 必须严格 +1 且 >= 2"
+              );
+            if (usedEpochIds.has(row.epochId))
+              throw new V2LogCorruptError("epochId 被重复使用");
+            usedEpochIds.add(row.epochId);
+            curEpoch = row.epoch;
+            curEpochId = row.epochId;
+            lastRotate = row;
+          } else {
+            throw new V2LogCorruptError("未知 macV:2 kind");
+          }
+        } else {
+          if (macV2Started)
+            throw new V2LogCorruptError(
+              "首条 macV:2 行之后禁止再出现 macV:1 行"
+            );
+          if (
+            row.kind !== undefined ||
+            row.epoch !== undefined ||
+            row.epochId !== undefined ||
+            row.prevChainSha256 !== undefined ||
+            row.prevMac !== undefined ||
+            row.rootRecordKey !== undefined ||
+            row.rootRecordSha256 !== undefined
+          )
+            throw new V2LogCorruptError("macV:1 行携带了仅限 macV:2 的字段");
+        }
+        const nextChain = await advanceWrapChain(chain, lineBytes);
+        chainHistory[String(row.keyVersion)] = nextChain;
+        chain = nextChain;
         entries.push(row);
       }
       position = raw.byteLength;
@@ -187,6 +301,7 @@ export async function readEffectiveV2(
     const keyVersion = last ? last.keyVersion : 1;
     const cryptoWrap = last ? last.crypto : genesis.crypto;
     const recoveryWrap = last ? last.recoveryWrap : genesis.recoveryWrap;
+    const ep = curEpoch;
     return {
       vaultId: genesis.vaultId,
       updateMode: "oss-append-log",
@@ -204,6 +319,20 @@ export async function readEffectiveV2(
         cryptoWrap,
         recoveryWrap
       ),
+      epoch: ep,
+      ...(curEpochId !== undefined ? { epochId: curEpochId } : {}),
+      ...(ep >= 2 && lastRotate?.rootRecordKey
+        ? { rootRecordKey: lastRotate.rootRecordKey }
+        : {}),
+      ...(ep >= 2 && lastRotate?.rootRecordSha256
+        ? { rootRecordSha256: lastRotate.rootRecordSha256 }
+        : {}),
+      epochStartKeyVersion: lastRotate ? lastRotate.keyVersion : 1,
+      epochStartMac: lastRotate ? lastRotate.mac : genesis.genesisMac,
+      chainHistory,
+      hasMacV2: macV2Started,
+      wrapLineSpans: lineSpans,
+      ...(rawLog ? { rawWrapLogBytes: rawLog } : {}),
     };
   }
   let entry: KeyWrapV2Entry | null = null;
@@ -223,6 +352,8 @@ export async function readEffectiveV2(
     if (!obj.etag) throw new Error("v2 密钥更新对象缺少 ETag，拒绝信任");
     etag = obj.etag;
   }
+  if (entry?.macV === 2)
+    throw new V2LogCorruptError("if-match-object 模式不支持 macV:2 密钥记录");
   const keyVersion = entry ? entry.keyVersion : 1;
   const cryptoWrap = entry ? entry.crypto : genesis.crypto;
   const recoveryWrap = entry ? entry.recoveryWrap : genesis.recoveryWrap;
@@ -244,13 +375,164 @@ export async function readEffectiveV2(
       cryptoWrap,
       recoveryWrap
     ),
+    epoch: 1,
+    epochStartKeyVersion: 1,
+    epochStartMac: genesis.genesisMac,
+    hasMacV2: false,
   };
 }
 
+export function v2RowMacFields(
+  st: V2Effective,
+  row: KeyWrapV2Entry
+): EntryMacV2Fields {
+  if (
+    (row.kind !== "rewrap" && row.kind !== "epoch-rotate") ||
+    row.epoch === undefined ||
+    row.epochId === undefined ||
+    row.prevChainSha256 === undefined
+  )
+    throw new V2LogCorruptError("macV:2 行缺少必需字段");
+  return {
+    vaultId: row.vaultId,
+    keyVersion: row.keyVersion,
+    crypto: row.crypto,
+    recoveryWrap: row.recoveryWrap,
+    opId: row.opId,
+    updatedAtMs: row.updatedAtMs,
+    updatedByDeviceId: row.updatedByDeviceId,
+    kind: row.kind,
+    epoch: row.epoch,
+    epochId: row.epochId,
+    genesisSha256: st.genesisSha256,
+    prevChainSha256: row.prevChainSha256,
+    ...(row.kind === "epoch-rotate"
+      ? {
+          rootRecordKey: row.rootRecordKey,
+          rootRecordSha256: row.rootRecordSha256,
+        }
+      : {}),
+  };
+}
+
+async function verifySegmentMacs(
+  authKey: CryptoKey,
+  st: V2Effective,
+  epoch: number,
+  oldAuthKey?: CryptoKey
+): Promise<void> {
+  if (epoch === 1) {
+    await verifyGenesisMac(authKey, st.genesis);
+    for (const row of st.entries) {
+      if (row.macV === 2)
+        throw new V2LogCorruptError("epoch 1 段内出现 macV:2 行");
+      await verifyEntryMac(authKey, st.genesisSha256, row);
+    }
+    return;
+  }
+  let segStart = -1;
+  for (let i = 0; i < st.entries.length; i++) {
+    const r = st.entries[i];
+    if (r.kind === "epoch-rotate" && r.epoch === epoch) segStart = i;
+  }
+  if (segStart < 0)
+    throw new V2LogCorruptError("当前纪元的 epoch-rotate 起始行缺失");
+  const rotateRow = st.entries[segStart];
+  const prevMac = rotateRow.prevMac;
+  if (!prevMac || rotateRow.macV !== 2)
+    throw new V2LogCorruptError("epoch-rotate 行 prevMac/macV 非法");
+  await verifyEntryMacV2(authKey, {
+    ...v2RowMacFields(st, rotateRow),
+    prevMac,
+    mac: rotateRow.mac,
+  });
+  if (oldAuthKey) {
+    await verifyEntryPrevMacV2(oldAuthKey, {
+      ...v2RowMacFields(st, rotateRow),
+      prevMac,
+    });
+    if (epoch === 2) {
+      await verifyGenesisMac(oldAuthKey, st.genesis);
+      for (let j = 0; j < segStart; j++) {
+        const r = st.entries[j];
+        if (r.macV !== 2) await verifyEntryMac(oldAuthKey, st.genesisSha256, r);
+      }
+    }
+  }
+  for (let j = segStart + 1; j < st.entries.length; j++) {
+    const r = st.entries[j];
+    if (r.macV !== 2 || r.kind !== "rewrap")
+      throw new V2LogCorruptError("当前纪元段内包含非 rewrap 行");
+    await verifyEntryMacV2(authKey, { ...v2RowMacFields(st, r), mac: r.mac });
+  }
+}
+
 export async function verifyV2StateMacs(authKey: CryptoKey, st: V2Effective) {
-  await verifyGenesisMac(authKey, st.genesis);
-  for (const row of st.entries)
-    await verifyEntryMac(authKey, st.genesisSha256, row);
+  await verifySegmentMacs(authKey, st, v2EffectiveEpoch(st));
+}
+
+async function projectEffectivePrefix(
+  st: V2Effective,
+  keptEntries: KeyWrapV2Entry[]
+): Promise<V2Effective> {
+  const last = keptEntries[keptEntries.length - 1];
+  const keyVersion = last ? last.keyVersion : 1;
+  const cryptoWrap = last ? last.crypto : st.genesis.crypto;
+  const recoveryWrap = last ? last.recoveryWrap : st.genesis.recoveryWrap;
+  const keptSpans = st.wrapLineSpans?.slice(0, keptEntries.length);
+  const lastSpan = keptSpans?.[keptSpans.length - 1];
+  const position = lastSpan
+    ? lastSpan.offset + lastSpan.byteLength
+    : keptEntries.length
+      ? st.position
+      : 0;
+  let curEpoch = 1;
+  let curEpochId: string | undefined;
+  let lastRotate: KeyWrapV2Entry | undefined;
+  for (const r of keptEntries) {
+    if (
+      r.kind === "epoch-rotate" &&
+      r.epoch !== undefined &&
+      r.epochId !== undefined
+    ) {
+      curEpoch = r.epoch;
+      curEpochId = r.epochId;
+      lastRotate = r;
+    }
+  }
+  const chainHistory: Record<string, string> = {};
+  for (const [k, v] of Object.entries(st.chainHistory ?? {})) {
+    if (Number(k) <= keyVersion) chainHistory[k] = v;
+  }
+  const out: V2Effective = {
+    ...st,
+    keyVersion,
+    crypto: cryptoWrap,
+    recoveryWrap,
+    opId: last ? last.opId : null,
+    position,
+    entries: keptEntries,
+    effectiveWrapSha256: await effectiveWrapSha256(
+      st.vaultId,
+      keyVersion,
+      cryptoWrap,
+      recoveryWrap
+    ),
+    epoch: curEpoch,
+    epochStartKeyVersion: lastRotate ? lastRotate.keyVersion : 1,
+    epochStartMac: lastRotate ? lastRotate.mac : st.genesis.genesisMac,
+    chainHistory,
+    ...(keptSpans ? { wrapLineSpans: keptSpans } : {}),
+  };
+  if (curEpochId !== undefined) out.epochId = curEpochId;
+  else delete out.epochId;
+  if (curEpoch >= 2 && lastRotate?.rootRecordKey)
+    out.rootRecordKey = lastRotate.rootRecordKey;
+  else delete out.rootRecordKey;
+  if (curEpoch >= 2 && lastRotate?.rootRecordSha256)
+    out.rootRecordSha256 = lastRotate.rootRecordSha256;
+  else delete out.rootRecordSha256;
+  return out;
 }
 
 export async function assertNoMixedGenesis(
@@ -275,6 +557,10 @@ async function assertPinCompatible(state: StateStore, st: V2Effective) {
     st.effectiveWrapSha256 !== pin.effectiveWrapSha256
   )
     throw new Error("同一密钥版本对应内容不一致，已停止");
+  const stEpoch = v2EffectiveEpoch(st);
+  const pinEpoch = pin.epoch ?? 1;
+  if (stEpoch < pinEpoch)
+    throw new Error("远端密钥纪元低于本地已钉扎纪元（疑似回退），已停止");
   if (st.updateMode === "oss-append-log") {
     const expectedHistory: Record<string, string> = {
       ...(pin.wrapHistory ?? {}),
@@ -305,6 +591,33 @@ async function assertPinCompatible(state: StateStore, st: V2Effective) {
           `已钉扎历史密钥记录（keyVersion=${version}）在远端日志中缺失或被替换（疑似重写日志/分叉），拒绝推进`
         );
     }
+    for (const [kv, expectedChain] of Object.entries(pin.chainHistory ?? {})) {
+      if (st.chainHistory?.[kv] !== expectedChain)
+        throw new Error(
+          `密钥日志滚动链哈希在 keyVersion=${kv} 处与本地已钉扎 chainHistory 不符`
+        );
+    }
+  }
+  if (stEpoch === pinEpoch) {
+    if (
+      (pin.epochId !== undefined || stEpoch >= 2) &&
+      pin.epochId !== st.epochId
+    )
+      throw new Error("同一密钥纪元出现不同 epochId（疑似分叉），已停止");
+    if (pin.epochStartMac !== undefined) {
+      const eskv = pin.epochStartKeyVersion ?? 1;
+      const actualStartMac =
+        eskv === 1
+          ? st.genesis.genesisMac
+          : st.entries.find((e) => e.keyVersion === eskv)?.mac;
+      if (actualStartMac !== pin.epochStartMac)
+        throw new Error("同纪元起始记录 MAC 与本地已钉扎值不符，已停止");
+    }
+    if (
+      pin.rootRecordSha256 !== undefined &&
+      st.rootRecordSha256 !== pin.rootRecordSha256
+    )
+      throw new Error("同纪元 rootRecordSha256 与本地已钉扎值不符，已停止");
   }
   return pin;
 }
@@ -312,6 +625,7 @@ async function assertPinCompatible(state: StateStore, st: V2Effective) {
 async function advancePin(state: StateStore, st: V2Effective) {
   const pin = (await assertPinCompatible(state, st)) ?? null;
   let wrapHistory: Record<string, string> | undefined;
+  let chainHistory: Record<string, string> | undefined;
   if (st.updateMode === "oss-append-log") {
     wrapHistory = {
       ...(pin?.wrapHistory ?? {}),
@@ -329,6 +643,10 @@ async function advancePin(state: StateStore, st: V2Effective) {
         row.crypto,
         row.recoveryWrap
       );
+    chainHistory = {
+      ...(pin?.chainHistory ?? {}),
+      ...(st.chainHistory ?? {}),
+    };
   }
   await state.commitV2Pin({
     vaultId: st.vaultId,
@@ -336,14 +654,46 @@ async function advancePin(state: StateStore, st: V2Effective) {
     keyVersion: st.keyVersion,
     effectiveWrapSha256: st.effectiveWrapSha256,
     ...(wrapHistory ? { wrapHistory } : {}),
+    epoch: v2EffectiveEpoch(st),
+    ...(st.epochId !== undefined ? { epochId: st.epochId } : {}),
+    epochStartKeyVersion: st.epochStartKeyVersion ?? 1,
+    epochStartMac: st.epochStartMac ?? st.genesis.genesisMac,
+    ...(st.rootRecordSha256 !== undefined
+      ? { rootRecordSha256: st.rootRecordSha256 }
+      : {}),
+    ...(chainHistory ? { chainHistory } : {}),
     expectedPrior: pin,
   });
+}
+
+function sessionFromEffective(
+  st: V2Effective,
+  keys: { contentKey: CryptoKey; metaKey: CryptoKey },
+  authKey: CryptoKey
+): VaultSession & { protocolVersion: 2 } {
+  return {
+    vaultId: st.vaultId,
+    keys: { contentKey: keys.contentKey, metaKey: keys.metaKey },
+    protocolVersion: 2,
+    authKey,
+    keyVersion: st.keyVersion,
+    epoch: v2EffectiveEpoch(st),
+    ...(st.epochId !== undefined
+      ? {
+          epochId: st.epochId,
+          rootRecordKey: st.rootRecordKey ?? rootRecordKeyFor(st.epochId),
+          ...(st.rootRecordSha256
+            ? { rootRecordSha256: st.rootRecordSha256 }
+            : {}),
+        }
+      : {}),
+  };
 }
 
 async function finalizeUnlock(
   state: StateStore,
   st: V2Effective,
-  sk: ParsedSecretKey,
+  sk: { encoded: string },
   keys: { contentKey: CryptoKey; metaKey: CryptoKey },
   authKey: CryptoKey,
   signal?: AbortSignal
@@ -364,13 +714,7 @@ async function finalizeUnlock(
     await state.clearV2InitDraft();
   }
   return {
-    session: {
-      vaultId: st.vaultId,
-      keys: { contentKey: keys.contentKey, metaKey: keys.metaKey },
-      protocolVersion: 2,
-      authKey,
-      keyVersion: st.keyVersion,
-    },
+    session: sessionFromEffective(st, keys, authKey),
     effective: st,
   };
 }
@@ -394,11 +738,531 @@ export async function resolveV2SecretKeyText(
   throw new Error("需要输入本仓库的 Secret Key（WGN1-…）才能解锁");
 }
 
+export class EpochCardRequiredError extends Error {
+  constructor(message = "跨纪元或新设备认证需要当前纪元的有效恢复卡") {
+    super(message);
+    this.name = "EpochCardRequiredError";
+  }
+}
+
+export class EpochChangedError extends Error {
+  constructor(
+    message = "远端密钥纪元已切换，当前缓存密钥或会话不属于当前纪元"
+  ) {
+    super(message);
+    this.name = "EpochChangedError";
+  }
+}
+
+export type EpochAuthUsage =
+  | "unlock"
+  | "cached-restore"
+  | "recover-password"
+  | "rewrap-password"
+  | "rotate-rk"
+  | "export"
+  | "unlock-card";
+
+type EpochAuthMasterCtx = {
+  master: Bytes;
+  keys: { contentKey: CryptoKey; metaKey: CryptoKey };
+  authKey: CryptoKey;
+  st: V2Effective;
+  pin: V2VaultPin | undefined;
+};
+
+export type AuthenticateEpochArgs<T = undefined> = {
+  remote: RemoteStore;
+  state: StateStore;
+  st: V2Effective;
+  usage: EpochAuthUsage;
+  password?: string;
+  secretKeyRaw?: Bytes;
+  recoveryKeyRaw?: Bytes;
+  cachedKeys?: { contentKey: CryptoKey; metaKey: CryptoKey };
+  card?: EpochRecoveryCard | string;
+  oldAuthKey?: CryptoKey;
+  oldAuthKeyEpoch?: number;
+  signal?: AbortSignal;
+  onAuthenticated?: (
+    ctx: EpochAuthMasterCtx
+  ) => Promise<{ value: T; postSt?: V2Effective }>;
+};
+
+export type AuthenticateEpochResult<T = undefined> = {
+  session: VaultSession & { protocolVersion: 2 };
+  effective: V2Effective;
+  keys: { contentKey: CryptoKey; metaKey: CryptoKey };
+  authKey: CryptoKey;
+  value: T | undefined;
+};
+
+function parseCardInput(input: EpochRecoveryCard | string): EpochRecoveryCard {
+  try {
+    return parse(
+      EpochRecoveryCardSchema,
+      typeof input === "string" ? JSON.parse(input) : input
+    );
+  } catch {
+    throw new Error("恢复卡 JSON 或字段格式无效");
+  }
+}
+
+async function resolveSkForEpochState(
+  state: StateStore,
+  st: V2Effective,
+  explicitText?: string,
+  card?: EpochRecoveryCard
+): Promise<ParsedSecretKey> {
+  if (explicitText?.trim()) return parseSecretKey(explicitText);
+  const stored = await state.getV2SecretKey({
+    vaultId: st.vaultId,
+    genesisSha256: st.genesisSha256,
+  });
+  if (stored) {
+    const p = await parseSecretKey(stored);
+    if (!card || p.id === st.crypto.secretKeyId) return p;
+  }
+  const draft = await state.getV2InitDraft();
+  if (
+    draft &&
+    draft.vaultId === st.vaultId &&
+    (await sha256(utf8(draft.genesisJson))) === st.genesisSha256
+  ) {
+    const p = await parseSecretKey(draft.secretKeyEncoded);
+    if (!card || p.id === st.crypto.secretKeyId) return p;
+  }
+  if (card) return parseSecretKey(card.secretKeyEncoded);
+  throw new Error("需要输入本仓库的 Secret Key（WGN1-…）才能解锁");
+}
+
+async function verifyActivationBoundPrefix<T>(
+  args: AuthenticateEpochArgs<T>,
+  st: V2Effective
+): Promise<V2Effective> {
+  if (st.updateMode !== "oss-append-log") return st;
+  const raw = st.rawWrapLogBytes;
+  let srcEpoch = 1;
+  let srcEpochId: string | undefined;
+  let cutIndex = -1;
+  for (let i = 0; i < st.entries.length; i++) {
+    const row = st.entries[i];
+    if (row.kind !== "epoch-rotate") continue;
+    if (row.epoch === undefined || !row.epochId)
+      throw new V2LogCorruptError("epoch-rotate 行缺少 epoch/epochId");
+    const span = st.wrapLineSpans?.[i];
+    if (!span || !raw)
+      throw new V2LogCorruptError("缺少原始 wrap 行字节以验证激活绑定");
+    const srcKey =
+      args.oldAuthKey !== undefined && args.oldAuthKeyEpoch === srcEpoch
+        ? args.oldAuthKey
+        : undefined;
+    try {
+      await verifyEpochRotateAdmissionBinding({
+        remote: args.remote,
+        ...(srcKey ? { sourceAuthKey: srcKey } : {}),
+        sourceEpoch: srcEpoch,
+        ...(srcEpochId !== undefined ? { sourceEpochId: srcEpochId } : {}),
+        row,
+        rawCandidateLineWithNl: raw.slice(
+          span.offset,
+          span.offset + span.byteLength
+        ),
+        positionInWrap: span.offset,
+        sourceWrapPrefixBytes: raw.slice(0, span.offset),
+        state: args.state,
+        ...(args.signal ? { signal: args.signal } : {}),
+      });
+    } catch (err) {
+      checkAbort(args.signal);
+      if (err instanceof AdmissionCorruptError) {
+        cutIndex = i;
+        break;
+      }
+      throw err;
+    }
+    srcEpoch = row.epoch;
+    srcEpochId = row.epochId;
+  }
+  if (cutIndex >= 0)
+    return projectEffectivePrefix(st, st.entries.slice(0, cutIndex));
+  return st;
+}
+
+// 只读返回按 admission commit-intent 绑定裁剪后的有效纪元前缀（不校验 pin、不改 pin）
+export async function readAdmissionBoundEffectiveV2(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  signal?: AbortSignal;
+}): Promise<V2Effective | null> {
+  const st = await readEffectiveV2(args.remote, args.signal);
+  if (!st) return null;
+  return verifyActivationBoundPrefix(
+    {
+      remote: args.remote,
+      state: args.state,
+      st,
+      usage: "cached-restore",
+      ...(args.signal ? { signal: args.signal } : {}),
+    },
+    st
+  );
+}
+
+export class PriorSessionUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PriorSessionUnavailableError";
+  }
+}
+
+// 1. 只读旧纪元取证：校验旧纪元包裹、段 MAC、本地已钉扎历史后返回仅内存会话，不写 pin/秘密/协议版本
+export async function derivePriorSessionForJoin(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  targetSession: VaultSession;
+  password?: string;
+  secretKeyText?: string;
+  recoveryCard?: string;
+  signal?: AbortSignal;
+}): Promise<VaultSession> {
+  const { remote, state, targetSession, signal } = args;
+  checkAbort(signal);
+  const targetEpoch = targetSession.epoch ?? 1;
+  if (targetEpoch < 2 || !targetSession.epochId)
+    throw new PriorSessionUnavailableError(
+      "当前不是已认证的 E2+ 新纪元会话，无法只读取证上一纪元"
+    );
+  const oldEpoch = targetEpoch - 1;
+  const stLatest = await readEffectiveV2(remote, signal);
+  if (!stLatest) throw new PriorSessionUnavailableError("远端缺少 v2 创世对象");
+  if (
+    stLatest.vaultId !== targetSession.vaultId ||
+    v2EffectiveEpoch(stLatest) !== targetEpoch ||
+    stLatest.epochId !== targetSession.epochId ||
+    (targetSession.rootRecordSha256 !== undefined &&
+      stLatest.rootRecordSha256 !== targetSession.rootRecordSha256)
+  )
+    throw new PriorSessionUnavailableError(
+      "远端有效纪元与当前已认证目标会话不一致，无法只读取证旧纪元"
+    );
+  if (stLatest.updateMode !== "oss-append-log")
+    throw new PriorSessionUnavailableError(
+      "仅支持 append-log 仓库的旧纪元只读取证"
+    );
+  let card: EpochRecoveryCard | undefined;
+  if (args.recoveryCard?.trim()) card = parseCardInput(args.recoveryCard);
+  const skText = args.secretKeyText?.trim() || card?.secretKeyEncoded;
+  if (!args.password)
+    throw new PriorSessionUnavailableError("需要输入旧纪元口令");
+  if (!skText)
+    throw new PriorSessionUnavailableError(
+      "需要输入旧纪元 Secret Key 或旧恢复卡"
+    );
+  const sk = await parseSecretKey(skText);
+  const entries = stLatest.entries;
+  let cut = entries.length;
+  if (oldEpoch === 1) {
+    const nextRot = entries.findIndex((r) => r.kind === "epoch-rotate");
+    if (nextRot >= 0) cut = nextRot;
+  } else {
+    const rotIdx = entries.findIndex(
+      (r) => r.kind === "epoch-rotate" && r.epoch === oldEpoch
+    );
+    const nextRot = entries.findIndex(
+      (r) => r.kind === "epoch-rotate" && r.epoch === oldEpoch + 1
+    );
+    if (rotIdx < 0)
+      throw new PriorSessionUnavailableError("旧纪元起始 rotate 行缺失");
+    cut = nextRot >= 0 ? nextRot : entries.length;
+    if (rotIdx >= cut)
+      throw new PriorSessionUnavailableError("旧纪元起始 rotate 行位置异常");
+  }
+  const oldSt = await projectEffectivePrefix(stLatest, entries.slice(0, cut));
+  if (v2EffectiveEpoch(oldSt) !== oldEpoch)
+    throw new PriorSessionUnavailableError("旧纪元投影 epoch 不符");
+  if (
+    card &&
+    (card.vaultId !== oldSt.vaultId ||
+      card.epoch !== oldEpoch ||
+      card.epochId !== oldSt.epochId ||
+      card.genesisSha256 !== oldSt.genesisSha256 ||
+      card.rootRecordSha256 !== oldSt.rootRecordSha256 ||
+      card.rootRecordKey !== rootRecordKeyFor(oldSt.epochId ?? ""))
+  )
+    throw new PriorSessionUnavailableError(
+      "旧恢复卡与旧纪元 epoch/epochId/rootRecordSha256/genesisSha256 不匹配"
+    );
+  const pin = await state.getV2VaultPin();
+  if (!pin)
+    throw new PriorSessionUnavailableError(
+      "本机缺少已钉扎密钥历史，无法只读取证旧纪元"
+    );
+  if (
+    pin.vaultId !== stLatest.vaultId ||
+    pin.genesisSha256 !== stLatest.genesisSha256
+  )
+    throw new PriorSessionUnavailableError("本地钉扎创世与远端不一致");
+  if (
+    (pin.epoch ?? 1) !== targetEpoch ||
+    pin.epochId !== targetSession.epochId ||
+    (pin.rootRecordSha256 ?? undefined) !==
+      (stLatest.rootRecordSha256 ?? undefined)
+  )
+    throw new PriorSessionUnavailableError(
+      "本地钉扎纪元与当前目标纪元不一致，拒绝只读取证旧纪元"
+    );
+  const checkWrapHash = async (kv: number, actual: string) => {
+    if (pin.wrapHistory?.[String(kv)] !== actual)
+      throw new PriorSessionUnavailableError(
+        "旧纪元密钥包裹不在本地已钉扎 wrapHistory 中，拒绝只读取证"
+      );
+  };
+  await checkWrapHash(
+    1,
+    await effectiveWrapSha256(
+      stLatest.vaultId,
+      1,
+      stLatest.genesis.crypto,
+      stLatest.genesis.recoveryWrap
+    )
+  );
+  for (const row of oldSt.entries) {
+    await checkWrapHash(
+      row.keyVersion,
+      await effectiveWrapSha256(
+        stLatest.vaultId,
+        row.keyVersion,
+        row.crypto,
+        row.recoveryWrap
+      )
+    );
+    const chain = oldSt.chainHistory?.[String(row.keyVersion)];
+    if (!chain || pin.chainHistory?.[String(row.keyVersion)] !== chain)
+      throw new PriorSessionUnavailableError(
+        "旧纪元滚动链哈希不在本地已钉扎 chainHistory 中，拒绝只读取证"
+      );
+  }
+  return withUnlockedMasterV2(
+    {
+      password: args.password,
+      secretKeyRaw: sk.raw,
+      crypto: oldSt.crypto,
+      vaultId: oldSt.vaultId,
+      keyVersion: oldSt.keyVersion,
+    },
+    async (_master, keys, authKey) => {
+      await verifyKeyCheckValue(
+        keys.metaKey,
+        oldSt.vaultId,
+        oldSt.crypto.keyCheck
+      );
+      await verifySegmentMacs(authKey, oldSt, oldEpoch);
+      checkAbort(signal);
+      return sessionFromEffective(oldSt, keys, authKey);
+    }
+  );
+}
+
+export async function authenticateEpoch<T = undefined>(
+  args: AuthenticateEpochArgs<T>
+): Promise<AuthenticateEpochResult<T>> {
+  const { state, st, usage, signal } = args;
+  checkAbort(signal);
+  let card: EpochRecoveryCard | undefined;
+  if (args.card !== undefined) card = parseCardInput(args.card);
+
+  // 1. 先按 admission commit-intent 完整绑定裁剪出可证明的密钥日志前缀（伪造尾行不改变有效纪元）
+  const effectiveSt = await verifyActivationBoundPrefix(args, st);
+  const pin = await assertPinCompatible(state, effectiveSt);
+  const E = v2EffectiveEpoch(effectiveSt);
+  const epochId = effectiveSt.epochId;
+  const sameEpochPinned =
+    !!pin &&
+    (pin.epoch ?? 1) === E &&
+    (pin.epochId ?? undefined) === (epochId ?? undefined);
+
+  // 2. 跨纪元/新设备恢复卡门禁；cached-restore 严禁跨纪元推进 pin
+  if (usage === "cached-restore") {
+    if (!sameEpochPinned || !args.cachedKeys)
+      throw new EpochChangedError(
+        "远端密钥纪元与本机钉扎纪元不一致，缓存密钥不可跨纪元续用"
+      );
+  } else if (!sameEpochPinned) {
+    if (E >= 2 && (usage === "rewrap-password" || usage === "rotate-rk"))
+      throw new EpochChangedError(
+        "普通改密或轮换恢复密钥仅限当前已钉扎纪元内执行"
+      );
+    const epoch1Open = E === 1 && !effectiveSt.hasMacV2;
+    if (!epoch1Open) {
+      if (!card)
+        throw new EpochCardRequiredError(
+          "跨纪元解锁或恢复需要先提供匹配当前纪元的恢复卡"
+        );
+      const expectedRootKey =
+        effectiveSt.rootRecordKey ??
+        (epochId !== undefined ? rootRecordKeyFor(epochId) : undefined);
+      if (
+        card.vaultId !== effectiveSt.vaultId ||
+        card.epoch !== E ||
+        card.epochId !== epochId ||
+        card.rootRecordSha256 !== effectiveSt.rootRecordSha256 ||
+        card.genesisSha256 !== effectiveSt.genesisSha256 ||
+        card.rootRecordKey !== expectedRootKey
+      )
+        throw new EpochCardRequiredError(
+          "恢复卡与当前远端纪元的 epoch/epochId/rootRecordSha256/genesisSha256 不匹配"
+        );
+    }
+  }
+  checkAbort(signal);
+
+  const cardSkRaw = card
+    ? (await parseSecretKey(card.secretKeyEncoded)).raw
+    : undefined;
+
+  // 3. 缓存密钥恢复（同纪元 pin + keyCheck + 当前段 MAC 验证）
+  if (usage === "cached-restore") {
+    const keys = args.cachedKeys;
+    if (!keys) throw new EpochChangedError();
+    const authKey = await state.getV2AuthKey();
+    if (!authKey) throw new Error("本地缺少 v2 记录认证密钥，请锁定后重新解锁");
+    await verifyKeyCheckValue(
+      keys.metaKey,
+      effectiveSt.vaultId,
+      effectiveSt.crypto.keyCheck
+    );
+    await verifySegmentMacs(authKey, effectiveSt, E);
+    checkAbort(signal);
+    await advancePin(state, effectiveSt);
+    return {
+      session: sessionFromEffective(effectiveSt, keys, authKey),
+      effective: effectiveSt,
+      keys,
+      authKey,
+      value: undefined,
+    };
+  }
+
+  // 4. RK 恢复口令路径
+  if (usage === "recover-password") {
+    const recoveryWrap = effectiveSt.recoveryWrap;
+    const skRaw = args.secretKeyRaw ?? cardSkRaw;
+    if (!args.recoveryKeyRaw || !recoveryWrap)
+      throw new Error("该 v2 仓库未配置恢复密钥信封");
+    if (!skRaw) throw new Error("恢复口令需要当前 Secret Key 以核对身份");
+    const skEncoded = await formatSecretKey(skRaw);
+    const recoveryKeyRaw = args.recoveryKeyRaw;
+    return withRecoveryMasterV2(
+      { recoveryKeyRaw, recoveryWrap, vaultId: effectiveSt.vaultId },
+      async (master, keys, authKey) => {
+        await verifyKeyCheckValue(
+          keys.metaKey,
+          effectiveSt.vaultId,
+          effectiveSt.crypto.keyCheck
+        );
+        await verifySegmentMacs(authKey, effectiveSt, E);
+        checkAbort(signal);
+        const cb = args.onAuthenticated
+          ? await args.onAuthenticated({
+              master,
+              keys,
+              authKey,
+              st: effectiveSt,
+              pin,
+            })
+          : undefined;
+        const postSt = cb?.postSt ?? effectiveSt;
+        const u = await finalizeUnlock(
+          state,
+          postSt,
+          { encoded: skEncoded },
+          keys,
+          authKey,
+          signal
+        );
+        return {
+          session: u.session,
+          effective: postSt,
+          keys,
+          authKey,
+          value: cb?.value,
+        };
+      }
+    );
+  }
+
+  // 5. 口令 + SK 路径（unlock / unlock-card / export / rewrap-password / rotate-rk）
+  const password = args.password;
+  const skRaw = args.secretKeyRaw ?? cardSkRaw;
+  if (!password) throw new Error("请输入口令");
+  if (!skRaw) throw new Error("需要 Secret Key 才能解锁");
+  const skEncoded = await formatSecretKey(skRaw);
+  const oldAk =
+    args.oldAuthKey !== undefined && args.oldAuthKeyEpoch === E - 1
+      ? args.oldAuthKey
+      : undefined;
+  return withUnlockedMasterV2(
+    {
+      password,
+      secretKeyRaw: skRaw,
+      crypto: effectiveSt.crypto,
+      vaultId: effectiveSt.vaultId,
+      keyVersion: effectiveSt.keyVersion,
+    },
+    async (master, keys, authKey) => {
+      await verifyKeyCheckValue(
+        keys.metaKey,
+        effectiveSt.vaultId,
+        effectiveSt.crypto.keyCheck
+      );
+      await verifySegmentMacs(authKey, effectiveSt, E, oldAk);
+      checkAbort(signal);
+      const cb = args.onAuthenticated
+        ? await args.onAuthenticated({
+            master,
+            keys,
+            authKey,
+            st: effectiveSt,
+            pin,
+          })
+        : undefined;
+      const postSt = cb?.postSt ?? effectiveSt;
+      if (usage === "unlock" || usage === "unlock-card") {
+        const u = await finalizeUnlock(
+          state,
+          postSt,
+          { encoded: skEncoded },
+          keys,
+          authKey,
+          signal
+        );
+        return {
+          session: u.session,
+          effective: postSt,
+          keys,
+          authKey,
+          value: cb?.value,
+        };
+      }
+      if (!cb) await advancePin(state, postSt);
+      return {
+        session: sessionFromEffective(postSt, keys, authKey),
+        effective: postSt,
+        keys,
+        authKey,
+        value: cb?.value,
+      };
+    }
+  );
+}
+
 export async function unlockVaultV2(args: {
   remote: RemoteStore;
   state: StateStore;
   password: string;
   secretKeyText?: string;
+  recoveryCard?: string;
   signal?: AbortSignal;
 }): Promise<V2UnlockResult> {
   const { remote, state, signal } = args;
@@ -407,35 +1271,25 @@ export async function unlockVaultV2(args: {
   const st = await readEffectiveV2(remote, signal);
   if (!st) throw new Error("远端不存在 v2 创世对象（vault-v2.json）");
   await assertPinCompatible(state, st);
-  const skText = await resolveV2SecretKeyText(
+  const card = args.recoveryCard
+    ? parseCardInput(args.recoveryCard)
+    : undefined;
+  const sk = await resolveSkForEpochState(state, st, args.secretKeyText, card);
+  const out = await authenticateEpoch({
+    remote,
     state,
-    st.vaultId,
-    st.genesisSha256,
-    args.secretKeyText
-  );
-  const sk = await parseSecretKey(skText);
-  return withUnlockedMasterV2(
-    {
-      password: args.password,
-      secretKeyRaw: sk.raw,
-      crypto: st.crypto,
-      vaultId: st.vaultId,
-      keyVersion: st.keyVersion,
-    },
-    async (_master, keys, authKey) => {
-      await verifyKeyCheckValue(
-        keys.metaKey,
-        st.vaultId,
-        st.genesis.crypto.keyCheck
-      );
-      await verifyV2StateMacs(authKey, st);
-      checkAbort(signal);
-      return finalizeUnlock(state, st, sk, keys, authKey, signal);
-    }
-  );
+    st,
+    usage: card && !args.password ? "unlock-card" : "unlock",
+    password: args.password,
+    secretKeyRaw: sk.raw,
+    ...(args.recoveryCard ? { card: args.recoveryCard } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  return { session: out.session, effective: out.effective };
 }
 
 export async function verifyAndPinV2WithCachedKeys(args: {
+  remote?: RemoteStore;
   state: StateStore;
   keys: { contentKey: CryptoKey; metaKey: CryptoKey };
   st: V2Effective;
@@ -443,13 +1297,33 @@ export async function verifyAndPinV2WithCachedKeys(args: {
 }): Promise<V2Effective> {
   const { state, keys, st, signal } = args;
   checkAbort(signal);
-  const authKey = await state.getV2AuthKey();
-  if (!authKey) throw new Error("本地缺少 v2 记录认证密钥，请锁定后重新解锁");
-  await verifyV2StateMacs(authKey, st);
-  await verifyKeyCheckValue(keys.metaKey, st.vaultId, st.crypto.keyCheck);
-  checkAbort(signal);
-  await advancePin(state, st);
-  return st;
+  if (!args.remote)
+    return authenticateEpoch({
+      remote: {
+        head: async () => null,
+        get: async () => null,
+        list: async () => [],
+        put: async () => {
+          throw new Error("no remote");
+        },
+        delete: async () => {},
+      } as unknown as RemoteStore,
+      state,
+      st,
+      usage: "cached-restore",
+      cachedKeys: keys,
+      ...(signal ? { signal } : {}),
+    }).then((r) => r.effective);
+  return (
+    await authenticateEpoch({
+      remote: args.remote,
+      state,
+      st,
+      usage: "cached-restore",
+      cachedKeys: keys,
+      ...(signal ? { signal } : {}),
+    })
+  ).effective;
 }
 
 export async function verifyV2WithCachedKeys(args: {
@@ -723,15 +1597,13 @@ async function finishCommittedGenesis(
       secretKeyRaw: sk.raw,
       crypto: st.crypto,
       vaultId: st.vaultId,
-      keyVersion: 1,
+      keyVersion: st.keyVersion,
     },
     async (_m, keys, authKey) => {
+      if (v2EffectiveEpoch(st) >= 2)
+        throw new Error("当前仓库已处于更高密钥纪元，不能按创世草稿覆盖完成");
       await verifyGenesisMac(authKey, st.genesis);
-      await verifyKeyCheckValue(
-        keys.metaKey,
-        st.vaultId,
-        st.genesis.crypto.keyCheck
-      );
+      await verifyKeyCheckValue(keys.metaKey, st.vaultId, st.crypto.keyCheck);
       const out = await finalizeUnlock(state, st, sk, keys, authKey, signal);
       await state.clearV2InitDraft();
       return out;
@@ -796,10 +1668,15 @@ async function commitV2EntryUpdate(args: {
   st: V2Effective;
   entry: KeyWrapV2Entry;
   authKey: CryptoKey;
+  readBackAuthKey?: CryptoKey;
+  readBackEpoch?: number;
+  skipPinAdvance?: boolean;
+  rawBodyOverride?: Bytes;
+  assertWriteStillAllowed?: () => Promise<void>;
   ossWriteAuth?: V2OssWriteAuth;
   expectedTargetKey?: string;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<V2Effective> {
   const { remote, state, st, entry, authKey, signal } = args;
   await assertPinCompatible(state, st);
   checkAbort(signal);
@@ -810,14 +1687,33 @@ async function commitV2EntryUpdate(args: {
     entry.recoveryWrap
   );
   const readAuth = async (): Promise<V2Effective | null> => {
+    if (args.assertWriteStillAllowed) await args.assertWriteStillAllowed();
     const next = await readEffectiveV2(remote, signal);
-    if (next) await verifyV2StateMacs(authKey, next);
+    if (next)
+      await verifySegmentMacs(
+        args.readBackAuthKey ?? authKey,
+        next,
+        args.readBackEpoch ?? v2EffectiveEpoch(st)
+      );
     return next;
   };
-  const matches = (p: V2Effective) =>
-    p.keyVersion === entry.keyVersion &&
-    p.opId === entry.opId &&
-    p.effectiveWrapSha256 === newWrapSha;
+  const matches = async (p: V2Effective): Promise<boolean> => {
+    if (!args.skipPinAdvance)
+      return (
+        p.keyVersion === entry.keyVersion &&
+        p.opId === entry.opId &&
+        p.effectiveWrapSha256 === newWrapSha
+      );
+    const row = p.entries.find((e) => e.keyVersion === entry.keyVersion);
+    if (!row || row.opId !== entry.opId) return false;
+    const sha = await effectiveWrapSha256(
+      p.vaultId,
+      row.keyVersion,
+      row.crypto,
+      row.recoveryWrap
+    );
+    return sha === newWrapSha;
+  };
 
   if (st.updateMode === "oss-append-log") {
     if (
@@ -854,13 +1750,14 @@ async function commitV2EntryUpdate(args: {
       throw new Error(
         "无法核实 OSS 桶版本控制状态（unknown），且当前目标未提供匹配的明确风险授权，拒绝写入密钥日志"
       );
-    const body = utf8(`${JSON.stringify(entry)}\n`);
+    const body = args.rawBodyOverride ?? utf8(`${JSON.stringify(entry)}\n`);
     assertWrapLogAppendCapacity(
       st.position,
       st.entries.length,
       body.byteLength
     );
     try {
+      if (args.assertWriteStillAllowed) await args.assertWriteStillAllowed();
       await remote.appendObject(
         keyWrapV2LogPath,
         st.position,
@@ -870,6 +1767,7 @@ async function commitV2EntryUpdate(args: {
       );
     } catch (err) {
       if (signal?.aborted) throw err;
+      if (err instanceof EpochFrozenError) throw err;
       if (
         err instanceof RemoteError &&
         (err.code === "ObjectNotAppendable" || err.code === "FileAlreadyExists")
@@ -884,6 +1782,7 @@ async function commitV2EntryUpdate(args: {
         probed = await readAuth();
       } catch (probeErr) {
         if (signal?.aborted) checkAbort(signal);
+        if (probeErr instanceof EpochFrozenError) throw probeErr;
         if (probeErr instanceof V2LogCorruptError)
           throw new Error(
             "v2 密钥日志出现残尾或损坏且 OSS 追加对象不支持截断，无法原地修复：已 fail-closed 停止写入，请按文档用本地明文在新前缀/新桶重建新主密钥仓库"
@@ -891,9 +1790,9 @@ async function commitV2EntryUpdate(args: {
         if (conflict) throw concurrentUpdateError();
         throw unknownUpdateState();
       }
-      if (probed && matches(probed)) {
-        await advancePin(state, probed);
-        return;
+      if (probed && (await matches(probed))) {
+        if (!args.skipPinAdvance) await advancePin(state, probed);
+        return probed;
       }
       if (conflict) throw concurrentUpdateError();
       if (!probed) throw unknownUpdateState();
@@ -906,12 +1805,13 @@ async function commitV2EntryUpdate(args: {
     try {
       confirmed = await readAuth();
     } catch (err) {
+      if (err instanceof EpochFrozenError) throw err;
       if (err instanceof V2LogCorruptError) throw err;
       throw unknownUpdateState();
     }
-    if (!confirmed || !matches(confirmed)) throw unknownUpdateState();
-    await advancePin(state, confirmed);
-    return;
+    if (!confirmed || !(await matches(confirmed))) throw unknownUpdateState();
+    if (!args.skipPinAdvance) await advancePin(state, confirmed);
+    return confirmed;
   }
 
   if (remote.supportsPutIfMatch !== true)
@@ -921,12 +1821,14 @@ async function commitV2EntryUpdate(args: {
   const putOptions = st.etag ? { ifMatch: st.etag } : { createOnly: true };
   const payload = utf8(JSON.stringify(entry)).buffer as ArrayBuffer;
   try {
+    if (args.assertWriteStillAllowed) await args.assertWriteStillAllowed();
     await remote.put(keyWrapV2ObjectPath, payload, "application/json", {
       signal,
       ...putOptions,
     });
   } catch (err) {
     if (signal?.aborted) throw err;
+    if (err instanceof EpochFrozenError) throw err;
     if (isConditionalConflict(err)) throw concurrentUpdateError();
     if (isUnsupportedConditionalWrite(err))
       throw new Error(
@@ -936,12 +1838,13 @@ async function commitV2EntryUpdate(args: {
     let probed: V2Effective | null;
     try {
       probed = await readAuth();
-    } catch {
+    } catch (probeErr) {
+      if (probeErr instanceof EpochFrozenError) throw probeErr;
       throw unknownUpdateState();
     }
-    if (probed && matches(probed)) {
-      await advancePin(state, probed);
-      return;
+    if (probed && (await matches(probed))) {
+      if (!args.skipPinAdvance) await advancePin(state, probed);
+      return probed;
     }
     if (probed && probed.keyVersion > st.keyVersion)
       throw concurrentUpdateError();
@@ -950,24 +1853,185 @@ async function commitV2EntryUpdate(args: {
   let confirmed: V2Effective | null;
   try {
     confirmed = await readAuth();
-  } catch {
+  } catch (err) {
+    if (err instanceof EpochFrozenError) throw err;
     throw unknownUpdateState();
   }
-  if (!confirmed || !matches(confirmed)) throw unknownUpdateState();
-  await advancePin(state, confirmed);
+  if (!confirmed || !(await matches(confirmed))) throw unknownUpdateState();
+  if (!args.skipPinAdvance) await advancePin(state, confirmed);
+  return confirmed;
 }
 
-async function verifyCurrentStateInside(
-  keys: { metaKey: CryptoKey },
+export async function commitV2KeyWrapEntry(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  st: V2Effective;
+  entry: KeyWrapV2Entry;
+  currentAuthKey: CryptoKey;
+  readBackAuthKey: CryptoKey;
+  readBackEpoch: number;
+  rawBodyOverride?: Bytes;
+  assertWriteStillAllowed?: () => Promise<void>;
+  ossWriteAuth?: V2OssWriteAuth;
+  expectedTargetKey?: string;
+  signal?: AbortSignal;
+}): Promise<V2Effective> {
+  return commitV2EntryUpdate({
+    remote: args.remote,
+    state: args.state,
+    st: args.st,
+    entry: args.entry,
+    authKey: args.currentAuthKey,
+    readBackAuthKey: args.readBackAuthKey,
+    readBackEpoch: args.readBackEpoch,
+    skipPinAdvance: true,
+    ...(args.rawBodyOverride ? { rawBodyOverride: args.rawBodyOverride } : {}),
+    ...(args.assertWriteStillAllowed
+      ? { assertWriteStillAllowed: args.assertWriteStillAllowed }
+      : {}),
+    ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
+    ...(args.expectedTargetKey
+      ? { expectedTargetKey: args.expectedTargetKey }
+      : {}),
+    ...(args.signal ? { signal: args.signal } : {}),
+  });
+}
+
+export function serializeKeyWrapLine(entry: KeyWrapV2Entry): Bytes {
+  return utf8(`${JSON.stringify(entry)}\n`);
+}
+
+async function makeMacV2RewrapEntry(
   authKey: CryptoKey,
-  st: V2Effective
-) {
-  await verifyKeyCheckValue(
-    keys.metaKey,
-    st.vaultId,
-    st.genesis.crypto.keyCheck
+  st: V2Effective,
+  input: BuildEntryInput
+): Promise<KeyWrapV2Entry> {
+  if (!st.epochId || v2EffectiveEpoch(st) < 2)
+    throw new V2LogCorruptError(
+      "macV:2 rewrap 仅用于已激活的 epoch>=2 命名空间"
+    );
+  const prevChainSha256 = st.chainHistory?.[String(st.keyVersion)];
+  if (!prevChainSha256)
+    throw new V2LogCorruptError(
+      "缺少当前密钥日志链哈希，拒绝写入 macV:2 rewrap"
+    );
+  const base = {
+    vaultId: input.vaultId,
+    keyVersion: input.keyVersion,
+    crypto: input.crypto,
+    recoveryWrap: input.recoveryWrap,
+    opId: randomUUID(),
+    updatedAtMs: Date.now(),
+    updatedByDeviceId: input.updatedByDeviceId ?? input.fallbackDeviceId,
+    kind: "rewrap" as const,
+    epoch: v2EffectiveEpoch(st),
+    epochId: st.epochId,
+    genesisSha256: st.genesisSha256,
+    prevChainSha256,
+  };
+  const mac = await computeEntryMacV2(authKey, base);
+  return parse(KeyWrapV2Entry, {
+    v: 1,
+    vaultId: base.vaultId,
+    keyVersion: base.keyVersion,
+    crypto: base.crypto,
+    recoveryWrap: base.recoveryWrap,
+    mac,
+    opId: base.opId,
+    updatedAtMs: base.updatedAtMs,
+    updatedByDeviceId: base.updatedByDeviceId,
+    macV: 2,
+    kind: base.kind,
+    epoch: base.epoch,
+    epochId: base.epochId,
+    prevChainSha256,
+  });
+}
+
+export async function buildEpochRotateEntryV2(args: {
+  st: V2Effective;
+  newCrypto: KeyWrapV2Crypto;
+  newRecoveryWrap: RecoveryWrapV2 | null;
+  newAuthKey: CryptoKey;
+  oldAuthKey: CryptoKey;
+  epoch: number;
+  epochId: string;
+  rootRecordKey: string;
+  rootRecordSha256: string;
+  updatedByDeviceId: string;
+  opId?: string;
+}): Promise<KeyWrapV2Entry> {
+  const prevChainSha256 =
+    args.st.keyVersion >= 2
+      ? args.st.chainHistory?.[String(args.st.keyVersion)]
+      : await wrapChainOriginHex();
+  if (!prevChainSha256)
+    throw new V2LogCorruptError("缺少源密钥日志链哈希，拒绝构造激活行");
+  const fields: EntryMacV2Fields = {
+    vaultId: args.st.vaultId,
+    keyVersion: args.st.keyVersion + 1,
+    crypto: args.newCrypto,
+    recoveryWrap: args.newRecoveryWrap,
+    opId: args.opId ?? randomUUID(),
+    updatedAtMs: Date.now(),
+    updatedByDeviceId: args.updatedByDeviceId,
+    kind: "epoch-rotate",
+    epoch: args.epoch,
+    epochId: args.epochId,
+    genesisSha256: args.st.genesisSha256,
+    prevChainSha256,
+    rootRecordKey: args.rootRecordKey,
+    rootRecordSha256: args.rootRecordSha256,
+  };
+  const prevMac = await computeEntryPrevMacV2(args.oldAuthKey, fields);
+  const mac = await computeEntryMacV2(args.newAuthKey, { ...fields, prevMac });
+  return parse(KeyWrapV2Entry, {
+    v: 1,
+    vaultId: fields.vaultId,
+    keyVersion: fields.keyVersion,
+    crypto: fields.crypto,
+    recoveryWrap: fields.recoveryWrap,
+    mac,
+    opId: fields.opId,
+    updatedAtMs: fields.updatedAtMs,
+    updatedByDeviceId: fields.updatedByDeviceId,
+    macV: 2,
+    kind: "epoch-rotate",
+    epoch: fields.epoch,
+    epochId: fields.epochId,
+    prevChainSha256,
+    prevMac,
+    rootRecordKey: fields.rootRecordKey,
+    rootRecordSha256: fields.rootRecordSha256,
+  });
+}
+
+async function assertOrdinaryRewrapAdmissionOpen(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  st: V2Effective;
+  keys: { contentKey: CryptoKey; metaKey: CryptoKey };
+  authKey: CryptoKey;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const epoch = v2EffectiveEpoch(args.st);
+  const epochId = epoch >= 2 ? args.st.epochId : undefined;
+  const head = await args.remote.head(admissionKeyFor(epochId), args.signal);
+  if (!head) {
+    if (epoch >= 2)
+      throw new Error("当前纪元 admission 缺失，拒绝普通密钥重包写入");
+    return;
+  }
+  const r = await readAdmission(
+    {
+      remote: args.remote,
+      state: args.state,
+      session: sessionFromEffective(args.st, args.keys, args.authKey),
+    },
+    { full: true, ...(args.signal ? { signal: args.signal } : {}) }
   );
-  await verifyV2StateMacs(authKey, st);
+  if (r.state.status !== "PUBLISHING")
+    throw new EpochFrozenError(r.state.status);
 }
 
 export async function changeVaultPasswordV2(args: {
@@ -976,6 +2040,7 @@ export async function changeVaultPasswordV2(args: {
   password: string;
   newPassword: string;
   secretKeyText?: string;
+  recoveryCard?: string;
   updatedByDeviceId?: string;
   expectedVaultId?: string;
   ossWriteAuth?: V2OssWriteAuth;
@@ -990,61 +2055,67 @@ export async function changeVaultPasswordV2(args: {
   if (args.expectedVaultId && st.vaultId !== args.expectedVaultId)
     throw new Error("远端仓库标识与当前绑定不一致，拒绝改密写入");
   await assertPinCompatible(state, st);
-  const skText = await resolveV2SecretKeyText(
+  const card = args.recoveryCard
+    ? parseCardInput(args.recoveryCard)
+    : undefined;
+  const sk = await resolveSkForEpochState(state, st, args.secretKeyText, card);
+  const out = await authenticateEpoch<{ post: V2Effective }>({
+    remote,
     state,
-    st.vaultId,
-    st.genesisSha256,
-    args.secretKeyText
-  );
-  const sk = await parseSecretKey(skText);
-  return withUnlockedMasterV2(
-    {
-      password: args.password,
-      secretKeyRaw: sk.raw,
-      crypto: st.crypto,
-      vaultId: st.vaultId,
-      keyVersion: st.keyVersion,
-    },
-    async (master, keys, authKey) => {
-      await verifyCurrentStateInside(keys, authKey, st);
-      checkAbort(signal);
+    st,
+    usage: "rewrap-password",
+    password: args.password,
+    secretKeyRaw: sk.raw,
+    ...(args.recoveryCard ? { card: args.recoveryCard } : {}),
+    ...(signal ? { signal } : {}),
+    onAuthenticated: async ({ master, keys, authKey, st: authSt }) => {
       const nextCrypto = await buildKeyWrapV2({
         password: args.newPassword,
         secretKeyRaw: sk.raw,
         master,
-        vaultId: st.vaultId,
-        keyVersion: st.keyVersion + 1,
+        vaultId: authSt.vaultId,
+        keyVersion: authSt.keyVersion + 1,
       });
-      const entry = await makeSignedEntry(authKey, st, {
-        vaultId: st.vaultId,
-        keyVersion: st.keyVersion + 1,
+      const buildInput: BuildEntryInput = {
+        vaultId: authSt.vaultId,
+        keyVersion: authSt.keyVersion + 1,
         crypto: nextCrypto,
-        recoveryWrap: st.recoveryWrap,
-        updatedByDeviceId: args.updatedByDeviceId,
-        fallbackDeviceId: st.genesis.createdByDeviceId,
-      });
-      await commitV2EntryUpdate({
+        recoveryWrap: authSt.recoveryWrap,
+        ...(args.updatedByDeviceId !== undefined
+          ? { updatedByDeviceId: args.updatedByDeviceId }
+          : {}),
+        fallbackDeviceId: authSt.genesis.createdByDeviceId,
+      };
+      const entry =
+        v2EffectiveEpoch(authSt) >= 2
+          ? await makeMacV2RewrapEntry(authKey, authSt, buildInput)
+          : await makeSignedEntry(authKey, authSt, buildInput);
+      const confirmed = await commitV2EntryUpdate({
         remote,
         state,
-        st,
+        st: authSt,
         entry,
         authKey,
-        signal,
         ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
         ...(args.expectedTargetKey
           ? { expectedTargetKey: args.expectedTargetKey }
           : {}),
+        assertWriteStillAllowed: () =>
+          assertOrdinaryRewrapAdmissionOpen({
+            remote,
+            state,
+            st: authSt,
+            keys,
+            authKey,
+            ...(signal ? { signal } : {}),
+          }),
+        ...(signal ? { signal } : {}),
       });
-      await state.setV2AuthKey(authKey);
-      return {
-        vaultId: st.vaultId,
-        keys: { contentKey: keys.contentKey, metaKey: keys.metaKey },
-        protocolVersion: 2,
-        authKey,
-        keyVersion: entry.keyVersion,
-      };
-    }
-  );
+      return { value: { post: confirmed }, postSt: confirmed };
+    },
+  });
+  await state.setV2AuthKey(out.authKey);
+  return out.session;
 }
 
 export async function rotateRecoveryKeyV2(args: {
@@ -1066,62 +2137,71 @@ export async function rotateRecoveryKeyV2(args: {
   if (args.expectedVaultId && st.vaultId !== args.expectedVaultId)
     throw new Error("远端仓库标识与当前绑定不一致，拒绝轮换恢复密钥");
   await assertPinCompatible(state, st);
-  const skText = await resolveV2SecretKeyText(
-    state,
-    st.vaultId,
-    st.genesisSha256,
-    args.secretKeyText
-  );
-  const sk = await parseSecretKey(skText);
+  const sk = await resolveSkForEpochState(state, st, args.secretKeyText);
   const nextRaw = args.newRecoveryKeyRaw ?? random(32);
-  return withUnlockedMasterV2(
-    {
-      password: args.password,
-      secretKeyRaw: sk.raw,
-      crypto: st.crypto,
-      vaultId: st.vaultId,
-      keyVersion: st.keyVersion,
-    },
-    async (master, keys, authKey) => {
-      await verifyCurrentStateInside(keys, authKey, st);
-      checkAbort(signal);
-      const nextKeyVersion = st.keyVersion + 1;
+  const out = await authenticateEpoch<string>({
+    remote,
+    state,
+    st,
+    usage: "rotate-rk",
+    password: args.password,
+    secretKeyRaw: sk.raw,
+    ...(signal ? { signal } : {}),
+    onAuthenticated: async ({ master, keys, authKey, st: authSt }) => {
+      const nextKeyVersion = authSt.keyVersion + 1;
       const nextCrypto = await buildKeyWrapV2({
         password: args.password,
         secretKeyRaw: sk.raw,
         master,
-        vaultId: st.vaultId,
+        vaultId: authSt.vaultId,
         keyVersion: nextKeyVersion,
       });
       const nextRecWrap = await buildRecoveryWrapV2({
         recoveryKeyRaw: nextRaw,
         master,
-        vaultId: st.vaultId,
-        recoveryVersion: (st.recoveryWrap?.recoveryVersion ?? 1) + 1,
+        vaultId: authSt.vaultId,
+        recoveryVersion: (authSt.recoveryWrap?.recoveryVersion ?? 1) + 1,
       });
-      const entry = await makeSignedEntry(authKey, st, {
-        vaultId: st.vaultId,
+      const buildInput: BuildEntryInput = {
+        vaultId: authSt.vaultId,
         keyVersion: nextKeyVersion,
         crypto: nextCrypto,
         recoveryWrap: nextRecWrap,
-        updatedByDeviceId: args.updatedByDeviceId,
-        fallbackDeviceId: st.genesis.createdByDeviceId,
-      });
-      await commitV2EntryUpdate({
+        ...(args.updatedByDeviceId !== undefined
+          ? { updatedByDeviceId: args.updatedByDeviceId }
+          : {}),
+        fallbackDeviceId: authSt.genesis.createdByDeviceId,
+      };
+      const entry =
+        v2EffectiveEpoch(authSt) >= 2
+          ? await makeMacV2RewrapEntry(authKey, authSt, buildInput)
+          : await makeSignedEntry(authKey, authSt, buildInput);
+      const confirmed = await commitV2EntryUpdate({
         remote,
         state,
-        st,
+        st: authSt,
         entry,
         authKey,
-        signal,
         ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
         ...(args.expectedTargetKey
           ? { expectedTargetKey: args.expectedTargetKey }
           : {}),
+        assertWriteStillAllowed: () =>
+          assertOrdinaryRewrapAdmissionOpen({
+            remote,
+            state,
+            st: authSt,
+            keys,
+            authKey,
+            ...(signal ? { signal } : {}),
+          }),
+        ...(signal ? { signal } : {}),
       });
-      return { recoveryKeyEncoded: await formatRecoveryKey(nextRaw) };
-    }
-  );
+      return { value: await formatRecoveryKey(nextRaw), postSt: confirmed };
+    },
+  });
+  if (!out.value) throw new Error("轮换恢复密钥未产生结果");
+  return { recoveryKeyEncoded: out.value };
 }
 
 export async function recoverPasswordV2(args: {
@@ -1130,6 +2210,7 @@ export async function recoverPasswordV2(args: {
   recoveryKeyText: string;
   newPassword: string;
   secretKeyText?: string;
+  recoveryCard?: string;
   updatedByDeviceId?: string;
   expectedVaultId?: string;
   ossWriteAuth?: V2OssWriteAuth;
@@ -1145,75 +2226,71 @@ export async function recoverPasswordV2(args: {
   if (args.expectedVaultId && st.vaultId !== args.expectedVaultId)
     throw new Error("远端仓库标识与当前绑定不一致，拒绝口令恢复写入");
   await assertPinCompatible(state, st);
+  const card = args.recoveryCard
+    ? parseCardInput(args.recoveryCard)
+    : undefined;
+  const sk = await resolveSkForEpochState(state, st, args.secretKeyText, card);
   const rk = await parseRecoveryKey(args.recoveryKeyText);
-  const skText = await resolveV2SecretKeyText(
+  const out = await authenticateEpoch<V2Effective>({
+    remote,
     state,
-    st.vaultId,
-    st.genesisSha256,
-    args.secretKeyText
-  );
-  const sk = await parseSecretKey(skText);
-  return withRecoveryMasterV2(
-    {
-      recoveryKeyRaw: rk.raw,
-      recoveryWrap: st.recoveryWrap,
-      vaultId: st.vaultId,
-    },
-    async (master, keys, authKey) => {
-      await verifyCurrentStateInside(keys, authKey, st);
-      if (sk.id !== st.crypto.secretKeyId)
+    st,
+    usage: "recover-password",
+    recoveryKeyRaw: rk.raw,
+    secretKeyRaw: sk.raw,
+    ...(args.recoveryCard ? { card: args.recoveryCard } : {}),
+    ...(signal ? { signal } : {}),
+    onAuthenticated: async ({ master, keys, authKey, st: authSt }) => {
+      if (sk.id !== authSt.crypto.secretKeyId)
         throw new Error(
           "Secret Key 与该仓库当前记录不一致，拒绝借恢复流程静默更换 Secret Key"
         );
       checkAbort(signal);
-      const nextKeyVersion = st.keyVersion + 1;
+      const nextKeyVersion = authSt.keyVersion + 1;
       const nextCrypto = await buildKeyWrapV2({
         password: args.newPassword,
         secretKeyRaw: sk.raw,
         master,
-        vaultId: st.vaultId,
+        vaultId: authSt.vaultId,
         keyVersion: nextKeyVersion,
       });
-      const entry = await makeSignedEntry(authKey, st, {
-        vaultId: st.vaultId,
+      const buildInput: BuildEntryInput = {
+        vaultId: authSt.vaultId,
         keyVersion: nextKeyVersion,
         crypto: nextCrypto,
-        recoveryWrap: st.recoveryWrap,
-        updatedByDeviceId: args.updatedByDeviceId,
-        fallbackDeviceId: st.genesis.createdByDeviceId,
-      });
-      await commitV2EntryUpdate({
+        recoveryWrap: authSt.recoveryWrap,
+        ...(args.updatedByDeviceId !== undefined
+          ? { updatedByDeviceId: args.updatedByDeviceId }
+          : {}),
+        fallbackDeviceId: authSt.genesis.createdByDeviceId,
+      };
+      const entry =
+        v2EffectiveEpoch(authSt) >= 2
+          ? await makeMacV2RewrapEntry(authKey, authSt, buildInput)
+          : await makeSignedEntry(authKey, authSt, buildInput);
+      const confirmed = await commitV2EntryUpdate({
         remote,
         state,
-        st,
+        st: authSt,
         entry,
         authKey,
-        signal,
         ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
         ...(args.expectedTargetKey
           ? { expectedTargetKey: args.expectedTargetKey }
           : {}),
+        assertWriteStillAllowed: () =>
+          assertOrdinaryRewrapAdmissionOpen({
+            remote,
+            state,
+            st: authSt,
+            keys,
+            authKey,
+            ...(signal ? { signal } : {}),
+          }),
+        ...(signal ? { signal } : {}),
       });
-      return finalizeUnlock(
-        state,
-        {
-          ...st,
-          keyVersion: nextKeyVersion,
-          crypto: nextCrypto,
-          opId: entry.opId,
-          entries: [...st.entries, entry],
-          effectiveWrapSha256: await effectiveWrapSha256(
-            st.vaultId,
-            nextKeyVersion,
-            nextCrypto,
-            st.recoveryWrap
-          ),
-        },
-        sk,
-        keys,
-        authKey,
-        signal
-      );
-    }
-  );
+      return { value: confirmed, postSt: confirmed };
+    },
+  });
+  return { session: out.session, effective: out.effective };
 }

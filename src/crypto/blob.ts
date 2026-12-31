@@ -2,7 +2,7 @@ import { parse } from "valibot";
 import { runBatch } from "../core/concurrency";
 import { BlobRef, CHUNK_SIZE, ChunkManifest } from "../core/schema";
 import { type Bytes, decode, random, sha256, utf8 } from "./bytes";
-import { nonce, open, seal } from "./envelope";
+import { aadVaultId, nonce, open, seal } from "./envelope";
 import { base64, from64, type Keys } from "./keys";
 
 export type StoredObject = { blobId: string; bytes: Bytes };
@@ -20,8 +20,10 @@ export async function packFile(
   source: Bytes,
   draft: FileDraft,
   emit: (obj: StoredObject) => Promise<void>,
-  width: 2 | 4 = 4
+  width: 2 | 4 = 4,
+  epochId?: string
 ): Promise<BlobRef> {
+  const aid = epochId ? aadVaultId(id, epochId) : id;
   const data = source;
   const plainSize = data.length;
   const { fileSeedBase64, plainSha256: expected } = draft;
@@ -37,20 +39,21 @@ export async function packFile(
   if (plainSize <= CHUNK_SIZE) {
     const bytes = await seal(
       keys.contentKey,
-      id,
+      aid,
       { type: 1 },
       data,
-      await nonce(seed, id, "single")
+      await nonce(seed, aid, "single")
     );
     return {
       kind: "single",
       plainSize,
       plainSha256,
       cipherSize: bytes.length,
+      ...(epochId ? { epochId } : {}),
       blobId: await store(bytes),
     };
   }
-  const manifestNonce = await nonce(seed, id, "manifest");
+  const manifestNonce = await nonce(seed, aid, "manifest");
   const total = Math.ceil(plainSize / CHUNK_SIZE);
   const chunks: ChunkManifest["chunks"] = [];
   for (let start = 0; start < total; start += width) {
@@ -65,10 +68,10 @@ export async function packFile(
           );
           const bytes = await seal(
             keys.contentKey,
-            id,
+            aid,
             { type: 2, manifestNonce, index, total },
             part,
-            await nonce(seed, id, index)
+            await nonce(seed, aid, index)
           );
           return {
             index,
@@ -93,7 +96,7 @@ export async function packFile(
   };
   const bytes = await seal(
     keys.metaKey,
-    id,
+    aid,
     { type: 3 },
     utf8(JSON.stringify(manifest)),
     manifestNonce
@@ -103,6 +106,7 @@ export async function packFile(
     manifestBlobId: await store(bytes),
     plainSize,
     plainSha256,
+    ...(epochId ? { epochId } : {}),
     chunkSize: CHUNK_SIZE,
     chunkCount: total,
   };
@@ -113,9 +117,14 @@ export async function unpackFile(
   id: string,
   input: BlobRef,
   read: (hash: string) => Promise<Bytes>,
-  width: 2 | 4 = 4
+  width: 2 | 4 = 4,
+  epochId?: string
 ) {
   const ref = parse(BlobRef, input);
+  if ((ref.epochId ?? undefined) !== (epochId ?? undefined))
+    throw new Error("Blob epoch mismatch");
+  const nsEpoch = epochId ?? ref.epochId;
+  const aid = nsEpoch ? aadVaultId(id, nsEpoch) : id;
   async function checked(hash: string, size?: number) {
     const bytes = await read(hash);
     if (
@@ -129,7 +138,7 @@ export async function unpackFile(
   if (ref.kind === "single") {
     data = await open(
       keys.contentKey,
-      id,
+      aid,
       { type: 1 },
       await checked(ref.blobId, ref.cipherSize)
     );
@@ -137,7 +146,7 @@ export async function unpackFile(
     const bytes = await checked(ref.manifestBlobId);
     const manifest = parse(
       ChunkManifest,
-      JSON.parse(decode(await open(keys.metaKey, id, { type: 3 }, bytes)))
+      JSON.parse(decode(await open(keys.metaKey, aid, { type: 3 }, bytes)))
     );
     if (
       manifest.plainSha256 !== ref.plainSha256 ||
@@ -152,7 +161,7 @@ export async function unpackFile(
         manifest.chunks.slice(start, start + width).map(async (c) => {
           const part = await open(
             keys.contentKey,
-            id,
+            aid,
             { type: 2, manifestNonce, index: c.index, total: ref.chunkCount },
             await checked(c.blobId, c.cipherSize)
           );
