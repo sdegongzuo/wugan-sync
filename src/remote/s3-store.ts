@@ -8,6 +8,7 @@ import { type Config, sign, validPath } from "./sign";
 import {
   type AppendResult,
   type BucketVersioning,
+  type BucketVersioningProbe,
   checkAbort,
   type Options,
   type PutOptions,
@@ -52,9 +53,9 @@ function info(key: string, response: Response, size?: number): RemoteObject {
   };
 }
 export class S3Store implements RemoteStore {
-  async bucketVersioning(
+  async probeBucketVersioning(
     signal?: AbortSignal
-  ): Promise<BucketVersioning | undefined> {
+  ): Promise<BucketVersioningProbe | undefined> {
     if (this.config.provider !== "oss") return;
     try {
       const response = await this.request("GET", "", {
@@ -64,9 +65,10 @@ export class S3Store implements RemoteStore {
       });
       const root = xml(response).VersioningConfiguration;
       if (!isRecord(root))
-        return typeof root === "string" && !root.trim()
-          ? "disabled"
-          : "unknown";
+        return {
+          state:
+            typeof root === "string" && !root.trim() ? "disabled" : "unknown",
+        };
       if (
         Object.keys(root).some(
           (key) =>
@@ -78,19 +80,34 @@ export class S3Store implements RemoteStore {
             )
         )
       )
-        return "unknown";
+        return { state: "unknown" };
       if (!("Status" in root))
-        return Object.keys(root).length ? "unknown" : "disabled";
+        return { state: Object.keys(root).length ? "unknown" : "disabled" };
       const status = xmlText(root.Status)?.trim();
-      return status === "Enabled"
-        ? "enabled"
-        : status === "Suspended"
-          ? "suspended"
-          : "unknown";
-    } catch {
+      return {
+        state:
+          status === "Enabled"
+            ? "enabled"
+            : status === "Suspended"
+              ? "suspended"
+              : "unknown",
+      };
+    } catch (err) {
       checkAbort(signal);
-      return "unknown";
+      if (err instanceof RemoteError) {
+        return {
+          state: "unknown",
+          ...(err.code ? { errorCode: err.code } : {}),
+          httpStatus: err.status,
+        };
+      }
+      return { state: "unknown" };
     }
+  }
+  async bucketVersioning(
+    signal?: AbortSignal
+  ): Promise<BucketVersioning | undefined> {
+    return (await this.probeBucketVersioning(signal))?.state;
   }
   get supportsPutIfMatch() {
     return this.config.provider !== "oss";

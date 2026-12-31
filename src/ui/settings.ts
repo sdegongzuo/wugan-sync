@@ -470,6 +470,7 @@ export interface Actions {
   clearIsolationBlock: () => Promise<void>;
   resetLocalIndex: () => Promise<void>;
   exportDiagnostics?: () => string;
+  openDiagnosticReport?: () => void;
   unbindRemote: () => Promise<void>;
   desktop: boolean;
   statusSummary: () => string;
@@ -1517,6 +1518,13 @@ export class SettingsTab extends PluginSettingTab {
       "确认解绑当前远端仓库？将清除本机保存的仓库标识、加密子密钥和已存云存储凭据并停止同步；本地笔记与云端数据不会删除。若存在未解决冲突或未完成的恢复事务，本操作会被拒绝以保护仅存于冲突记录中的版本。",
       this.actions.unbindRemote
     );
+    if (this.actions.openDiagnosticReport) {
+      const openDiag = this.actions.openDiagnosticReport;
+      const viewDiagBtn = details.createEl("button", {
+        text: "查看诊断与预检报告",
+      });
+      viewDiagBtn.addEventListener("click", () => openDiag());
+    }
     if (this.actions.exportDiagnostics) {
       const exportDiag = this.actions.exportDiagnostics;
       const diagBtn = details.createEl("button", {

@@ -424,3 +424,146 @@ button.wugan-log-change-path:hover {
   color: var(--text-muted);
   padding: 4px 0;
 }
+.wugan-diag-privacy {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  margin-bottom: 10px;
+}
+.wugan-diag-warning {
+  font-size: var(--font-ui-small);
+  color: var(--text-warning);
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--text-warning);
+  margin-bottom: 10px;
+}
+.wugan-diag-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.wugan-diag-actions button {
+  min-height: 36px;
+  width: 100%;
+}
+.wugan-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.wugan-diag-card {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+.wugan-diag-card-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.wugan-diag-card-value {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  word-break: break-word;
+}
+.wugan-diag-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.wugan-diag-cap {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: var(--font-ui-smaller);
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+.wugan-diag-cap-name {
+  color: var(--text-muted);
+}
+.wugan-diag-cap-val {
+  font-weight: 600;
+}
+.wugan-diag-advice {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  font-size: var(--font-ui-small);
+  margin-bottom: 10px;
+}
+.wugan-diag-advice p {
+  margin: 0 0 4px;
+}
+.wugan-diag-advice p:last-child {
+  margin-bottom: 0;
+}
+.wugan-diag-errors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.wugan-diag-error-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-warning);
+}
+.wugan-diag-events {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  margin-bottom: 10px;
+}
+.wugan-diag-event {
+  padding: 6px 10px;
+  font-size: var(--font-ui-smaller);
+  border-bottom: 1px solid var(--background-modifier-border);
+  word-break: break-word;
+}
+.wugan-diag-event:last-child {
+  border-bottom: 0;
+}
+.wugan-diag-empty {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+.wugan-diag-preview-wrap > summary {
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  padding: 4px 0;
+}
+.wugan-diag-preview {
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+@media (max-width: 600px) {
+  .wugan-diag-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wugan-diag-actions {
+    grid-template-columns: 1fr;
+  }
+}

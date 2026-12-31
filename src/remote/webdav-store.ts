@@ -118,8 +118,12 @@ export class WebDavStore implements RemoteStore {
           r.status < 200 ||
           r.status >= 300 ||
           (r.status === 207 && method !== "PROPFIND")
-        )
-          throw new RemoteError(r.status);
+        ) {
+          const errorHeaders = Object.fromEntries(
+            new Headers(r.headers).entries()
+          );
+          throw new RemoteError(r.status, "", errorHeaders);
+        }
         return r;
       },
       signal,

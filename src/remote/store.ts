@@ -5,6 +5,11 @@ export type RemoteObject = {
   modifiedAtMs: number;
 };
 export type BucketVersioning = "enabled" | "suspended" | "disabled" | "unknown";
+export type BucketVersioningProbe = {
+  state: BucketVersioning;
+  errorCode?: string;
+  httpStatus?: number;
+};
 export type Download = RemoteObject & { body: ArrayBuffer };
 export type Options = { signal?: AbortSignal };
 export type PutOptions = Options & {
@@ -42,6 +47,9 @@ export interface RemoteStore {
   bucketVersioning?(
     signal?: AbortSignal
   ): Promise<BucketVersioning | undefined>;
+  probeBucketVersioning?(
+    signal?: AbortSignal
+  ): Promise<BucketVersioningProbe | undefined>;
   list(
     prefix: string,
     options?: Options & { startAfter?: string; maxKeys?: number }

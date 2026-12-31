@@ -11,9 +11,9 @@
 ## 一、本分支已完成（备查）
 
 - **审计修复**：纪元命名空间历史列表（`src/sync/history.ts`）、结构化文本禁止拼接冲突（`src/sync/conflicts.ts`、`src/ui/conflict-modal.ts`）、离线导出工具增强与原子落盘（`tools/export.ts`、`tools/export-cli.mjs`）、`Scheduler.now()` 重放等待、`snapshot-manager` 缓存复用、`StateStore` `rowsByFoldPath` 索引、`apply.ts` 消除线性扫描、出站首传哈希复用、`vault-adapter.ts` `toArrayBuffer` 零拷贝、WebDAV 并发车道拆分（桌面 4 / 移动 2，小文件 16）。
-- **可支持性与诊断**：零遥测有界匿名诊断日志（`src/core/diagnostics.ts`，复用 `meta` 表保持 5 张 IDB 表）与设置页「复制匿名诊断摘要」；深度只读探测 `probeTarget()`（时钟偏差、条件写/`AppendObject`/版本控制能力，零远端写入）。
+- **可支持性与诊断**：零遥测有界匿名诊断日志（`src/core/diagnostics.ts`，复用 `meta` 表保持 5 张 IDB 表；含 `summary` 健康聚合、纯文本脱敏摘要与导出前泄漏自检）、可视化「匿名诊断与只读预检」弹窗（`src/ui/diagnostic-report-modal.ts`，支持复制 JSON/文字摘要、桌面下载/移动分享、重新只读预检与二次确认清空）以及非抛出深度只读预检 `diagnoseTarget()`（保留部分能力结果、错误响应 `Date` 时钟偏差、OSS `probeBucketVersioning` 403 区分与修复建议，严格零远端写入/删除）。
 - **跨端加密二维码配对**：桌面端与手机端均支持「生成配对二维码」与「扫码导入配对」（`src/ui/qr-pairing.ts`、`src/ui/qr-pairing-modal.ts`、`src/ui/settings.ts`），复用 `config-transfer.ts` 的 PBKDF2-SHA256（600k）+ AES-GCM 加密，支持摄像头实时扫码、选择图片/系统拍照、粘贴配对文本三种方式，关闭弹窗时自动释放摄像头轨；不含同步口令、2SKD Secret Key、`deviceId` 与本地子密钥。
-- **回归测试补强**：`tests/audit-fixes.test.ts`、`tests/supportability.test.ts`、`tests/fault-injection.test.ts`、`tests/conflict-modal.test.ts`、`tests/audit-gaps.test.ts`、`tests/qr-pairing.test.ts`。
+- **回归测试补强**：`tests/audit-fixes.test.ts`、`tests/supportability.test.ts`、`tests/fault-injection.test.ts`（覆盖分片中断/清单 PUT 失败/本地变更恢复、`apply` 写盘/删除/重命名/部分批次中断、WebDAV 408/429/401/403/412/502/503/畸形 XML/缺 `href`）、`tests/diagnostic-report-modal.test.ts`、`tests/conflict-modal.test.ts`、`tests/audit-gaps.test.ts`、`tests/qr-pairing.test.ts`。
 
 ---
 
@@ -46,7 +46,7 @@
 
 - 更新 `README.md` 与使用说明：
   - 跨端加密二维码配对流程（桌面↔手机、手机↔手机、桌面↔桌面，以及 2SKD 仓库仍需输入同步口令与 Secret Key 的说明）。
-  - 匿名诊断摘要导出按钮说明。
+  - 匿名诊断与只读预检弹窗及脱敏报告导出说明。
   - `dist/export.mjs` 新增参数（`--verify-only`、`--include-config`、`--config-dir`）与原子导出说明。
   - 补齐 `docs/feature-backlog.md` 中 `#04` 与 `#24` 的实现状态。
 

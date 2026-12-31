@@ -3,6 +3,9 @@ import { parse } from "valibot";
 import {
   type DiagnosticEvent,
   DiagnosticLog,
+  type DiagnosticStage,
+  type DiagnosticSummaryExport,
+  type DiagnosticVaultMode,
   exportDiagnosticSummary,
 } from "../core/diagnostics";
 import { normalizeSyncPath } from "../core/path";
@@ -38,8 +41,9 @@ import {
 } from "../sync/conflicts";
 import {
   captureDateHeader,
+  diagnoseTarget,
   inspectTarget,
-  probeTarget,
+  type TargetDiagnosticReport,
 } from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
 import {
@@ -121,6 +125,7 @@ import {
 import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
+import { DiagnosticReportModal } from "./diagnostic-report-modal";
 import { composeDiagnostics } from "./diagnostics";
 import {
   EpochCardDisplayModal,
@@ -275,6 +280,8 @@ export class Controller implements Actions {
   private lastSync?: { atMs: number; pushed: number; pulled: number };
   private log = new ActivityLog();
   private diagLog = new DiagnosticLog();
+  private diagCleared = false;
+  private lastProbeReport?: TargetDiagnosticReport;
   private logPersist: Promise<void> = Promise.resolve();
   private deduper = new NoticeDeduper(60_000);
   private devices = new Map<string, DeviceInfo>();
@@ -340,15 +347,61 @@ export class Controller implements Actions {
     });
     this.persistDiagnostics();
   }
-  exportDiagnostics = () =>
-    JSON.stringify(
-      exportDiagnosticSummary(this.diagLog.snapshot(), {
-        platform: this.desktop ? "desktop" : "mobile",
-        provider: this.settings.provider,
-      }),
-      null,
-      2
-    );
+  private vaultMode(): DiagnosticVaultMode {
+    const pv = this.engine?.session.protocolVersion;
+    if (pv === 2) return "v2";
+    if (pv === 1) return "v1";
+    return "unknown";
+  }
+  private appVersion(): string | undefined {
+    const v = (this.plugin as { manifest?: { version?: unknown } }).manifest
+      ?.version;
+    return typeof v === "string" ? v : undefined;
+  }
+  getDiagnosticReport = (): DiagnosticSummaryExport =>
+    exportDiagnosticSummary(this.diagLog.snapshot(), {
+      platform: this.desktop ? "desktop" : "mobile",
+      provider: this.settings.provider,
+      appVersion: this.appVersion(),
+      vaultMode: this.vaultMode(),
+    });
+  getLastProbeReport = () => this.lastProbeReport;
+  clearDiagnostics = async () => {
+    this.diagCleared = true;
+    this.diagLog.clear();
+    this.lastProbeReport = undefined;
+    this.persistDiagnostics();
+    await this.logPersist;
+  };
+  openDiagnosticReport = () => {
+    new DiagnosticReportModal(this.plugin.app, {
+      getReport: this.getDiagnosticReport,
+      getLastProbe: this.getLastProbeReport,
+      runProbe: async () => {
+        await this.testConnection(this.settings, this.credentials);
+        return (
+          this.lastProbeReport ?? {
+            status: "error",
+            durationMs: 0,
+            clockSkewWarning: false,
+            capabilities: {
+              list: "error",
+              head: "not-needed",
+              putIfMatch: this.settings.provider !== "oss",
+              appendObject: this.settings.provider === "oss",
+              versioning: "not-applicable",
+            },
+            errorCode: "unknown",
+            warnings: [],
+            advice: ["请先在设置中填写并保存连接配置。"],
+          }
+        );
+      },
+      clearDiagnostics: this.clearDiagnostics,
+      mobile: !this.desktop,
+    }).open();
+  };
+  exportDiagnostics = () => JSON.stringify(this.getDiagnosticReport(), null, 2);
   subscribeStatus(listener: () => void) {
     this.statusListeners.add(listener);
     return () => {
@@ -437,7 +490,7 @@ export class Controller implements Actions {
     } catch {}
     try {
       const savedDiag = await this.state.getDiagnosticLog();
-      if (savedDiag.length) this.diagLog.load(savedDiag);
+      if (savedDiag.length && !this.diagCleared) this.diagLog.load(savedDiag);
     } catch {}
     try {
       this.lastSync = await this.state.getLastSync();
@@ -669,6 +722,7 @@ export class Controller implements Actions {
         const durationMs = Math.max(0, Date.now() - startedAt);
         this.recordDiagnostic({
           kind: "sync-ok",
+          stage: "sync",
           durationMs,
           pushed: summary.pushed,
           pulled: summary.pulled,
@@ -678,6 +732,7 @@ export class Controller implements Actions {
         if (summary.conflicts.length)
           this.recordDiagnostic({
             kind: "conflict",
+            stage: "conflict",
             conflictCount: summary.conflicts.length,
           });
         this.syncingText = undefined;
@@ -936,7 +991,7 @@ export class Controller implements Actions {
       throw new Error("当前会话与恢复目标仓库不一致，拒绝口令恢复");
     return this.checkOssKeyWritePolicy(remote, targetKey, signal);
   }
-  private failed(e: unknown, manual = false) {
+  private failed(e: unknown, manual = false, stage?: DiagnosticStage) {
     const c = classifyError(e);
     this.syncingText = undefined;
     if (c.code === "editor-busy") {
@@ -958,6 +1013,7 @@ export class Controller implements Actions {
     const rawStatus = (e as { status?: unknown } | null)?.status;
     this.recordDiagnostic({
       kind: "sync-fail",
+      stage: stage ?? "sync",
       errorCode: c.code,
       ...(typeof rawStatus === "number" &&
       Number.isInteger(rawStatus) &&
@@ -1657,43 +1713,106 @@ export class Controller implements Actions {
   }
   async testConnection(settings: Settings, credentials: Credentials) {
     let serverDateMs: number | undefined;
-    const remote = this.store(settings, credentials, async (req) => {
-      const response = await requestUrl(req);
-      const dateHeader = captureDateHeader(response.headers);
+    const recordDate = (headers: Record<string, string> | undefined) => {
+      const dateHeader = captureDateHeader(headers);
       if (dateHeader) {
         const parsed = Date.parse(dateHeader);
         if (Number.isFinite(parsed)) serverDateMs = parsed;
       }
-      return response;
-    });
+    };
+    let remote: RemoteStore;
+    try {
+      remote = this.store(settings, credentials, async (req) => {
+        try {
+          const response = await requestUrl(req);
+          recordDate(response.headers);
+          return response;
+        } catch (reqErr) {
+          recordDate(
+            (reqErr as { headers?: Record<string, string> } | null)?.headers
+          );
+          throw reqErr;
+        }
+      });
+    } catch (err) {
+      this.lastProbeReport = {
+        status: "error",
+        durationMs: 0,
+        clockSkewWarning: false,
+        capabilities: {
+          list: "error",
+          head: "not-needed",
+          putIfMatch: settings.provider !== "oss",
+          appendObject: settings.provider === "oss",
+          versioning: "not-applicable",
+        },
+        errorCode: "invalid-config",
+        warnings: [],
+        advice: [
+          "请检查服务地址（需 https://、不含桶名和路径）、区域、存储桶与凭据。",
+        ],
+      };
+      this.recordDiagnostic({
+        kind: "probe",
+        stage: "probe",
+        provider: settings.provider,
+        errorCode: "invalid-config",
+        capabilities: this.lastProbeReport.capabilities,
+      });
+      return { ok: false, message: connectionError(err) };
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 15_000);
     try {
-      const report = await probeTarget(remote, {
+      const report = await diagnoseTarget(remote, {
         signal: controller.signal,
         serverDateMs,
       });
+      this.lastProbeReport = report;
       this.recordDiagnostic({
         kind: "probe",
+        stage: "probe",
         provider: settings.provider,
-        remoteState: report.target,
+        durationMs: report.durationMs,
+        ...(report.target ? { remoteState: report.target } : {}),
         ...(report.versioning !== undefined
           ? { versioning: report.versioning }
           : {}),
         ...(report.clockSkewMs !== undefined
           ? { clockSkewMs: report.clockSkewMs }
           : {}),
+        capabilities: report.capabilities,
+        ...(report.errorCode ? { errorCode: report.errorCode } : {}),
+        ...(report.httpStatus !== undefined
+          ? { httpStatus: report.httpStatus }
+          : {}),
       });
-      const state = report.target;
-      const versioning = report.versioning;
       const skewNotice =
         report.clockSkewWarning && report.clockSkewMs !== undefined
-          ? ` 本机时间与服务器偏差约 ${Math.round(Math.abs(report.clockSkewMs) / 60_000)} 分钟，建议校准系统时间。`
+          ? ` 本机时间与服务器偏差约 ${Math.max(1, Math.round(Math.abs(report.clockSkewMs) / 60_000))} 分钟，建议校准系统时间。`
           : "";
+      const adviceNotice = report.advice.length
+        ? ` 建议：${report.advice.join(" ")}`
+        : "";
+      if (report.status === "error") {
+        if (controller.signal.aborted) {
+          return {
+            ok: false,
+            message: `连接测试超时（15 秒），请检查网络或服务地址${skewNotice}`,
+          };
+        }
+        return {
+          ok: false,
+          message: `连接检查失败（${report.errorCode ?? "unknown"}${report.httpStatus ? ` · ${report.httpStatus}` : ""}）${skewNotice}${adviceNotice}`,
+        };
+      }
+      const state = report.target;
+      const versioning = report.versioning;
       const versionNotice =
         versioning === "unknown"
           ? " 未能核实 OSS 版本控制状态，请在控制台核实。"
           : "";
+      const capSummary = ` 能力：list=${report.capabilities.list}, head=${report.capabilities.head}, If-Match=${report.capabilities.putIfMatch ? "支持" : "不支持"}${report.capabilities.appendObject ? ", AppendObject=支持" : ""}。`;
       if (versioning === "enabled" || versioning === "suspended")
         return {
           ok: false,
@@ -1702,7 +1821,7 @@ export class Controller implements Actions {
       if (state === "existing")
         return {
           ok: true,
-          message: `连接成功：已找到现有仓库，输入同步口令即可解锁${versionNotice}${skewNotice}`,
+          message: `连接成功：已找到现有仓库，输入同步口令即可解锁${versionNotice}${skewNotice}${capSummary}`,
         };
       if (state === "unrelated")
         return {
@@ -1712,40 +1831,16 @@ export class Controller implements Actions {
       if (versioning === "unknown")
         return {
           ok: false,
-          message: `已连接到 OSS，但未能核实桶版本控制状态，无法确认防覆盖保护有效。首次创建仓库需要 oss:GetBucketVersioning 权限，或在 OSS 控制台确认版本控制未开启后重试${skewNotice}`,
+          message: `已连接到 OSS，但未能核实桶版本控制状态，无法确认防覆盖保护有效。首次创建仓库需要 oss:GetBucketVersioning 权限，或在 OSS 控制台确认版本控制未开启后重试${skewNotice}${capSummary}${adviceNotice}`,
         };
       return {
         ok: true,
         message:
           "连接成功：远端为空，首次解锁将创建新仓库（需后端支持条件创建 If-None-Match / x-oss-forbid-overwrite）" +
           versionNotice +
-          skewNotice,
+          skewNotice +
+          capSummary,
       };
-    } catch (err) {
-      if (controller.signal.aborted) {
-        this.recordDiagnostic({
-          kind: "probe",
-          provider: settings.provider,
-          errorCode: "timeout",
-        });
-        return {
-          ok: false,
-          message: "连接测试超时（15 秒），请检查网络或服务地址",
-        };
-      }
-      const rawStatus = (err as { status?: unknown } | null)?.status;
-      this.recordDiagnostic({
-        kind: "probe",
-        provider: settings.provider,
-        errorCode: classifyError(err).code,
-        ...(typeof rawStatus === "number" &&
-        Number.isInteger(rawStatus) &&
-        rawStatus >= 100 &&
-        rawStatus <= 599
-          ? { httpStatus: rawStatus }
-          : {}),
-      });
-      return { ok: false, message: connectionError(err) };
     } finally {
       window.clearTimeout(timer);
     }
@@ -1960,6 +2055,24 @@ export class Controller implements Actions {
             this.assertEpochOwnerLive(owner, enableGen)
           );
       }
+    } catch (err) {
+      const c = classifyError(err);
+      if (c.code !== "aborted") {
+        const rawStatus = (err as { status?: unknown } | null)?.status;
+        this.recordDiagnostic({
+          kind: "sync-fail",
+          stage: "unlock",
+          provider: settings.provider,
+          errorCode: c.code,
+          ...(typeof rawStatus === "number" &&
+          Number.isInteger(rawStatus) &&
+          rawStatus >= 100 &&
+          rawStatus <= 599
+            ? { httpStatus: rawStatus }
+            : {}),
+        });
+      }
+      throw err;
     } finally {
       if (this.manual === owner) this.manual = undefined;
     }
