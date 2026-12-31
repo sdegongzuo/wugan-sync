@@ -73,7 +73,7 @@ async function migrateDevice(
         ...(retired ? { status: "retired" as const } : {}),
       });
       try {
-        await appendHeadLog(
+        const outcome = await appendHeadLog(
           e,
           deviceId,
           {
@@ -84,22 +84,18 @@ async function migrateDevice(
           },
           { signal, allowCreate: false }
         );
+        if (outcome.status === "conflict") {
+          if (outcome.tail && outcome.tail.head.latestSeq >= candidate) return;
+          continue;
+        }
         return;
       } catch (err) {
         if (isLeading(err)) continue;
         throw err;
       }
     }
-    if (!legacyHead && !localSeq) return;
-    const base =
-      legacyHead ??
-      parse(DeviceHead, {
-        formatVersion: 1,
-        deviceId,
-        latestSeq: localSeq,
-        minRetainedSeq: 1,
-        updatedAtMs: Date.now(),
-      });
+    if (!legacyHead) return;
+    const base = legacyHead;
     const candidate = Math.max(base.latestSeq, localSeq);
     await verifyCommits(e, deviceId, base.latestSeq, candidate, signal);
     const head = parse(DeviceHead, {
@@ -107,7 +103,7 @@ async function migrateDevice(
       latestSeq: candidate,
     });
     try {
-      await appendHeadLog(
+      const outcome = await appendHeadLog(
         e,
         deviceId,
         {
@@ -118,6 +114,10 @@ async function migrateDevice(
         },
         { signal, allowCreate: true }
       );
+      if (outcome.status === "conflict") {
+        if (outcome.tail && outcome.tail.head.latestSeq >= candidate) return;
+        continue;
+      }
       return;
     } catch (err) {
       if (isLeading(err)) continue;
@@ -143,7 +143,6 @@ export async function ensureOssHeadLogMigrated(
   }
   const ids = new Set<string>();
   for (const ref of refs) ids.add(ref.deviceId);
-  for (const [id, seq] of Object.entries(localSeen)) if (seq > 0) ids.add(id);
   for (const id of ids) {
     if (Reflect.has(Object.prototype, id)) continue;
     await migrateDevice(

@@ -16,7 +16,12 @@ import {
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
 import type { ScopeSkipped, StateStore } from "../local/state-store";
-import { checkAbort, RemoteError, type RemoteStore } from "../remote/store";
+import {
+  checkAbort,
+  isAppendPositionConflict,
+  RemoteError,
+  type RemoteStore,
+} from "../remote/store";
 import { applyCommit, type PullReport } from "./apply";
 import {
   type BulkGuard,
@@ -138,7 +143,7 @@ export class SyncEngine {
     await ensureOssHeadLogMigrated(this, signal);
   }
   private headLegacy(readOnly: boolean): HeadLegacyMode {
-    return readOnly && supportsHeadLog(this.remote) ? "when-empty" : "none";
+    return readOnly && supportsHeadLog(this.remote) ? "missing" : "none";
   }
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
@@ -970,7 +975,7 @@ export class SyncEngine {
               err.message === "远端 Head 领先于 Outbox（同一设备存在并发实例）"
             )
               return { restart: true };
-            if (err instanceof RemoteError && [409, 412].includes(err.status)) {
+            if (isAppendPositionConflict(err)) {
               attempt++;
               continue;
             }

@@ -11,7 +11,12 @@ import {
 import { createFileDraft, packFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
-import { checkAbort, delay, RemoteError } from "../remote/store";
+import {
+  checkAbort,
+  delay,
+  isAppendPositionConflict,
+  RemoteError,
+} from "../remote/store";
 import { readDeviceRetirement, readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import {
@@ -741,8 +746,7 @@ async function advance(
         );
       } catch (err) {
         if (signal?.aborted) throw err;
-        if (err instanceof RemoteError && [409, 412].includes(err.status))
-          continue;
+        if (isAppendPositionConflict(err)) continue;
         throw err;
       }
       if (outcome.status === "conflict") {

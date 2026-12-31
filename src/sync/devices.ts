@@ -282,7 +282,7 @@ export async function listDevices(
   };
   const headRefs = await listHeadRefs(e, {
     signal,
-    legacy: "when-empty",
+    legacy: "missing",
   });
   for (const ref of headRefs) {
     try {

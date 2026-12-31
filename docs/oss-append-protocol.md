@@ -81,8 +81,8 @@ interface OssVaultMetaLogEntry {
 
 ### 3.3 只读降级与旧仓库
 
-- 正常可写迁移完成后只读 `heads-log/`，忽略旧 `heads/`。
-- 在只读模式（版本控制门禁等）或独立只读导出工具中：若 `heads-log/` 为空，回退读取旧 `heads/*.json`；旧仓库迁移前仍可只读查看/导出。
+- 正常可写迁移完成后只读 `heads-log/`（`legacy: "none"`），忽略旧 `heads/`。
+- 在只读模式（版本控制门禁等）、独立只读导出工具与设备/GC 预览读取中，使用按设备合并回退（`legacy: "missing"`）：已有 `heads-log` 日志的设备只读新日志，尚无新日志的设备回退读取其旧 `heads/<id>.json`。旧库未迁移可只读，部分迁移中途也不会漏掉尚未迁移设备的旧 Head；已迁移设备仍忽略旧客户端对 `heads/` 的迟到写入。
 - 正常可写同步在首次操作前自动完成迁移（见第 5 节），之后旧 Head 即使被旧客户端写入也不影响新客户端。
 
 ## 4. 写入与发布算法
@@ -92,7 +92,7 @@ interface OssVaultMetaLogEntry {
 - 请求：`POST /<key>?append&position=N`，`append` 与 `position` 均参与 OSS V4 签名。
 - 同一 position 至多一个并发请求成功；其余返回 `409 PositionNotEqualToLength`，可带 `x-oss-next-append-position`。`position=0` 对非空对象等价于原子 `createOnly`；已有 Normal 对象返回 `ObjectNotAppendable`。
 - 写入请求归入 unsafe-write：仅 `429/503` 自动重试；`408/500/502/504/网络错误` 绝不自动重放。`4xx/5xx` 不计费。
-- `200` 返回 `ETag` 与 `x-oss-next-append-position`；若缺失 `next-position`，按 `position + body.byteLength` 兜底必要时 `head(key)` 复核；`ETag` 缺失则 `head` 补齐。
+- `200` 返回 `ETag` 与 `x-oss-next-append-position`；若缺失 `x-oss-next-append-position`，适配层返回 `nextAppendPosition: undefined`（**不得用 HEAD 的对象总长度冒充本次追加结束位置**，并发追加会使总长度偏大）；`ETag` 缺失则 `head` 补齐。写入方始终以 `getRange(key, position)` 回读 `[position, position + byteLength)` 的实际字节比对确认写入内容，而非只比长度。
 - 每次发布后按需回读尾部确认最新记录与 `DeviceHead`，再推进 Outbox/本地 `seen`。
 
 ### 4.2 发布与分代轮转
@@ -102,7 +102,8 @@ interface OssVaultMetaLogEntry {
    - 若远端 `latestSeq === seq`：按幂等成功采纳，不重复追加。
    - 若远端 `latestSeq > seq`：报错“远端 Head 领先于 Outbox”，不重写。
    - 若最新分代对象大小 `>= 4 MiB`：切换到 `gen + 1`、`position = 0`；否则在当前分代 `position = size` 追加。
-3. 追加记录 `kind: "publish"`，带 `opId`。若 `409`：先读该设备最新记录，再分情况：
+   - **追加计划与真实日志尾绑定**：`appendHeadLog` 在每次尝试前用 `getRange` 实读当前最大分代的真实尾行，确认末行以 `\n` 结尾，并以该末行的真实结束字节偏移作为本次 `position`（禁止直接把 List 返回的 `size` 当作追加位置后盲目写旧 entry）；同时相对真实尾行校验 `latestSeq`、`minRetainedSeq`、`retired` 非降级：尾行 `latestSeq === seq` 返回 conflict 幂等采纳，尾行 `latestSeq > seq` 报“远端 Head 领先于 Outbox”，仅尾行 `latestSeq < seq` 才执行追加。并发场景下迟到或旧内容请求只会因 position CAS 失败或尾行检查被拒绝，不会在新 position 写入较低 seq 形成 `1 → 3 → 2`。
+3. 追加记录 `kind: "publish"`，带 `opId`。若 `409`（仅限 `PositionNotEqualToLength` 或无 code 的 409；`ObjectNotAppendable`/`FileAlreadyExists`/其他 4xx 立即报错，412 不属于 AppendObject 位置竞争）：下一轮重新 List 并实读该设备最新尾行再分情况：
    - 尾部 `latestSeq === seq`：上次超时已落地或同 seq 幂等，采纳；
    - 尾部 `latestSeq < seq`：刷新 position/选择分代后重试（最多 8 次）；
    - 尾部 `latestSeq > seq`：同 `deviceId` 双实例分叉，立即报错中止。
@@ -129,7 +130,7 @@ interface OssVaultMetaLogEntry {
 ### 5.2 种子化旧 Head
 
 1. List 旧 `wugan/heads/`，逐个读取并严格校验 `DeviceHead`；损坏或身份不一致则报错中止迁移。
-2. 对每个旧设备 `id` 计算候选 `candidateSeq = max(legacy.latestSeq, localSeen[id] ?? 0)`。
+2. 只迁移在 `heads/` 存在旧 Head 或已存在 `heads-log/` 日志的设备 `id`。**缺少旧 Head 且缺少新日志时，禁止仅凭本地 `seen` 重建该设备旧 Head**（本地 `seen` 可能来自已退休/已清理设备；此时从 `localSeq` 到 `localSeq` 的 `verifyCommits` 是空区间等于未验证）。对每个可迁移设备计算候选 `candidateSeq = max(legacy.latestSeq, localSeen[id] ?? 0)`。
 3. 若 `candidateSeq > legacy.latestSeq`，必须验证远端 `wugan/commits/<id>/<legacy.latestSeq+1 .. candidateSeq>.json.gz.enc` 连续存在；缺失则报错，不静默降级。
 4. 向 `heads-log/<id>.000001.ndjson?append&position=0` 追加首条记录：
    - `kind: "migrate"`
@@ -165,10 +166,11 @@ interface OssVaultMetaLogEntry {
 - `connect` / 解锁、`verifyRunningPassword`、改密、自愈时 vaultId 校验、只读导出统一走该函数；S3/R2/WebDAV 保持读 `vault.json`。
 - OSS 改密：生成随机 `opId`，按当前 position 追加 `keyVersion + 1` 的新 `VaultMeta`：
   - `200`：成功；
-  - `409 PositionNotEqualToLength`：其他设备已抢先改密，中止并提示重新解锁；
-  - 超时/5xx/网络未知：不盲重放，立即 GET `vault-meta.ndjson` 核验：尾行 `opId` 一致则成功；`keyVersion > 旧版本` 且 `opId` 不同则并发冲突；position 未变（或仍 404）则未落地可安全重试；无法核验则提示用新旧口令重新确认。
+  - `409 PositionNotEqualToLength`：其他设备已抢先改密，中止并提示重新解锁（`ObjectNotAppendable`/`FileAlreadyExists` 报对象不可追加错误，不当成并发改密；412 不属于追加位置竞争）；
+  - 超时/5xx/网络未知：不盲重放，立即 GET `vault-meta.ndjson` 核验：尾行 `opId` 一致则成功；`keyVersion > 旧版本` 且 `opId` 不同则并发冲突；**超时不取消已发出的 HTTP 请求，迟到成功仍可能占用原 position**，因此回读仍为旧版本时也必须报“原请求最终结果未知”，提示用户保留本次新旧两套口令、不要立即换另一新口令重试，稍后锁定并重新解锁验证哪套口令已生效（严禁提示“未写入可安全重试”）；无法回读核验同样报“无法确认远端改密结果”。
 - 旧 OSS 仓库无需迁移：首次改密前自然回退 `vault.json`；首次改密以 `position=0` 创建日志。
 - 旧客户端改密只写 `vault.json`，新客户端忽略其中的 crypto（只使用 vaultId）；因此仍要求全部设备升级后使用改密。
+- **安全边界（改密不是访问撤销）**：改密只重新包裹而不轮换 `vaultMasterKey`；OSS 的 `vault.json` 永不覆盖且 `vault-meta.ndjson` 只追加不清理，历史 `wrappedMasterKey` 永久保留在桶内。因此知道旧口令且能读取桶对象的人，可从任一历史行解包出同一个主密钥并解密新旧数据。改密只改变后续解锁所用的口令，不能撤销旧口令持有者或已解锁设备；口令泄露后唯一有效撤销方式是轮换 `vaultMasterKey` 并用新主密钥重加密/重建新仓库（v1 列为后续加固项）。
 
 ## 7. RemoteStore 扩展
 
@@ -181,7 +183,7 @@ interface RemoteError {
 
 interface AppendResult {
   etag: string;
-  nextAppendPosition: number;
+  nextAppendPosition: number | undefined; // 响应头缺失时为 undefined，由 getRange 回读字节核验
 }
 
 interface RangeGetResult {
@@ -228,7 +230,7 @@ interface RemoteStore {
 2. 超时实际成功：服务端已追加但客户端收到超时，不重放，下次同步/回读按 `opId`/`latestSeq` 幂等收敛，Outbox 清空且不重复行。
 3. 同 deviceId 双实例并发发布/同时轮转：只有一个成功，另一个识别分叉并报错，不静默覆盖。
 4. 旧库迁移：预置旧 `wugan/heads/{A,B,retired}.json`、commits/blobs/snapshots 与本地 seen/files/outbox；A 先升级、B 稍后、C 全新冷启动，验证自动种子、无重传、旧 Head 被压低时通过见证 commits 提升且不阻塞、最终三端收敛。
-5. 旧库只读：版本控制门禁触发只读时，`heads-log` 为空的旧库仍可拉取/导出；有日志后只读新日志。
+5. 旧库只读：版本控制门禁触发只读时，`heads-log` 为空的旧库仍可拉取/导出；部分迁移（部分设备有日志、部分仅有旧 Head）时按设备合并读取不漏设备；某设备有日志后忽略其旧 Head。
 6. Range 边界：跨多字节 UTF-8 截断的 4 KiB 尾部、206/200 回退、Content-Range 校验、损坏尾行 fail-closed、增量 offset 更新。
 7. 分代轮转（测试降低阈值）：跨 `000001 -> 000002` 无缝续传，旧分代迟到追加被所有读路径忽略。
 8. 并发改密：双设备同时首次改密（position=0）与二次改密（position=P），恰好一端成功一端 409；超时已落地按 opId 确认；新设备读取最新 keyVersion；旧 OSS 仓库首次改密无需迁移。

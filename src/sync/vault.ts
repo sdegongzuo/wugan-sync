@@ -5,6 +5,7 @@ import { createVault, type Keys, rekeyMasterKey, unlock } from "../crypto/keys";
 import {
   checkAbort,
   delay,
+  isAppendPositionConflict,
   RemoteError,
   type RemoteStore,
   withTimeout,
@@ -107,6 +108,10 @@ const unknownPasswordState = () =>
   new Error(
     "无法确认远端改密结果，请先锁定并重新解锁验证口令是否已生效（不会自动重放旧改密请求）"
   );
+const unchangedUncertainPasswordState = () =>
+  new Error(
+    "当前回读仍为旧口令，原请求最终结果未知：超时请求仍可能迟到写入并占用原位置，请保留本次使用的新旧两套口令，不要立即以另一新口令重试，稍后锁定并重新解锁验证口令状态（不会自动重放旧改密请求）"
+  );
 function concurrentPasswordError() {
   return new Error(
     "检测到其他设备刚修改了口令，请重新拉取并输入最新口令后重试"
@@ -154,14 +159,18 @@ export async function changeVaultPassword(
       );
     } catch (err) {
       if (signal?.aborted) throw err;
-      const conflict =
+      if (
         err instanceof RemoteError &&
-        (err.status === 409 || err.status === 412);
+        (err.code === "ObjectNotAppendable" || err.code === "FileAlreadyExists")
+      )
+        throw new Error("改密日志对象不可追加（可能被外部覆盖），已停止改密");
+      const conflict = isAppendPositionConflict(err);
       if (!conflict && !ambiguousWriteError(err)) throw err;
       let probed: EffectiveVaultMeta | null;
       try {
         probed = await readEffectiveVaultMetaOptional(remote, signal);
       } catch {
+        if (signal?.aborted) checkAbort(signal);
         if (conflict) throw concurrentPasswordError();
         throw unknownPasswordState();
       }
@@ -181,9 +190,7 @@ export async function changeVaultPassword(
         probed.keyVersion === current.keyVersion &&
         probed.lastOpId === current.lastOpId
       )
-        throw new Error(
-          "当前回读仍为旧口令，改密请求未写入远端，可重试（不会自动重放旧改密请求）"
-        );
+        throw unchangedUncertainPasswordState();
       throw unknownPasswordState();
     }
     return updated;

@@ -364,15 +364,16 @@ export class S3Store implements RemoteStore {
     const headers = new Headers(r.headers);
     const etag = headers.get("etag");
     const rawNext = headers.get("x-oss-next-append-position");
-    const next =
+    const parsedNext =
       rawNext !== null && /^\d+$/.test(rawNext) ? Number(rawNext) : undefined;
-    if (!etag || next === undefined) {
+    const next =
+      parsedNext !== undefined && Number.isSafeInteger(parsedNext)
+        ? parsedNext
+        : undefined;
+    if (!etag) {
       const head = await this.head(key, options.signal);
       if (!head) throw new Error("Missing appended object");
-      return {
-        etag: etag ?? head.etag,
-        nextAppendPosition: next ?? head.size,
-      };
+      return { etag: head.etag, nextAppendPosition: next };
     }
     return { etag, nextAppendPosition: next };
   }

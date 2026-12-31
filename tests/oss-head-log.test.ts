@@ -387,7 +387,7 @@ test("append accepts a concurrent promotion appended before readback", async () 
     remote.appendInterceptor = undefined;
     void remote.appendObject(
       args.key,
-      result.nextAppendPosition,
+      result.nextAppendPosition ?? 0,
       extra,
       "application/octet-stream"
     );
@@ -420,4 +420,189 @@ test("append retry policy does not replay timeouts but retries 409-free transien
   ).rejects.toThrow();
   expect(attempts).toBe(1);
   state.close();
+});
+
+test("stale seq plan after higher seq already landed never forms 1 -> 3 -> 2 log", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-p0-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  await appendHeadLog(e, "devA", entry("devA", 1), { allowCreate: true });
+  await appendHeadLog(e, "devA", entry("devA", 3), { allowCreate: false });
+
+  await expect(
+    appendHeadLog(e, "devA", entry("devA", 2), { allowCreate: false })
+  ).rejects.toThrow("远端 Head 领先于 Outbox");
+
+  const obj = await remote.get(headLogKey("devA", 1));
+  const seqs = new TextDecoder()
+    .decode(new Uint8Array(obj?.body ?? new ArrayBuffer(0)))
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line).head.latestSeq as number);
+  expect(seqs).toEqual([1, 3]);
+  state.close();
+});
+
+test("in-flight delayed append racing higher seq re-checks tail after 409", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-p0-race-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  await appendHeadLog(e, "devA", entry("devA", 1), { allowCreate: true });
+
+  const origAppend = remote.appendObject.bind(remote);
+  let injected = false;
+  remote.appendInterceptor = async (args, commit) => {
+    if (!injected) {
+      injected = true;
+      await origAppend(
+        args.key,
+        args.position,
+        encodeHeadLogEntry(
+          parse(OssHeadLogEntry, { ...entry("devA", 3), v: 1 })
+        ),
+        "application/octet-stream"
+      );
+    }
+    return commit();
+  };
+  await expect(appendHeadLog(e, "devA", entry("devA", 2))).rejects.toThrow(
+    "远端 Head 领先于 Outbox"
+  );
+  const obj = await remote.get(headLogKey("devA", 1));
+  const seqs = new TextDecoder()
+    .decode(new Uint8Array(obj?.body ?? new ArrayBuffer(0)))
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line).head.latestSeq as number);
+  expect(seqs).toEqual([1, 3]);
+  state.close();
+});
+
+test("append position uses real range-read tail even when List size is stale", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-stale-list-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  await appendHeadLog(e, "devA", entry("devA", 1), { allowCreate: true });
+  await appendHeadLog(e, "devA", entry("devA", 2));
+  const staleSize = (await listHeadRefs(e))[0].size;
+  await appendHeadLog(e, "devA", entry("devA", 3));
+  // Re-seed seq 1..2 fresh to compute exact size after seq 1
+  const remote2 = ossRemote();
+  const state2 = await StateStore.open(
+    `head-stale-list2-${crypto.randomUUID()}`
+  );
+  const e2 = { remote: remote2, state: state2 };
+  await appendHeadLog(e2, "devA", entry("devA", 1), { allowCreate: true });
+  const sizeAfterOne = (await listHeadRefs(e2))[0].size;
+  await appendHeadLog(e2, "devA", entry("devA", 2));
+  const realRef = (await listHeadRefs(e2))[0];
+  vi.spyOn(remote2, "list").mockResolvedValueOnce([
+    { ...realRef, size: sizeAfterOne },
+  ]);
+  const out = await appendHeadLog(e2, "devA", entry("devA", 3));
+  expect(out.status).toBe("appended");
+  expect(staleSize).toBeGreaterThan(0);
+  const obj = await remote2.get(headLogKey("devA", 1));
+  const seqs = new TextDecoder()
+    .decode(new Uint8Array(obj?.body ?? new ArrayBuffer(0)))
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line).head.latestSeq as number);
+  expect(seqs).toEqual([1, 2, 3]);
+  state.close();
+  state2.close();
+});
+
+test("append does not treat 412 or non-position 409 as retryable concurrency", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-409-cls-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  await appendHeadLog(e, "devA", entry("devA", 1), { allowCreate: true });
+  let calls = 0;
+  remote.appendInterceptor = () => {
+    calls++;
+    throw new RemoteError(412, "PreconditionFailed");
+  };
+  await expect(
+    appendHeadLog(e, "devA", entry("devA", 2))
+  ).rejects.toMatchObject({
+    status: 412,
+  });
+  expect(calls).toBe(1);
+
+  remote.appendInterceptor = () => {
+    calls++;
+    throw new RemoteError(409, "Other409Code");
+  };
+  await expect(
+    appendHeadLog(e, "devA", entry("devA", 2))
+  ).rejects.toMatchObject({
+    status: 409,
+    code: "Other409Code",
+  });
+  expect(calls).toBe(2);
+  state.close();
+});
+
+test("missing nextAppendPosition header verifies bytes not object length under concurrent append", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-no-next-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  const extra = encodeHeadLogEntry(
+    parse(OssHeadLogEntry, {
+      v: 1,
+      ...entry("devA", 2, "op-concurrent-0002"),
+      kind: "migrate",
+    })
+  );
+  let promoted = false;
+  remote.appendInterceptor = async (args, commit) => {
+    const result = commit();
+    if (!promoted) {
+      promoted = true;
+      await remote.appendObject(
+        args.key,
+        result.nextAppendPosition ?? 0,
+        extra,
+        "application/octet-stream"
+      );
+    }
+    return { ...result, nextAppendPosition: undefined };
+  };
+  const headSpy = vi.spyOn(remote, "head");
+  const out = await appendHeadLog(
+    e,
+    "devA",
+    { ...entry("devA", 1), kind: "migrate", opId: "op-first-000001" },
+    { allowCreate: true }
+  );
+  expect(out.status).toBe("appended");
+  expect(headSpy).not.toHaveBeenCalled();
+  const ref = (await listHeadRefs(e))[0];
+  expect((await readLogTailEntry(e, ref)).head.latestSeq).toBe(2);
+  state.close();
+});
+
+test("concurrent readHeadLog cache updates for different devices do not overwrite each other", async () => {
+  const remote = ossRemote();
+  const writer = await StateStore.open(`head-cache-w-${crypto.randomUUID()}`);
+  for (const id of ["devA", "devB", "devC"])
+    await appendHeadLog({ remote, state: writer }, id, entry(id, 1), {
+      allowCreate: true,
+    });
+  writer.close();
+
+  const reader = await StateStore.open(`head-cache-r-${crypto.randomUUID()}`);
+  const refs = await listHeadRefs({ remote, state: reader });
+  await Promise.all(
+    refs.map((ref) => readHeadLog({ remote, state: reader }, ref))
+  );
+  const cache = await reader.getHeadLogCache();
+  expect(Object.keys(cache ?? {}).sort()).toEqual(["devA", "devB", "devC"]);
+  for (const ref of refs) {
+    const cached = cache?.[ref.deviceId];
+    expect(cached?.offset).toBe(ref.size);
+    expect(cached?.head.latestSeq).toBe(1);
+  }
+  reader.close();
 });

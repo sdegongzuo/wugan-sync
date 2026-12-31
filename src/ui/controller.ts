@@ -1515,7 +1515,8 @@ export class Controller implements Actions {
         } finally {
           await this.restart(engine);
         }
-      }
+      },
+      "改密只更换主密钥的包裹口令，不轮换主密钥，也不撤销知道旧口令者的解密能力（OSS 改密日志会永久保留历史包裹记录）。如需撤销访问请重建仓库。"
     ).open();
   };
   private manualFail(progress: ProgressNotice, err: unknown) {

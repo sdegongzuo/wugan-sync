@@ -1,12 +1,17 @@
 import { parse } from "valibot";
 import { expect, test, vi } from "vitest";
 import { DeviceHead } from "../src/core/schema";
-import { utf8 } from "../src/crypto/bytes";
+import { decode, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { executeSweep } from "../src/sync/gc-sweep";
-import { headLogs, parseHeadLogKey } from "../src/sync/head-store";
+import {
+  appendHeadLog,
+  headLogs,
+  listHeadRefs,
+  parseHeadLogKey,
+} from "../src/sync/head-store";
 import { commitKey, headKey } from "../src/sync/protocol";
 import { connect } from "../src/sync/vault";
 import { restoreFiles } from "../tools/export";
@@ -305,3 +310,147 @@ test("read-only export of an old OSS repository reads legacy heads without write
   expect(await remote.list(headLogs)).toHaveLength(0);
   a.state.close();
 }, 10000);
+
+test("migration never fabricates missing legacy heads from local seen alone", async () => {
+  const remote = oldRemote();
+  const a = await oldDevice(remote, "noseed-a");
+  const b = await oldDevice(remote, "noseed-b");
+  await b.engine.push("b.md", utf8("from-b"), 1);
+  await a.engine.pull();
+  const deviceB = b.engine.deviceId;
+  expect((await a.state.getSeen())?.[deviceB]).toBe(1);
+
+  await remote.delete(headKey(deviceB));
+  remote.supportsAppendObject = true;
+  await a.engine.ensureOssMigrated();
+
+  const logKeys = await headLogKeys(remote);
+  expect(logKeys.some((key) => key.includes(deviceB))).toBe(false);
+  expect(await a.state.isOssHeadLogMigrated()).toBe(true);
+  expect((await a.state.getSeen())?.[deviceB]).toBe(1);
+  a.state.close();
+  b.state.close();
+}, 10000);
+
+test("migration refuses promotion when witnessed remote commits are missing", async () => {
+  const remote = oldRemote();
+  const b = await oldDevice(remote, "wit-b");
+  const c = await oldDevice(remote, "wit-c");
+  await c.engine.push("v1.md", utf8("1"), 1);
+  await c.engine.push("v2.md", utf8("2"), 2);
+  await b.engine.pull();
+  const deviceC = c.engine.deviceId;
+  expect((await b.state.getSeen())?.[deviceC]).toBe(2);
+  const stale = parse(DeviceHead, {
+    formatVersion: 1,
+    deviceId: deviceC,
+    latestSeq: 1,
+    minRetainedSeq: 1,
+    updatedAtMs: 1,
+  });
+  await remote.put(
+    headKey(deviceC),
+    utf8(JSON.stringify(stale)).buffer,
+    "application/json"
+  );
+  await remote.delete(commitKey(deviceC, 2));
+
+  remote.supportsAppendObject = true;
+  await expect(b.engine.ensureOssMigrated()).rejects.toThrow(
+    "远端提交序列不完整"
+  );
+  expect(await b.state.isOssHeadLogMigrated()).toBe(false);
+  const cKeys = (await headLogKeys(remote)).filter((key) =>
+    key.includes(deviceC)
+  );
+  expect(cKeys).toHaveLength(0);
+  b.state.close();
+  c.state.close();
+}, 10000);
+
+test("partial migration read-only pull and export merge legacy heads per device", async () => {
+  const remote = oldRemote();
+  const a = await oldDevice(remote, "part-a");
+  const b = await oldDevice(remote, "part-b");
+  await a.engine.push("a1.md", utf8("a1-v1"), 1);
+  await a.engine.push("a2.md", utf8("a2-only-in-log"), 2);
+  await b.engine.push("b1.md", utf8("b1-only-legacy"), 1);
+  const deviceA = a.engine.deviceId;
+  const deviceB = b.engine.deviceId;
+
+  remote.supportsAppendObject = true;
+  const objA = await remote.get(headKey(deviceA));
+  const legacyA = parse(
+    DeviceHead,
+    JSON.parse(decode(new Uint8Array(objA?.body ?? new ArrayBuffer(0))))
+  );
+  await appendHeadLog(
+    { remote, state: a.state },
+    deviceA,
+    { head: legacyA, kind: "migrate", opId: "seed-only-device-a" },
+    { allowCreate: true }
+  );
+  await remote.put(
+    headKey(deviceA),
+    utf8(JSON.stringify({ ...legacyA, latestSeq: 1 })).buffer,
+    "application/json"
+  );
+
+  const refs = await listHeadRefs(
+    { remote, state: a.state },
+    { legacy: "missing" }
+  );
+  expect(refs).toHaveLength(2);
+  expect(refs.map((ref) => [ref.deviceId, ref.legacy]).sort()).toEqual(
+    [
+      [deviceA, false],
+      [deviceB, true],
+    ].sort()
+  );
+
+  const stateRo = await StateStore.open(`part-ro-${crypto.randomUUID()}`);
+  const files = new Map<string, Uint8Array>();
+  const engineRo = await SyncEngine.open(
+    remote,
+    stateRo,
+    await connect(remote, "pw"),
+    {
+      async apply(op, data) {
+        if (op.kind === "put" && data) files.set(op.path, data);
+        if (op.kind === "delete") files.delete(op.path);
+      },
+    }
+  );
+  engineRo.writeBlockedReason = "OSS 只读";
+  const appendSpy = vi.spyOn(remote, "appendObject");
+  await engineRo.pull();
+  expect(appendSpy).not.toHaveBeenCalled();
+  expect(files.get("a1.md")).toEqual(utf8("a1-v1"));
+  expect(files.get("a2.md")).toEqual(utf8("a2-only-in-log"));
+  expect(files.get("b1.md")).toEqual(utf8("b1-only-legacy"));
+  stateRo.close();
+
+  const exported = await restoreFiles(
+    {
+      list: remote.list.bind(remote),
+      get: remote.get.bind(remote),
+      head: remote.head.bind(remote),
+      getRange: remote.getRange.bind(remote),
+      supportsAppendObject: true as const,
+    },
+    "pw"
+  );
+  expect(exported.get("a1.md")?.data).toEqual(utf8("a1-v1"));
+  expect(exported.get("a2.md")?.data).toEqual(utf8("a2-only-in-log"));
+  expect(exported.get("b1.md")?.data).toEqual(utf8("b1-only-legacy"));
+
+  await a.engine.ensureOssMigrated();
+  const after = await listHeadRefs(
+    { remote, state: a.state },
+    { legacy: "missing" }
+  );
+  expect(after).toHaveLength(2);
+  expect(after.every((ref) => !ref.legacy)).toBe(true);
+  a.state.close();
+  b.state.close();
+}, 15000);

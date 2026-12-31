@@ -326,6 +326,21 @@ export class StateStore {
   getHeadLogCache() {
     return this.meta<HeadLogCache>("headLogCache");
   }
+  updateHeadLogCache(deviceId: string, entry: HeadLogCacheEntry) {
+    return new Promise<void>((resolve, reject) => {
+      const tx = this.db.transaction("meta", "readwrite");
+      const store = tx.objectStore("meta");
+      const req = store.get("headLogCache");
+      req.onsuccess = () => {
+        const current = (req.result as HeadLogCache | undefined) ?? {};
+        store.put({ ...current, [deviceId]: entry }, "headLogCache");
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new Error("Transaction aborted"));
+      tx.onerror = () =>
+        reject(tx.error ?? new Error("IndexedDB write failed"));
+    });
+  }
   async isOssHeadLogMigrated() {
     return (await this.meta<boolean>("ossHeadLogMigrated")) === true;
   }

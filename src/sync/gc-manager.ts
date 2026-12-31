@@ -81,7 +81,7 @@ async function collectPlan(
   const profiles = await list(devicesRoot);
   const retired = await list(retiredRoot);
   const archived = await list(archives);
-  const headRefs = await listHeadRefs(e, { signal, legacy: "when-empty" });
+  const headRefs = await listHeadRefs(e, { signal, legacy: "missing" });
   const headObjects = headRefs.map((ref) => ({
     key: ref.key,
     etag: ref.etag,

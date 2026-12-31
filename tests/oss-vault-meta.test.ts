@@ -1,7 +1,7 @@
 import { parse } from "valibot";
 import { expect, test, vi } from "vitest";
 import { VaultMeta } from "../src/core/schema";
-import { decode } from "../src/crypto/bytes";
+import { decode, utf8 } from "../src/crypto/bytes";
 import { unlock } from "../src/crypto/keys";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError } from "../src/remote/store";
@@ -128,27 +128,128 @@ test("OSS password change timeout confirms applied row by opId and does not repl
   expect(await logRows(remote)).toHaveLength(1);
 });
 
-test("OSS password change timeout without apply reports retryable unchanged state", async () => {
+test("OSS password change timeout without apply reports uncertain state and late request cannot clobber later retry", async () => {
+  const remote = ossRemote();
+  const session = await connect(remote, "old-pass");
+  let attempts = 0;
+  let lateCommit: (() => unknown) | undefined;
+  remote.appendInterceptor = (_args, commit) => {
+    attempts++;
+    if (attempts === 1) {
+      lateCommit = commit;
+      throw new RemoteError(408);
+    }
+    return commit();
+  };
+  await expect(
+    changeVaultPassword(remote, session, "old-pass", "pass-A")
+  ).rejects.toThrow("原请求最终结果未知");
+  expect(attempts).toBe(1);
+  expect(await logRows(remote)).toHaveLength(0);
+
+  const retry = await changeVaultPassword(
+    remote,
+    session,
+    "old-pass",
+    "pass-B"
+  );
+  await expect(unlock(retry, "pass-B")).resolves.toBeDefined();
+  expect(await logRows(remote)).toHaveLength(1);
+
+  await expect(
+    Promise.resolve().then(() => lateCommit?.())
+  ).rejects.toMatchObject({ status: 409, code: "PositionNotEqualToLength" });
+  const effective = await readEffectiveVaultMeta(remote);
+  expect(effective.keyVersion).toBe(2);
+  await expect(unlock(effective.meta, "pass-B")).resolves.toBeDefined();
+  await expect(unlock(effective.meta, "pass-A")).rejects.toThrow();
+  expect(await logRows(remote)).toHaveLength(1);
+});
+
+test("OSS password change late success after timeout occupies position and blocks wrong-password overwrite", async () => {
+  const remote = ossRemote();
+  const session = await connect(remote, "old-pass");
+  let lateCommit: (() => unknown) | undefined;
+  remote.appendInterceptor = (_args, commit) => {
+    if (!lateCommit) {
+      lateCommit = commit;
+      throw new RemoteError(408, "Timeout");
+    }
+    return commit();
+  };
+  await expect(
+    changeVaultPassword(remote, session, "old-pass", "pass-A")
+  ).rejects.toThrow("原请求最终结果未知");
+
+  lateCommit?.();
+  expect(await logRows(remote)).toHaveLength(1);
+  await expect(
+    changeVaultPassword(remote, session, "old-pass", "pass-B")
+  ).rejects.toThrow();
+  const effective = await readEffectiveVaultMeta(remote);
+  await expect(unlock(effective.meta, "pass-A")).resolves.toBeDefined();
+  await expect(unlock(effective.meta, "pass-B")).rejects.toThrow();
+});
+
+test("OSS password change only treats position conflict 409 as concurrent password change", async () => {
   const remote = ossRemote();
   const session = await connect(remote, "old-pass");
   let attempts = 0;
   remote.appendInterceptor = () => {
     attempts++;
-    throw new RemoteError(408);
+    if (attempts === 1) throw new RemoteError(409, "ObjectNotAppendable");
+    if (attempts === 2) throw new RemoteError(412);
+    throw new RemoteError(409, "SomeOtherConflict");
   };
   await expect(
-    changeVaultPassword(remote, session, "old-pass", "new-pass")
-  ).rejects.toThrow("改密请求未写入远端，可重试");
-  expect(attempts).toBe(1);
+    changeVaultPassword(remote, session, "old-pass", "next-1")
+  ).rejects.toThrow("改密日志对象不可追加");
+  await expect(
+    changeVaultPassword(remote, session, "old-pass", "next-2")
+  ).rejects.toMatchObject({ status: 412 });
+  await expect(
+    changeVaultPassword(remote, session, "old-pass", "next-3")
+  ).rejects.toMatchObject({ status: 409, code: "SomeOtherConflict" });
+  expect(attempts).toBe(3);
   expect(await logRows(remote)).toHaveLength(0);
-  remote.appendInterceptor = undefined;
-  const result = await changeVaultPassword(
+});
+
+test("OSS append-only password history retains old wrappedMasterKey (change is not revocation)", async () => {
+  const remote = ossRemote();
+  const session = await connect(remote, "old-pass");
+  const baseObj = await remote.get("wugan/vault.json");
+  const baseMeta = parse(
+    VaultMeta,
+    JSON.parse(decode(new Uint8Array(baseObj?.body ?? new ArrayBuffer(0))))
+  );
+  const first = await changeVaultPassword(
     remote,
     session,
     "old-pass",
-    "new-pass"
+    "second-pass"
   );
-  await expect(unlock(result, "new-pass")).resolves.toBeDefined();
+  await changeVaultPassword(remote, session, "second-pass", "third-pass");
+
+  const baseKeys = await unlock(baseMeta, "old-pass");
+  const currentKeys = await unlock(first, "second-pass");
+  const nonce = new Uint8Array(12);
+  const sealed = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce },
+    baseKeys.contentKey,
+    utf8("same-master-key")
+  );
+  const opened = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: nonce },
+    currentKeys.contentKey,
+    sealed
+  );
+  expect(new TextDecoder().decode(opened)).toBe("same-master-key");
+  const rows = await logRows(remote);
+  const historicalMeta = parse(VaultMeta, rows[0]?.meta);
+  expect(historicalMeta.crypto?.wrappedMasterKey).toBe(
+    first.crypto?.wrappedMasterKey
+  );
+  await expect(unlock(historicalMeta, "second-pass")).resolves.toBeDefined();
 });
 
 test("OSS password change timeout with unreadable probe reports unknown state", async () => {

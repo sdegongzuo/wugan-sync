@@ -12,7 +12,10 @@ export type PutOptions = Options & {
   ifMatch?: string;
   chunk?: boolean;
 };
-export type AppendResult = { etag: string; nextAppendPosition: number };
+export type AppendResult = {
+  etag: string;
+  nextAppendPosition: number | undefined;
+};
 export type RangeGetResult = {
   status: 200 | 206;
   bytes: Uint8Array;
@@ -69,6 +72,13 @@ export class RemoteError extends Error {
       Object.entries(headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
     );
   }
+}
+export function isAppendPositionConflict(err: unknown): err is RemoteError {
+  return (
+    err instanceof RemoteError &&
+    err.status === 409 &&
+    (!err.code || err.code === "PositionNotEqualToLength")
+  );
 }
 export function checkAbort(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");

@@ -46,7 +46,7 @@ export async function restoreFiles(
   const files = new Map<string, { data: Bytes; mtimeMs: number }>();
   const generation = async () =>
     JSON.stringify(
-      (await listHeadRefs({ remote, state }, { legacy: "when-empty" }))
+      (await listHeadRefs({ remote, state }, { legacy: "missing" }))
         .map((ref) => [ref.key, ref.etag, ref.size])
         .sort()
     );

@@ -188,6 +188,17 @@ export function classifyError(err: unknown): ClassifiedError {
       action: "unlock",
       notifyInBackground: true,
     };
+  if (
+    raw.includes("原请求最终结果未知") ||
+    raw.includes("无法确认远端改密结果")
+  )
+    return {
+      kind: "fatal",
+      code: "password-uncertain",
+      userMessage: raw,
+      action: "unlock",
+      notifyInBackground: true,
+    };
   if (raw.includes("需要一台已有完整数据的设备在线生成快照"))
     return {
       kind: "fatal",

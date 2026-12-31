@@ -105,7 +105,7 @@ flowchart TD
 
 为什么把 head 放在 `heads/` / `heads-log/` 而不是 `devices/<id>/head.json`：List 一次前缀就能拿到所有设备的 Head 引用，不需要为每台设备单独 List 前缀。S3/R2/WebDAV 继续使用 `heads/<deviceId>.json`；OSS 仅支持 AppendObject，因此使用 `heads-log/` 分代日志，避免 PutObject 迟到覆盖。完整协议见 [OSS AppendObject 协议](oss-append-protocol.md)。
 
-**OSS Upload 元数据**：`wugan/vault.json` 创建后永不覆盖；改密时追加 `wugan/vault-meta.ndjson`（每行 `{v:1,keyVersion>=2,meta,opId,updatedAtMs,updatedByDeviceId}`，新行以 `\n` 结尾），读取时先读日志，404 回退 `vault.json`（`keyVersion=1`）。超时后按 `opId` / `keyVersion` 回读核验，不盲重放；并发追加以 `position` CAS 裁决并提示冲突。
+**OSS Upload 元数据**：`wugan/vault.json` 创建后永不覆盖；改密时追加 `wugan/vault-meta.ndjson`（每行 `{v:1,keyVersion>=2,meta,opId,updatedAtMs,updatedByDeviceId}`，新行以 `\n` 结尾），读取时先读日志，404 回退 `vault.json`（`keyVersion=1`）。超时后按 `opId` / `keyVersion` 回读核验，不盲重放；超时不取消已发出的请求，迟到写入仍可能占用原 position，故回读未确认生效时报“原请求最终结果未知”而非“未写入可重试”；并发追加以 `position` CAS 裁决并提示冲突。
 
 ### 5.1 `vault.json` 与空桶防脑裂初始化
 
@@ -507,7 +507,7 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
 6. **零迁移修改密码（自洽无冲突）**：
    - 修改口令时**强制要求用户输入「旧口令 + 新口令」**：用旧口令临时派生 `oldKek` 解包当前有效元数据中的 `wrappedMasterKey` 还原内存中的 32B 原始 `vaultMasterKey`，立即用新口令派生的 `newKek` 重新加密包裹写回 `vault.json`（S3/R2/WebDAV 使用 `If-Match` 条件覆盖；OSS 追加 `vault-meta.ndjson` 而不覆盖 `vault.json`），随后立即 `fill(0)` 清零内存中的原始字节；
    - 整个过程 **< 100ms 完成，无需重传任何历史 blob 或 commit**，且与日常仅存 `extractable: false` 子密钥完全自洽；
-   - **改密边界**：改密只重新包裹 `vaultMasterKey`，不撤销已解锁并持有派生子密钥的其他在线设备（彻底撤销需轮换仓库密钥并重建仓库，暂列为后续加固项）。
+   - **改密边界（改密不是访问撤销）**：改密只重新包裹而不轮换 `vaultMasterKey`，不撤销已解锁并持有派生子密钥的其他在线设备。OSS 后端 `vault.json` 创建后永不覆盖、`vault-meta.ndjson` 只追加不删除，**所有历史 `wrappedMasterKey` 永久保留在桶内**；因此知道旧口令且能读取桶对象的人，可从 `vault.json` 或任一历史日志行解包出同一个 `vaultMasterKey`，进而解密新旧全部数据（S3/R2/WebDAV 条件覆盖 `vault.json` 也不阻止旧口令持有者在此前已备份元数据后解包同一主密钥）。口令泄露后的彻底撤销必须轮换仓库主密钥并用新主密钥重新加密数据/重建新仓库（暂列为后续加固项），仅改密或删除日志均不构成访问撤销。
 7. **密码丢失不可恢复**：明确提示用户保存恢复密码；不提供后门密钥托管。
 
 ## 9. 调度与无感体验

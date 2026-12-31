@@ -2,7 +2,12 @@ import { parse } from "valibot";
 import { DeviceHead, OssHeadLogEntry } from "../core/schema";
 import { decode } from "../crypto/bytes";
 import type { HeadLogCacheEntry, StateStore } from "../local/state-store";
-import { checkAbort, RemoteError, type RemoteStore } from "../remote/store";
+import {
+  checkAbort,
+  isAppendPositionConflict,
+  RemoteError,
+  type RemoteStore,
+} from "../remote/store";
 import { headKey, heads } from "./protocol";
 
 export const headLogs = "wugan/heads-log/";
@@ -173,8 +178,7 @@ async function saveCache(
   deviceId: string,
   entry: HeadLogCacheEntry
 ) {
-  const cache = (await e.state.getHeadLogCache()) ?? {};
-  await e.state.commit({ headLogCache: { ...cache, [deviceId]: entry } });
+  await e.state.updateHeadLogCache(deviceId, entry);
 }
 
 export async function readHeadLog(
@@ -340,30 +344,50 @@ export async function readLogTailEntry(
   ref: HeadRef,
   signal?: AbortSignal
 ): Promise<OssHeadLogEntry> {
-  const tail = await readTailBytes(e.remote, ref, signal);
+  const tail = await readTailWindow(
+    e.remote,
+    ref.deviceId,
+    ref.key,
+    ref.size,
+    signal
+  );
   return tail.last;
 }
 
-async function readTailBytes(
+async function readTailWindow(
   remote: RemoteStore,
-  ref: HeadRef,
+  deviceId: string,
+  key: string,
+  sizeHint: number,
   signal?: AbortSignal
 ) {
   if (!remote.getRange) throw new Error("Remote store lacks range reads");
   let window = 4096;
   for (;;) {
-    const start = Math.max(0, ref.size - window);
-    const result = await remote.getRange(ref.key, start, { signal });
+    const start = Math.max(0, sizeHint - window);
+    const result = await remote.getRange(key, start, { signal });
     if (!result) throw new Error("缺少 Head 日志对象");
-    if (result.status === 206 && result.totalSize < ref.size)
-      throw new Error("Head 日志被截断或回退");
-    const bytes = result.status === 200 ? result.bytes : result.bytes;
+    if (
+      result.status === 206 &&
+      (result.rangeStart !== start ||
+        result.rangeEnd - result.rangeStart + 1 !== result.bytes.byteLength ||
+        result.rangeEnd + 1 !== result.totalSize)
+    )
+      throw new Error("Head 日志 Range 响应不一致");
+    const bytes = result.bytes;
     try {
-      return parseEntries(bytes, {
-        deviceId: ref.deviceId,
-        dropFragment: result.status === 200 ? false : start > 0,
+      const parsed = parseEntries(bytes, {
+        deviceId,
+        dropFragment: result.status === 206 && start > 0,
         previous: undefined,
       });
+      const baseOffset = result.status === 206 ? result.rangeStart : 0;
+      const endOffset = baseOffset + parsed.consumed;
+      return {
+        last: parsed.last,
+        endOffset,
+        etag: result.etag,
+      };
     } catch (err) {
       if (
         result.status === 206 &&
@@ -395,24 +419,59 @@ export async function appendHeadLog(
     throw new Error("Head 日志设备身份不一致");
   const parsedEntry = parse(OssHeadLogEntry, { ...entry, v: 1 });
   const bytes = encodeHeadLogEntry(parsedEntry);
-  let attempt = 0;
-  for (;;) {
-    attempt++;
+  for (let attempt = 1; ; attempt++) {
     if (attempt > 8) throw new Error("Head 日志追加冲突");
+    checkAbort(options.signal);
     const latest = await listHeadRefs(e, { signal: options.signal });
     const current = latest.find(
       (ref) => ref.deviceId === deviceId && !ref.legacy
     );
     if (!current && !options.allowCreate)
       throw new Error("缺少本机 Head 日志，拒绝自动重建旧身份");
-    const rotate = !!current && current.size >= HEAD_LOG_ROTATE_BYTES;
-    const gen = current
-      ? rotate
-        ? (current.gen ?? 0) + 1
-        : (current.gen ?? 1)
-      : 1;
+
+    let gen = 1;
+    let position = 0;
+    let beforeHead: DeviceHead | undefined;
+    if (current) {
+      const tailWindow = await readTailWindow(
+        remote,
+        deviceId,
+        current.key,
+        current.size,
+        options.signal
+      );
+      if (
+        tailWindow.endOffset >= HEAD_LOG_ROTATE_BYTES ||
+        current.size >= HEAD_LOG_ROTATE_BYTES
+      ) {
+        gen = (current.gen ?? 1) + 1;
+      } else {
+        gen = current.gen ?? 1;
+        position = tailWindow.endOffset;
+        const prevHead = tailWindow.last.head;
+        beforeHead = prevHead;
+        if (entry.head.latestSeq < prevHead.latestSeq)
+          throw new Error("远端 Head 领先于 Outbox（同一设备存在并发实例）");
+        if (
+          entry.head.minRetainedSeq < prevHead.minRetainedSeq ||
+          (prevHead.status === "retired" && entry.head.status !== "retired")
+        )
+          throw new Error("远端 Head 状态领先，拒绝追加降级记录");
+        if (entry.head.latestSeq === prevHead.latestSeq) {
+          return {
+            status: "conflict",
+            ref: {
+              ...current,
+              etag: tailWindow.etag || current.etag,
+              size: position,
+              gen,
+            },
+            tail: tailWindow.last,
+          };
+        }
+      }
+    }
     const key = headLogKey(deviceId, gen);
-    const position = rotate || !current ? 0 : current.size;
     try {
       const result = await remote.appendObject(
         key,
@@ -421,20 +480,17 @@ export async function appendHeadLog(
         "application/octet-stream",
         { signal: options.signal }
       );
-      const expected = position + bytes.byteLength;
-      if (result.nextAppendPosition !== expected || !result.etag) {
-        const head = await remote.head(key, options.signal);
-        if (!head) throw new Error("Head 日志追加后缺少对象");
-        if (head.size !== expected) throw new Error("Head 日志写入校验失败");
-        result.etag = head.etag;
-        result.nextAppendPosition = head.size;
-      }
       const confirmed = await getRange(key, position, {
         signal: options.signal,
       });
       if (!confirmed) throw new Error("Head 日志追加后缺少对象");
-      if (confirmed.status === 206 && confirmed.rangeStart !== position)
-        throw new Error("Head 日志写入校验失败");
+      if (
+        confirmed.status === 206 &&
+        (confirmed.rangeStart !== position ||
+          confirmed.rangeEnd - confirmed.rangeStart + 1 !==
+            confirmed.bytes.byteLength)
+      )
+        throw new Error("Head 日志 Range 响应不一致");
       const raw =
         confirmed.status === 200
           ? confirmed.bytes.subarray(position)
@@ -443,22 +499,20 @@ export async function appendHeadLog(
         throw new Error("Head 日志写入校验失败");
       if (!equalBytes(raw.subarray(0, bytes.byteLength), bytes))
         throw new Error("Head 日志写入校验失败");
-      let tail = parseEntries(raw, {
+      const tail = parseEntries(raw, {
         deviceId,
         dropFragment: false,
-        previous: parsedEntry.head,
+        previous: beforeHead,
       });
-      let offset = position + tail.consumed;
-      let etag = confirmed.etag;
-      if (confirmed.status === 200) {
-        const full = parseEntries(confirmed.bytes, {
-          deviceId,
-          dropFragment: false,
-        });
-        tail = full;
-        offset = confirmed.totalSize;
-        etag = confirmed.etag;
-      }
+      const offset = position + tail.consumed;
+      const etag = confirmed.etag || result.etag;
+      if (!etag) throw new Error("Head 日志追加后缺少 ETag");
+      await state.updateHeadLogCache(deviceId, {
+        gen,
+        offset,
+        etag,
+        head: tail.last.head,
+      });
       const nextRef: HeadRef = {
         deviceId,
         key,
@@ -468,18 +522,6 @@ export async function appendHeadLog(
         gen,
         legacy: false,
       };
-      const cache = (await state.getHeadLogCache()) ?? {};
-      await state.commit({
-        headLogCache: {
-          ...cache,
-          [deviceId]: {
-            gen,
-            offset,
-            etag,
-            head: tail.last.head,
-          },
-        },
-      });
       return {
         status: "appended",
         ref: nextRef,
@@ -488,29 +530,12 @@ export async function appendHeadLog(
         size: offset,
       };
     } catch (err) {
-      if (!(err instanceof RemoteError) || err.status !== 409) throw err;
-      if (err.code === "ObjectNotAppendable")
+      if (
+        err instanceof RemoteError &&
+        (err.code === "ObjectNotAppendable" || err.code === "FileAlreadyExists")
+      )
         throw new Error("Head 日志对象不可追加（可能被外部覆盖），已停止同步");
-      const fresh = await listHeadRefs(e, { signal: options.signal });
-      const now = fresh.find((ref) => ref.deviceId === deviceId && !ref.legacy);
-      if (!now) {
-        if (options.allowCreate && attempt < 8) continue;
-        throw new Error("缺少本机 Head 日志，拒绝自动重建旧身份");
-      }
-      let tail: OssHeadLogEntry;
-      try {
-        tail = await readLogTailEntry(e, now, options.signal);
-      } catch {
-        throw err;
-      }
-      if (tail.head.latestSeq === entry.head.latestSeq)
-        return {
-          status: "conflict",
-          ref: now,
-          tail,
-        };
-      if (tail.head.latestSeq > entry.head.latestSeq)
-        throw new Error("远端 Head 领先于 Outbox（同一设备存在并发实例）");
+      if (!isAppendPositionConflict(err)) throw err;
     }
   }
 }
