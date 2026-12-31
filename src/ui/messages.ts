@@ -99,6 +99,14 @@ export function classifyError(err: unknown): ClassifiedError {
     };
   const name = err instanceof Error ? err.name : "";
   const status = statusOf(err);
+  if (name === "V2PinConcurrentUpdateError")
+    return {
+      kind: "busy",
+      code: "pin-concurrent-update",
+      userMessage: "密钥钉扎状态正在并发更新，稍后自动重试",
+      action: "retry",
+      notifyInBackground: false,
+    };
   if (raw === "Editor busy" || raw === "Local file changed")
     return {
       kind: "silent-retry",

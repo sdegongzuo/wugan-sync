@@ -345,17 +345,24 @@ async function finalizeUnlock(
   st: V2Effective,
   sk: ParsedSecretKey,
   keys: { contentKey: CryptoKey; metaKey: CryptoKey },
-  authKey: CryptoKey
+  authKey: CryptoKey,
+  signal?: AbortSignal
 ): Promise<V2UnlockResult> {
   await advancePin(state, st);
+  checkAbort(signal);
   await state.setV2SecretKey(sk.encoded, {
     vaultId: st.vaultId,
     genesisSha256: st.genesisSha256,
   });
+  checkAbort(signal);
   await state.setV2AuthKey(authKey);
+  checkAbort(signal);
   await state.setProtocolVersion(2);
   const draft = await state.getV2InitDraft();
-  if (draft?.vaultId === st.vaultId) await state.clearV2InitDraft();
+  if (draft?.vaultId === st.vaultId) {
+    checkAbort(signal);
+    await state.clearV2InitDraft();
+  }
   return {
     session: {
       vaultId: st.vaultId,
@@ -423,7 +430,7 @@ export async function unlockVaultV2(args: {
       );
       await verifyV2StateMacs(authKey, st);
       checkAbort(signal);
-      return finalizeUnlock(state, st, sk, keys, authKey);
+      return finalizeUnlock(state, st, sk, keys, authKey, signal);
     }
   );
 }
@@ -725,7 +732,7 @@ async function finishCommittedGenesis(
         st.vaultId,
         st.genesis.crypto.keyCheck
       );
-      const out = await finalizeUnlock(state, st, sk, keys, authKey);
+      const out = await finalizeUnlock(state, st, sk, keys, authKey, signal);
       await state.clearV2InitDraft();
       return out;
     }
@@ -838,10 +845,10 @@ async function commitV2EntryUpdate(args: {
     if (
       versioning === "unknown" &&
       !(
+        args.expectedTargetKey &&
         args.ossWriteAuth?.targetKey &&
         args.ossWriteAuth.allowUnknown === true &&
-        (!args.expectedTargetKey ||
-          args.ossWriteAuth.targetKey === args.expectedTargetKey)
+        args.ossWriteAuth.targetKey === args.expectedTargetKey
       )
     )
       throw new Error(
@@ -1204,7 +1211,8 @@ export async function recoverPasswordV2(args: {
         },
         sk,
         keys,
-        authKey
+        authKey,
+        signal
       );
     }
   );

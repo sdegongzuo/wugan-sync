@@ -1049,24 +1049,37 @@ export class StateStore {
       tx.objectStore("meta").delete("pendingV2InitBox")
     );
   }
+  private secretOpsChain: Promise<unknown> = Promise.resolve();
+
+  private serializeSecretOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.secretOpsChain.then(fn, fn);
+    this.secretOpsChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
   async setV2AuthKey(key: CryptoKey | null): Promise<void> {
-    if (!key) {
-      this.volatileV2AuthKey = undefined;
-      await write(this.db, ["meta"], (tx) =>
-        tx.objectStore("meta").delete("v2AuthKey")
-      );
-      return;
-    }
-    if (key.extractable || key.algorithm.name !== "HMAC")
-      throw new Error("v2AuthKey 必须为非导出 HMAC 密钥");
-    try {
-      await write(this.db, ["meta"], (tx) =>
-        tx.objectStore("meta").put(key, "v2AuthKey")
-      );
-      this.volatileV2AuthKey = undefined;
-    } catch {
-      this.volatileV2AuthKey = key;
-    }
+    return this.serializeSecretOp(async () => {
+      if (!key) {
+        this.volatileV2AuthKey = undefined;
+        await write(this.db, ["meta"], (tx) =>
+          tx.objectStore("meta").delete("v2AuthKey")
+        );
+        return;
+      }
+      if (key.extractable || key.algorithm.name !== "HMAC")
+        throw new Error("v2AuthKey 必须为非导出 HMAC 密钥");
+      try {
+        await write(this.db, ["meta"], (tx) =>
+          tx.objectStore("meta").put(key, "v2AuthKey")
+        );
+        this.volatileV2AuthKey = undefined;
+      } catch {
+        this.volatileV2AuthKey = key;
+      }
+    });
   }
   async getV2AuthKey(): Promise<CryptoKey | undefined> {
     return this.volatileV2AuthKey ?? this.meta<CryptoKey>("v2AuthKey");
@@ -1130,36 +1143,43 @@ export class StateStore {
   async lock() {
     this.volatileKeys = undefined;
     this.volatileV2AuthKey = undefined;
-    await write(this.db, ["meta"], (tx) => {
-      const m = tx.objectStore("meta");
-      m.delete("keys");
-      m.delete("v2AuthKey");
+    await this.serializeSecretOp(async () => {
+      this.volatileKeys = undefined;
+      this.volatileV2AuthKey = undefined;
+      await write(this.db, ["meta"], (tx) => {
+        const m = tx.objectStore("meta");
+        m.delete("keys");
+        m.delete("v2AuthKey");
+      });
     });
   }
   async setKeys(keys: Keys) {
-    for (const key of [keys.contentKey, keys.metaKey]) {
-      if (
-        key.extractable !== false ||
-        key.algorithm.name !== "AES-GCM" ||
-        key.type !== "secret"
-      )
-        throw new Error("Expected non-extractable AES keys");
-    }
-    const pair = { contentKey: keys.contentKey, metaKey: keys.metaKey };
-    try {
-      await write(this.db, ["meta"], (tx) =>
-        tx.objectStore("meta").put(pair, "keys")
-      );
-      this.volatileKeys = undefined;
-      return "persistent";
-    } catch (e) {
-      if ((e as { name?: unknown } | null)?.name !== "DataCloneError") throw e;
-      await write(this.db, ["meta"], (tx) =>
-        tx.objectStore("meta").delete("keys")
-      ).catch(() => undefined);
-      this.volatileKeys = pair;
-      return "memory";
-    }
+    return this.serializeSecretOp(async () => {
+      for (const key of [keys.contentKey, keys.metaKey]) {
+        if (
+          key.extractable !== false ||
+          key.algorithm.name !== "AES-GCM" ||
+          key.type !== "secret"
+        )
+          throw new Error("Expected non-extractable AES keys");
+      }
+      const pair = { contentKey: keys.contentKey, metaKey: keys.metaKey };
+      try {
+        await write(this.db, ["meta"], (tx) =>
+          tx.objectStore("meta").put(pair, "keys")
+        );
+        this.volatileKeys = undefined;
+        return "persistent";
+      } catch (e) {
+        if ((e as { name?: unknown } | null)?.name !== "DataCloneError")
+          throw e;
+        await write(this.db, ["meta"], (tx) =>
+          tx.objectStore("meta").delete("keys")
+        ).catch(() => undefined);
+        this.volatileKeys = pair;
+        return "memory";
+      }
+    });
   }
   async pending(): Promise<Pending[]> {
     return request<Pending[]>(

@@ -2,7 +2,10 @@ import type { Plugin } from "obsidian";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ConflictEntry } from "../src/core/schema";
 import { sha256, utf8 } from "../src/crypto/bytes";
-import { StateStore } from "../src/local/state-store";
+import {
+  StateStore,
+  V2PinConcurrentUpdateError,
+} from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError, type RemoteStore } from "../src/remote/store";
 import { resolveAllConflictsWithRemote } from "../src/sync/conflicts";
@@ -1775,6 +1778,210 @@ describe("本轮 P1-4 网络临时错误非 sticky 与真篡改持久阻断区�
       engine.push("notes/tamper.md", utf8("x"), 7002)
     ).rejects.toThrow("会话完整性/钉扎校验未通过");
     expect(f.internal.sessionIntegrityError).toBeDefined();
+    await f.controller.lock();
+    f.st.close();
+  }, 30000);
+});
+
+describe("第四轮收口：恢复秘密落盘取消保护、恢复后 unknown 门禁与重复 pin CAS 重试", () => {
+  test("finalizeUnlock 的 setV2SecretKey 阶段暂停并调用 lock()：pin 保留但 engine/keys/authKey 全空，新口令可解锁", async () => {
+    const f = await setupOssController();
+    await f.controller.lock();
+    const pinBefore = must(await f.st.getV2VaultPin());
+    const origSetSk = f.st.setV2SecretKey.bind(f.st);
+    let lockedInsideFinalize = false;
+    vi.spyOn(f.st, "setV2SecretKey").mockImplementation(
+      async (text, binding) => {
+        const out = await origSetSk(text, binding);
+        if (!lockedInsideFinalize) {
+          lockedInsideFinalize = true;
+          await f.controller.lock();
+        }
+        return out;
+      }
+    );
+    f.controller.recoverPasswordV2();
+    const res = await submitPrompt([f.rk, "pwMidFin", "pwMidFin", f.sk]);
+    expect(lockedInsideFinalize).toBe(true);
+    expect(res.closed).toBe(false);
+    expect(f.internal.locked).toBe(true);
+    expect(f.internal.engine).toBeUndefined();
+    expect(await f.st.getKeys()).toBeUndefined();
+    expect(await f.st.getV2AuthKey()).toBeUndefined();
+    // 已确认远端提交已升到 v2，pin 保留且推进到 2
+    expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(2);
+    const pinAfter = must(await f.st.getV2VaultPin());
+    expect(pinAfter.vaultId).toBe(pinBefore.vaultId);
+    expect(pinAfter.minKeyVersion).toBe(2);
+    // 清理序列化后秘密仍为空
+    await f.controller.lock();
+    expect(await f.st.getKeys()).toBeUndefined();
+    expect(await f.st.getV2AuthKey()).toBeUndefined();
+    const st2 = await StateStore.open(`unlock-midfin-${crypto.randomUUID()}`);
+    await expect(
+      unlockVaultV2({
+        remote: f.remote,
+        state: st2,
+        password: "pwMidFin",
+        secretKeyText: f.sk,
+      })
+    ).resolves.toBeDefined();
+    st2.close();
+    f.st.close();
+  }, 30000);
+
+  test("恢复提交回调前两次 IndexedDB 读取期间发生锁定：owner 已占用，取消零远端追加且密钥为空", async () => {
+    const f = await setupOssController();
+    await f.controller.lock();
+    const origGetVaultId = f.st.getVaultId.bind(f.st);
+    let once = false;
+    vi.spyOn(f.st, "getVaultId").mockImplementation(async () => {
+      const v = await origGetVaultId();
+      if (!once) {
+        once = true;
+        await f.controller.lock();
+      }
+      return v;
+    });
+    const appendsBefore = f.remote.calls.filter(
+      (c) => c.method === "appendObject"
+    ).length;
+    f.controller.recoverPasswordV2();
+    const res = await submitPrompt([f.rk, "pwEarlyLock", "pwEarlyLock", f.sk]);
+    expect(once).toBe(true);
+    expect(res.closed).toBe(false);
+    expect(
+      f.remote.calls
+        .slice(appendsBefore)
+        .filter((c) => c.method === "appendObject")
+    ).toHaveLength(0);
+    expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(1);
+    expect(f.internal.engine).toBeUndefined();
+    expect(f.internal.locked).toBe(true);
+    expect(await f.st.getKeys()).toBeUndefined();
+    expect(await f.st.getV2AuthKey()).toBeUndefined();
+    f.st.close();
+  }, 30000);
+
+  test("协议层 unknown 放行严格要求非空 expectedTargetKey 且与授权目标相等（缺失即拒绝零追加）", async () => {
+    const remote = makeOssRemote();
+    const st = await StateStore.open(
+      `exp-target-missing-${crypto.randomUUID()}`
+    );
+    const { draft } = await createOssV2(remote, st, "pw1");
+    remote.bucketVersioning = async () => "unknown";
+    const tk = ossTargetKey(settingsFor("oss"));
+    await expect(
+      changeVaultPasswordV2({
+        remote,
+        state: st,
+        password: "pw1",
+        newPassword: "pw2",
+        secretKeyText: draft.secretKeyEncoded,
+        ossWriteAuth: { targetKey: tk, allowUnknown: true },
+      })
+    ).rejects.toThrow("unknown");
+    await expect(
+      recoverPasswordV2Protocol({
+        remote,
+        state: st,
+        recoveryKeyText: must(draft.recoveryKeyEncoded),
+        newPassword: "pwRecNoTarget",
+        ossWriteAuth: { targetKey: tk, allowUnknown: true },
+      })
+    ).rejects.toThrow("unknown");
+    expect(
+      remote.calls.filter((c) => c.method === "appendObject")
+    ).toHaveLength(0);
+    expect((await readEffectiveV2(remote))?.keyVersion).toBe(1);
+    st.close();
+  }, 30000);
+
+  test("恢复前三次 disabled、第四次 unknown/403：无 ACK 时 keyVersion 升 2 但保持锁定零后续远端写；有本目标 ACK 才正常启动", async () => {
+    for (const fourth of ["unknown", "403"] as const) {
+      for (const hasAck of [false, true]) {
+        const f = await setupOssController();
+        let vCalls = 0;
+        let fourthDone = false;
+        let callsAtFourth = 0;
+        f.remote.bucketVersioning = async () => {
+          vCalls += 1;
+          if (vCalls <= 3) return "disabled";
+          fourthDone = true;
+          callsAtFourth = f.remote.calls.length;
+          if (fourth === "403") throw new RemoteError(403, "AccessDenied");
+          return "unknown";
+        };
+        if (hasAck)
+          await f.st.setOssUnknownVersioningAck(ossTargetKey(f.settings));
+        f.controller.recoverPasswordV2();
+        const res = await submitPrompt(
+          [f.rk, "pwAfterVer", "pwAfterVer", f.sk],
+          "确认",
+          hasAck
+        );
+        expect(fourthDone).toBe(true);
+        expect(vCalls).toBe(4);
+        expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(2);
+        if (!hasAck) {
+          expect(res.closed).toBe(false);
+          expect(f.internal.locked).toBe(true);
+          expect(f.internal.engine).toBeUndefined();
+          expect(await f.st.getKeys()).toBeUndefined();
+          expect(await f.st.getV2AuthKey()).toBeUndefined();
+          expect(countWrites(f.remote, callsAtFourth)).toBe(0);
+          expect(
+            f.remote.calls
+              .slice(callsAtFourth)
+              .filter((c) => c.method === "appendObject")
+          ).toHaveLength(0);
+          expect(h.notices.join(" ")).toContain("unknown");
+        } else {
+          expect(res.closed).toBe(true);
+          expect(f.internal.locked).toBe(false);
+          const eng = must(f.internal.engine);
+          expect(eng.writeBlockedReason).toBeUndefined();
+          await expect(
+            eng.push("notes/after-ack-sync.md", utf8("sync ok"), 9101)
+          ).resolves.toBeDefined();
+        }
+        await f.controller.lock();
+        f.st.close();
+      }
+    }
+  }, 90000);
+
+  test("连续两次合法 pin CAS 冲突均不 sticky、分类为可退避重试；竞争解除后同一会话成功同步", async () => {
+    const f = await setupOssController();
+    const engine = must(f.internal.engine);
+    const spy = vi
+      .spyOn(f.st, "commitV2Pin")
+      .mockRejectedValueOnce(new V2PinConcurrentUpdateError())
+      .mockRejectedValueOnce(new V2PinConcurrentUpdateError());
+    let err: unknown;
+    try {
+      await engine.push("notes/pin-race.md", utf8("race data"), 9201);
+    } catch (e) {
+      err = e;
+    }
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(err).toBeInstanceOf(V2PinConcurrentUpdateError);
+    expect(f.internal.sessionIntegrityError).toBeUndefined();
+    expect(engine.writeBlockedReason).toBeUndefined();
+    const cls = classifyError(err);
+    expect(cls.code).toBe("pin-concurrent-update");
+    const failedRetry = (
+      f.controller as unknown as {
+        failed: (e: unknown, m?: boolean) => unknown;
+      }
+    ).failed.bind(f.controller)(err, false);
+    expect(failedRetry).toBe(true);
+    spy.mockRestore();
+    await expect(
+      engine.push("notes/pin-race.md", utf8("race data"), 9202)
+    ).resolves.toBeDefined();
+    expect(f.internal.sessionIntegrityError).toBeUndefined();
+    expect(engine.writeBlockedReason).toBeUndefined();
     await f.controller.lock();
     f.st.close();
   }, 30000);
