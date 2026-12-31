@@ -1001,7 +1001,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "2SKD 密钥恢复",
-        desc: "忘记口令时用 Recovery Key + Secret Key 重置新口令；轮换恢复密钥会同时更新当前口令的密钥包裹并递增密钥版本（旧恢复卡随之失效）。仅对 2SKD 仓库可用。",
+        desc: "忘记口令时用 Recovery Key + Secret Key 重置新口令；轮换恢复密钥会生成新恢复卡并更新最新密钥包裹与恢复包裹版本，但不可变创世与历史日志中的旧包裹仍可被旧恢复密钥解开同一主密钥（不撤销旧恢复密钥解密能力；要彻底撤销需新建仓库迁移数据主密钥）。仅对 2SKD 仓库可用。",
         visible: () =>
           Boolean(
             this.actions.recoverPasswordV2 || this.actions.rotateRecoveryKeyV2

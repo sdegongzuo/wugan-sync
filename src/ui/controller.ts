@@ -184,6 +184,7 @@ export class Controller implements Actions {
   credentials: Credentials = { accessKeyId: "", secretAccessKey: "" };
   private scheduler?: Scheduler;
   private engine?: SyncEngine;
+  private sessionIntegrityError?: string;
   private cycle?: Cycle;
   private status?: HTMLElement;
   private disk: VaultAdapter;
@@ -470,6 +471,13 @@ export class Controller implements Actions {
       Platform.isMobile
     );
     engine.writeBlockedReason = writeBlockReason;
+    this.sessionIntegrityError = undefined;
+    engine.guardWrite = (signal) =>
+      this.verifySessionIntegrity(
+        signal,
+        { remote: engine.remote, session: engine.session },
+        engine
+      );
     checkAbort(signal);
     if (this.disposed) return;
     this.engine = engine;
@@ -494,7 +502,6 @@ export class Controller implements Actions {
     const cycle = new Cycle(engine, this.disk);
     this.cycle = cycle;
     this.renderStatus();
-    let verified = false;
     this.scheduler = new Scheduler(
       this.appId,
       this.state,
@@ -505,26 +512,11 @@ export class Controller implements Actions {
         this.waiting = false;
         this.issue = undefined;
         this.renderStatus();
-        if (!verified || session.protocolVersion === 2) {
-          if (session.protocolVersion === 2) {
-            const st = await verifyV2WithCachedKeys({
-              remote,
-              state: this.state,
-              keys: session.keys,
-              signal,
-            });
-            if (st.vaultId !== session.vaultId)
-              throw new Error("仓库标识不一致");
-          } else {
-            if (await hasV2Genesis(remote, signal))
-              throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
-            const meta = await metadata(remote, signal);
-            if (meta.vaultId !== session.vaultId)
-              throw new Error("仓库标识不一致");
-            await verifyKeys(meta, session.keys);
-          }
-          verified = true;
-        }
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
         await this.disk.refreshHidden();
         const summary = await cycle.run(signal, (p) => {
           this.syncingText = syncingLabel(p);
@@ -580,6 +572,17 @@ export class Controller implements Actions {
   private async prepareSession(engine: SyncEngine) {
     if (this.preparedEngine === engine || this.engine !== engine) return;
     this.preparedEngine = engine;
+    try {
+      await this.verifySessionIntegrity(
+        undefined,
+        { remote: engine.remote, session: engine.session },
+        engine
+      );
+    } catch (err) {
+      if (!this.disposed) new Notice(message(err), 8000);
+      return;
+    }
+    if (this.engine !== engine) return;
     if (!engine.writeBlockedReason) {
       try {
         await ensureOwnProfile(engine, this.platformName());
@@ -603,6 +606,90 @@ export class Controller implements Actions {
       } catch {}
     }
     if (!refreshed && this.engine === engine) await this.refreshDevices();
+  }
+  private async verifySessionIntegrity(
+    signal: AbortSignal | undefined,
+    target: { remote: RemoteStore; session: VaultSession },
+    writeTarget?: SyncEngine
+  ): Promise<void> {
+    if (this.sessionIntegrityError) throw new Error(this.sessionIntegrityError);
+    try {
+      checkAbort(signal);
+      const { remote, session } = target;
+      if (session.protocolVersion === 2) {
+        const st = await verifyV2WithCachedKeys({
+          remote,
+          state: this.state,
+          keys: session.keys,
+          ...(signal ? { signal } : {}),
+        });
+        if (st.vaultId !== session.vaultId)
+          throw new Error("远端仓库标识与本机会话不一致");
+      } else {
+        if (await hasV2Genesis(remote, signal))
+          throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
+        const meta = await metadata(remote, signal);
+        if (meta.vaultId !== session.vaultId)
+          throw new Error("远端仓库标识与本机会话不一致");
+        await verifyKeys(meta, session.keys);
+      }
+      checkAbort(signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const msg = `会话完整性/钉扎校验未通过，已阻断本机远端写入：${message(err)}`;
+      this.sessionIntegrityError = msg;
+      const eng = writeTarget ?? this.engine;
+      if (eng) eng.writeBlockedReason = msg;
+      this.recordLog({
+        level: "error",
+        summary: msg,
+        detail: message(err),
+      });
+      this.renderStatus();
+      throw new Error(msg);
+    }
+  }
+  private async assertV2KeyWritePreconditions(
+    engine: SyncEngine,
+    targetKey: string,
+    signal?: AbortSignal,
+    opts?: { paused?: boolean }
+  ): Promise<void> {
+    checkAbort(signal);
+    if (this.locked || this.disposed)
+      throw new Error("当前已锁定或未就绪，拒绝密钥更新操作");
+    if (engine.session.protocolVersion !== 2)
+      throw new Error("仅 2SKD 仓库支持该密钥更新操作");
+    if (opts?.paused ? this.engine !== undefined : this.engine !== engine)
+      throw new Error("当前会话已切换、解绑或正在执行其他操作，拒绝密钥更新");
+    engine.assertWritable();
+    if (this.writeBlockReason)
+      throw new Error(
+        `当前处于只读保护状态，拒绝密钥写入：${this.writeBlockReason}`
+      );
+    if (ossTargetKey(this.settings) !== targetKey)
+      throw new Error("远端目标在密钥操作期间已变更，拒绝写入");
+    const bound = await this.state.getVaultId();
+    if (!bound || bound !== engine.session.vaultId)
+      throw new Error("本机绑定仓库与当前会话不一致，拒绝密钥写入");
+    const pin = await this.state.getV2VaultPin();
+    if (pin && pin.vaultId !== engine.session.vaultId)
+      throw new Error("本地钉扎仓库与当前会话不一致，拒绝密钥写入");
+    const remote = engine.remote;
+    const settings = this.settings;
+    if (settings.provider === "oss" || remote.supportsAppendObject === true) {
+      const versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
+      checkAbort(signal);
+      if (versioning === "enabled" || versioning === "suspended")
+        throw new Error(ossReadOnlyReason(versioning));
+      if (versioning === "unknown") {
+        const ack = await this.state.getOssUnknownVersioningAck();
+        if (!ack || ack.target !== ossTargetKey(settings))
+          throw new Error(
+            "无法核实 OSS 桶版本控制状态且当前目标尚无明确风险授权，拒绝密钥元数据写入"
+          );
+      }
+    }
   }
   private failed(e: unknown, manual = false) {
     const c = classifyError(e);
@@ -1254,9 +1341,14 @@ export class Controller implements Actions {
     this.manual = controller;
     const progress = new ProgressNotice(`正在拉取「${target}」的云端最新版…`);
     try {
-      const result = await scheduler.task((signal) =>
-        overwriteFileFromRemote(engine, target, signal)
-      );
+      const result = await scheduler.task(async (signal) => {
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
+        return overwriteFileFromRemote(engine, target, signal);
+      });
       this.cycle?.clearDirty(result.path);
       this.renderStatus();
       const from = result.deviceId
@@ -1454,12 +1546,9 @@ export class Controller implements Actions {
             throw new Error(
               "本机已绑定旧仓库标识，不能在空前缀直接另建 2SKD 仓库；请先在「高级：本地恢复」解绑远端并确认新前缀后再创建"
             );
-          if (
-            settings.provider === "oss" &&
-            (versioning === "enabled" || versioning === "suspended")
-          )
+          if (settings.provider === "oss" && versioning !== "disabled")
             throw new Error(
-              "OSS 桶版本控制已开启或暂停，防覆盖保护无效，拒绝初始化 2SKD 仓库。请使用从未开启版本控制的桶"
+              `新建 2SKD 仓库要求 OSS 桶版本控制明确未开启（disabled），当前为 ${versioning ?? "unknown"}（开启、暂停或无法核实均拒绝新建，防止防覆盖失效导致双设备创世覆盖）`
             );
           const updateMode =
             settings.provider === "oss" || remote.supportsAppendObject === true
@@ -1472,11 +1561,12 @@ export class Controller implements Actions {
             throw new Error(
               "当前存储不支持原子条件写（If-Match），拒绝创建无法安全并发改密的 2SKD 仓库"
             );
-          const { draft } = await prepareVaultV2Draft({
+          const { draft, reused } = await prepareVaultV2Draft({
             state: this.state,
             password,
             updateMode,
             deviceId: await this.state.deviceId(),
+            targetKey: ossTargetKey(settings),
           });
           const confirmed = await this.confirmV2RecoveryCard({
             title: "备份 2SKD 恢复卡后再创建仓库",
@@ -1487,8 +1577,12 @@ export class Controller implements Actions {
           });
           checkAbort(signal);
           if (!confirmed) {
-            await this.state.clearV2InitDraft();
-            throw new Error("已取消创建 2SKD 仓库，未向远端写入任何数据");
+            if (!reused) await this.state.clearV2InitDraft();
+            throw new Error(
+              reused
+                ? "已取消本次确认，未写入新创世（保留原待确认草稿与 Secret Key 供重试确认）"
+                : "已取消创建 2SKD 仓库，未向远端写入任何数据"
+            );
           }
           const out = await commitPreparedVaultV2({
             remote,
@@ -1573,10 +1667,18 @@ export class Controller implements Actions {
       const keys = await this.state.getKeys();
       if (!vaultId || !keys) throw new Error("请先解锁同步仓库");
       const remote = this.store();
+      const prevSession = this.engine?.session;
+      const protocolVersion =
+        prevSession?.protocolVersion ??
+        ((await this.state.getProtocolVersion()) === 2 ? 2 : 1);
       await this.pause();
       this.locked = true;
       this.renderStatus();
-      await this.exclusive(async () => {
+      await this.exclusive(async (signal) => {
+        await this.verifySessionIntegrity(signal, {
+          remote,
+          session: { vaultId, keys, protocolVersion },
+        });
         await this.state.resetSyncIndex();
       });
       await this.disk.load();
@@ -1646,6 +1748,17 @@ export class Controller implements Actions {
   }
   private async restart(engine: SyncEngine) {
     if (this.disposed || this.locked || this.engine) return;
+    try {
+      await this.verifySessionIntegrity(
+        undefined,
+        { remote: engine.remote, session: engine.session },
+        engine
+      );
+    } catch (err) {
+      if (!this.disposed) new Notice(message(err), 8000);
+      return;
+    }
+    if (this.disposed || this.locked || this.engine) return;
     await this.start(engine.remote, engine.session);
   }
   private bulkPaused = false;
@@ -1689,6 +1802,7 @@ export class Controller implements Actions {
       return;
     }
     const isV2 = engine.session.protocolVersion === 2;
+    const targetKeyAtSubmit = ossTargetKey(this.settings);
     new Prompt(
       this.plugin.app,
       "修改同步口令",
@@ -1708,6 +1822,8 @@ export class Controller implements Actions {
         if (next !== again) throw new Error("两次口令不一致");
         if (engine !== this.engine) throw new Error("请重新解锁");
         engine.assertWritable();
+        if (isV2)
+          await this.assertV2KeyWritePreconditions(engine, targetKeyAtSubmit);
         const skOpt = secretKey?.trim()
           ? { secretKeyText: secretKey.trim() }
           : {};
@@ -1715,6 +1831,12 @@ export class Controller implements Actions {
         try {
           await this.exclusive(async (signal) => {
             if (isV2) {
+              await this.assertV2KeyWritePreconditions(
+                engine,
+                targetKeyAtSubmit,
+                signal,
+                { paused: true }
+              );
               await changeVaultPasswordV2({
                 remote: engine.remote,
                 state: this.state,
@@ -1722,6 +1844,7 @@ export class Controller implements Actions {
                 newPassword: next,
                 ...skOpt,
                 updatedByDeviceId: engine.deviceId,
+                expectedVaultId: engine.session.vaultId,
                 signal,
               });
             } else {
@@ -1748,11 +1871,17 @@ export class Controller implements Actions {
   };
   recoverPasswordV2 = () => {
     const settings = this.settings;
-    if (!settings.endpoint) {
-      new Notice("请先在设置中配置远端存储连接");
+    const engine = this.engine;
+    if (!settings.endpoint || !engine || this.locked) {
+      new Notice("请先解锁当前 2SKD 仓库后再执行口令恢复");
       return;
     }
-    const remote: RemoteStore = this.engine?.remote ?? this.store();
+    if (engine.session.protocolVersion !== 2) {
+      new Notice("当前会话不是 2SKD 仓库，无法使用 2SKD 口令恢复");
+      return;
+    }
+    const remote: RemoteStore = engine.remote;
+    const targetKey = ossTargetKey(settings);
     new Prompt(
       this.plugin.app,
       "忘记口令恢复（2SKD）",
@@ -1768,6 +1897,7 @@ export class Controller implements Actions {
       ],
       async ([rk, next, again, secretKey]) => {
         if (next !== again) throw new Error("两次口令不一致");
+        await this.assertV2KeyWritePreconditions(engine, targetKey);
         const skOpt = secretKey?.trim()
           ? { secretKeyText: secretKey.trim() }
           : {};
@@ -1779,12 +1909,20 @@ export class Controller implements Actions {
           | undefined;
         try {
           await this.exclusive(async (signal) => {
+            await this.assertV2KeyWritePreconditions(
+              engine,
+              targetKey,
+              signal,
+              { paused: true }
+            );
             const out = await recoverPasswordV2Vault({
               remote,
               state: this.state,
               recoveryKeyText: rk.trim(),
               newPassword: next,
               ...skOpt,
+              expectedVaultId: engine.session.vaultId,
+              updatedByDeviceId: engine.deviceId,
               signal,
             });
             nextSession = out.session;
@@ -1832,6 +1970,7 @@ export class Controller implements Actions {
       new Notice(engine.writeBlockedReason);
       return;
     }
+    const targetKey = ossTargetKey(this.settings);
     new Prompt(
       this.plugin.app,
       "轮换恢复密钥（Recovery Key）",
@@ -1862,9 +2001,16 @@ export class Controller implements Actions {
           new Notice("已取消轮换，远端密钥未改动");
           return;
         }
+        await this.assertV2KeyWritePreconditions(engine, targetKey);
         await this.pause();
         try {
           await this.exclusive(async (signal) => {
+            await this.assertV2KeyWritePreconditions(
+              engine,
+              targetKey,
+              signal,
+              { paused: true }
+            );
             await rotateRecoveryKeyV2Vault({
               remote: engine.remote,
               state: this.state,
@@ -1872,13 +2018,16 @@ export class Controller implements Actions {
               secretKeyText: skText,
               newRecoveryKeyRaw: nextRaw,
               updatedByDeviceId: engine.deviceId,
+              expectedVaultId: engine.session.vaultId,
               signal,
             });
             this.recordLog({
               level: "info",
               summary: "2SKD 恢复密钥已轮换",
             });
-            new Notice("恢复密钥已轮换，旧恢复卡中的 Recovery Key 已失效");
+            new Notice(
+              "轮换已写入最新恢复包裹；但不可变创世与历史日志中的旧包裹仍可用旧恢复密钥解开同一主密钥（不撤销旧密钥解密能力）"
+            );
           });
         } finally {
           await this.restart(engine);
@@ -1914,7 +2063,14 @@ export class Controller implements Actions {
     this.manual = controller;
     const progress = new ProgressNotice(startText);
     void scheduler
-      .task((signal) => fn(engine, signal))
+      .task(async (signal) => {
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
+        return fn(engine, signal);
+      })
       .then(
         (doneText) => {
           if (doneText) {
@@ -2016,6 +2172,12 @@ export class Controller implements Actions {
     const engine = this.engine;
     const scheduler = this.scheduler;
     const apply = async (signal?: AbortSignal) => {
+      if (changed && engine)
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
       this.settings = next;
       await this.plugin.saveData(this.settings);
       scheduler?.setBackground(next.background);
@@ -2052,7 +2214,14 @@ export class Controller implements Actions {
     const controller = new AbortController();
     this.manual = controller;
     try {
-      await scheduler.task((signal) => fn(engine, signal));
+      await scheduler.task(async (signal) => {
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
+        await fn(engine, signal);
+      });
     } finally {
       if (this.manual === controller) this.manual = undefined;
     }

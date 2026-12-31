@@ -673,7 +673,11 @@ v2 密钥元数据与数据加密信封解耦（数据 blob/commit 仍用第 5.4
   - 口令解锁（`unlockVaultV2`）：先 `assertPinCompatible`，再验口令+SK 解包、genesis `keyCheck` + `keyCheck`、创世 MAC 与全部记录 MAC，通过后才推进 pin、保存加密 Secret Key（优先 `SecretStore`；不支持时 AES-GCM 加密盒存 `meta`，密钥非导出且 AAD 绑定 `appId + vaultId + genesisSha256 + 用途`，绝不写明文降级）、保存 `authKey`、设置 `protocolVersion = 2`。
   - 缓存密钥启动（`restore()`）与**每个 v2 同步周期前置检查**（`verifyV2WithCachedKeys`）：用本地 `authKey` 验证远端创世与全部记录 MAC、验证缓存 `metaKey` 与当前 `keyCheck` 匹配、校验并推进 pin。任何失败都抛错暂停同步；`restore()` 校验失败则不启动 engine 并提示重新口令解锁。引擎游标自愈（`engine.ts`）同样先执行该验证。
 - **持久化与清除边界**：`resetSyncIndex` 与 IndexedDB 升级备份保留 `v2VaultPin` 和本地加密 Secret Key；`lock()` 清内存/IDB `keys` 与 `v2AuthKey`（故手动锁定后重启缓存恢复会要求重新口令解锁）；`unbindRemote` 连同 SecretStore、加密盒、草稿、pin、`authKey` 一并彻底清除。所有 v2 秘密都不进入 `data.json`、配置导出包或 `backup-v1` 备份。
-- **创世两段式（防崩溃丢 SK）**：`prepareVaultV2Draft` 生成 SK/RK、`crypto`、`recoveryWrap` 与 `genesisMac` 后，**先把含两把秘密编码的草稿 AES-GCM 加密持久化到 `pendingV2InitBox`**，再弹恢复卡确认窗口。用户必须复制/下载离线恢复卡并回填 Secret Key 最后一组字符确认后，才调用 `commitPreparedVaultV2` 写远端；取消或冲突败方清理草稿且不保存自己的 SK 到已绑定状态。超时或 409 时按本地草稿精确 `genesisSha256` 回读：远端已是同一草稿创世则直接收尾，绝不重抽 SK；不是本草稿则清草稿并报前缀已被占用。
+- **创世两段式（防崩溃丢 SK、草稿绑定目标、版控硬门禁）**：`prepareVaultV2Draft` 生成 SK/RK、`crypto`、`recoveryWrap` 与 `genesisMac` 后，**先把含两把秘密编码和规范化远端目标 `targetKey` 的草稿 AES-GCM 加密持久化到 `pendingV2InitBox`**，再弹恢复卡确认窗口。用户必须复制/下载离线恢复卡并回填 Secret Key 最后一组字符确认后，才调用 `commitPreparedVaultV2` 写远端：
+  - **OSS 版控硬门禁**：`commitPreparedVaultV2` 在**实际 PUT `vault-v2.json` 之前**（恢复卡确认之后）强制查询 `bucketVersioning`，必须为 `disabled` 才允许 PUT；`unknown`（含缺 `GetBucketVersioning` 权限）、`enabled`、`suspended` 或无查询能力一律拒绝且远端 PUT=0，不允许用既有仓库风险 ACK 替代新建门禁。控制器在弹恢复卡前也先做同样预检。
+  - **草稿复用与重试**：同目标、同更新模式且口令能解开草稿包裹时，重复调用 `prepareVaultV2Draft` **复用原草稿**（不重抽 SK/RK/vaultId）；不同目标、不同模式或口令不符时**拒绝静默覆盖**并保留原草稿。新草稿被取消时清理；复用的待确认草稿被取消确认时保留供继续重试。冲突败方明确知道远端是他人创世时清理草稿。
+  - **结果未知与迟到创世**：超时且回读未到时保留原草稿并报「结果未知」。稍后重试点创建会复用同一草稿再尝试提交（协议层先回读，若迟到创世已落盘且哈希一致直接收尾）；若 `enable` 重试时已看到远端 `vault-v2.json`，`unlockVaultV2` 在 `resolveV2SecretKeyText` 中也会核对本地草稿 `vaultId` 与 `genesisSha256` 精确匹配后自动用草稿内 SK 解锁，成功后清除匹配草稿并保存加密 SK 与 pin，无需用户重输 SK。
+- **钉扎历史完整性（OSS 追加日志）**：`V2VaultPin` 除 `minKeyVersion`（已确认最高版本）与 `effectiveWrapSha256` 外，OSS 模式还保存 `wrapHistory`（`keyVersion → effectiveWrapSha256` 的已确认全记录指纹映射）。`advancePin` 推进前核对 pin 中每个已钉扎历史版本行仍在远端日志中且指纹一致（远端版本更高也不放过已钉行被替换），并将历史指纹映射与 `expectedPrior` 传给 `commitV2Pin` **在同一个 IndexedDB `meta` 事务内做 CAS 比较与合并**（并发 pin 变化中止重试、同版本不同哈希拒绝合并）。S3 `if-match-object` 单对象只含当前最新包裹，**其钉扎只能检测当前可见版本的回滚/分叉**，不能验证未缓存的历史版本（文档与威胁模型如实声明）。
 
 ### 15.5 统一整记录密钥元数据更新与超时确认
 
@@ -690,11 +694,18 @@ v2 密钥元数据与数据加密信封解耦（数据 blob/commit 仍用第 5.4
 ### 15.6 密钥撤销边界（必须向用户明示）
 
 1. **普通改密**：DMK（`vaultMasterKey`）不变，`contentKey`/`metaKey` 不变。当 **Secret Key 未泄露** 时，新口令包裹生效后仅知道旧口令的人无法解开当前 `crypto.wrappedMasterKey`；但 OSS 是只追加日志，若攻击者此前已保存含旧口令包裹的历史行**且同时掌握 SK**，仍可解出同一 DMK；**已解锁并持有派生子密钥的设备不因改密失效**。
-2. **轮换 Recovery Key**：新 `recoveryVersion` 生效、旧 RK 不能解开新恢复包裹，但 OSS 日志历史行仍含旧 `recoveryWrap`；对掌握旧 RK 且能读取历史行的攻击者不构成密码学撤销（其可直接解开旧行得到同一 DMK）。正常改密/轮换 RK 均不影响当前口令+SK 解锁。
+2. **轮换 Recovery Key（不撤销旧 RK 解密能力）**：新 `recoveryVersion` 写入最新密钥包裹，旧 RK 不能解开新写的最新恢复包裹；但 **所有后端（包括 S3/R2，不只是 OSS）的不可变创世 `vault-v2.json` 永久保留创世时的首代 `recoveryWrap`**，OSS 追加日志历史行也永久保留旧 `recoveryWrap`。创世 `recoveryWrap` 直接包裹同一 `DMK`（不需要 SK），因此掌握旧 RK 且有读取权限的人随时可以读创世或历史行解出同一 DMK。UI Notice 与设置说明只写「对最新恢复包裹失效/更新」，**绝不宣称旧 RK 已被密码学撤销**。
 3. **Recovery Key 忘口令恢复**：只重置口令包裹，不换 DMK 与 SK；其他已解锁设备可继续同步。
 4. **真正撤销泄露的 SK / RK / DMK 或已解锁设备**：必须生成**新 SK + 新 DMK**（新仓库身份），在新的空桶/新空前缀创建全新 v2 仓库并从本地明文重新加密上传。本版本提供非破坏性手动迁移路径（见运维文档），**禁止自动删除或覆盖旧前缀、旧桶中的任何对象**。
 
-### 15.7 迁移、只读后端与导出
+### 15.7 写前门禁、日志容量与共享会话完整性门禁
+
+- **三种密钥更新共享写前门禁**：`changePassword`（v2）、`recoverPasswordV2`、`rotateRecoveryKeyV2` 在弹窗/确认后、写远端前统一执行 `Controller.assertV2KeyWritePreconditions`（未锁定、会话未解绑未切换、协议为 v2、可写且非 `writeBlockReason` 只读、当前远端目标 key 未变、`state.getVaultId()` 与 pin 的 `vaultId` 均等于会话 `vaultId`；OSS 后端 `enabled`/`suspended` 拒绝，`unknown` 必须存在本目标 `ossTargetKey` 匹配的既有风险 ACK）。轮换在确认恢复卡后 `pause()` 前复查一次，进入 `exclusive` 写前再复查一次；`changePassword` 与 `recoverPasswordV2` 同样在 `pause()` 前后双检，并向协议层传 `expectedVaultId` 复核。`recoverPasswordV2` 在锁定态/v1 会话直接拒绝，绝不写远端。协议层 `commitV2EntryUpdate` OSS 分支在追加前独立检查 `supportsAppendObject`/`appendObject` 写能力与 OSS 版控 `enabled`/`suspended` 拒写。
+- **日志容量写前预检**：`assertWrapLogAppendCapacity` 在 OSS 追加前检查单行 `<= 8192` 字节、`行数 + 1 <= 10,000`、`position + 行字节 <= 4 MiB`；超限时拒绝追加并保留原库可读（不会因追加超限导致下一次读取整份日志失败）。
+- **手动读写与启动共享完整性门禁**：`Controller.verifySessionIntegrity` 不做 `verified` 缓存，每次新鲜核验（v2 用 `verifyV2WithCachedKeys` 验创世+全部 MAC+`keyCheck`+pin 并比对 `vaultId`；v1 先拒远端出现 v2 创世，再验 `vault.json` 元数据 `vaultId` 与 `verifyKeys`）。`SyncEngine` 在 `push`/`pushResolution`/`change`/`applyBatch`/`recover`/`reconcileScope` 的 `assertWritable()` 后统一调用注入的 `engine.guardWrite`（指向该门禁）；同时接入自动周期、`prepareSession`（写设备档案/`reconcileScope` 前）、`restart`（`resetSyncIndex` 重启前也校验）、`resetLocalIndex`（清索引前校验）、`runAction`/`manualTask`/`overwriteFromRemote`/`applyScope` 的 `scheduler.task` 前置。任一处发现创世替换/删除、日志回滚或 HMAC 失败，置 `sessionIntegrityError` 并同时设置 `engine.writeBlockedReason` 真正阻断后续远端写入（中止信号除外），仅提示不算数。
+- **CryptoKey 降级与解锁内存一致性**：`StateStore.setKeys` 遇 `DataCloneError` 降级内存驻留时只删除 IndexedDB 中的 `keys` 项并写 `volatileKeys`，**不再调用会清掉 `v2AuthKey`/`volatileV2AuthKey` 的 `lock()`**；手动 `lock()`、`close()`、`unbindRemote()` 都会彻底清理 `volatileKeys`/`volatileV2AuthKey`/`volatileV2SecretKey`/`volatileDraft`/`volatileCredentials`。解绑 `unbindRemote` 在 `clearLocalState` 的**同一个 IndexedDB readwrite 事务**内先 `outbox.count()`，非空立即 `tx.abort()` 回滚一切（不删 meta、pin、SK、authKey），事务提交后才清 SecretStore 与内存字段，控制器的预检只作友好提示。
+
+### 15.8 迁移、只读后端与导出
 
 - 不做旧库原地「自动升级 v2」或半成品自动切换器：切换本地绑定到新 v2 前缀前必须已完成同步（`unbindRemote` 检查无未上传 Outbox、`assertResettable` 无未解决冲突/恢复事务），通过显式「解绑远端」清理本机 `vaultId`/`seen`/`files`/`deviceId`/旧密钥后，在新空前缀创建新 v2 仓库（新 `deviceId`、新 DMK、新 SK）重新上传本地明文；旧远端目录永不自动删除。
 - 不支持 `If-Match`（`supportsPutIfMatch !== true`）的后端上，`if-match-object` v2 仓库允许**只读连接**（拉取/导出笔记），禁止密钥元数据写；UI 在 `writeBlockReason` 中明确提示原因。导出工具（`tools/export.ts` / CLI 环境变量 `WUGAN_SECRET_KEY`）支持 v2 在纯内存中解包并用 `authKey` 验证全部 MAC 后只读导出，不持久化 SK。

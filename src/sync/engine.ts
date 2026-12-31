@@ -88,6 +88,7 @@ export class RemoteHeadRollback extends Error {
 export class SyncEngine {
   bulkGuard?: BulkGuard;
   writeBlockedReason?: string;
+  guardWrite?: (signal?: AbortSignal) => Promise<void>;
   private busy = false;
   private checkedEmptyHeads = false;
   private lastHeadKeys?: Set<string>;
@@ -149,6 +150,7 @@ export class SyncEngine {
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await this.guardWrite?.(signal);
       await this.requireNoResolution();
       return publish(
         this,
@@ -163,8 +165,9 @@ export class SyncEngine {
     mtimeMs: number,
     signal?: AbortSignal
   ) {
-    return this.exclusive(() => {
+    return this.exclusive(async () => {
       this.assertWritable();
+      await this.guardWrite?.(signal);
       return publish(
         this,
         { path: normalizeSyncPath(path).path, data, mtimeMs },
@@ -176,6 +179,7 @@ export class SyncEngine {
   change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await this.guardWrite?.(signal);
       await this.requireNoResolution();
       return publish(this, op, signal);
     });
@@ -183,6 +187,7 @@ export class SyncEngine {
   applyBatch(changes: Change[], signal?: AbortSignal, onFileDone?: () => void) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await this.guardWrite?.(signal);
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
       return publishMany(this, approved, signal, false, onFileDone);
@@ -191,6 +196,7 @@ export class SyncEngine {
   recover(signal?: AbortSignal, resolutionRecovery = false) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await this.guardWrite?.(signal);
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.ensureOssMigrated(signal);
       await this.precheckHeadRollbacks(signal);
@@ -317,6 +323,7 @@ export class SyncEngine {
   reconcileScope(signal?: AbortSignal) {
     return this.exclusive(async () => {
       this.assertWritable();
+      await this.guardWrite?.(signal);
       const { disk, state, remote, session } = this;
       if (!disk.read || !disk.ignored || !disk.exceedsLimit) return 0;
       const skipped: ScopeSkipped = {

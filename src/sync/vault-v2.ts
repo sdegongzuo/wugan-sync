@@ -141,11 +141,6 @@ export async function readEffectiveV2(
   if (!g) return null;
   const { genesis, genesisSha256 } = g;
   if (genesis.updateMode === "oss-append-log") {
-    if (
-      remote.supportsAppendObject !== true ||
-      typeof remote.appendObject !== "function"
-    )
-      throw new Error("当前适配器不支持 OSS 追加模式，拒绝读写 v2 密钥日志");
     const entries: KeyWrapV2Entry[] = [];
     let position = 0;
     const log = await remote.get(keyWrapV2LogPath, { signal });
@@ -266,7 +261,7 @@ async function assertNoMixedGenesis(remote: RemoteStore, signal?: AbortSignal) {
 
 async function assertPinCompatible(state: StateStore, st: V2Effective) {
   const pin = await state.getV2VaultPin();
-  if (!pin) return;
+  if (!pin) return pin;
   if (pin.vaultId !== st.vaultId || pin.genesisSha256 !== st.genesisSha256)
     throw new Error("远端创世与本地钉扎不一致（疑似仓库被替换），已停止");
   if (st.keyVersion < pin.minKeyVersion)
@@ -276,14 +271,68 @@ async function assertPinCompatible(state: StateStore, st: V2Effective) {
     st.effectiveWrapSha256 !== pin.effectiveWrapSha256
   )
     throw new Error("同一密钥版本对应内容不一致，已停止");
+  if (st.updateMode === "oss-append-log") {
+    const expectedHistory: Record<string, string> = {
+      ...(pin.wrapHistory ?? {}),
+    };
+    expectedHistory[String(pin.minKeyVersion)] = pin.effectiveWrapSha256;
+    for (const [kv, expectedSha] of Object.entries(expectedHistory)) {
+      const version = Number(kv);
+      let actualSha: string | undefined;
+      if (version === 1) {
+        actualSha = await effectiveWrapSha256(
+          st.vaultId,
+          1,
+          st.genesis.crypto,
+          st.genesis.recoveryWrap
+        );
+      } else {
+        const row = st.entries.find((e) => e.keyVersion === version);
+        if (row)
+          actualSha = await effectiveWrapSha256(
+            st.vaultId,
+            row.keyVersion,
+            row.crypto,
+            row.recoveryWrap
+          );
+      }
+      if (actualSha !== expectedSha)
+        throw new Error(
+          `已钉扎历史密钥记录（keyVersion=${version}）在远端日志中缺失或被替换（疑似重写日志/分叉），拒绝推进`
+        );
+    }
+  }
+  return pin;
 }
 
 async function advancePin(state: StateStore, st: V2Effective) {
+  const pin = (await assertPinCompatible(state, st)) ?? null;
+  let wrapHistory: Record<string, string> | undefined;
+  if (st.updateMode === "oss-append-log") {
+    wrapHistory = {
+      ...(pin?.wrapHistory ?? {}),
+      "1": await effectiveWrapSha256(
+        st.vaultId,
+        1,
+        st.genesis.crypto,
+        st.genesis.recoveryWrap
+      ),
+    };
+    for (const row of st.entries)
+      wrapHistory[String(row.keyVersion)] = await effectiveWrapSha256(
+        st.vaultId,
+        row.keyVersion,
+        row.crypto,
+        row.recoveryWrap
+      );
+  }
   await state.commitV2Pin({
     vaultId: st.vaultId,
     genesisSha256: st.genesisSha256,
     keyVersion: st.keyVersion,
     effectiveWrapSha256: st.effectiveWrapSha256,
+    ...(wrapHistory ? { wrapHistory } : {}),
+    expectedPrior: pin,
   });
 }
 
@@ -301,6 +350,8 @@ async function finalizeUnlock(
   });
   await state.setV2AuthKey(authKey);
   await state.setProtocolVersion(2);
+  const draft = await state.getV2InitDraft();
+  if (draft?.vaultId === st.vaultId) await state.clearV2InitDraft();
   return {
     session: {
       vaultId: st.vaultId,
@@ -322,6 +373,13 @@ export async function resolveV2SecretKeyText(
   if (explicit?.trim()) return explicit;
   const stored = await state.getV2SecretKey({ vaultId, genesisSha256 });
   if (stored) return stored;
+  const draft = await state.getV2InitDraft();
+  if (
+    draft &&
+    draft.vaultId === vaultId &&
+    (await sha256(utf8(draft.genesisJson))) === genesisSha256
+  )
+    return draft.secretKeyEncoded;
   throw new Error("需要输入本仓库的 Secret Key（WGN1-…）才能解锁");
 }
 
@@ -392,13 +450,58 @@ export async function prepareVaultV2Draft(args: {
   recoveryKeyRaw?: Bytes | null;
   iterations?: number;
   updateMode?: "oss-append-log" | "if-match-object";
+  targetKey?: string;
 }): Promise<{
   draft: Parameters<StateStore["setV2InitDraft"]>[0];
   genesis: VaultV2Genesis;
+  reused: boolean;
 }> {
   const { state } = args;
   if (!args.password) throw new Error("请输入口令");
   const updateMode = args.updateMode ?? "if-match-object";
+  const existingDraft = await state.getV2InitDraft();
+  if (existingDraft) {
+    if (
+      existingDraft.targetKey &&
+      args.targetKey &&
+      existingDraft.targetKey !== args.targetKey
+    )
+      throw new Error(
+        "存在绑定其他远端目标的未确认 2SKD 创世草稿，已保留原草稿不覆盖；请先切回原目标确认该创世结果"
+      );
+    const existingGenesis = parse(
+      VaultV2Genesis,
+      JSON.parse(existingDraft.genesisJson)
+    );
+    if (existingGenesis.updateMode !== updateMode)
+      throw new Error(
+        "存在更新模式不同的未确认 2SKD 创世草稿，已拒绝覆盖原 Secret Key"
+      );
+    try {
+      const existingSk = await parseSecretKey(existingDraft.secretKeyEncoded);
+      await withUnlockedMasterV2(
+        {
+          password: args.password,
+          secretKeyRaw: existingSk.raw,
+          crypto: existingGenesis.crypto,
+          vaultId: existingGenesis.vaultId,
+          keyVersion: 1,
+        },
+        async (_m, keys) => {
+          await verifyKeyCheckValue(
+            keys.metaKey,
+            existingGenesis.vaultId,
+            existingGenesis.crypto.keyCheck
+          );
+        }
+      );
+    } catch {
+      throw new Error(
+        "存在未确认的创世草稿且口令与草稿不符，已拒绝覆盖重抽 Secret Key；请先用原口令重试以确认同一创世结果"
+      );
+    }
+    return { draft: existingDraft, genesis: existingGenesis, reused: true };
+  }
   const skRaw = args.secretKeyRaw ?? random(16);
   const skEncoded = await formatSecretKey(skRaw);
   const recoveryRaw =
@@ -444,12 +547,29 @@ export async function prepareVaultV2Draft(args: {
       genesisJson,
       secretKeyEncoded: skEncoded,
       recoveryKeyEncoded: recoveryEncoded,
+      ...(args.targetKey !== undefined ? { targetKey: args.targetKey } : {}),
     };
     await state.setV2InitDraft(draft);
-    return { draft, genesis };
+    return { draft, genesis, reused: false };
   } finally {
     master.fill(0);
   }
+}
+
+async function assertOssGenesisVersioningDisabled(
+  remote: RemoteStore,
+  signal?: AbortSignal
+): Promise<void> {
+  if (typeof remote.bucketVersioning !== "function")
+    throw new Error(
+      "当前适配器不支持查询 OSS 桶版本控制，无法保证创世防覆盖，拒绝新建 v2 创世"
+    );
+  const v = await remote.bucketVersioning(signal);
+  checkAbort(signal);
+  if (v !== "disabled")
+    throw new Error(
+      `新建 v2 创世要求 OSS 桶版本控制明确为未开启（disabled），当前为 ${v}；enabled/suspended/unknown 一律拒绝`
+    );
 }
 
 export async function commitPreparedVaultV2(args: {
@@ -507,6 +627,8 @@ export async function commitPreparedVaultV2(args: {
   if ((await remote.list("wugan/", { signal, maxKeys: 1 })).length) {
     throw new Error("目标前缀下已存在同步数据，拒绝在非空目录初始化 v2 仓库");
   }
+  if (updateMode === "oss-append-log" || remote.supportsAppendObject === true)
+    await assertOssGenesisVersioningDisabled(remote, signal);
 
   try {
     await remote.put(
@@ -621,6 +743,25 @@ async function makeSignedEntry(
   return parse(KeyWrapV2Entry, { v: 1, ...fields, mac });
 }
 
+export function assertWrapLogAppendCapacity(
+  currentPosition: number,
+  currentRows: number,
+  lineBytes: number
+): void {
+  if (lineBytes <= 0 || lineBytes > MAX_WRAP_LINE_BYTES)
+    throw new Error(
+      `单条密钥日志行超出 ${MAX_WRAP_LINE_BYTES} 字节上限，拒绝追加（原仓库保持可读）`
+    );
+  if (currentRows + 1 > MAX_WRAP_LOG_ROWS)
+    throw new Error(
+      `v2 密钥日志已达 ${MAX_WRAP_LOG_ROWS} 行上限，拒绝继续追加；原仓库保持可读，请按文档迁移到新仓库`
+    );
+  if (currentPosition + lineBytes > MAX_WRAP_LOG_BYTES)
+    throw new Error(
+      "v2 密钥日志追加后将超出 4 MiB 容量上限，拒绝继续追加；原仓库保持可读，请按文档迁移到新仓库"
+    );
+}
+
 async function commitV2EntryUpdate(args: {
   remote: RemoteStore;
   state: StateStore;
@@ -649,8 +790,24 @@ async function commitV2EntryUpdate(args: {
     p.effectiveWrapSha256 === newWrapSha;
 
   if (st.updateMode === "oss-append-log") {
-    if (!remote.appendObject) throw new Error("缺少 AppendObject 能力");
+    if (
+      remote.supportsAppendObject !== true ||
+      typeof remote.appendObject !== "function"
+    )
+      throw new Error("缺少 AppendObject 写能力，拒绝写入 v2 密钥日志");
+    if (typeof remote.bucketVersioning === "function") {
+      const versioning = await remote.bucketVersioning(signal);
+      if (versioning === "enabled" || versioning === "suspended")
+        throw new Error(
+          `OSS 桶版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，当前仓库为只读，拒绝写入密钥日志`
+        );
+    }
     const body = utf8(`${JSON.stringify(entry)}\n`);
+    assertWrapLogAppendCapacity(
+      st.position,
+      st.entries.length,
+      body.byteLength
+    );
     try {
       await remote.appendObject(
         keyWrapV2LogPath,
@@ -768,6 +925,7 @@ export async function changeVaultPasswordV2(args: {
   newPassword: string;
   secretKeyText?: string;
   updatedByDeviceId?: string;
+  expectedVaultId?: string;
   signal?: AbortSignal;
 }): Promise<VaultSession & { protocolVersion: 2 }> {
   const { remote, state, signal } = args;
@@ -775,6 +933,8 @@ export async function changeVaultPasswordV2(args: {
   await assertNoMixedGenesis(remote, signal);
   const st = await readEffectiveV2(remote, signal);
   if (!st) throw new Error("远端不存在 v2 创世对象");
+  if (args.expectedVaultId && st.vaultId !== args.expectedVaultId)
+    throw new Error("远端仓库标识与当前绑定不一致，拒绝改密写入");
   await assertPinCompatible(state, st);
   const skText = await resolveV2SecretKeyText(
     state,
@@ -829,12 +989,15 @@ export async function rotateRecoveryKeyV2(args: {
   secretKeyText?: string;
   newRecoveryKeyRaw?: Bytes;
   updatedByDeviceId?: string;
+  expectedVaultId?: string;
   signal?: AbortSignal;
 }): Promise<{ recoveryKeyEncoded: string }> {
   const { remote, state, signal } = args;
   await assertNoMixedGenesis(remote, signal);
   const st = await readEffectiveV2(remote, signal);
   if (!st) throw new Error("远端不存在 v2 创世对象");
+  if (args.expectedVaultId && st.vaultId !== args.expectedVaultId)
+    throw new Error("远端仓库标识与当前绑定不一致，拒绝轮换恢复密钥");
   await assertPinCompatible(state, st);
   const skText = await resolveV2SecretKeyText(
     state,
@@ -890,6 +1053,7 @@ export async function recoverPasswordV2(args: {
   newPassword: string;
   secretKeyText?: string;
   updatedByDeviceId?: string;
+  expectedVaultId?: string;
   signal?: AbortSignal;
 }): Promise<V2UnlockResult> {
   const { remote, state, signal } = args;
@@ -898,6 +1062,8 @@ export async function recoverPasswordV2(args: {
   const st = await readEffectiveV2(remote, signal);
   if (!st) throw new Error("远端不存在 v2 创世对象");
   if (!st.recoveryWrap) throw new Error("该 v2 仓库未配置恢复密钥信封");
+  if (args.expectedVaultId && st.vaultId !== args.expectedVaultId)
+    throw new Error("远端仓库标识与当前绑定不一致，拒绝口令恢复写入");
   await assertPinCompatible(state, st);
   const rk = await parseRecoveryKey(args.recoveryKeyText);
   const skText = await resolveV2SecretKeyText(
@@ -944,6 +1110,7 @@ export async function recoverPasswordV2(args: {
           keyVersion: nextKeyVersion,
           crypto: nextCrypto,
           opId: entry.opId,
+          entries: [...st.entries, entry],
           effectiveWrapSha256: await effectiveWrapSha256(
             st.vaultId,
             nextKeyVersion,

@@ -25,6 +25,7 @@ function ossStore() {
   return Object.assign(new FakeRemoteStore(), {
     supportsAppendObject: true,
     supportsPutIfMatch: false,
+    bucketVersioning: async () => "disabled" as const,
   });
 }
 function s3Store() {

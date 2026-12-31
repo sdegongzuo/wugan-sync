@@ -69,25 +69,57 @@ export type V2VaultPin = {
   genesisSha256: string;
   minKeyVersion: number;
   effectiveWrapSha256: string;
+  wrapHistory?: Record<string, string>;
 };
 export type V2InitDraft = {
   vaultId: string;
   genesisJson: string;
   secretKeyEncoded: string;
   recoveryKeyEncoded: string | null;
+  targetKey?: string;
 };
+
+function sameWrapHistory(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined
+) {
+  const ka = Object.keys(a ?? {}).sort();
+  const kb = Object.keys(b ?? {}).sort();
+  if (ka.length !== kb.length) return false;
+  return ka.every((k, i) => kb[i] === k && a?.[k] === b?.[k]);
+}
+
+function samePinSnapshot(a: V2VaultPin | undefined, b: V2VaultPin | undefined) {
+  if (!a || !b) return a === b;
+  return (
+    a.vaultId === b.vaultId &&
+    a.genesisSha256 === b.genesisSha256 &&
+    a.minKeyVersion === b.minKeyVersion &&
+    a.effectiveWrapSha256 === b.effectiveWrapSha256 &&
+    sameWrapHistory(a.wrapHistory, b.wrapHistory)
+  );
+}
 
 export function isV2VaultPin(value: unknown): value is V2VaultPin {
   if (typeof value !== "object" || value === null) return false;
   const r = value as Record<string, unknown>;
-  return (
+  const baseOk =
     r.version === 1 &&
     typeof r.vaultId === "string" &&
     typeof r.genesisSha256 === "string" &&
     typeof r.minKeyVersion === "number" &&
     Number.isSafeInteger(r.minKeyVersion) &&
     r.minKeyVersion >= 1 &&
-    typeof r.effectiveWrapSha256 === "string"
+    typeof r.effectiveWrapSha256 === "string";
+  if (!baseOk) return false;
+  if (r.wrapHistory === undefined) return true;
+  return (
+    typeof r.wrapHistory === "object" &&
+    r.wrapHistory !== null &&
+    !Array.isArray(r.wrapHistory) &&
+    Object.entries(r.wrapHistory as Record<string, unknown>).every(
+      ([k, v]) => /^\d+$/.test(k) && typeof v === "string"
+    )
   );
 }
 
@@ -337,6 +369,9 @@ export class StateStore {
   close() {
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
+    this.volatileV2AuthKey = undefined;
+    this.volatileV2SecretKey = undefined;
+    this.volatileDraft = undefined;
     this.db.close();
   }
   async lease(owner: string, ttlMs: number, renew = false) {
@@ -632,7 +667,10 @@ export class StateStore {
     }
     await this.writeIdbCredentials(pair);
   }
-  private async clearLocalState(keepMeta: Set<string>) {
+  private async clearLocalState(
+    keepMeta: Set<string>,
+    options?: { requireEmptyOutbox?: boolean }
+  ) {
     await new Promise<void>((resolve, reject) => {
       const tx = this.db.transaction(stores, "readwrite");
       let failure: Error | undefined;
@@ -643,30 +681,45 @@ export class StateStore {
       };
       tx.onabort = () =>
         reject(failure ?? tx.error ?? new Error("Transaction aborted"));
-      for (const name of [
-        "files",
-        "pending",
-        "outbox",
-        "textBaseCache",
-      ] as const)
-        tx.objectStore(name).clear();
-      const meta = tx.objectStore("meta");
-      const cursor = meta.openCursor();
-      cursor.onsuccess = () => {
-        const current = cursor.result;
-        if (!current) return;
-        const key = String(current.key);
-        if (!keepMeta.has(key)) {
-          const reason = clearBlockReason(key, current.value);
-          if (reason) {
-            failure = new Error(reason);
+      const clearContents = () => {
+        for (const name of [
+          "files",
+          "pending",
+          "outbox",
+          "textBaseCache",
+        ] as const)
+          tx.objectStore(name).clear();
+        const meta = tx.objectStore("meta");
+        const cursor = meta.openCursor();
+        cursor.onsuccess = () => {
+          const current = cursor.result;
+          if (!current) return;
+          const key = String(current.key);
+          if (!keepMeta.has(key)) {
+            const reason = clearBlockReason(key, current.value);
+            if (reason) {
+              failure = new Error(reason);
+              tx.abort();
+              return;
+            }
+            current.delete();
+          }
+          current.continue();
+        };
+      };
+      if (options?.requireEmptyOutbox) {
+        const countReq = tx.objectStore("outbox").count();
+        countReq.onsuccess = () => {
+          if (countReq.result > 0) {
+            failure = new Error(
+              "仍有未上传的 Outbox 变更，已拒绝解绑清理（未删除任何本地绑定或秘密）"
+            );
             tx.abort();
             return;
           }
-          current.delete();
-        }
-        current.continue();
-      };
+          clearContents();
+        };
+      } else clearContents();
     });
   }
   async assertResettable() {
@@ -690,6 +743,8 @@ export class StateStore {
     genesisSha256: string;
     keyVersion: number;
     effectiveWrapSha256: string;
+    wrapHistory?: Record<string, string>;
+    expectedPrior?: V2VaultPin | null;
   }): Promise<V2VaultPin> {
     return new Promise<V2VaultPin>((resolve, reject) => {
       const tx = this.db.transaction("meta", "readwrite");
@@ -717,6 +772,11 @@ export class StateStore {
           const bound = r2.result as string | undefined;
           if (bound && bound !== input.vaultId)
             return abortWith("本机已绑定其他仓库标识，拒绝写入钉扎");
+          if (
+            input.expectedPrior !== undefined &&
+            !samePinSnapshot(existing, input.expectedPrior ?? undefined)
+          )
+            return abortWith("钉扎状态在并发期间已被更新，请重新校验后重试");
           if (existing) {
             if (
               existing.vaultId !== input.vaultId ||
@@ -735,6 +795,24 @@ export class StateStore {
             )
               return abortWith("同一密钥版本对应内容不一致，拒绝接受");
           }
+          const mergedHistory: Record<string, string> = {
+            ...(existing?.wrapHistory ?? {}),
+          };
+          for (const [k, v] of Object.entries(input.wrapHistory ?? {})) {
+            const prior = mergedHistory[k];
+            if (prior !== undefined && prior !== v)
+              return abortWith(
+                "历史密钥版本已钉扎过不同的包裹指纹，拒绝覆盖历史钉扎"
+              );
+            mergedHistory[k] = v;
+          }
+          const sortedHistory: Record<string, string> = {};
+          for (const k of Object.keys(mergedHistory).sort(
+            (a, b) => Number(a) - Number(b)
+          )) {
+            const h = mergedHistory[k];
+            if (h !== undefined) sortedHistory[k] = h;
+          }
           next = {
             version: 1,
             vaultId: input.vaultId,
@@ -744,6 +822,9 @@ export class StateStore {
               input.keyVersion
             ),
             effectiveWrapSha256: input.effectiveWrapSha256,
+            ...(Object.keys(sortedHistory).length
+              ? { wrapHistory: sortedHistory }
+              : {}),
           };
           store.put(next, "v2VaultPin");
         };
@@ -947,7 +1028,8 @@ export class StateStore {
         o &&
         o.vaultId === r.vaultId &&
         typeof o.genesisJson === "string" &&
-        typeof o.secretKeyEncoded === "string"
+        typeof o.secretKeyEncoded === "string" &&
+        (o.targetKey === undefined || typeof o.targetKey === "string")
       )
         return o;
     } catch {}
@@ -1014,9 +1096,12 @@ export class StateStore {
     );
   }
   async unbindRemote() {
-    await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]));
+    await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]), {
+      requireEmptyOutbox: true,
+    });
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
+    this.volatileV2AuthKey = undefined;
     await this.clearV2LocalSecrets();
   }
   async deviceId() {
@@ -1061,7 +1146,9 @@ export class StateStore {
       return "persistent";
     } catch (e) {
       if ((e as { name?: unknown } | null)?.name !== "DataCloneError") throw e;
-      await this.lock();
+      await write(this.db, ["meta"], (tx) =>
+        tx.objectStore("meta").delete("keys")
+      ).catch(() => undefined);
       this.volatileKeys = pair;
       return "memory";
     }

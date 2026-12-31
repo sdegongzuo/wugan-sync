@@ -246,7 +246,9 @@ async function runPrompt(values: string[], buttonLabel = "确认") {
   await vi.waitFor(
     () => {
       if (!ctx.closed)
-        throw new Error("prompt still open (validation failed?)");
+        throw new Error(
+          `prompt still open: ${h.notices.slice(-3).join(" | ")}`
+        );
     },
     { timeout: 15000 }
   );
