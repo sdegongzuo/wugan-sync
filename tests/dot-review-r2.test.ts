@@ -1,9 +1,11 @@
 import type { Plugin } from "obsidian";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { utf8 } from "../src/crypto/bytes";
+import type { ConflictEntry } from "../src/core/schema";
+import { sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError, type RemoteStore } from "../src/remote/store";
+import { resolveAllConflictsWithRemote } from "../src/sync/conflicts";
 import { inspectTarget } from "../src/sync/connectivity";
 import { SyncEngine } from "../src/sync/engine";
 import { connect } from "../src/sync/vault";
@@ -14,10 +16,13 @@ import {
   keyWrapV2LogPath,
   prepareVaultV2Draft,
   readEffectiveV2,
+  recoverPasswordV2 as recoverPasswordV2Protocol,
+  rotateRecoveryKeyV2,
   unlockVaultV2,
   vaultV2GenesisPath,
   verifyV2WithCachedKeys,
 } from "../src/sync/vault-v2";
+import { classifyError } from "../src/ui/messages";
 import { ossTargetKey } from "../src/ui/oss-gate";
 import type { RecoveryCardInfo } from "../src/ui/recovery-card-modal";
 import { publicSettings, type Settings } from "../src/ui/settings";
@@ -69,6 +74,8 @@ vi.mock("obsidian", () => {
       constructor(m?: unknown) {
         h.notices.push(String(m ?? ""));
       }
+      setMessage() {}
+      hide() {}
     },
     Platform: {
       isDesktop: false,
@@ -173,9 +180,9 @@ function makeOssRemote() {
   return Object.assign(new FakeRemoteStore(), {
     supportsAppendObject: true,
     supportsPutIfMatch: false,
-    bucketVersioning: async (): Promise<
-      "disabled" | "enabled" | "suspended" | "unknown"
-    > => "disabled",
+    bucketVersioning: async (
+      _signal?: AbortSignal
+    ): Promise<"disabled" | "enabled" | "suspended" | "unknown"> => "disabled",
   });
 }
 
@@ -297,13 +304,19 @@ async function submitPrompt(
   });
   const beforeNotices = h.notices.length;
   must(ctx.buttons.get(buttonLabel)).click();
-  await vi.waitFor(
-    () => {
-      if (!ctx.closed && (expectClose || h.notices.length === beforeNotices))
-        throw new Error("submit still pending");
-    },
-    { timeout: 10000 }
-  );
+  try {
+    await vi.waitFor(
+      () => {
+        if (!ctx.closed && (expectClose || h.notices.length === beforeNotices))
+          throw new Error("submit still pending");
+      },
+      { timeout: 10000 }
+    );
+  } catch {
+    throw new Error(
+      `submit failed (closed=${ctx.closed}): ${h.notices.slice(beforeNotices).join(" | ")}`
+    );
+  }
   return { closed: ctx.closed, notices: h.notices.slice(beforeNotices) };
 }
 
@@ -438,21 +451,176 @@ async function setupOssController() {
 }
 
 describe("P1-1 三种密钥更新共享写前门禁", () => {
-  test("锁定状态触发找回口令直接拒绝，弹窗与远端追加均为 0", async () => {
+  test("锁定状态无缓存密钥下仅凭 RK+SK+新口令即可恢复并启动新口令会话", async () => {
+    const f = await setupOssController();
+    const pinBefore = must(await f.st.getV2VaultPin());
+    await f.controller.lock();
+    expect(await f.st.getKeys()).toBeUndefined();
+    expect(await f.st.getV2AuthKey()).toBeUndefined();
+    f.controller.recoverPasswordV2();
+    const res = await submitPrompt(
+      [f.rk, "pwLockedRec", "pwLockedRec", f.sk],
+      "确认",
+      true
+    );
+    expect(res.closed).toBe(true);
+    expect(f.internal.locked).toBe(false);
+    const engine = must(f.internal.engine);
+    expect(engine.session.protocolVersion).toBe(2);
+    expect(engine.session.vaultId).toBe(pinBefore.vaultId);
+    expect(await f.st.getV2AuthKey()).toBeDefined();
+    expect(must(await f.st.getV2VaultPin()).minKeyVersion).toBe(2);
+    await expect(
+      engine.push("notes/after-locked-recovery.md", utf8("ok"), 1001)
+    ).resolves.toBeDefined();
+    await expect(
+      changeVaultPasswordV2({
+        remote: f.remote,
+        state: f.st,
+        password: "pw1",
+        newPassword: "shouldNotApply",
+      })
+    ).rejects.toThrow();
+    await f.controller.lock();
+    f.st.close();
+  }, 30000);
+
+  test("重启后（重开 StateStore 无缓存 AES/HMAC 密钥）锁定态仅凭 RK+SK 恢复成功", async () => {
+    const remote = makeOssRemote();
+    const dbName = `p1-1-restart-${crypto.randomUUID()}`;
+    const appId = `app-${crypto.randomUUID()}`;
+    const settings = settingsFor("oss");
+    const st1 = await StateStore.open(dbName);
+    const c1 = makeController(st1, appId, remote, settings);
+    let card: RecoveryCardInfo | undefined;
+    c1.controller.confirmV2RecoveryCard = async (info) => {
+      card = info;
+      return true;
+    };
+    await c1.controller.enable(settings, creds, "pw1");
+    await c1.controller.lock();
+    st1.close();
+    const created = must(card);
+
+    const st2 = await StateStore.open(dbName);
+    const c2 = makeController(st2, appId, remote, settings);
+    await c2.controller.lock();
+    expect(await st2.getKeys()).toBeUndefined();
+    expect(await st2.getV2AuthKey()).toBeUndefined();
+    expect(c2.internal.locked).toBe(true);
+    c2.controller.recoverPasswordV2();
+    const res = await submitPrompt(
+      [
+        must(created.recoveryKey),
+        "pwRestartRec",
+        "pwRestartRec",
+        created.secretKey,
+      ],
+      "确认",
+      true
+    );
+    expect(res.closed).toBe(true);
+    expect(c2.internal.locked).toBe(false);
+    expect(must(c2.internal.engine).session.protocolVersion).toBe(2);
+    expect(await st2.getV2AuthKey()).toBeDefined();
+    expect(must(await st2.getV2VaultPin()).minKeyVersion).toBe(2);
+    await c2.controller.lock();
+    st2.close();
+  }, 30000);
+
+  test("锁定恢复下错误 RK、错误 SK、确认前切目标、只读桶均零追加", async () => {
     const f = await setupOssController();
     await f.controller.lock();
-    const appendsBefore = f.remote.calls.filter(
-      (c) => c.method === "appendObject"
-    ).length;
-    const promptsBefore = h.modals.length;
+    const dismiss = () => {
+      for (const m of h.modals) m.ctx.closed = true;
+      h.modals.length = 0;
+    };
+    const assertZeroAppendSince = async (since: number) => {
+      expect(
+        f.remote.calls.slice(since).filter((c) => c.method === "appendObject")
+      ).toHaveLength(0);
+      expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(1);
+    };
+    const s0 = f.remote.calls.length;
     f.controller.recoverPasswordV2();
-    expect(h.modals.length).toBe(promptsBefore);
-    expect(h.notices.join(" ")).toContain("解锁");
-    expect(
-      f.remote.calls.filter((c) => c.method === "appendObject").length
-    ).toBe(appendsBefore);
+    await submitPrompt(["WGR1-not-a-valid-recovery-key", "pwZ", "pwZ", f.sk]);
+    await assertZeroAppendSince(s0);
+    dismiss();
+
+    const tmpSt = await StateStore.open(`wrong-sk-${crypto.randomUUID()}`);
+    const otherDraft = await prepareVaultV2Draft({
+      state: tmpSt,
+      password: "other",
+      updateMode: "oss-append-log",
+    });
+    tmpSt.close();
+    f.controller.recoverPasswordV2();
+    await submitPrompt([f.rk, "pwZ", "pwZ", otherDraft.draft.secretKeyEncoded]);
+    await assertZeroAppendSince(s0);
+    dismiss();
+
+    f.controller.recoverPasswordV2();
+    f.internal.settings = settingsFor("oss", "changed-target-root");
+    await submitPrompt([f.rk, "pwZ", "pwZ", f.sk]);
+    expect(h.notices.join(" ")).toContain("目标");
+    f.internal.settings = settingsFor("oss");
+    await assertZeroAppendSince(s0);
+    dismiss();
+
+    for (const mode of ["enabled", "suspended"] as const) {
+      f.remote.bucketVersioning = async () => mode;
+      f.controller.recoverPasswordV2();
+      await submitPrompt([f.rk, "pwZ", "pwZ", f.sk]);
+      await assertZeroAppendSince(s0);
+      dismiss();
+    }
+    f.remote.bucketVersioning = async () => "unknown";
+    f.controller.recoverPasswordV2();
+    await submitPrompt([f.rk, "pwZ", "pwZ", f.sk]);
+    await assertZeroAppendSince(s0);
+    expect(f.internal.locked).toBe(true);
     f.st.close();
-  });
+  }, 60000);
+
+  test("恢复提交后查询版控期间再次锁定：不自动启动会话，可用新口令再解锁", async () => {
+    const f = await setupOssController();
+    await f.controller.lock();
+    let appended = false;
+    f.remote.after = (call) => {
+      if (call.method === "appendObject") appended = true;
+    };
+    const origBV = f.remote.bucketVersioning.bind(f.remote);
+    let lockedDuringCheck = false;
+    f.remote.bucketVersioning = async (signal) => {
+      const v = await origBV(signal);
+      if (appended && !lockedDuringCheck) {
+        lockedDuringCheck = true;
+        await f.controller.lock();
+      }
+      return v;
+    };
+    f.controller.recoverPasswordV2();
+    const res = await submitPrompt([f.rk, "pwAfterLock", "pwAfterLock", f.sk]);
+    expect(lockedDuringCheck).toBe(true);
+    expect(res.closed).toBe(false);
+    expect(f.internal.locked).toBe(true);
+    expect(f.internal.engine).toBeUndefined();
+    expect(await f.st.getKeys()).toBeUndefined();
+    expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(2);
+    f.remote.after = undefined;
+    const stVerify = await StateStore.open(
+      `verify-new-pw-${crypto.randomUUID()}`
+    );
+    const unlocked = await unlockVaultV2({
+      remote: f.remote,
+      state: stVerify,
+      password: "pwAfterLock",
+      secretKeyText: f.sk,
+    });
+    expect(unlocked.session.vaultId).toBeDefined();
+    stVerify.close();
+    f.st.close();
+  }, 30000);
 
   test("找回口令在 OSS unknown 无既有 ACK 或 enabled 时拒绝且零追加；有本目标 ACK 时允许", async () => {
     for (const mode of ["unknown", "enabled"] as const) {
@@ -1126,3 +1294,488 @@ test("正常未受篡改的 v2 仓库 resetLocalIndex 通过门禁并重新对�
   await f.controller.lock();
   f.st.close();
 }, 30000);
+
+describe("本轮 P1-2 协议层末次 OSS 版控检查 unknown 授权", () => {
+  const ops = ["change", "rotate", "recover"] as const;
+  async function runProtocolOp(
+    op: (typeof ops)[number],
+    remote: ReturnType<typeof makeOssRemote>,
+    st: StateStore,
+    sk: string,
+    rk: string,
+    ossWriteAuth?: { targetKey: string; allowUnknown: boolean }
+  ) {
+    const auth = {
+      expectedTargetKey: ossTargetKey(settingsFor("oss")),
+      ...(ossWriteAuth ? { ossWriteAuth } : {}),
+    };
+    if (op === "change")
+      return changeVaultPasswordV2({
+        remote,
+        state: st,
+        password: "pw1",
+        newPassword: "pwChanged",
+        secretKeyText: sk,
+        ...auth,
+      });
+    if (op === "rotate")
+      return rotateRecoveryKeyV2({
+        remote,
+        state: st,
+        password: "pw1",
+        secretKeyText: sk,
+        ...auth,
+      });
+    return recoverPasswordV2Protocol({
+      remote,
+      state: st,
+      recoveryKeyText: rk,
+      newPassword: "pwRecovered",
+      ...auth,
+    });
+  }
+
+  test("协议末次查询返回 unknown（或查询抛错）时：无授权/false/异目标拒绝且零追加，匹配目标 allowUnknown=true 放行", async () => {
+    for (const op of ops) {
+      for (const scenario of [
+        "none",
+        "false",
+        "wrongTarget",
+        "throwing",
+      ] as const) {
+        const remote = makeOssRemote();
+        const st = await StateStore.open(
+          `p12-proto-${op}-${scenario}-${crypto.randomUUID()}`
+        );
+        const { draft } = await createOssV2(remote, st, "pw1");
+        const sk = draft.secretKeyEncoded;
+        const rk = must(draft.recoveryKeyEncoded);
+        remote.bucketVersioning = async () => "unknown";
+        if (scenario === "throwing")
+          remote.bucketVersioning = async () => {
+            throw new RemoteError(403, "AccessDenied");
+          };
+        const beforeCalls = remote.calls.length;
+        const auth =
+          scenario === "none" || scenario === "throwing"
+            ? undefined
+            : scenario === "false"
+              ? {
+                  targetKey: ossTargetKey(settingsFor("oss")),
+                  allowUnknown: false,
+                }
+              : {
+                  targetKey: ossTargetKey(settingsFor("oss", "other-prefix")),
+                  allowUnknown: true,
+                };
+        await expect(
+          runProtocolOp(op, remote, st, sk, rk, auth)
+        ).rejects.toThrow("unknown");
+        expect(
+          remote.calls
+            .slice(beforeCalls)
+            .filter((c) => c.method === "appendObject")
+        ).toHaveLength(0);
+        expect((await readEffectiveV2(remote))?.keyVersion).toBe(1);
+        st.close();
+      }
+
+      const okRemote = makeOssRemote();
+      const okSt = await StateStore.open(
+        `p12-proto-ok-${op}-${crypto.randomUUID()}`
+      );
+      const { draft: okDraft } = await createOssV2(okRemote, okSt, "pw1");
+      okRemote.bucketVersioning = async () => "unknown";
+      await expect(
+        runProtocolOp(
+          op,
+          okRemote,
+          okSt,
+          okDraft.secretKeyEncoded,
+          must(okDraft.recoveryKeyEncoded),
+          { targetKey: ossTargetKey(settingsFor("oss")), allowUnknown: true }
+        )
+      ).resolves.toBeDefined();
+      expect((await readEffectiveV2(okRemote))?.keyVersion).toBe(2);
+      okSt.close();
+    }
+  }, 90000);
+
+  test("协议末次 unknown 授权也不放行 enabled/suspended；无 bucketVersioning 方法时无授权拒绝", async () => {
+    const remote = makeOssRemote();
+    const st = await StateStore.open(`p12-enabled-auth-${crypto.randomUUID()}`);
+    const { draft } = await createOssV2(remote, st, "pw1");
+    const auth = {
+      targetKey: ossTargetKey(settingsFor("oss")),
+      allowUnknown: true,
+    };
+    remote.bucketVersioning = async () => "enabled";
+    await expect(
+      changeVaultPasswordV2({
+        remote,
+        state: st,
+        password: "pw1",
+        newPassword: "pw2",
+        secretKeyText: draft.secretKeyEncoded,
+        ossWriteAuth: auth,
+      })
+    ).rejects.toThrow();
+    (remote as { bucketVersioning?: unknown }).bucketVersioning = undefined;
+    await expect(
+      changeVaultPasswordV2({
+        remote,
+        state: st,
+        password: "pw1",
+        newPassword: "pw2",
+        secretKeyText: draft.secretKeyEncoded,
+      })
+    ).rejects.toThrow("unknown");
+    expect(
+      remote.calls.filter((c) => c.method === "appendObject")
+    ).toHaveLength(0);
+    expect((await readEffectiveV2(remote))?.keyVersion).toBe(1);
+    st.close();
+  }, 30000);
+
+  test("Controller 两次检查 disabled 后协议层末次 unknown：无本目标 ACK 零追加，有本目标 ACK 才放行", async () => {
+    for (const ackMode of ["none", "otherTarget", "matching"] as const) {
+      const f = await setupOssController();
+      let vCalls = 0;
+      f.remote.bucketVersioning = async () => {
+        vCalls += 1;
+        return vCalls <= 2 ? "disabled" : "unknown";
+      };
+      if (ackMode === "matching")
+        await f.st.setOssUnknownVersioningAck(ossTargetKey(f.settings));
+      else if (ackMode === "otherTarget")
+        await f.st.setOssUnknownVersioningAck(
+          ossTargetKey(settingsFor("oss", "other-prefix"))
+        );
+      const appendsBefore = f.remote.calls.filter(
+        (c) => c.method === "appendObject"
+      ).length;
+      f.controller.changePassword();
+      const res = await submitPrompt(
+        ["pw1", "pwNext123", "pwNext123"],
+        "确认",
+        ackMode === "matching"
+      );
+      if (ackMode === "matching") {
+        expect(res.closed).toBe(true);
+        expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(2);
+      } else {
+        expect(res.closed).toBe(false);
+        expect(vCalls).toBe(3);
+        expect(h.notices.join(" ")).toContain("unknown");
+        expect(
+          f.remote.calls
+            .slice(appendsBefore)
+            .filter((c) => c.method === "appendObject")
+        ).toHaveLength(0);
+        expect((await readEffectiveV2(f.remote))?.keyVersion).toBe(1);
+      }
+      await f.controller.lock();
+      f.st.close();
+    }
+  }, 90000);
+});
+
+async function sha256Hex(data: Uint8Array<ArrayBuffer>) {
+  return sha256(data);
+}
+
+async function buildConflictEngineFixture() {
+  const remote = makeOssRemote();
+  const st = await StateStore.open(`p13-cf-${crypto.randomUUID()}`);
+  const { out } = await createOssV2(remote, st, "pw1");
+  const settings = settingsFor("oss");
+  const { controller, internal } = makeController(
+    st,
+    `app-cf-${crypto.randomUUID()}`,
+    remote,
+    settings
+  );
+  const curBytes = utf8("本地冲突正文 current\n");
+  const otherBytes = utf8("云端冲突正文 other\n");
+  const mem = new Map<
+    string,
+    { data: Uint8Array<ArrayBuffer>; mtimeMs: number }
+  >([["notes/conflict.md", { data: curBytes, mtimeMs: 1000 }]]);
+  const disk = {
+    async read(p: string) {
+      const hit = mem.get(p);
+      return hit ? { data: hit.data, mtimeMs: hit.mtimeMs } : null;
+    },
+    async apply(
+      op: { kind: string; path: string; mtimeMs?: number },
+      data?: Uint8Array<ArrayBuffer>
+    ) {
+      if (op.kind === "delete") mem.delete(op.path);
+      else if (op.kind === "put" && data)
+        mem.set(op.path, {
+          data: new Uint8Array(data),
+          mtimeMs: op.mtimeMs ?? 0,
+        });
+    },
+  };
+  const engine = await SyncEngine.open(
+    remote,
+    st,
+    { ...out.session, protocolVersion: 2 },
+    disk as unknown as Parameters<typeof SyncEngine.open>[3],
+    false
+  );
+  const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...Array.from(b)));
+  const entry: ConflictEntry = {
+    id: "conflict-item-1",
+    path: "notes/conflict.md",
+    kind: "edit",
+    mode: "local-held",
+    current: {
+      inlineBase64: b64(curBytes),
+      deviceId: engine.deviceId,
+      seq: 1,
+      createdAtMs: 1000,
+      plainSha256: await sha256Hex(curBytes),
+      plainSize: curBytes.byteLength,
+    },
+    other: {
+      inlineBase64: b64(otherBytes),
+      deviceId: "remote-device-2",
+      seq: 2,
+      createdAtMs: 2000,
+      plainSha256: await sha256Hex(otherBytes),
+      plainSize: otherBytes.byteLength,
+    },
+    detectedAtMs: 3000,
+  };
+  await st.commit({ conflicts: [entry] });
+  internal.engine = engine;
+  const verifyIntegrity = (
+    signal: AbortSignal | undefined,
+    target: { remote: RemoteStore; session: typeof engine.session },
+    writeTarget?: SyncEngine
+  ) =>
+    (
+      controller as unknown as {
+        verifySessionIntegrity: (
+          s: AbortSignal | undefined,
+          t: { remote: RemoteStore; session: typeof engine.session },
+          w?: SyncEngine
+        ) => Promise<void>;
+      }
+    ).verifySessionIntegrity(signal, target, writeTarget);
+  engine.guardWrite = (signal) =>
+    verifyIntegrity(signal, { remote, session: engine.session }, engine);
+  return {
+    remote,
+    st,
+    controller,
+    internal,
+    engine,
+    mem,
+    entry,
+    curBytes,
+    otherBytes,
+    verifyIntegrity,
+  };
+}
+
+describe("本轮 P1-3 批量用云端覆盖冲突前置完整性门禁", () => {
+  test("正对照：未篡改远端时批量覆盖可正常解决冲突并更新本地文件", async () => {
+    const c = await buildConflictEngineFixture();
+    const result = await resolveAllConflictsWithRemote(c.engine, [c.entry.id]);
+    expect(result.failed).toBeUndefined();
+    expect(result.resolved).toEqual(["notes/conflict.md"]);
+    expect(
+      new TextDecoder().decode(must(c.mem.get("notes/conflict.md")).data)
+    ).toBe("云端冲突正文 other\n");
+    expect(c.st.conflicts.size).toBe(0);
+    c.st.close();
+  }, 30000);
+
+  test("全新未 sticky 会话远端创世被替换后：控制器批量覆盖与协议批量入口零改盘/零改 resolution/seen/Outbox/远端", async () => {
+    for (const viaController of [true, false]) {
+      const c = await buildConflictEngineFixture();
+      expect(c.internal.sessionIntegrityError).toBeUndefined();
+      expect(c.engine.writeBlockedReason).toBeUndefined();
+
+      // 替换远端创世为另一份合法创世（已证实替换发生在门禁校验时，尚未 sticky）
+      const otherRemote = makeOssRemote();
+      const otherSt = await StateStore.open(`p13-other-${crypto.randomUUID()}`);
+      const other = await createOssV2(otherRemote, otherSt, "other-pw");
+      otherSt.close();
+      await c.remote.put(
+        vaultV2GenesisPath,
+        utf8(other.draft.genesisJson).buffer as ArrayBuffer,
+        "application/json"
+      );
+
+      const fileBefore = new Uint8Array(
+        must(c.mem.get("notes/conflict.md")).data
+      );
+      const resolutionBefore = await c.st.getResolution();
+      const seenBefore = await c.st.getSeen();
+      const outboxBefore = await c.st.outbox();
+      const conflictsBefore = c.engine.state.conflicts.size;
+      const writesBefore = countWrites(c.remote, 0);
+      const logBefore = (await c.remote.get(keyWrapV2LogPath))?.body ?? null;
+      expect(c.internal.sessionIntegrityError).toBeUndefined();
+
+      let taskPromise: Promise<unknown> = Promise.resolve();
+      if (viaController) {
+        (c.internal as unknown as { scheduler: unknown }).scheduler = {
+          task: <T>(fn: (s: AbortSignal) => Promise<T>) => {
+            taskPromise = fn(new AbortController().signal);
+            return taskPromise;
+          },
+        };
+        c.controller.overwriteAllConflictsWithRemote([c.entry.id]);
+      } else {
+        taskPromise = resolveAllConflictsWithRemote(c.engine, [c.entry.id]);
+      }
+      await expect(taskPromise).rejects.toThrow();
+
+      expect(
+        new TextDecoder().decode(must(c.mem.get("notes/conflict.md")).data)
+      ).toBe(new TextDecoder().decode(fileBefore));
+      expect(await c.st.getResolution()).toEqual(resolutionBefore);
+      expect(await c.st.getSeen()).toEqual(seenBefore);
+      expect(await c.st.outbox()).toEqual(outboxBefore);
+      expect(c.engine.state.conflicts.size).toBe(conflictsBefore);
+      expect(countWrites(c.remote, 0)).toBe(writesBefore);
+      expect((await c.remote.get(keyWrapV2LogPath))?.body ?? null).toEqual(
+        logBefore
+      );
+      c.st.close();
+    }
+  }, 60000);
+});
+
+describe("本轮 P1-4 网络临时错误非 sticky 与真篡改持久阻断区分", () => {
+  test("v2 会话远端 503 / Failed to fetch 不 sticky、保留原错误实例与离线分类，恢复后自动续传", async () => {
+    const f = await setupOssController();
+    const engine = must(f.internal.engine);
+    let mode: "ok" | "503" | "fetch" = "503";
+    f.remote.before = (call) => {
+      if (
+        mode !== "ok" &&
+        call.method === "get" &&
+        (call.key === vaultV2GenesisPath || call.key === keyWrapV2LogPath)
+      ) {
+        if (mode === "503") throw new RemoteError(503);
+        throw new TypeError("Failed to fetch");
+      }
+    };
+    let e1: unknown;
+    try {
+      await engine.push("notes/net-v2.md", utf8("v2 data"), 5001);
+    } catch (err) {
+      e1 = err;
+    }
+    expect(e1).toBeInstanceOf(RemoteError);
+    expect(must(e1 as RemoteError | undefined).status).toBe(503);
+    expect(classifyError(e1).kind).toBe("offline");
+    const failedRetry = (
+      f.controller as unknown as {
+        failed: (e: unknown, m?: boolean) => unknown;
+      }
+    ).failed.bind(f.controller)(e1, false);
+    expect(failedRetry).toBe(true);
+    expect(f.internal.sessionIntegrityError).toBeUndefined();
+    expect(engine.writeBlockedReason).toBeUndefined();
+
+    mode = "fetch";
+    let e2: unknown;
+    try {
+      await engine.push("notes/net-v2.md", utf8("v2 data"), 5002);
+    } catch (err) {
+      e2 = err;
+    }
+    expect(e2).toBeInstanceOf(TypeError);
+    expect((e2 as Error).message).toBe("Failed to fetch");
+    expect(classifyError(e2).kind).toBe("offline");
+    expect(f.internal.sessionIntegrityError).toBeUndefined();
+    expect(engine.writeBlockedReason).toBeUndefined();
+
+    mode = "ok";
+    f.remote.before = undefined;
+    await expect(
+      engine.push("notes/net-v2.md", utf8("v2 data"), 5003)
+    ).resolves.toBeDefined();
+    expect(f.internal.sessionIntegrityError).toBeUndefined();
+    await f.controller.lock();
+    f.st.close();
+  }, 30000);
+
+  test("v1 会话 vault.json 读取 503 不 sticky、保留 RemoteError，网络恢复后继续同步", async () => {
+    const remote = makeS3Remote();
+    await connect(remote, "v1pw");
+    const st = await StateStore.open(`p14-v1-net-${crypto.randomUUID()}`);
+    const settings = settingsFor("s3");
+    const { controller, internal } = makeController(
+      st,
+      "p14-v1-net-app",
+      remote,
+      settings
+    );
+    await controller.enable(settings, creds, "v1pw");
+    await stopScheduler(internal);
+    const engine = must(internal.engine);
+    let failNet = true;
+    remote.before = (call) => {
+      if (failNet && call.method === "get" && call.key.endsWith("vault.json"))
+        throw new RemoteError(503);
+    };
+    let caught: unknown;
+    try {
+      await engine.push("notes/net-v1.md", utf8("v1 data"), 6001);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(RemoteError);
+    expect(must(caught as RemoteError | undefined).status).toBe(503);
+    expect(internal.sessionIntegrityError).toBeUndefined();
+    expect(engine.writeBlockedReason).toBeUndefined();
+    failNet = false;
+    await expect(
+      engine.push("notes/net-v1.md", utf8("v1 data"), 6002)
+    ).resolves.toBeDefined();
+    await controller.lock();
+    st.close();
+  }, 30000);
+
+  test("反向对照：已证实篡改设置 sticky 后即便远端恢复完好，仍持续拒绝直到重新认证", async () => {
+    const f = await setupOssController();
+    const engine = must(f.internal.engine);
+    const origGenesisBody = new Uint8Array(
+      must(await f.remote.get(vaultV2GenesisPath)).body
+    );
+    const otherRemote = makeOssRemote();
+    const otherSt = await StateStore.open(`p14-other-${crypto.randomUUID()}`);
+    const other = await createOssV2(otherRemote, otherSt, "other-pw");
+    otherSt.close();
+    await f.remote.put(
+      vaultV2GenesisPath,
+      utf8(other.draft.genesisJson).buffer as ArrayBuffer,
+      "application/json"
+    );
+    await expect(
+      engine.push("notes/tamper.md", utf8("x"), 7001)
+    ).rejects.toThrow("会话完整性/钉扎校验未通过");
+    expect(f.internal.sessionIntegrityError).toBeDefined();
+    expect(engine.writeBlockedReason).toBeTruthy();
+
+    await f.remote.put(
+      vaultV2GenesisPath,
+      origGenesisBody.buffer as ArrayBuffer,
+      "application/json"
+    );
+    await expect(
+      engine.push("notes/tamper.md", utf8("x"), 7002)
+    ).rejects.toThrow("会话完整性/钉扎校验未通过");
+    expect(f.internal.sessionIntegrityError).toBeDefined();
+    await f.controller.lock();
+    f.st.close();
+  }, 30000);
+});

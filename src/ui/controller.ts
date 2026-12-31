@@ -5,12 +5,16 @@ import { createScopePolicy } from "../core/scope";
 import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
 import { formatRecoveryKey } from "../crypto/secret-key";
-import type { StateStore } from "../local/state-store";
+import {
+  type StateStore,
+  V2PinConcurrentUpdateError,
+} from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store } from "../remote/s3-store";
 import {
   type BucketVersioning,
   checkAbort,
+  RemoteError,
   type RemoteStore,
 } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
@@ -60,14 +64,19 @@ import {
   verifyRunningPassword,
 } from "../sync/vault";
 import {
+  assertNoMixedGenesis,
   changeVaultPasswordV2,
   commitPreparedVaultV2,
   hasV1Genesis,
   hasV2Genesis,
   prepareVaultV2Draft,
+  readEffectiveV2,
   recoverPasswordV2 as recoverPasswordV2Vault,
   rotateRecoveryKeyV2 as rotateRecoveryKeyV2Vault,
   unlockVaultV2,
+  V2LogCorruptError,
+  type V2OssWriteAuth,
+  verifyAndPinV2WithCachedKeys,
   verifyV2WithCachedKeys,
 } from "../sync/vault-v2";
 import { confirmBulk } from "./bulk-modal";
@@ -166,6 +175,14 @@ function summaryText(summary?: CycleSummary) {
 
 async function metadata(remote: RemoteStore, signal?: AbortSignal) {
   return (await readEffectiveVaultMeta(remote, signal)).meta;
+}
+
+function isTransientReadFailure(err: unknown): boolean {
+  if (err instanceof RemoteError) return true;
+  if (!(err instanceof Error) || err instanceof V2LogCorruptError) return false;
+  return /Failed to fetch|fetch failed|NetworkError|Load failed|net::ERR_|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i.test(
+    err.message
+  );
 }
 
 function v2IfMatchReadOnlyReason(
@@ -610,51 +627,112 @@ export class Controller implements Actions {
   private async verifySessionIntegrity(
     signal: AbortSignal | undefined,
     target: { remote: RemoteStore; session: VaultSession },
-    writeTarget?: SyncEngine
+    writeTarget?: SyncEngine,
+    retriedPinRace = false
   ): Promise<void> {
     if (this.sessionIntegrityError) throw new Error(this.sessionIntegrityError);
+    const { remote, session } = target;
+    let st: Awaited<ReturnType<typeof readEffectiveV2>> = null;
+    let v1HasV2 = false;
+    let v1Meta: Awaited<ReturnType<typeof metadata>> | undefined;
     try {
       checkAbort(signal);
-      const { remote, session } = target;
       if (session.protocolVersion === 2) {
-        const st = await verifyV2WithCachedKeys({
-          remote,
-          state: this.state,
-          keys: session.keys,
-          ...(signal ? { signal } : {}),
-        });
-        if (st.vaultId !== session.vaultId)
-          throw new Error("远端仓库标识与本机会话不一致");
+        await assertNoMixedGenesis(remote, signal);
+        st = await readEffectiveV2(remote, signal);
       } else {
-        if (await hasV2Genesis(remote, signal))
-          throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
-        const meta = await metadata(remote, signal);
-        if (meta.vaultId !== session.vaultId)
-          throw new Error("远端仓库标识与本机会话不一致");
-        await verifyKeys(meta, session.keys);
+        v1HasV2 = await hasV2Genesis(remote, signal);
+        if (!v1HasV2) v1Meta = await metadata(remote, signal);
       }
       checkAbort(signal);
     } catch (err) {
-      if (signal?.aborted) throw err;
-      const msg = `会话完整性/钉扎校验未通过，已阻断本机远端写入：${message(err)}`;
-      this.sessionIntegrityError = msg;
-      const eng = writeTarget ?? this.engine;
-      if (eng) eng.writeBlockedReason = msg;
-      this.recordLog({
-        level: "error",
-        summary: msg,
-        detail: message(err),
-      });
-      this.renderStatus();
-      throw new Error(msg);
+      if (signal?.aborted || (err as { name?: string })?.name === "AbortError")
+        throw err;
+      if (isTransientReadFailure(err)) throw err;
+      this.markSessionIntegrityFailure(err, writeTarget);
     }
+    try {
+      if (session.protocolVersion === 2) {
+        if (!st)
+          throw new Error("远端缺失 v2 创世对象，拒绝降级为 v1 并暂停同步");
+        if (st.vaultId !== session.vaultId)
+          throw new Error("远端仓库标识与本机会话不一致");
+        await verifyAndPinV2WithCachedKeys({
+          state: this.state,
+          keys: session.keys,
+          st,
+          ...(signal ? { signal } : {}),
+        });
+      } else {
+        if (v1HasV2)
+          throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
+        if (!v1Meta)
+          throw new Error("远端仓库元数据缺失，拒绝 v1 会话继续同步");
+        if (v1Meta.vaultId !== session.vaultId)
+          throw new Error("远端仓库标识与本机会话不一致");
+        await verifyKeys(v1Meta, session.keys);
+      }
+      checkAbort(signal);
+    } catch (err) {
+      if (signal?.aborted || (err as { name?: string })?.name === "AbortError")
+        throw err;
+      if (err instanceof V2PinConcurrentUpdateError && !retriedPinRace)
+        return this.verifySessionIntegrity(signal, target, writeTarget, true);
+      this.markSessionIntegrityFailure(err, writeTarget);
+    }
+  }
+  private markSessionIntegrityFailure(
+    err: unknown,
+    writeTarget?: SyncEngine
+  ): never {
+    const msg = `会话完整性/钉扎校验未通过，已阻断本机远端写入：${message(err)}`;
+    this.sessionIntegrityError = msg;
+    const eng = writeTarget ?? this.engine;
+    if (eng) eng.writeBlockedReason = msg;
+    this.recordLog({ level: "error", summary: msg, detail: message(err) });
+    this.renderStatus();
+    throw new Error(msg);
+  }
+  private async checkOssKeyWritePolicy(
+    remote: RemoteStore,
+    targetKey: string,
+    signal?: AbortSignal
+  ): Promise<V2OssWriteAuth> {
+    const ack = await this.state.getOssUnknownVersioningAck();
+    const allowUnknown = !!ack && ack.target === targetKey;
+    if (
+      this.settings.provider === "oss" ||
+      remote.supportsAppendObject === true
+    ) {
+      let versioning: BucketVersioning = "unknown";
+      if (typeof remote.bucketVersioning === "function") {
+        try {
+          versioning = (await remote.bucketVersioning(signal)) ?? "unknown";
+        } catch (err) {
+          if (
+            signal?.aborted ||
+            (err as { name?: string })?.name === "AbortError"
+          )
+            checkAbort(signal);
+          versioning = "unknown";
+        }
+      }
+      checkAbort(signal);
+      if (versioning === "enabled" || versioning === "suspended")
+        throw new Error(ossReadOnlyReason(versioning));
+      if (versioning === "unknown" && !allowUnknown)
+        throw new Error(
+          "无法核实 OSS 桶版本控制状态且当前目标尚无明确风险授权，拒绝密钥元数据写入"
+        );
+    }
+    return { targetKey, allowUnknown };
   }
   private async assertV2KeyWritePreconditions(
     engine: SyncEngine,
     targetKey: string,
     signal?: AbortSignal,
     opts?: { paused?: boolean }
-  ): Promise<void> {
+  ): Promise<V2OssWriteAuth> {
     checkAbort(signal);
     if (this.locked || this.disposed)
       throw new Error("当前已锁定或未就绪，拒绝密钥更新操作");
@@ -675,21 +753,37 @@ export class Controller implements Actions {
     const pin = await this.state.getV2VaultPin();
     if (pin && pin.vaultId !== engine.session.vaultId)
       throw new Error("本地钉扎仓库与当前会话不一致，拒绝密钥写入");
-    const remote = engine.remote;
-    const settings = this.settings;
-    if (settings.provider === "oss" || remote.supportsAppendObject === true) {
-      const versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
-      checkAbort(signal);
-      if (versioning === "enabled" || versioning === "suspended")
-        throw new Error(ossReadOnlyReason(versioning));
-      if (versioning === "unknown") {
-        const ack = await this.state.getOssUnknownVersioningAck();
-        if (!ack || ack.target !== ossTargetKey(settings))
-          throw new Error(
-            "无法核实 OSS 桶版本控制状态且当前目标尚无明确风险授权，拒绝密钥元数据写入"
-          );
-      }
-    }
+    return this.checkOssKeyWritePolicy(engine.remote, targetKey, signal);
+  }
+  private async assertV2RecoveryWritePreconditions(
+    remote: RemoteStore,
+    targetKey: string,
+    expectedVaultId: string,
+    signal?: AbortSignal
+  ): Promise<V2OssWriteAuth> {
+    checkAbort(signal);
+    if (this.disposed) throw new Error("插件已关闭，拒绝口令恢复写入");
+    if (this.writeBlockReason)
+      throw new Error(
+        `当前处于只读保护状态，拒绝密钥写入：${this.writeBlockReason}`
+      );
+    if (ossTargetKey(this.settings) !== targetKey)
+      throw new Error("远端目标在口令恢复期间已变更，拒绝写入");
+    const bound = await this.state.getVaultId();
+    const pin = await this.state.getV2VaultPin();
+    if (!bound && !pin)
+      throw new Error("本机缺少持久化仓库标识或钉扎信息，拒绝口令恢复");
+    if (bound && bound !== expectedVaultId)
+      throw new Error("本机绑定仓库与恢复目标仓库不一致，拒绝口令恢复");
+    if (pin && pin.vaultId !== expectedVaultId)
+      throw new Error("本地钉扎仓库与恢复目标仓库不一致，拒绝口令恢复");
+    if (
+      this.engine &&
+      (this.engine.session.protocolVersion !== 2 ||
+        this.engine.session.vaultId !== expectedVaultId)
+    )
+      throw new Error("当前会话与恢复目标仓库不一致，拒绝口令恢复");
+    return this.checkOssKeyWritePolicy(remote, targetKey, signal);
   }
   private failed(e: unknown, manual = false) {
     const c = classifyError(e);
@@ -1220,16 +1314,21 @@ export class Controller implements Actions {
     this.manual = controller;
     const progress = new ProgressNotice("正在用云端版本覆盖冲突文件…");
     void scheduler
-      .task((signal) =>
-        resolveAllConflictsWithRemote(
+      .task(async (signal) => {
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
+        return resolveAllConflictsWithRemote(
           engine,
           entryIds,
           signal,
           (done, total, p) => {
             if (p) progress.update(`正在用云端覆盖 ${done + 1}/${total}：${p}`);
           }
-        )
-      )
+        );
+      })
       .then(
         (result) => {
           for (const p of result.resolved) this.cycle?.clearDirty(p);
@@ -1831,7 +1930,7 @@ export class Controller implements Actions {
         try {
           await this.exclusive(async (signal) => {
             if (isV2) {
-              await this.assertV2KeyWritePreconditions(
+              const ossWriteAuth = await this.assertV2KeyWritePreconditions(
                 engine,
                 targetKeyAtSubmit,
                 signal,
@@ -1845,6 +1944,8 @@ export class Controller implements Actions {
                 ...skOpt,
                 updatedByDeviceId: engine.deviceId,
                 expectedVaultId: engine.session.vaultId,
+                ossWriteAuth,
+                expectedTargetKey: targetKeyAtSubmit,
                 signal,
               });
             } else {
@@ -1872,15 +1973,19 @@ export class Controller implements Actions {
   recoverPasswordV2 = () => {
     const settings = this.settings;
     const engine = this.engine;
-    if (!settings.endpoint || !engine || this.locked) {
-      new Notice("请先解锁当前 2SKD 仓库后再执行口令恢复");
+    if (!settings.endpoint) {
+      new Notice("请先在设置中配置远端存储连接");
       return;
     }
-    if (engine.session.protocolVersion !== 2) {
+    if (engine && engine.session.protocolVersion !== 2) {
       new Notice("当前会话不是 2SKD 仓库，无法使用 2SKD 口令恢复");
       return;
     }
-    const remote: RemoteStore = engine.remote;
+    if (this.manual) {
+      new Notice("操作进行中，请稍后再试");
+      return;
+    }
+    const remote: RemoteStore = engine?.remote ?? this.store();
     const targetKey = ossTargetKey(settings);
     new Prompt(
       this.plugin.app,
@@ -1897,23 +2002,42 @@ export class Controller implements Actions {
       ],
       async ([rk, next, again, secretKey]) => {
         if (next !== again) throw new Error("两次口令不一致");
-        await this.assertV2KeyWritePreconditions(engine, targetKey);
+        if (this.manual) throw new Error("操作进行中，请稍后再试");
+        const boundVaultId = await this.state.getVaultId();
+        const pin = await this.state.getV2VaultPin();
+        const expectedVaultId =
+          boundVaultId ?? pin?.vaultId ?? engine?.session.vaultId;
+        if (!expectedVaultId)
+          throw new Error(
+            "本机尚未绑定 2SKD 仓库标识（缺少持久化 vaultId/钉扎信息），拒绝执行恢复"
+          );
+        if (boundVaultId && pin && boundVaultId !== pin.vaultId)
+          throw new Error("本机绑定仓库与钉扎仓库不一致，拒绝口令恢复");
+        const owner = new AbortController();
+        this.manual = owner;
         const skOpt = secretKey?.trim()
           ? { secretKeyText: secretKey.trim() }
           : {};
-        await this.pause();
-        let nextSession: VaultSession | undefined;
-        let nextEffectiveUpdateMode:
-          | "oss-append-log"
-          | "if-match-object"
-          | undefined;
+        let remoteCommitted = false;
         try {
+          await this.assertV2RecoveryWritePreconditions(
+            remote,
+            targetKey,
+            expectedVaultId,
+            owner.signal
+          );
+          await this.pause();
+          let nextSession: VaultSession | undefined;
+          let nextEffectiveUpdateMode:
+            | "oss-append-log"
+            | "if-match-object"
+            | undefined;
           await this.exclusive(async (signal) => {
-            await this.assertV2KeyWritePreconditions(
-              engine,
+            const ossWriteAuth = await this.assertV2RecoveryWritePreconditions(
+              remote,
               targetKey,
-              signal,
-              { paused: true }
+              expectedVaultId,
+              signal
             );
             const out = await recoverPasswordV2Vault({
               remote,
@@ -1921,41 +2045,61 @@ export class Controller implements Actions {
               recoveryKeyText: rk.trim(),
               newPassword: next,
               ...skOpt,
-              expectedVaultId: engine.session.vaultId,
-              updatedByDeviceId: engine.deviceId,
+              expectedVaultId,
+              ...(engine?.deviceId
+                ? { updatedByDeviceId: engine.deviceId }
+                : {}),
+              ossWriteAuth,
               signal,
             });
+            remoteCommitted = true;
+            checkAbort(signal);
+            if (owner.signal.aborted || this.disposed)
+              throw new Error("恢复期间已锁定或关闭，已取消本地密钥写入");
             nextSession = out.session;
             nextEffectiveUpdateMode = out.effective.updateMode;
             await this.state.setKeys(out.session.keys);
             await this.state.commit({ vaultId: out.session.vaultId });
+          }, owner);
+          const cancelledMsg = remoteCommitted
+            ? "口令已在远端重置，但恢复期间发生锁定或关闭，未自动启动同步；请用新口令解锁"
+            : "恢复已取消，未写入远端";
+          if (owner.signal.aborted || this.disposed || this.manual !== owner)
+            throw new Error(cancelledMsg);
+          if (!nextSession) throw new Error("恢复会话未生成");
+          let writeBlock =
+            nextEffectiveUpdateMode === "if-match-object" &&
+            remote.supportsPutIfMatch !== true
+              ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读"
+              : this.writeBlockReason;
+          if (settings.provider === "oss") {
+            try {
+              const versioning =
+                (await remote.bucketVersioning?.(owner.signal)) ?? "unknown";
+              if (versioning === "enabled" || versioning === "suspended")
+                writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
+            } catch (err) {
+              if (owner.signal.aborted) throw err;
+            }
+          }
+          if (owner.signal.aborted || this.disposed || this.manual !== owner)
+            throw new Error(cancelledMsg);
+          this.writeBlockReason = writeBlock;
+          this.recordLog({
+            level: "info",
+            summary: "已通过 Recovery Key 重置同步口令",
           });
+          await this.start(remote, nextSession, owner.signal, writeBlock);
+          new Notice("已重置同步口令并开始同步");
         } catch (err) {
-          new Notice(
-            "恢复未完成：" +
-              actionError(err) +
-              "。若你之前已解锁但重置失败，请用原口令重新解锁。"
-          );
+          const text = remoteCommitted
+            ? `远端口令已重置，但未自动启动会话：${actionError(err)}。请用新口令手动解锁。`
+            : `恢复未完成：${actionError(err)}。若你之前已解锁但重置失败，请用原口令重新解锁。`;
+          new Notice(text, 10000);
           throw err;
+        } finally {
+          if (this.manual === owner) this.manual = undefined;
         }
-        if (!nextSession) throw new Error("恢复会话未生成");
-        let writeBlock =
-          nextEffectiveUpdateMode === "if-match-object" &&
-          remote.supportsPutIfMatch !== true
-            ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读"
-            : this.writeBlockReason;
-        if (settings.provider === "oss") {
-          const versioning = (await remote.bucketVersioning?.()) ?? "unknown";
-          if (versioning === "enabled" || versioning === "suspended")
-            writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
-        }
-        this.writeBlockReason = writeBlock;
-        this.recordLog({
-          level: "info",
-          summary: "已通过 Recovery Key 重置同步口令",
-        });
-        new Notice("已重置同步口令并开始同步");
-        await this.start(remote, nextSession, undefined, writeBlock);
       },
       "恢复会用 Recovery Key + Secret Key 重置口令并递增密钥版本（不更换数据主密钥，其他已解锁设备仍可继续同步）。若恢复结果不确定，请保留新旧口令与恢复卡并稍后重新解锁核实。"
     ).open();
@@ -2005,7 +2149,7 @@ export class Controller implements Actions {
         await this.pause();
         try {
           await this.exclusive(async (signal) => {
-            await this.assertV2KeyWritePreconditions(
+            const ossWriteAuth = await this.assertV2KeyWritePreconditions(
               engine,
               targetKey,
               signal,
@@ -2019,6 +2163,8 @@ export class Controller implements Actions {
               newRecoveryKeyRaw: nextRaw,
               updatedByDeviceId: engine.deviceId,
               expectedVaultId: engine.session.vaultId,
+              ossWriteAuth,
+              expectedTargetKey: targetKey,
               signal,
             });
             this.recordLog({

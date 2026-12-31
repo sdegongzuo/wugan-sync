@@ -35,6 +35,7 @@ import {
 } from "../crypto/two-secret";
 import type { StateStore } from "../local/state-store";
 import {
+  type BucketVersioning,
   checkAbort,
   isAppendPositionConflict,
   RemoteError,
@@ -252,7 +253,10 @@ export async function verifyV2StateMacs(authKey: CryptoKey, st: V2Effective) {
     await verifyEntryMac(authKey, st.genesisSha256, row);
 }
 
-async function assertNoMixedGenesis(remote: RemoteStore, signal?: AbortSignal) {
+export async function assertNoMixedGenesis(
+  remote: RemoteStore,
+  signal?: AbortSignal
+) {
   if (await hasV1Genesis(remote, signal))
     throw new Error(
       "检测到 v1（vault.json）与 v2（vault-v2.json）创世对象同时存在，已 fail-closed 拒绝连接"
@@ -424,22 +428,34 @@ export async function unlockVaultV2(args: {
   );
 }
 
+export async function verifyAndPinV2WithCachedKeys(args: {
+  state: StateStore;
+  keys: { contentKey: CryptoKey; metaKey: CryptoKey };
+  st: V2Effective;
+  signal?: AbortSignal;
+}): Promise<V2Effective> {
+  const { state, keys, st, signal } = args;
+  checkAbort(signal);
+  const authKey = await state.getV2AuthKey();
+  if (!authKey) throw new Error("本地缺少 v2 记录认证密钥，请锁定后重新解锁");
+  await verifyV2StateMacs(authKey, st);
+  await verifyKeyCheckValue(keys.metaKey, st.vaultId, st.crypto.keyCheck);
+  checkAbort(signal);
+  await advancePin(state, st);
+  return st;
+}
+
 export async function verifyV2WithCachedKeys(args: {
   remote: RemoteStore;
   state: StateStore;
   keys: { contentKey: CryptoKey; metaKey: CryptoKey };
   signal?: AbortSignal;
 }): Promise<V2Effective> {
-  const { remote, state, keys, signal } = args;
+  const { remote, signal } = args;
   await assertNoMixedGenesis(remote, signal);
   const st = await readEffectiveV2(remote, signal);
   if (!st) throw new Error("远端缺失 v2 创世对象，拒绝降级为 v1 并暂停同步");
-  const authKey = await state.getV2AuthKey();
-  if (!authKey) throw new Error("本地缺少 v2 记录认证密钥，请锁定后重新解锁");
-  await verifyV2StateMacs(authKey, st);
-  await verifyKeyCheckValue(keys.metaKey, st.vaultId, st.crypto.keyCheck);
-  await advancePin(state, st);
-  return st;
+  return verifyAndPinV2WithCachedKeys({ ...args, st });
 }
 
 export async function prepareVaultV2Draft(args: {
@@ -762,12 +778,19 @@ export function assertWrapLogAppendCapacity(
     );
 }
 
+export type V2OssWriteAuth = {
+  targetKey: string;
+  allowUnknown: boolean;
+};
+
 async function commitV2EntryUpdate(args: {
   remote: RemoteStore;
   state: StateStore;
   st: V2Effective;
   entry: KeyWrapV2Entry;
   authKey: CryptoKey;
+  ossWriteAuth?: V2OssWriteAuth;
+  expectedTargetKey?: string;
   signal?: AbortSignal;
 }): Promise<void> {
   const { remote, state, st, entry, authKey, signal } = args;
@@ -795,13 +818,35 @@ async function commitV2EntryUpdate(args: {
       typeof remote.appendObject !== "function"
     )
       throw new Error("缺少 AppendObject 写能力，拒绝写入 v2 密钥日志");
+    let versioning: BucketVersioning = "unknown";
     if (typeof remote.bucketVersioning === "function") {
-      const versioning = await remote.bucketVersioning(signal);
-      if (versioning === "enabled" || versioning === "suspended")
-        throw new Error(
-          `OSS 桶版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，当前仓库为只读，拒绝写入密钥日志`
-        );
+      try {
+        versioning = (await remote.bucketVersioning(signal)) ?? "unknown";
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          (err as { name?: string })?.name === "AbortError"
+        )
+          checkAbort(signal);
+        versioning = "unknown";
+      }
     }
+    if (versioning === "enabled" || versioning === "suspended")
+      throw new Error(
+        `OSS 桶版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，当前仓库为只读，拒绝写入密钥日志`
+      );
+    if (
+      versioning === "unknown" &&
+      !(
+        args.ossWriteAuth?.targetKey &&
+        args.ossWriteAuth.allowUnknown === true &&
+        (!args.expectedTargetKey ||
+          args.ossWriteAuth.targetKey === args.expectedTargetKey)
+      )
+    )
+      throw new Error(
+        "无法核实 OSS 桶版本控制状态（unknown），且当前目标未提供匹配的明确风险授权，拒绝写入密钥日志"
+      );
     const body = utf8(`${JSON.stringify(entry)}\n`);
     assertWrapLogAppendCapacity(
       st.position,
@@ -926,6 +971,8 @@ export async function changeVaultPasswordV2(args: {
   secretKeyText?: string;
   updatedByDeviceId?: string;
   expectedVaultId?: string;
+  ossWriteAuth?: V2OssWriteAuth;
+  expectedTargetKey?: string;
   signal?: AbortSignal;
 }): Promise<VaultSession & { protocolVersion: 2 }> {
   const { remote, state, signal } = args;
@@ -969,7 +1016,18 @@ export async function changeVaultPasswordV2(args: {
         updatedByDeviceId: args.updatedByDeviceId,
         fallbackDeviceId: st.genesis.createdByDeviceId,
       });
-      await commitV2EntryUpdate({ remote, state, st, entry, authKey, signal });
+      await commitV2EntryUpdate({
+        remote,
+        state,
+        st,
+        entry,
+        authKey,
+        signal,
+        ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
+        ...(args.expectedTargetKey
+          ? { expectedTargetKey: args.expectedTargetKey }
+          : {}),
+      });
       await state.setV2AuthKey(authKey);
       return {
         vaultId: st.vaultId,
@@ -990,6 +1048,8 @@ export async function rotateRecoveryKeyV2(args: {
   newRecoveryKeyRaw?: Bytes;
   updatedByDeviceId?: string;
   expectedVaultId?: string;
+  ossWriteAuth?: V2OssWriteAuth;
+  expectedTargetKey?: string;
   signal?: AbortSignal;
 }): Promise<{ recoveryKeyEncoded: string }> {
   const { remote, state, signal } = args;
@@ -1040,7 +1100,18 @@ export async function rotateRecoveryKeyV2(args: {
         updatedByDeviceId: args.updatedByDeviceId,
         fallbackDeviceId: st.genesis.createdByDeviceId,
       });
-      await commitV2EntryUpdate({ remote, state, st, entry, authKey, signal });
+      await commitV2EntryUpdate({
+        remote,
+        state,
+        st,
+        entry,
+        authKey,
+        signal,
+        ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
+        ...(args.expectedTargetKey
+          ? { expectedTargetKey: args.expectedTargetKey }
+          : {}),
+      });
       return { recoveryKeyEncoded: await formatRecoveryKey(nextRaw) };
     }
   );
@@ -1054,6 +1125,8 @@ export async function recoverPasswordV2(args: {
   secretKeyText?: string;
   updatedByDeviceId?: string;
   expectedVaultId?: string;
+  ossWriteAuth?: V2OssWriteAuth;
+  expectedTargetKey?: string;
   signal?: AbortSignal;
 }): Promise<V2UnlockResult> {
   const { remote, state, signal } = args;
@@ -1102,7 +1175,18 @@ export async function recoverPasswordV2(args: {
         updatedByDeviceId: args.updatedByDeviceId,
         fallbackDeviceId: st.genesis.createdByDeviceId,
       });
-      await commitV2EntryUpdate({ remote, state, st, entry, authKey, signal });
+      await commitV2EntryUpdate({
+        remote,
+        state,
+        st,
+        entry,
+        authKey,
+        signal,
+        ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
+        ...(args.expectedTargetKey
+          ? { expectedTargetKey: args.expectedTargetKey }
+          : {}),
+      });
       return finalizeUnlock(
         state,
         {

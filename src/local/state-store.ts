@@ -295,6 +295,13 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
       store.createIndex(index, index === "used" ? ["used", "size"] : index);
   }
 }
+export class V2PinConcurrentUpdateError extends Error {
+  constructor() {
+    super("钉扎状态在并发期间已被更新，请重新校验后重试");
+    this.name = "V2PinConcurrentUpdateError";
+  }
+}
+
 export class StateStore {
   private readonly rows = new Map<string, FileRow>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
@@ -760,10 +767,11 @@ export class StateStore {
       tx.onerror = () => {
         failure = failure ?? tx.error ?? new Error("钉扎持久化失败");
       };
-      const abortWith = (msg: string) => {
-        failure = new Error(msg);
+      const abortWithError = (err: Error) => {
+        failure = err;
         tx.abort();
       };
+      const abortWith = (msg: string) => abortWithError(new Error(msg));
       const r1 = store.get("v2VaultPin");
       r1.onsuccess = () => {
         const existing = isV2VaultPin(r1.result) ? r1.result : undefined;
@@ -776,7 +784,7 @@ export class StateStore {
             input.expectedPrior !== undefined &&
             !samePinSnapshot(existing, input.expectedPrior ?? undefined)
           )
-            return abortWith("钉扎状态在并发期间已被更新，请重新校验后重试");
+            return abortWithError(new V2PinConcurrentUpdateError());
           if (existing) {
             if (
               existing.vaultId !== input.vaultId ||
