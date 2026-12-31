@@ -11,10 +11,12 @@ import { happensBefore, mergeMax, type Seen } from "../core/vector";
 import { randomUUID, sha256 } from "../crypto/bytes";
 import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
+import { admissionCursorMapKey } from "./admission-io";
 import { applyCommit } from "./apply";
 import { reviewBatch } from "./bulk-guard";
 import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
+import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import { type HeadRef, readHeads } from "./head-store";
 import { commitKey, commits, required } from "./protocol";
@@ -66,6 +68,11 @@ export async function createSnapshot(
   pending = 0
 ) {
   e.assertWritable();
+  if (
+    !e.session.epochId &&
+    (await e.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal))
+  )
+    throw new Error("存在未完成的纪元迁移锁，暂不能创建快照");
   const blocked = await snapshotBlockReason(e, pending);
   if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
   const { state, deviceId, session, remote } = e;
@@ -408,10 +415,11 @@ export async function catchup(
     headEtags: {},
     ...(admission
       ? {
-          metaPut: {
-            admissionCursor: admission.cursor,
-            admissionEnabled: true,
+          admissionCursorPut: {
+            mapKey: await admissionCursorMapKey(e.state, e.session),
+            cursor: admission.cursor,
           },
+          metaPut: { admissionEnabled: true },
         }
       : {}),
     deviceId,

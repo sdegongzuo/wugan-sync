@@ -1,14 +1,19 @@
 import { normalizeSyncPath } from "../src/core/path";
 import type { Bytes } from "../src/crypto/bytes";
+import { sha256 } from "../src/crypto/bytes";
 import { unlock } from "../src/crypto/keys";
 import { parseSecretKey } from "../src/crypto/secret-key";
 import { StateStore } from "../src/local/state-store";
 import type { RemoteStore } from "../src/remote/store";
+import { isAdmissionActive, readAdmission } from "../src/sync/admission-io";
 import { SyncEngine } from "../src/sync/engine";
 import { listHeadRefs } from "../src/sync/head-store";
 import type { VaultSession } from "../src/sync/vault";
 import { readEffectiveVaultMeta } from "../src/sync/vault";
-import { authenticateEpoch, readEffectiveV2 } from "../src/sync/vault-v2";
+import {
+  authenticateEpoch,
+  readAdmissionBoundEffectiveV2,
+} from "../src/sync/vault-v2";
 
 export function exportPath(path: string) {
   if (
@@ -50,7 +55,7 @@ export async function restoreFiles(
   if (isV2) {
     if (await remote.head("wugan/vault.json"))
       throw new Error("远端 v1 与 v2 创世文件共存，拒绝导出");
-    const st = await readEffectiveV2(remote);
+    const st = await readAdmissionBoundEffectiveV2({ remote, state });
     if (!st) throw new Error("远端缺少 v2 创世对象");
     const skText = options?.secretKeyText?.trim();
     if (!skText && !options?.recoveryCard)
@@ -72,9 +77,47 @@ export async function restoreFiles(
     session = { keys, vaultId: meta.vaultId, protocolVersion: 1 };
   }
   const files = new Map<string, { data: Bytes; mtimeMs: number }>();
-  const generation = async () =>
-    JSON.stringify(
-      (
+  const generation = async () => {
+    let wrapPart: unknown = null;
+    if (isV2) {
+      const w = await readAdmissionBoundEffectiveV2({ remote, state });
+      if (!w) throw new Error("导出时缺少有效 v2 密钥状态");
+      if (
+        (w.epoch ?? 1) !== (session.epoch ?? 1) ||
+        w.epochId !== session.epochId ||
+        (session.epochId !== undefined &&
+          w.rootRecordSha256 !== session.rootRecordSha256)
+      )
+        throw new Error("导出期间当前有效密钥纪元/root 已切换，请稍后重新导出");
+      const rawLog = w.rawWrapLogBytes;
+      wrapPart = {
+        epoch: w.epoch ?? 1,
+        epochId: w.epochId ?? null,
+        rootRecordSha256: w.rootRecordSha256 ?? null,
+        position: rawLog ? rawLog.byteLength : w.position,
+        logSha256: rawLog ? await sha256(rawLog) : null,
+      };
+    }
+    if (await isAdmissionActive({ remote, state, session })) {
+      const adm = await readAdmission(
+        { remote, state, session },
+        { full: true }
+      );
+      return JSON.stringify({
+        wrap: wrapPart,
+        admission: {
+          epoch: adm.state.epoch,
+          epochId: adm.state.epochId ?? null,
+          status: adm.state.status,
+          lastOffset: adm.state.lastOffset,
+          lastLineSha256: adm.state.lastLineSha256,
+          admittedSeq: adm.state.admittedSeq,
+        },
+      });
+    }
+    return JSON.stringify({
+      wrap: wrapPart,
+      heads: (
         await listHeadRefs(
           {
             remote,
@@ -85,8 +128,9 @@ export async function restoreFiles(
         )
       )
         .map((ref) => [ref.key, ref.etag, ref.size])
-        .sort()
-    );
+        .sort(),
+    });
+  };
   try {
     const start = await generation();
     const engine = await SyncEngine.open(remote, state, session, {
@@ -108,7 +152,7 @@ export async function restoreFiles(
       },
     });
     engine.writeBlockedReason = "只读导出";
-    await engine.pull();
+    await engine.pull(undefined, { readOnlyRootLoad: true });
     if (start !== (await generation()))
       throw new Error("远端同步中，请稍后重新导出");
     return files;

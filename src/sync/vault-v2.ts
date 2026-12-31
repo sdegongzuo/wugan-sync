@@ -870,6 +870,7 @@ async function verifyActivationBoundPrefix<T>(
         ),
         positionInWrap: span.offset,
         sourceWrapPrefixBytes: raw.slice(0, span.offset),
+        state: args.state,
         ...(args.signal ? { signal: args.signal } : {}),
       });
     } catch (err) {
@@ -886,6 +887,26 @@ async function verifyActivationBoundPrefix<T>(
   if (cutIndex >= 0)
     return projectEffectivePrefix(st, st.entries.slice(0, cutIndex));
   return st;
+}
+
+// 只读返回按 admission commit-intent 绑定裁剪后的有效纪元前缀（不校验 pin、不改 pin）
+export async function readAdmissionBoundEffectiveV2(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  signal?: AbortSignal;
+}): Promise<V2Effective | null> {
+  const st = await readEffectiveV2(args.remote, args.signal);
+  if (!st) return null;
+  return verifyActivationBoundPrefix(
+    {
+      remote: args.remote,
+      state: args.state,
+      st,
+      usage: "cached-restore",
+      ...(args.signal ? { signal: args.signal } : {}),
+    },
+    st
+  );
 }
 
 export async function authenticateEpoch<T = undefined>(

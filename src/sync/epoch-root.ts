@@ -1,6 +1,6 @@
 import { parse } from "valibot";
 import { canonicalJson } from "../core/canonical";
-import { Commit } from "../core/schema";
+import { type BlobRef, Commit } from "../core/schema";
 import {
   type EpochRootRecord,
   EpochRootRecord as EpochRootRecordSchema,
@@ -482,6 +482,7 @@ export async function loadEpochTreeAtFrontier(args: {
   signal?: AbortSignal;
 }): Promise<{
   files: Map<string, EpochTreeFile>;
+  concurrentConflicts: { path: string; blobs: BlobRef[] }[];
   frontier: Record<string, number>;
   rootSnapshotSeen: Record<string, number>;
   rootSnapshotCreatedAtMs: number;
@@ -556,8 +557,17 @@ export async function loadEpochTreeAtFrontier(args: {
   }
   const ordered = orderCommits(commits, { ...baseSeen });
   const folded = foldCommits(ordered, baseMap);
+  const survivingPuts = new Map<string, Map<string, BlobRef>>();
   for (const c of ordered) {
     for (const op of folded.get(c) ?? []) {
+      if (op.kind === "put") {
+        const m = survivingPuts.get(op.path) ?? new Map<string, BlobRef>();
+        m.set(
+          op.blob.kind === "single" ? op.blob.blobId : op.blob.manifestBlobId,
+          op.blob
+        );
+        survivingPuts.set(op.path, m);
+      }
       const lastCommit = {
         deviceId: c.deviceId,
         seq: c.seq,
@@ -584,8 +594,17 @@ export async function loadEpochTreeAtFrontier(args: {
       }
     }
   }
+  // 并发幸存 put 不做静默覆盖：全部交给 join 生成自包含 held 冲突
+  const concurrentConflicts: { path: string; blobs: BlobRef[] }[] = [];
+  for (const [p, m] of [...survivingPuts.entries()].sort((a, b) =>
+    compareCodePoint(a[0], b[0])
+  )) {
+    if (m.size > 1)
+      concurrentConflicts.push({ path: p, blobs: [...m.values()] });
+  }
   return {
     files: baseRows,
+    concurrentConflicts,
     frontier,
     rootSnapshotSeen: baseSeen,
     rootSnapshotCreatedAtMs: verified.snapshot.createdAtMs,

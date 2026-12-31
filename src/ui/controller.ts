@@ -41,7 +41,22 @@ import {
   updateOwnName,
 } from "../sync/devices";
 import { SyncEngine } from "../sync/engine";
-import { recoverCommittingEpoch } from "../sync/epoch-cutover";
+import {
+  assertLocalC7Clean,
+  recoverCommittingEpoch,
+} from "../sync/epoch-cutover";
+import {
+  EpochFreshInitRefusedError,
+  initFreshEpochDevice,
+} from "../sync/epoch-fresh-init";
+import {
+  assertEpochReadyForSession,
+  getEpochFreshInitMarker,
+  getEpochJoinMarker,
+  getEpochReadyForSync,
+  hasLocalEpochStateEvidence,
+  isReadyForSession,
+} from "../sync/epoch-join-guard";
 import { rootRecordKeyFor } from "../sync/epoch-ns";
 import { getEpochSweepTx } from "../sync/epoch-sweep";
 import { manualGC } from "../sync/gc-manager";
@@ -225,6 +240,9 @@ export class Controller implements Actions {
   private disposed = false;
   private ready = false;
   private locked = true;
+  private lockGeneration = 0;
+  private unreadyEpochSession?: VaultSession;
+  private unreadyEpochRemote?: RemoteStore;
   confirmV2RecoveryCard = (info: RecoveryCardInfo) =>
     new Promise<boolean>((resolve) => {
       new RecoveryCardModal(this.plugin.app, info, resolve).open();
@@ -454,30 +472,46 @@ export class Controller implements Actions {
         const authKey = await this.state.getV2AuthKey();
         const block =
           this.writeBlockReason ?? v2IfMatchReadOnlyReason(st, remote);
-        await this.start(
-          remote,
-          {
-            keys,
-            vaultId,
-            protocolVersion: 2,
-            ...(authKey ? { authKey } : {}),
-            keyVersion: st.keyVersion,
-            epoch: st.epoch ?? 1,
-            ...(st.epochId !== undefined
-              ? {
-                  epochId: st.epochId,
-                  ...(st.rootRecordKey
-                    ? { rootRecordKey: st.rootRecordKey }
-                    : {}),
-                  ...(st.rootRecordSha256
-                    ? { rootRecordSha256: st.rootRecordSha256 }
-                    : {}),
-                }
-              : {}),
-          },
-          undefined,
-          block
-        );
+        const restoreSession: VaultSession = {
+          keys,
+          vaultId,
+          protocolVersion: 2,
+          ...(authKey ? { authKey } : {}),
+          keyVersion: st.keyVersion,
+          epoch: st.epoch ?? 1,
+          ...(st.epochId !== undefined
+            ? {
+                epochId: st.epochId,
+                ...(st.rootRecordKey
+                  ? { rootRecordKey: st.rootRecordKey }
+                  : {}),
+                ...(st.rootRecordSha256
+                  ? { rootRecordSha256: st.rootRecordSha256 }
+                  : {}),
+              }
+            : {}),
+        };
+        const restoreGen = this.lockGeneration;
+        if (restoreSession.epochId !== undefined) {
+          const ready = await getEpochReadyForSync(this.state);
+          const joinM = await getEpochJoinMarker(this.state);
+          const freshM = await getEpochFreshInitMarker(this.state);
+          if (!isReadyForSession(ready, restoreSession) || joinM || freshM) {
+            if (this.disposed || this.lockGeneration !== restoreGen) return;
+            this.locked = true;
+            this.unreadyEpochSession = restoreSession;
+            this.unreadyEpochRemote = remote;
+            this.writeBlockReason =
+              "本机新纪元尚未完成加入对账或空库初始化（存在未完成事务或 ready 屏障未就绪），请点击「纪元加入对账」或导入恢复卡完成恢复后再同步";
+            this.renderStatus();
+            new Notice(this.writeBlockReason, 10000);
+            return;
+          }
+        }
+        await this.start(remote, restoreSession, undefined, block, () => {
+          if (this.disposed || this.lockGeneration !== restoreGen)
+            throw new Error("恢复启动已被锁定操作取代");
+        });
       } catch (err) {
         this.locked = true;
         this.issue = classifyError(err);
@@ -499,7 +533,8 @@ export class Controller implements Actions {
     remote: RemoteStore,
     initialSession: VaultSession,
     signal?: AbortSignal,
-    writeBlockReason = this.writeBlockReason
+    writeBlockReason = this.writeBlockReason,
+    ownerGuard?: () => void
   ) {
     const session: VaultSession = {
       ...initialSession,
@@ -523,6 +558,7 @@ export class Controller implements Actions {
         engine
       );
     checkAbort(signal);
+    ownerGuard?.();
     if (this.disposed) return;
     this.engine = engine;
     this.applyDiskScope();
@@ -1595,7 +1631,10 @@ export class Controller implements Actions {
       : {};
     if (this.manual || this.disposed) throw new Error("操作进行中");
     const owner = new AbortController();
+    const enableGen = this.lockGeneration;
     this.manual = owner;
+    const enablePrePin = await this.state.getV2VaultPin();
+    const enablePreEvidence = await hasLocalEpochStateEvidence(this.state);
     try {
       const running = this.engine;
       if (
@@ -1768,13 +1807,34 @@ export class Controller implements Actions {
       checkAbort(owner.signal);
       this.writeBlockReason = writeBlock;
       this.ossPending = undefined;
-      if (unlocked)
-        await this.start(remote, unlocked, owner.signal, writeBlock);
+      if (unlocked) {
+        this.assertEpochOwnerLive(
+          owner,
+          enableGen,
+          enablePrePin && (enablePrePin.epoch ?? 1) !== (unlocked.epoch ?? 1)
+            ? true
+            : false
+        );
+        if (unlocked.epochId !== undefined)
+          await this.enterEpochAfterAuth({
+            remote,
+            session: unlocked,
+            preAuthEvidence: enablePreEvidence,
+            preAuthPin: enablePrePin,
+            password,
+            ...(writeBlock ? { writeBlockReason: writeBlock } : {}),
+          });
+        else
+          await this.start(remote, unlocked, owner.signal, writeBlock, () =>
+            this.assertEpochOwnerLive(owner, enableGen)
+          );
+      }
     } finally {
       if (this.manual === owner) this.manual = undefined;
     }
   }
   async lock() {
+    this.lockGeneration++;
     this.locked = true;
     this.manual?.abort();
     const clearingSecrets = this.state.lock();
@@ -1878,6 +1938,7 @@ export class Controller implements Actions {
     }
   };
   async dispose() {
+    this.lockGeneration++;
     this.disposed = true;
     this.statusListeners.clear();
     this.manual?.abort();
@@ -2231,7 +2292,7 @@ export class Controller implements Actions {
               summary: "2SKD 恢复密钥已轮换",
             });
             new Notice(
-              "轮换已写入最新恢复包裹；但不可变创世与历史日志中的旧包裹仍可用旧恢复密钥解开同一主密钥（不撤销旧密钥解密能力）"
+              "轮换已写入本纪元最新恢复包裹（不撤销旧 Recovery Key 对历史数据主密钥的解密能力）；本纪元创世与本纪元包裹恢复当前纪元密钥材料（E2 创世包裹对应其原纪元主密钥材料），跨纪元历史主密钥包裹只对应原纪元；请离线备份新 Recovery Key"
             );
           });
         } finally {
@@ -2284,10 +2345,265 @@ export class Controller implements Actions {
     };
   }
 
-  private async startEpochSession(remote: RemoteStore, session: VaultSession) {
-    await this.state.setKeys(session.keys);
-    await this.state.commit({ vaultId: session.vaultId });
-    await this.start(remote, session, undefined, this.writeBlockReason);
+  private assertEpochOwnerLive(
+    owner: AbortController,
+    gen: number,
+    _crossPin = false
+  ) {
+    if (
+      owner.signal.aborted ||
+      this.disposed ||
+      this.lockGeneration !== gen ||
+      this.manual !== owner
+    )
+      throw new Error("纪元认证/交接已被锁定、取消或新会话取代");
+  }
+
+  private async runOwnedEpochHandoff<T>(
+    work: (
+      owner: AbortController,
+      gen: number,
+      assertLive: () => void
+    ) => Promise<T>,
+    existingOwner?: AbortController
+  ): Promise<T> {
+    const prevManual = this.manual;
+    const owner = existingOwner ?? prevManual ?? new AbortController();
+    const gen = this.lockGeneration;
+    const assertLive = () => this.assertEpochOwnerLive(owner, gen);
+    if (!this.manual) this.manual = owner;
+    if (this.manual !== owner)
+      throw new Error("当前已有其他操作持有 owner，拒绝并发纪元交接");
+    try {
+      assertLive();
+      return await work(owner, gen, assertLive);
+    } finally {
+      if (!prevManual && this.manual === owner) this.manual = undefined;
+    }
+  }
+
+  private async startEpochSession(
+    remote: RemoteStore,
+    session: VaultSession,
+    existingOwner?: AbortController
+  ) {
+    await this.runOwnedEpochHandoff(async (owner, _gen, assertLive) => {
+      await this.state.setKeys(session.keys);
+      await this.state.commit({ vaultId: session.vaultId });
+      assertLive();
+      await assertEpochReadyForSession(this.state, session);
+      assertLive();
+      await this.start(
+        remote,
+        session,
+        owner.signal,
+        this.writeBlockReason,
+        assertLive
+      );
+    }, existingOwner);
+  }
+
+  private async trustedDiskScan(): Promise<{
+    trusted: boolean;
+    files: { path: string; size: number; mtimeMs: number }[];
+  }> {
+    try {
+      await this.disk.refreshHidden();
+      if (!this.disk.hiddenStatus().trusted)
+        return { trusted: false, files: [] };
+      return { trusted: true, files: this.disk.list() };
+    } catch {
+      return { trusted: false, files: [] };
+    }
+  }
+
+  private async c7LocalScanAndSync(
+    e: SyncEngine,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    try {
+      if (!(await this.trustedDiskScan()).trusted) return false;
+      await e.pull(signal);
+      for (let pass = 0; pass < 3; pass++) {
+        checkAbort(signal);
+        const s = await this.trustedDiskScan();
+        if (!s.trusted) return false;
+        const diskPaths = new Set(s.files.map((f) => f.path));
+        let pushed = 0;
+        for (const f of s.files) {
+          const row = e.state.files.get(f.path);
+          const d = await e.disk.read?.(f.path);
+          if (!d) continue;
+          if (!row || row.blob.plainSha256 !== (await sha256(d.data))) {
+            await e.push(f.path, d.data, d.mtimeMs, signal);
+            pushed++;
+          }
+        }
+        for (const p of e.state.files.keys()) {
+          if (!diskPaths.has(p) && !this.disk.ignored?.(p)) {
+            const row = e.state.files.get(p);
+            await e.change(
+              {
+                kind: "delete",
+                path: p,
+                ...(row ? { baseBlob: row.blob } : {}),
+              },
+              signal
+            );
+            pushed++;
+          }
+        }
+        if (pushed > 0) await e.pull(signal);
+        const sFinal = await this.trustedDiskScan();
+        if (!sFinal.trusted) return false;
+        await assertLocalC7Clean(this.state);
+        if (e.state.files.size !== sFinal.files.length) continue;
+        let allMatch = true;
+        for (const f of sFinal.files) {
+          const row = e.state.files.get(f.path);
+          const d = await e.disk.read?.(f.path);
+          if (!d || !row || row.blob.plainSha256 !== (await sha256(d.data))) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) return true;
+      }
+      return false;
+    } catch (err) {
+      checkAbort(signal);
+      void err;
+      return false;
+    }
+  }
+
+  private async enterEpochAfterAuth(args: {
+    remote: RemoteStore;
+    session: VaultSession;
+    priorSession?: VaultSession;
+    cardSkEncoded?: string;
+    password?: string;
+    explicitJoin?: boolean;
+    preAuthEvidence?: boolean;
+    preAuthPin?: { epoch?: number; epochId?: string } | null;
+    writeBlockReason?: string;
+    existingOwner?: AbortController;
+  }): Promise<void> {
+    await this.runOwnedEpochHandoff(async (owner, _gen, assertLive) => {
+      const { remote, session } = args;
+      if (session.epochId === undefined) {
+        await this.state.setKeys(session.keys);
+        await this.state.commit({ vaultId: session.vaultId });
+        assertLive();
+        await this.start(
+          remote,
+          session,
+          owner.signal,
+          args.writeBlockReason ?? this.writeBlockReason,
+          assertLive
+        );
+        return;
+      }
+      const pinNow = await this.state.getV2VaultPin();
+      const prePin = args.preAuthPin !== undefined ? args.preAuthPin : pinNow;
+      const priorEvidence =
+        (args.preAuthEvidence ?? false) ||
+        (await hasLocalEpochStateEvidence(this.state));
+      const prePinCross =
+        !!prePin &&
+        ((prePin.epoch ?? 1) !== (session.epoch ?? 1) ||
+          (prePin.epochId ?? undefined) !== session.epochId);
+      await this.state.setKeys(session.keys);
+      await this.state.commit({ vaultId: session.vaultId });
+      assertLive();
+      // 未就绪期间保持 locked=true，禁止后台 scheduler 在 join/fresh 前启动
+      this.locked = true;
+      this.renderStatus();
+
+      const openJoin = async () => {
+        assertLive();
+        await this.openEpochJoinForSession(remote, session, {
+          ...(args.cardSkEncoded ? { cardSkEncoded: args.cardSkEncoded } : {}),
+          ...(args.password ? { password: args.password } : {}),
+          ...(args.priorSession ? { priorSession: args.priorSession } : {}),
+        });
+      };
+
+      const joinMarker = await getEpochJoinMarker(this.state);
+      const freshMarker = await getEpochFreshInitMarker(this.state);
+      const ready = await getEpochReadyForSync(this.state);
+      assertLive();
+      if (joinMarker || args.explicitJoin) {
+        await openJoin();
+        return;
+      }
+      if (!freshMarker && isReadyForSession(ready, session)) {
+        assertLive();
+        await this.start(
+          remote,
+          session,
+          owner.signal,
+          args.writeBlockReason ?? this.writeBlockReason,
+          assertLive
+        );
+        this.unreadyEpochSession = undefined;
+        this.unreadyEpochRemote = undefined;
+        return;
+      }
+      const diskScan = await this.trustedDiskScan();
+      assertLive();
+      const strictlyFresh =
+        !priorEvidence &&
+        !prePinCross &&
+        !(await hasLocalEpochStateEvidence(this.state)) &&
+        diskScan.trusted &&
+        diskScan.files.length === 0;
+      if (!strictlyFresh && !freshMarker) {
+        await openJoin();
+        new Notice(
+          "本机存在旧状态、磁盘笔记或未可信扫描结果，须先完成新纪元加入对账（join）后再同步",
+          10000
+        );
+        return;
+      }
+      // 严格 fresh 或续跑本机 fresh marker：分阶段初始化根与磁盘核对后才写 ready
+      try {
+        const freshEngine = await SyncEngine.open(
+          remote,
+          this.state,
+          session,
+          this.disk,
+          Platform.isMobile
+        );
+        freshEngine.writeBlockedReason =
+          args.writeBlockReason ?? this.writeBlockReason;
+        assertLive();
+        await initFreshEpochDevice({
+          engine: freshEngine,
+          signal: owner.signal,
+          verifyLocalDiskEmpty: async () => {
+            const s = await this.trustedDiskScan();
+            return s.trusted && s.files.length === 0;
+          },
+        });
+        assertLive();
+        await this.start(
+          remote,
+          session,
+          owner.signal,
+          args.writeBlockReason ?? this.writeBlockReason,
+          assertLive
+        );
+        new Notice("空库初始化已完成根装载与磁盘核对，开始新纪元同步");
+      } catch (err) {
+        if (err instanceof EpochFreshInitRefusedError) {
+          await openJoin();
+          new Notice("空库初始化预检未通过，已转入三方加入对账（join）", 10000);
+          return;
+        }
+        throw err;
+      }
+    }, args.existingOwner);
   }
 
   private promptEpochPassword(
@@ -2336,24 +2652,20 @@ export class Controller implements Actions {
       state: this.state,
       getSession: () => currentSession,
       runTask,
+      verifyLocalClean: (sig) => this.c7LocalScanAndSync(engine, sig),
       onActivated: async (nextSession) => {
         handedOffToJoin = true;
         currentSession = nextSession;
-        await this.state.setKeys(nextSession.keys);
-        await this.state.commit({ vaultId: nextSession.vaultId });
-        const epochCutoverId = nextSession.epochId;
-        window.setTimeout(() => {
-          if (this.disposed || this.locked) return;
-          void this.openEpochJoinForSession(
-            remote,
-            nextSession,
-            undefined,
-            async () => {
-              if (nextSession.epochId === epochCutoverId)
-                await this.startEpochSession(remote, nextSession);
-            }
-          );
-        }, 80);
+        // 去掉 setTimeout 逃逸：直接在当前 runTask owner 内完成密钥落账与 join/启动交接
+        await this.enterEpochAfterAuth({
+          remote,
+          session: nextSession,
+          priorSession:
+            (origSession.epoch ?? 1) < (nextSession.epoch ?? 2)
+              ? origSession
+              : undefined,
+          existingOwner: this.manual,
+        });
       },
     });
     modal.onDidClose = () => {
@@ -2416,6 +2728,13 @@ export class Controller implements Actions {
   openEpochJoin = () => {
     const engine = this.engine;
     if (!engine) {
+      if (this.unreadyEpochSession && this.unreadyEpochRemote) {
+        void this.openEpochJoinForSession(
+          this.unreadyEpochRemote,
+          this.unreadyEpochSession
+        ).catch((err) => new Notice(message(err), 8000));
+        return;
+      }
       new Notice(
         "请先解锁；若刚完成密钥撤销尚未并入本机数据，也可用「导入纪元恢复卡 → 本机数据对账并入」继续。"
       );
@@ -2443,59 +2762,66 @@ export class Controller implements Actions {
             : "用恢复卡解锁纪元",
         "口令为恢复卡对应的新纪元密码；解锁过程可随时通过「锁定」中止，不会删除加密盒。",
         async (password) => {
-          if (mode === "recover-committing") {
-            const runTask = this.makeEpochRunTask({
-              remote,
-              session: () => priorSession ?? null,
-              shouldAutoStart: () => false,
-            });
-            const out = await runTask((signal) =>
-              recoverCommittingEpoch({
+          await this.runOwnedEpochHandoff(async (owner, _gen, assertLive) => {
+            const preAuthPin = await this.state.getV2VaultPin();
+            const preAuthEvidence = await hasLocalEpochStateEvidence(
+              this.state
+            );
+            assertLive();
+            if (mode === "recover-committing") {
+              const out = await recoverCommittingEpoch({
                 remote,
                 state: this.state,
                 password,
                 cardJson,
                 ...(priorSession ? { oldSession: priorSession } : {}),
-                signal,
-              })
-            );
-            if (!out.activated) throw new Error("撤销尚未完成激活，请稍后重试");
-            await this.startEpochSession(remote, out.session);
-            new Notice("已续传完成密钥撤销激活并开始同步");
-            return;
-          }
-          const runTask = this.makeEpochRunTask({
-            remote,
-            session: () => priorSession ?? null,
-            shouldAutoStart: () => false,
-          });
-          const u = await runTask((signal) =>
-            unlockVaultV2({
+                signal: owner.signal,
+              });
+              assertLive();
+              if (!out.activated)
+                throw new Error("撤销尚未完成激活，请稍后重试");
+              await this.enterEpochAfterAuth({
+                remote,
+                session: out.session,
+                preAuthEvidence,
+                preAuthPin,
+                password,
+                cardSkEncoded: card.secretKeyEncoded,
+                ...(priorSession ? { priorSession } : {}),
+                existingOwner: owner,
+              });
+              return;
+            }
+            const u = await unlockVaultV2({
               remote,
               state: this.state,
               password,
               recoveryCard: cardJson,
-              signal,
-            })
-          );
-          if (u.session.epochId !== card.epochId) {
-            new Notice(
-              "恢复卡纪元与当前已激活远端纪元不一致，请核对最新恢复卡",
-              10000
-            );
-            return;
-          }
-          if (mode === "join") {
-            await this.state.setKeys(u.session.keys);
-            await this.openEpochJoinForSession(remote, u.session, {
-              cardSkEncoded: card.secretKeyEncoded,
-              password,
-              ...(priorSession ? { priorSession } : {}),
+              signal: owner.signal,
             });
-            return;
-          }
-          await this.startEpochSession(remote, u.session);
-          new Notice("已用恢复卡解锁新纪元并开始同步");
+            assertLive();
+            if (u.session.epochId !== card.epochId) {
+              new Notice(
+                "恢复卡纪元与当前已激活远端纪元不一致，请核对最新恢复卡",
+                10000
+              );
+              return;
+            }
+            await this.enterEpochAfterAuth({
+              remote,
+              session: u.session,
+              preAuthEvidence,
+              preAuthPin,
+              password,
+              cardSkEncoded: card.secretKeyEncoded,
+              explicitJoin: mode === "join",
+              ...(priorSession &&
+              (priorSession.epoch ?? 1) < (u.session.epoch ?? 1)
+                ? { priorSession }
+                : {}),
+              existingOwner: owner,
+            });
+          });
         }
       );
     }).open();

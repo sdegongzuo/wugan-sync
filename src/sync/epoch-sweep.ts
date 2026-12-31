@@ -10,6 +10,7 @@ import {
   admissionKeyFor,
   blobKeyFor,
   blobRootFor,
+  commitKeyFor,
   commitsRootFor,
   devicesRootFor,
   headLogsRootFor,
@@ -18,7 +19,11 @@ import {
   rootRecordKeyFor,
   snapshotsRootFor,
 } from "./epoch-ns";
-import { compareCodePoint, loadEpochTreeAtFrontier } from "./epoch-root";
+import {
+  compareCodePoint,
+  loadEpochTreeAtFrontier,
+  verifyAndDecodeEpochRoot,
+} from "./epoch-root";
 import { readCommit, required } from "./protocol";
 import type { VaultSession } from "./vault";
 import {
@@ -346,9 +351,62 @@ export async function preSweepRecheck(args: {
     );
     verifiedBlobs.set(id, true);
   };
+  // P1-4：认证根快照 + T_now + R 并发冲突 + 本地冲突新纪元引用并集逐分片全量核验
+  const vrRoot = await verifyAndDecodeEpochRoot({
+    remote,
+    metaKey: session.keys.metaKey,
+    ...(session.authKey ? { authKey: session.authKey } : {}),
+    vaultId: session.vaultId,
+    epoch: session.epoch ?? 2,
+    epochId: session.epochId,
+    rootRecordSha256: session.rootRecordSha256!,
+    ...(session.rootRecordKey ? { rootRecordKey: session.rootRecordKey } : {}),
+    signal,
+  });
+  for (const f of vrRoot.snapshot.files) {
+    checkAbort(signal);
+    await verifyBlob(f.blob);
+  }
   for (const row of tree.files.values()) {
     checkAbort(signal);
     await verifyBlob(row.blob);
+  }
+  for (const cc of tree.concurrentConflicts) {
+    for (const b of cc.blobs) await verifyBlob(b);
+  }
+  // 根初始 commit：密文哈希匹配 root.initialCommitSha256、匹配 admission bootstrap 承诺且可解密
+  {
+    const firstRow = adm.lines[0]?.row;
+    if (
+      firstRow?.type !== "bootstrap" ||
+      !firstRow.initialCommit ||
+      firstRow.initialCommit.commitSha256 !== vrRoot.root.initialCommitSha256 ||
+      firstRow.initialCommit.commitKey !== vrRoot.root.initialCommitKey ||
+      firstRow.initialCommit.commitKey !==
+        commitKeyFor(
+          firstRow.initialCommit.deviceId,
+          firstRow.initialCommit.seq,
+          session.epochId
+        )
+    )
+      throw new EpochSweepGateError(
+        "admission bootstrap 初始 commit 承诺与认证根不一致"
+      );
+    const icRaw = await required(remote, vrRoot.root.initialCommitKey, signal);
+    if ((await sha256(icRaw)) !== vrRoot.root.initialCommitSha256)
+      throw new EpochSweepGateError(
+        "根初始 commit 密文哈希与 root.initialCommitSha256 不符"
+      );
+    const icCommit = await readCommit(
+      session,
+      icRaw,
+      firstRow.initialCommit.deviceId,
+      firstRow.initialCommit.seq
+    );
+    if (icCommit.epochId !== session.epochId)
+      throw new EpochSweepGateError("根初始 commit 纪元命名空间不符");
+    for (const op of icCommit.ops)
+      for (const b of opBlobs(op)) await verifyBlob(b);
   }
   for (const c of state.getConflicts()) {
     checkAbort(signal);
@@ -404,19 +462,7 @@ export async function preSweepRecheck(args: {
     const raw = await required(remote, item.key, signal);
     const commit = await readCommit(session, raw, item.deviceId, item.seq);
     for (const op of commit.ops) {
-      for (const b of opBlobs(op)) {
-        assertBlobEpoch(b, session);
-        const bid = b.kind === "single" ? b.blobId : b.manifestBlobId;
-        const bkey = blobKeyFor(bid, session.epochId);
-        const bobj = await remote.get(bkey, { signal });
-        if (!bobj)
-          throw new EpochSweepGateError(
-            `admitted 区间引用的新纪元 blob 缺失: ${bkey}`
-          );
-        const braw = new Uint8Array(bobj.body) as Bytes;
-        if ((await sha256(braw)) !== bid)
-          throw new EpochSweepGateError(`新纪元 blob 密文哈希不符: ${bkey}`);
-      }
+      for (const b of opBlobs(op)) await verifyBlob(b);
     }
   }
 
@@ -465,13 +511,21 @@ async function recheckBatchLight(args: {
     cachedKeys: session.keys,
     signal,
   });
-  const adm = await readAdmission(
-    { remote, state, session },
-    { full: true, signal }
-  );
-  if (adm.state.status !== "PUBLISHING")
+  const freshCert = await preSweepRecheck({
+    remote,
+    state,
+    session,
+    retiredEpoch: tx.retiredEpoch,
+    ...(tx.retiredEpochId ? { retiredEpochId: tx.retiredEpochId } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  if (
+    freshCert.rootRecordSha256 !== tx.certificate.rootRecordSha256 ||
+    freshCert.currentEpoch !== tx.certificate.currentEpoch ||
+    freshCert.currentEpochId !== tx.certificate.currentEpochId
+  )
     throw new EpochSweepGateError(
-      "清扫批次间当前纪元 admission 非 PUBLISHING，停止删除"
+      "清扫批次间复核的认证根/纪元与计划证书不符，停止删除"
     );
   for (const key of batchKeys) {
     if (!tx.candidateKeys.includes(key))

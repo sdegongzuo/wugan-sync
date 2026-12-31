@@ -1,5 +1,10 @@
 import { normalizeSyncPath } from "../core/path";
-import type { BlobRef, ConflictEntry, ConflictVersion } from "../core/schema";
+import type {
+  BlobRef,
+  ConflictEntry,
+  ConflictVersion,
+  Op,
+} from "../core/schema";
 import { unpackFile } from "../crypto/blob";
 import {
   type Bytes,
@@ -11,9 +16,19 @@ import {
 } from "../crypto/bytes";
 import { base64, from64 } from "../crypto/keys";
 import { parseSecretKey } from "../crypto/secret-key";
-import type { StateStore } from "../local/state-store";
+import type { PendingResolution, StateStore } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
-import { readAdmission } from "./admission-io";
+import {
+  admitHashKey,
+  computeAdmissionState,
+  verifyAdmissionBytes,
+} from "./admission";
+import {
+  admissionCursorMapKey,
+  admissionCursorOf,
+  readAdmission,
+} from "./admission-io";
+import { expandAdmissionLines } from "./admission-manifest";
 import { reviewBatch } from "./bulk-guard";
 import { mergeText, shortConflictPath } from "./conflict-resolver";
 import { conflictId, decodeBytesBase64, encodeBytesBase64 } from "./conflicts";
@@ -38,7 +53,7 @@ import {
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
 } from "./epoch-join-guard";
-import { rootRecordKeyFor } from "./epoch-ns";
+import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import { loadEpochTreeAtFrontier } from "./epoch-root";
 import {
   type Change,
@@ -125,13 +140,20 @@ export type EpochJoinTx = {
   heldConflictPaths: string[];
   unrecoveredConflictPaths: string[];
   unresolvedConflictsRaw: string[];
+  retainedExtra?: RetainedUnrecoveredRecord[];
   baseInlineByPath: Record<string, string>;
   awaitingDeleteConfirm?: boolean;
   paths: Record<string, JoinPathPlan>;
 };
 
 export type EpochJoinResult =
-  | { status: "completed"; txId: string; pulledCommits: number }
+  | {
+      status: "completed";
+      txId: string;
+      pulledCommits: number;
+      retainedUnrecoveredCount?: number;
+      unrecoveredByteCount?: number;
+    }
   | {
       status: "awaiting-delete-confirm";
       txId: string;
@@ -1346,6 +1368,36 @@ async function runEpochJoin(
     const oldConflicts = state.getConflicts();
     const oldResolution = await state.getResolution();
     const oldScopeSkipped = await state.getScopeSkipped();
+    const oldLocalDeviceId = await state.deviceId();
+    // P1-6：按来源核对旧 admission，已 admit 的 Outbox 不当新用户编辑重推
+    let oldAdmState: ReturnType<typeof computeAdmissionState> | null = null;
+    if (args.priorSession && (args.priorSession.epoch ?? 1) < session.epoch) {
+      const aKey = admissionKeyFor(args.priorSession.epochId);
+      const aObj = await remote.get(aKey, { signal });
+      if (aObj) {
+        const phys = await verifyAdmissionBytes(
+          new Uint8Array(aObj.body) as Bytes,
+          args.priorSession.authKey,
+          {
+            expectedEpoch: args.priorSession.epoch ?? 1,
+            expectedEpochId: args.priorSession.epochId,
+          }
+        );
+        oldAdmState = computeAdmissionState(
+          await expandAdmissionLines(remote, phys, signal)
+        );
+      }
+    }
+    const unpublishedOldOutbox = oldOutbox.filter((row) => {
+      if (!oldAdmState || !row.commitBytesSha256) return true;
+      const cur = oldAdmState.admittedSeq[oldLocalDeviceId] ?? 0;
+      return !(
+        cur >= row.seq &&
+        oldAdmState.admittedHashes.get(
+          admitHashKey(oldLocalDeviceId, row.seq)
+        ) === row.commitBytesSha256
+      );
+    });
 
     const rRes = await loadEpochTreeAtFrontier({
       remote,
@@ -1425,6 +1477,7 @@ async function runEpochJoin(
       heldConflictPaths: preservation.heldPaths,
       unrecoveredConflictPaths: preservation.unrecoveredPaths,
       unresolvedConflictsRaw: preservation.unresolvedRaw,
+      retainedExtra: [],
       baseInlineByPath: {},
       paths: {},
     };
@@ -1443,12 +1496,297 @@ async function runEpochJoin(
       allConflictsExistingIds: new Set(preservation.preserved.map((c) => c.id)),
       signal,
     };
+    // P1-6：R 并发幸存版本、未完成远端 pending/冲突 rename、resolution 生成自包含 held 冲突与真实字节保留记录
+    const extraSourceConflicts: ConflictEntry[] = [];
+    const retainedExtra: RetainedUnrecoveredRecord[] = [];
+    const extraHeld = new Set<string>();
+    const uniqueEntryId = (path: string, tag: string) => {
+      let cid = conflictId(path, tx.newDeviceId, "edit");
+      let n = 0;
+      while (
+        deps.allConflictsExistingIds.has(cid) ||
+        [...extraSourceConflicts, ...deps.extraConflicts.values()].some(
+          (e) => e.id === cid
+        )
+      )
+        cid = `${conflictId(path, tx.newDeviceId, "edit")}-${tag}-${++n}`;
+      deps.allConflictsExistingIds.add(cid);
+      return cid;
+    };
+    const rOtherVersion = async (path: string) => {
+      const rRow = rRows[path];
+      if (!rRow) return null;
+      const plain = await fetchBlobPlain({
+        remote,
+        keys: session.keys,
+        vaultId: session.vaultId,
+        blob: rRow.blob,
+        epochId: session.epochId,
+        chunkWidth: engine.chunkWidth,
+        signal,
+      });
+      return {
+        blob: rRow.blob,
+        inlineBase64: encodeBytesBase64(plain),
+        deviceId: rRow.lastCommit.deviceId,
+        ...(rRow.lastCommit.seq > 0 ? { seq: rRow.lastCommit.seq } : {}),
+        createdAtMs: rRow.lastCommit.createdAtMs ?? rRow.mtimeMs,
+        plainSha256: await sha256(plain),
+        plainSize: plain.byteLength,
+      };
+    };
+    const pushHeldConflict = (entry: ConflictEntry, paths: string[]) => {
+      extraSourceConflicts.push(entry);
+      deps.extraConflicts.set(`${entry.id}:${entry.path}`, entry);
+      for (const hp of paths) {
+        extraHeld.add(hp);
+        deps.heldPathSet.add(hp);
+        if (!tx.heldConflictPaths.includes(hp)) tx.heldConflictPaths.push(hp);
+      }
+    };
+    for (const cc of rRes.concurrentConflicts) {
+      const firstPlain = await fetchBlobPlain({
+        remote,
+        keys: session.keys,
+        vaultId: session.vaultId,
+        blob: cc.blobs[0],
+        epochId: session.epochId,
+        chunkWidth: engine.chunkWidth,
+        signal,
+      });
+      const other = (await rOtherVersion(cc.path)) ?? {
+        inlineBase64: encodeBytesBase64(firstPlain),
+        deviceId: tx.newDeviceId,
+        createdAtMs: Date.now(),
+        plainSha256: await sha256(firstPlain),
+        plainSize: firstPlain.byteLength,
+      };
+      for (let bi = 1; bi < cc.blobs.length; bi++) {
+        const bp = await fetchBlobPlain({
+          remote,
+          keys: session.keys,
+          vaultId: session.vaultId,
+          blob: cc.blobs[bi],
+          epochId: session.epochId,
+          chunkWidth: engine.chunkWidth,
+          signal,
+        });
+        pushHeldConflict(
+          {
+            id: uniqueEntryId(cc.path, `rcon${bi}`),
+            path: cc.path,
+            kind: "edit",
+            mode: "local-held",
+            ...(rRows[cc.path] ? { baseBlob: rRows[cc.path].blob } : {}),
+            baseUnavailable: true,
+            current: {
+              inlineBase64: encodeBytesBase64(firstPlain),
+              deviceId: tx.newDeviceId,
+              createdAtMs: Date.now(),
+              plainSha256: await sha256(firstPlain),
+              plainSize: firstPlain.byteLength,
+            },
+            other:
+              bi === 1
+                ? other
+                : {
+                    inlineBase64: encodeBytesBase64(bp),
+                    deviceId: tx.newDeviceId,
+                    createdAtMs: Date.now(),
+                    plainSha256: await sha256(bp),
+                    plainSize: bp.byteLength,
+                  },
+            detectedAtMs: Date.now(),
+          },
+          [cc.path]
+        );
+      }
+    }
+    const readSourceBlobPlain = async (
+      blob: BlobRef
+    ): Promise<Bytes | null> => {
+      const bEp = blob.epochId ?? undefined;
+      const src =
+        args.priorSession && (args.priorSession.epochId ?? undefined) === bEp
+          ? args.priorSession
+          : (session.epochId ?? undefined) === bEp
+            ? session
+            : null;
+      if (!src) return null;
+      try {
+        return await fetchBlobPlain({
+          remote,
+          keys: src.keys,
+          vaultId: src.vaultId,
+          blob,
+          epochId: bEp,
+          chunkWidth: engine.chunkWidth,
+          signal,
+        });
+      } catch {
+        return null;
+      }
+    };
+    for (const rawP of oldPending) {
+      if (!isRecord(rawP) || !isRecord(rawP.op)) continue;
+      const op = rawP.op as Op;
+      const opPathsList = opPaths(op).map((p) => normalizeSyncPath(p).path);
+      const mainPath = normalizeSyncPath(
+        op.kind === "rename" ? op.to : op.path
+      ).path;
+      let bytes: Bytes | null = null;
+      for (const cand of opPathsList) {
+        try {
+          const d = await disk.read?.(cand);
+          if (d && !bytes) bytes = d.data;
+        } catch {}
+      }
+      if (!bytes && op.kind === "put")
+        bytes = await readSourceBlobPlain(op.blob);
+      if (!bytes)
+        for (const pth of opPathsList) {
+          const pr = priorFiles[pth];
+          if (pr) {
+            const b = await readSourceBlobPlain(pr.blob);
+            if (b) {
+              bytes = b;
+              break;
+            }
+          }
+        }
+      const rVer = await rOtherVersion(mainPath);
+      const fallbackVer = {
+        ...(op.kind === "put" ? { blob: op.blob } : {}),
+        deviceId: tx.newDeviceId,
+        createdAtMs:
+          typeof rawP.createdAtMs === "number" ? rawP.createdAtMs : Date.now(),
+        plainSha256:
+          op.kind === "put"
+            ? op.blob.plainSha256
+            : (priorFiles[mainPath]?.plainSha256 ??
+              rRows[mainPath]?.blob.plainSha256 ??
+              "0".repeat(64)),
+        plainSize:
+          op.kind === "put"
+            ? op.blob.plainSize
+            : (priorFiles[mainPath]?.blob.plainSize ??
+              rRows[mainPath]?.blob.plainSize ??
+              0),
+      };
+      const curVer = bytes
+        ? {
+            inlineBase64: encodeBytesBase64(bytes),
+            deviceId: tx.newDeviceId,
+            createdAtMs:
+              typeof rawP.createdAtMs === "number"
+                ? rawP.createdAtMs
+                : Date.now(),
+            plainSha256: await sha256(bytes),
+            plainSize: bytes.byteLength,
+          }
+        : fallbackVer;
+      const otherVer = rVer ?? fallbackVer;
+      if (curVer && otherVer) {
+        pushHeldConflict(
+          {
+            id: uniqueEntryId(mainPath, "oldp"),
+            path: mainPath,
+            kind: op.kind === "rename" ? "rename-target" : "edit",
+            mode: "local-held",
+            baseUnavailable: true,
+            current: curVer,
+            other: otherVer,
+            detectedAtMs: Date.now(),
+          },
+          opPathsList
+        );
+      }
+      const stripped = JSON.stringify({
+        ...rawP,
+        op: undefined,
+        opKind: op.kind,
+        opPaths: opPathsList,
+      });
+      retainedExtra.push({
+        path: mainPath,
+        txId: tx.txId,
+        recordedAtMs: Date.now(),
+        rawEntries: [stripped],
+        ...(bytes ? { inlineBytesBase64: encodeBytesBase64(bytes) } : {}),
+        unrecovered: !bytes,
+        sourceKind: op.kind === "rename" ? "oldPending-rename" : "oldPending",
+      });
+      if (!bytes && !tx.unrecoveredConflictPaths.includes(mainPath))
+        tx.unrecoveredConflictPaths.push(mainPath);
+    }
+    if (isRecord(oldResolution)) {
+      const res = oldResolution as unknown as PendingResolution;
+      const pPath = normalizeSyncPath(res.path).path;
+      const resBytes =
+        res.nextBytes instanceof Uint8Array ? res.nextBytes : null;
+      const rVer = await rOtherVersion(pPath);
+      if (resBytes) {
+        const curVer: ConflictVersion = {
+          inlineBase64: encodeBytesBase64(resBytes),
+          deviceId: tx.newDeviceId,
+          createdAtMs: res.now || Date.now(),
+          plainSha256: await sha256(resBytes),
+          plainSize: resBytes.byteLength,
+        };
+        const otherVer: ConflictVersion = rVer ?? {
+          ...curVer,
+          ...(priorFiles[pPath] ? { blob: priorFiles[pPath].blob } : {}),
+        };
+        pushHeldConflict(
+          {
+            id: uniqueEntryId(pPath, "res"),
+            path: pPath,
+            kind: "edit",
+            mode: "local-held",
+            baseUnavailable: true,
+            current: curVer,
+            other: otherVer,
+            detectedAtMs: Date.now(),
+          },
+          [pPath]
+        );
+      }
+      const restObj: Record<string, unknown> = { ...res };
+      delete restObj.nextBytes;
+      delete restObj.copyBytes;
+      retainedExtra.push({
+        path: pPath,
+        txId: tx.txId,
+        recordedAtMs: Date.now(),
+        rawEntries: [JSON.stringify(restObj)],
+        ...(resBytes ? { inlineBytesBase64: encodeBytesBase64(resBytes) } : {}),
+        ...(res.copyPath ? { copyPath: res.copyPath } : {}),
+        ...(res.copyBytes instanceof Uint8Array
+          ? { copyInlineBase64: encodeBytesBase64(res.copyBytes) }
+          : {}),
+        unrecovered: !resBytes,
+        sourceKind: "oldResolution",
+      });
+      if (!resBytes && !tx.unrecoveredConflictPaths.includes(pPath))
+        tx.unrecoveredConflictPaths.push(pPath);
+    }
+    tx.retainedExtra = retainedExtra;
+    tx.preservedConflictIds = [
+      ...preservation.preserved.map((c) => c.id),
+      ...extraSourceConflicts.map((c) => c.id),
+    ];
+    const unpublishedOutboxPaths = new Set<string>();
+    for (const r of unpublishedOldOutbox)
+      for (const op of r.ops ?? [])
+        for (const p of opPaths(op))
+          unpublishedOutboxPaths.add(normalizeSyncPath(p).path);
     const allPaths = [
       ...new Set([
         ...Object.keys(priorFiles),
         ...Object.keys(rRows),
         ...listed.map((f) => normalizeSyncPath(f.path).path),
         ...Object.keys(oldScopeSkipped),
+        ...unpublishedOutboxPaths,
       ]),
     ].sort();
     for (const p of allPaths) {
@@ -1492,6 +1830,10 @@ async function runEpochJoin(
       rootRecordSha256: tx.rootRecordSha256,
       scopeSkipped:
         tx.oldScopeSkipped as import("../local/state-store").ScopeSkipped,
+      admissionCursorPut: {
+        mapKey: await admissionCursorMapKey(state, session),
+        cursor: admissionCursorOf(adm.state),
+      },
     });
     // 首次落盘后回读并用重新派生的 KEK 解密断言，证明跨重启可解
     const persistedRec = await readJoinBoxRaw(state);
@@ -1609,14 +1951,31 @@ async function runEpochJoin(
       }
     } catch {}
   }
-  const newRetained: RetainedUnrecoveredRecord[] =
-    tx.unrecoveredConflictPaths.map((path) => ({
+  const extraPaths = new Set((tx.retainedExtra ?? []).map((r) => r.path));
+  const newRetained: RetainedUnrecoveredRecord[] = [];
+  for (const path of tx.unrecoveredConflictPaths) {
+    if (extraPaths.has(path)) continue;
+    let inline: string | undefined;
+    try {
+      const d = await disk.read?.(path);
+      if (d) inline = encodeBytesBase64(d.data);
+    } catch {}
+    newRetained.push({
       path,
       txId: tx.txId,
       recordedAtMs: Date.now(),
       rawEntries: rawByPath.get(path) ?? [],
-    }));
+      ...(inline ? { inlineBytesBase64: inline } : {}),
+      unrecovered: !inline,
+    });
+  }
+  newRetained.push(...(tx.retainedExtra ?? []));
   const retainedAll = [...prevRetained, ...newRetained];
+  const unrecoveredByteCount = retainedAll.filter((r) => r.unrecovered).length;
+  const targetAdm = await readAdmission(
+    { remote, state, session },
+    { full: true, ...(signal ? { signal } : {}) }
+  );
 
   await state.completeEpochJoin({
     boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
@@ -1627,11 +1986,27 @@ async function runEpochJoin(
       CUTOVER_INDEX_META_KEY,
     ],
     retainedUnrecovered: retainedAll,
+    ready: {
+      vaultId: session.vaultId,
+      epoch: session.epoch as number,
+      epochId: session.epochId as string,
+      rootRecordSha256: session.rootRecordSha256 as string,
+    },
+    admissionCursorPut: {
+      mapKey: await admissionCursorMapKey(state, session),
+      cursor: admissionCursorOf(targetAdm.state),
+    },
   });
 
   // 清理完成后执行一次正常 pull 补齐 R 之后刚 admitted 的 commit（正常三方合并）
   const report = await engine.pull(signal);
-  return { status: "completed", txId: tx.txId, pulledCommits: report.commits };
+  return {
+    status: "completed",
+    txId: tx.txId,
+    pulledCommits: report.commits,
+    retainedUnrecoveredCount: retainedAll.length,
+    unrecoveredByteCount,
+  };
 }
 
 export async function readEpochJoinTx(args: {

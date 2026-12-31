@@ -28,6 +28,7 @@ import {
   recoverCommittingEpoch,
   sendEpochCutoverActivation,
 } from "../src/sync/epoch-cutover";
+import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
 import type { VaultSession } from "../src/sync/vault";
 import {
   changeVaultPasswordV2,
@@ -349,6 +350,10 @@ describe("EpochCutover state machine", () => {
       diskB as unknown as Disk,
       false
     );
+    await initFreshEpochDevice({
+      engine: engineB,
+      verifyLocalDiskEmpty: async () => diskB.files.size === 0,
+    });
     await engineB.pull();
     expect(diskB.files.size).toBe(3);
     expect(await sha256(diskB.files.get("notes/a.md")?.data as Bytes)).toBe(
@@ -782,6 +787,10 @@ describe("EpochCutover state machine", () => {
       disk2 as unknown as Disk,
       false
     );
+    await initFreshEpochDevice({
+      engine: eng2,
+      verifyLocalDiskEmpty: async () => disk2.files.size === 0,
+    });
     await eng2.pull();
     expect(disk2.files.has("inherited.md")).toBe(true);
     // E2 内仅新增一个 delta 文件；inherited.md 不改动，只存在于 E2 根快照中
@@ -850,6 +859,10 @@ describe("EpochCutover state machine", () => {
       disk3 as unknown as Disk,
       false
     );
+    await initFreshEpochDevice({
+      engine: eng3,
+      verifyLocalDiskEmpty: async () => disk3.files.size === 0,
+    });
     await eng3.pull();
     expect(disk3.files.size).toBe(2);
     expect(bodyText(disk3.files.get("inherited.md")?.data)).toBe(

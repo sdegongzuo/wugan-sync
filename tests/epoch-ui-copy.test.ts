@@ -54,8 +54,9 @@ describe("纪元撤销 / join / 清扫 UI 文案与错误分类", () => {
       planSha256: "f".repeat(64),
     });
     expect(done).toContain(
-      "已清扫第 1 旧纪元的文件内容密文与旧快照/旧提交密文"
+      "已完成本次计划对第 1 旧纪元固定前缀的清扫：已删除本计划核验的 88 个对象"
     );
+    expect(done).toContain("须重新生成并确认新的 planSha256");
     expect(done).toContain(EPOCH_SWEEP_KEPT_SUMMARY);
     expect(done).toContain(EPOCH_SWEEP_TRUST_BOUNDARY);
     expect(done).toContain("root.json");

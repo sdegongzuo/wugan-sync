@@ -25,6 +25,7 @@ import {
   prepareEpochCutover,
   sendEpochCutoverActivation,
 } from "../src/sync/epoch-cutover";
+import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
 import {
   EPOCH_JOIN_BOX_META_KEY,
   EPOCH_JOIN_MARKER_META_KEY,
@@ -224,6 +225,10 @@ async function openDeviceB(
     diskB as unknown as Disk,
     false
   );
+  await initFreshEpochDevice({
+    engine: engB,
+    verifyLocalDiskEmpty: async () => diskB.files.size === 0,
+  });
   await engB.pull();
   return { stB, diskB, engB, sessionB: u.session };
 }

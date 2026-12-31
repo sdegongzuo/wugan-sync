@@ -1,5 +1,6 @@
 import { parse } from "valibot";
 import { runBatch } from "../core/concurrency";
+import { assertEpochRefs } from "../core/epoch-refs";
 import {
   BlobRef,
   CHUNK_SIZE,
@@ -12,14 +13,19 @@ import type { Seen } from "../core/vector";
 import { createFileDraft, packFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
+import type { AdmissionCursorMeta } from "../local/state-store";
 import {
   checkAbort,
   delay,
   isAppendPositionConflict,
   RemoteError,
 } from "../remote/store";
+import { admitHashKey, EpochFrozenError } from "./admission";
 import {
+  AdmissionBootstrapInProgressError,
+  admissionCursorMapKey,
   admitOutboxCommit,
+  convergeEpoch1BootstrapIfLocked,
   ensureAdmissionForWrite,
   isAdmissionActive,
   readAdmission,
@@ -35,6 +41,7 @@ import {
   type EpochJoinReceiptsMap,
   getEpochJoinMarker,
 } from "./epoch-join-guard";
+import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
 import {
   appendHeadLog,
   listHeadRefs,
@@ -51,6 +58,7 @@ import {
   readCommit,
   updates,
 } from "./protocol";
+import { readAdmissionBoundEffectiveV2 } from "./vault-v2";
 
 type Edit = {
   path: string;
@@ -147,6 +155,7 @@ async function rebuildChanges(
   return changes;
 }
 async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
+  assertEpochRefs(ops, engine.session.epochId);
   const {
     state,
     deviceId,
@@ -614,7 +623,16 @@ export async function resume(
       }
       sources = found;
     }
-    await advance(engine, row, { sources, mtimeMs }, signal);
+    try {
+      await advance(engine, row, { sources, mtimeMs }, signal);
+    } catch (err) {
+      if (
+        err instanceof EpochFrozenError ||
+        err instanceof AdmissionBootstrapInProgressError
+      )
+        break;
+      throw err;
+    }
   }
 }
 async function waitSweep(engine: SyncEngine, signal?: AbortSignal) {
@@ -738,6 +756,46 @@ async function advance(
   onFileDone?: () => void
 ) {
   engine.assertWritable();
+  const preAdmissionOn = await isAdmissionActive(engine, signal);
+  let alreadyAdmitted = false;
+  if (
+    (preAdmissionOn || engine.session.epochId !== undefined) &&
+    row.commitBytesSha256
+  ) {
+    const st = (await readAdmission(engine, { signal })).state;
+    alreadyAdmitted =
+      (st.admittedSeq[engine.deviceId] ?? 0) >= row.seq &&
+      st.admittedHashes.get(admitHashKey(engine.deviceId, row.seq)) ===
+        row.commitBytesSha256;
+  }
+  if (!alreadyAdmitted) {
+    const eff =
+      engine.session.protocolVersion === 2
+        ? await readAdmissionBoundEffectiveV2({
+            remote: engine.remote,
+            state: engine.state,
+            ...(signal ? { signal } : {}),
+          })
+        : null;
+    if (
+      eff &&
+      ((eff.epoch ?? 1) !== (engine.session.epoch ?? 1) ||
+        eff.epochId !== engine.session.epochId)
+    )
+      throw new EpochFrozenError(
+        "FROZEN",
+        "远端密钥纪元已切换，当前纪元禁止新发布"
+      );
+    if (
+      engine.session.epochId === undefined &&
+      !preAdmissionOn &&
+      engine.session.protocolVersion === 2 &&
+      engine.session.authKey &&
+      (await engine.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal))
+    ) {
+      await convergeEpoch1BootstrapIfLocked(engine, signal);
+    }
+  }
   const {
     state,
     deviceId,
@@ -864,6 +922,7 @@ async function advance(
   if (!c || !bytes) throw new Error("Missing frozen commit");
   if (row.state === "BlobsUploaded") {
     checkAbort(signal);
+    assertEpochRefs(c.ops, engine.session.epochId);
     await waitSweep(engine, signal);
     await assertActive(engine, signal);
     if (!row.commitSent) {
@@ -1006,11 +1065,28 @@ async function advance(
     }
   }
   const admissionOn = await isAdmissionActive(engine, signal);
-  let admitMeta: Record<string, unknown> | undefined;
-  if (admissionOn) {
-    const { cursor } = await admitOutboxCommit(engine, row, signal);
-    admitMeta = { admissionCursor: cursor, admissionEnabled: true };
+  if (!admissionOn && engine.session.epochId === undefined) {
+    const lockNow = await remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal);
+    if (lockNow) {
+      if (engine.session.protocolVersion !== 2 || !engine.session.authKey)
+        throw new AdmissionBootstrapInProgressError();
+      await convergeEpoch1BootstrapIfLocked(engine, signal);
+    }
   }
+  const admissionActiveNow = await isAdmissionActive(engine, signal);
+  let admissionCursorPut:
+    | { mapKey: string; cursor: AdmissionCursorMeta }
+    | undefined;
+  if (admissionActiveNow) {
+    const { cursor } = await admitOutboxCommit(engine, row, signal);
+    admissionCursorPut = {
+      mapKey: await admissionCursorMapKey(engine.state, engine.session),
+      cursor,
+    };
+  }
+  const admitMeta: Record<string, unknown> | undefined = admissionActiveNow
+    ? { admissionEnabled: true }
+    : undefined;
   const metaPutFinal: Record<string, unknown> = { ...(admitMeta ?? {}) };
   if (row.joinTxId) {
     const prev = await state.getMeta<EpochJoinReceiptsMap>(
@@ -1050,6 +1126,7 @@ async function advance(
     seen: { ...(await state.getSeen()), [deviceId]: seq },
     headEtags: { ...(await state.getHeadEtags()), [deviceId]: etag },
     removeOutbox: [seq],
+    ...(admissionCursorPut ? { admissionCursorPut } : {}),
     ...(Object.keys(metaPutFinal).length ? { metaPut: metaPutFinal } : {}),
   });
   return c;

@@ -24,7 +24,10 @@ import {
 } from "../remote/store";
 import { admitHashKey, EpochFrozenError } from "./admission";
 import {
+  AdmissionBootstrapInProgressError,
+  admissionCursorMapKey,
   admissionCursorOf,
+  convergeEpoch1BootstrapIfLocked,
   isAdmissionActive,
   readAdmission,
 } from "./admission-io";
@@ -41,10 +44,11 @@ import {
   writeOwnProfile,
 } from "./devices";
 import {
+  assertEpochReadyForSession,
   assertNoEpochJoinInProgress,
   getRetainedUnrecoveredPaths,
 } from "./epoch-join-guard";
-import { commitKeyFor } from "./epoch-ns";
+import { ADMISSION_BOOTSTRAP_LOCK_KEY, commitKeyFor } from "./epoch-ns";
 import { ensureEpochRootApplied } from "./epoch-root";
 import { foldCommits, orderCommits } from "./fold";
 import { archiveFloor, coversArchive } from "./gc-archive";
@@ -155,9 +159,25 @@ export class SyncEngine {
     if (this.writeBlockedReason) throw new Error(this.writeBlockedReason);
   }
   async ensureOssMigrated(signal?: AbortSignal) {
+    await this.ensureMigrationBarrier(signal);
     if (!supportsHeadLog(this.remote)) return;
     if (await this.state.isOssHeadLogMigrated()) return;
     await ensureOssHeadLogMigrated(this, signal);
+  }
+  // P0-1 补充条款：锁存在且 admission 未建时，普通 pull/migration/旧发布确认先收敛迁移屏障
+  private async ensureMigrationBarrier(signal?: AbortSignal) {
+    if (this.session.epochId !== undefined) return;
+    if (this.session.protocolVersion !== 2 || !this.session.authKey) return;
+    const ctx = {
+      remote: this.remote,
+      state: this.state,
+      session: this.session,
+    };
+    if (await isAdmissionActive(ctx, signal)) return;
+    if (!(await this.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal))) return;
+    await convergeEpoch1BootstrapIfLocked(this, signal);
+    if (!(await isAdmissionActive(ctx, signal)))
+      throw new AdmissionBootstrapInProgressError();
   }
   private headLegacy(readOnly: boolean): HeadLegacyMode {
     return readOnly && supportsHeadLog(this.remote) ? "missing" : "none";
@@ -549,17 +569,33 @@ export class SyncEngine {
       return restored;
     });
   }
-  pull(signal?: AbortSignal): Promise<PullReport> {
+  pull(
+    signal?: AbortSignal,
+    permit?: {
+      allowFreshInitMarker?: boolean;
+      readOnlyRootLoad?: boolean;
+    }
+  ): Promise<PullReport> {
     return this.exclusive(async () => {
-      await assertNoEpochJoinInProgress(this.state);
+      if (!permit?.readOnlyRootLoad) {
+        await assertNoEpochJoinInProgress(this.state);
+        await assertEpochReadyForSession(this.state, this.session, {
+          ...(permit?.allowFreshInitMarker
+            ? { allowFreshInitMarker: true }
+            : {}),
+        });
+      }
       const readOnly = !!this.writeBlockedReason;
+      const { remote, state, session } = this;
+      if (await isAdmissionActive({ remote, state, session }, signal))
+        return await this.pullFromAdmission(signal, readOnly, permit);
+      await this.ensureMigrationBarrier(signal);
+      if (await isAdmissionActive({ remote, state, session }, signal))
+        return await this.pullFromAdmission(signal, readOnly, permit);
       if (!readOnly) {
         await this.ensureOssMigrated(signal);
         await this.requireNoResolution();
       }
-      const { remote, state, session } = this;
-      if (await isAdmissionActive({ remote, state, session }, signal))
-        return await this.pullFromAdmission(signal, readOnly);
       let seen = (await state.getSeen()) ?? {};
       let etags = (await state.getHeadEtags()) ?? {};
       let rotated = readOnly;
@@ -812,11 +848,12 @@ export class SyncEngine {
   }
   private async pullFromAdmission(
     signal: AbortSignal | undefined,
-    readOnly: boolean
+    readOnly: boolean,
+    permit?: { allowFreshInitMarker?: boolean; readOnlyRootLoad?: boolean }
   ): Promise<PullReport> {
     const { remote, state, session } = this;
     const ctx = { remote, state, session };
-    if (!readOnly) {
+    if (!readOnly && !permit?.readOnlyRootLoad) {
       try {
         await resume(this, signal);
       } catch (err) {
@@ -826,7 +863,7 @@ export class SyncEngine {
     let adm = await readAdmission(ctx, { signal });
     let st = adm.state;
     let seen = (await state.getSeen()) ?? {};
-    if (!readOnly) {
+    if (!readOnly || permit?.readOnlyRootLoad) {
       await ensureEpochRootApplied(this, signal);
       seen = (await state.getSeen()) ?? {};
     }
@@ -897,6 +934,10 @@ export class SyncEngine {
     }
     adm = await readAdmission(ctx, { signal });
     const cursorMeta = admissionCursorOf(adm.state);
+    const cursorPut = {
+      mapKey: await admissionCursorMapKey(state, session),
+      cursor: cursorMeta,
+    };
     const count = queue.length;
     const ordered = orderCommits(queue, seen);
     const folded = foldCommits(ordered, state.files);
@@ -940,13 +981,15 @@ export class SyncEngine {
         removeConflicts: applied.removeConflicts,
         ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
         seen: { ...seen },
-        metaPut: { admissionCursor: cursorMeta, admissionEnabled: true },
+        admissionCursorPut: cursorPut,
+        metaPut: { admissionEnabled: true },
       });
     }
     checkAbort(signal);
     await state.commit({
       seen: { ...seen },
-      metaPut: { admissionCursor: cursorMeta, admissionEnabled: true },
+      admissionCursorPut: cursorPut,
+      metaPut: { admissionEnabled: true },
     });
     return {
       commits: count,

@@ -76,6 +76,14 @@ export const AdmissionRowSchema = v.variant("type", [
         commitSha256: hash64,
       })
     ),
+    initialAdmitsManifest: v.optional(
+      v.strictObject({
+        manifestSha256: hash64,
+        manifestBytes: int(1),
+        chunkCount: int(1),
+        admitCount: int(0),
+      })
+    ),
   }),
   v.strictObject({
     ...common,
@@ -123,6 +131,10 @@ function crossCheck(row: AdmissionRow) {
     if (row.mode === "root-genesis") {
       if (row.epoch < 2 || !row.rootRecordSha256 || !row.initialCommit)
         throw new AdmissionCorruptError("root-genesis bootstrap 缺少根承诺");
+      if (row.initialAdmitsManifest !== undefined)
+        throw new AdmissionCorruptError(
+          "root-genesis bootstrap 不使用外部初始清单"
+        );
       if (
         row.initialCommit.commitKey !==
         commitKeyFor(row.initialCommit.deviceId, 1, row.epochId ?? undefined)

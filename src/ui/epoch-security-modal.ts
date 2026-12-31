@@ -217,6 +217,7 @@ export class EpochCutoverWizardModal extends Modal {
       state: StateStore;
       getSession: () => VaultSession | null;
       runTask: RunExclusiveTask;
+      verifyLocalClean?: (signal?: AbortSignal) => Promise<boolean>;
       onActivated: (session: VaultSession) => Promise<void>;
     }
   ) {
@@ -355,6 +356,9 @@ export class EpochCutoverWizardModal extends Modal {
               session,
               newPassword: this.newPw,
               stage1SecretsConfirmed: true,
+              ...(this.deps.verifyLocalClean
+                ? { verifyLocalClean: this.deps.verifyLocalClean }
+                : {}),
             });
             const loaded = await this.reloadDraft(
               this.newPw,
@@ -517,6 +521,9 @@ export class EpochCutoverWizardModal extends Modal {
                 sourceSession: session,
                 password: this.newPw,
                 secretKeyEncoded: draft.secretKeyEncoded,
+                ...(this.deps.verifyLocalClean
+                  ? { verifyLocalClean: this.deps.verifyLocalClean }
+                  : {}),
               });
             }
             await buildEpochCutoverRoot({

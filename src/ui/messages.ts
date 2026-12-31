@@ -114,7 +114,7 @@ export function epochSweepStatusText(s: EpochSweepCopyStatus): string {
     return "状态：准备中。尚未开始删除；仅可清扫已被后续认证纪元取代的已激活退役旧纪元固定前缀，绝不删除任何未激活候选前缀。删除前将进行全量分片与全部现存 commit 复核，并在每批删除前强制核对桶版本控制为 disabled。";
   if (s.kind === "active")
     return `状态：已激活（清扫计划进行中，可中断恢复）。退役第 ${s.retiredEpoch} 纪元，已删除 ${s.deletedCount}/${s.totalCount} 个候选对象，计划指纹 ${s.planSha256.slice(0, 16)}。恢复时会重新全量复核且只删除原计划清单内项目。`;
-  return `已清扫第 ${s.retiredEpoch} 旧纪元的文件内容密文与旧快照/旧提交密文（限桶 disabled 版控范围，不可恢复；已删除计划内 ${s.deletedCount} 个对象，计划指纹 ${s.planSha256.slice(0, 16)}）。${EPOCH_SWEEP_KEPT_SUMMARY}${EPOCH_SWEEP_TRUST_BOUNDARY}`;
+  return `已完成本次计划对第 ${s.retiredEpoch} 旧纪元固定前缀的清扫：已删除本计划核验的 ${s.deletedCount} 个对象（计划指纹 ${s.planSha256.slice(0, 16)}，限桶 disabled 版控范围）。这不代表外部旧客户端后续迟到写入已被清除；若检出迟到新增残留，须重新生成并确认新的 planSha256 后再清扫。${EPOCH_SWEEP_KEPT_SUMMARY}${EPOCH_SWEEP_TRUST_BOUNDARY}`;
 }
 
 export function classifyError(err: unknown): ClassifiedError {

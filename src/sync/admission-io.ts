@@ -24,6 +24,10 @@ import {
   type ParsedAdmissionLine,
   verifyAdmissionBytes,
 } from "./admission";
+import {
+  expandAdmissionLines,
+  uploadInitialAdmitsManifest,
+} from "./admission-manifest";
 import type { SyncEngine } from "./engine";
 import {
   ADMISSION_BOOTSTRAP_LOCK_KEY,
@@ -35,7 +39,11 @@ import { listHeadRefs, readHeads, supportsHeadLog } from "./head-store";
 import { commitKey, readCommit } from "./protocol";
 import { loadSnapshot, snapshotsRootFor } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
-import { assertWrapLogAppendCapacity } from "./vault-v2";
+import {
+  assertWrapLogAppendCapacity,
+  keyWrapV2LogPath,
+  readEffectiveV2,
+} from "./vault-v2";
 
 export type AdmissionContext = {
   readonly remote: RemoteStore;
@@ -99,6 +107,51 @@ export function admissionCursorOf(st: AdmissionState): AdmissionCursorMeta {
     lastLineSha256: st.lastLineSha256,
     bootstrapLineSha256: st.bootstrapLineSha256,
     epochKey: `${st.epoch}:${st.epochId ?? "root"}`,
+  };
+}
+
+export async function admissionCursorMapKey(
+  state: StateStore,
+  session: Pick<VaultSession, "vaultId" | "epoch" | "epochId">,
+  epochOverride?: number,
+  epochIdOverride?: string | null
+): Promise<string> {
+  const pin = await state.getV2VaultPin();
+  const genesis =
+    pin && pin.vaultId === session.vaultId ? pin.genesisSha256 : "no-genesis";
+  const epoch = epochOverride ?? session.epoch ?? 1;
+  const epochId =
+    epochIdOverride !== undefined
+      ? (epochIdOverride ?? undefined)
+      : session.epochId;
+  return `${session.vaultId}:${genesis}:${epoch}:${epochId ?? "root"}`;
+}
+
+async function readSavedCursor(
+  ctx: AdmissionContext
+): Promise<AdmissionCursorMeta | undefined> {
+  const map = await ctx.state.getAdmissionCursors();
+  const key = await admissionCursorMapKey(ctx.state, ctx.session);
+  const epKey = `${ctx.session.epoch ?? 1}:${ctx.session.epochId ?? "root"}`;
+  const candidates: AdmissionCursorMeta[] = [];
+  if (map[key]) candidates.push(map[key]);
+  const legacy =
+    await ctx.state.getMeta<AdmissionCursorMeta>("admissionCursor");
+  if (legacy && (legacy.epochKey === undefined || legacy.epochKey === epKey))
+    candidates.push(legacy);
+  if (!candidates.length) return undefined;
+  return candidates.reduce((a, b) => (b.offset > a.offset ? b : a));
+}
+
+async function cursorPutFor(ctx: AdmissionContext, st: AdmissionState) {
+  return {
+    mapKey: await admissionCursorMapKey(
+      ctx.state,
+      ctx.session,
+      st.epoch,
+      st.epochId
+    ),
+    cursor: admissionCursorOf(st),
   };
 }
 
@@ -168,13 +221,14 @@ async function fullRead(
     expectedEpoch: epoch,
     expectedEpochId: epochId,
   });
-  const st = computeAdmissionState(lines);
-  const saved = await ctx.state.getMeta<AdmissionCursorMeta>("admissionCursor");
+  const logical = await expandAdmissionLines(ctx.remote, lines, opts.signal);
+  const st = computeAdmissionState(logical);
+  const saved = await readSavedCursor(ctx);
   assertCursorPinnedOn(lines, st, saved);
-  cacheByState.set(ctx.state, { epochId, lines, state: st });
+  cacheByState.set(ctx.state, { epochId, lines: logical, state: st });
   if (await ctx.state.getMeta<boolean>("admissionEnabled"))
     activeSet.add(ctx.state);
-  return { state: st, lines, fromFull: true };
+  return { state: st, lines: logical, fromFull: true };
 }
 
 export async function readAdmission(
@@ -184,7 +238,7 @@ export async function readAdmission(
   checkAbort(opts.signal);
   const key = admissionKeyFor(ctx.session.epochId);
   const { epoch, epochId } = epochParams(ctx.session);
-  const saved = await ctx.state.getMeta<AdmissionCursorMeta>("admissionCursor");
+  const saved = await readSavedCursor(ctx);
   if (opts.full) return fullRead(ctx, opts);
   const cached = cacheByState.get(ctx.state);
   const canIncremental =
@@ -213,10 +267,15 @@ export async function readAdmission(
           expectedEpochId: epochId,
         }
       );
-      const st = computeAdmissionState(lines);
+      const logical = await expandAdmissionLines(
+        ctx.remote,
+        lines,
+        opts.signal
+      );
+      const st = computeAdmissionState(logical);
       assertCursorPinnedOn(lines, st, saved);
-      cacheByState.set(ctx.state, { epochId, lines, state: st });
-      return { state: st, lines, fromFull: true };
+      cacheByState.set(ctx.state, { epochId, lines: logical, state: st });
+      return { state: st, lines: logical, fromFull: true };
     }
     throw new AdmissionCorruptError("admission getRange 返回了非预期偏移");
   }
@@ -270,12 +329,11 @@ export async function isAdmissionActive(
   }
   const existing = await ctx.remote.head(admissionKeyFor(), signal);
   if (existing) {
-    await readAdmission(ctx, { signal, full: true });
+    const r = await readAdmission(ctx, { signal, full: true });
     await ctx.state.commit({
-      metaPut: {
-        admissionEnabled: true,
-        admissionCursor: admissionCursorOf((await readAdmission(ctx)).state),
-      },
+      metaPut: { admissionEnabled: true },
+      metaDelete: ["admissionCursor"],
+      admissionCursorPut: await cursorPutFor(ctx, r.state),
     });
     activeSet.add(ctx.state);
     return true;
@@ -283,13 +341,41 @@ export async function isAdmissionActive(
   return false;
 }
 
+// 锁存在但 admission 尚未建成时，任何设备都可机械完成已获 C8 授权的 bootstrap 收敛
+export async function convergeEpoch1BootstrapIfLocked(
+  ctx: AdmissionContext,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (ctx.session.epochId !== undefined) return false;
+  if (await isAdmissionActive(ctx, signal)) return true;
+  const lock = await ctx.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, signal);
+  if (!lock) return false;
+  await bootstrapEpoch1Admission(ctx, {
+    confirmedByUser: true,
+    signal,
+  });
+  return isAdmissionActive(ctx, signal);
+}
+
 async function assertOssWritePreconditions(
   ctx: AdmissionContext,
-  opts: { allowUnknownVersioning?: boolean; signal?: AbortSignal }
+  opts: {
+    allowUnknownVersioning?: boolean;
+    strictVersioning?: boolean;
+    signal?: AbortSignal;
+  }
 ) {
   if (!supportsHeadLog(ctx.remote) || !ctx.remote.appendObject)
     throw new Error("admission 需要支持 AppendObject 与 getRange 的远端存储");
-  if (typeof ctx.remote.bucketVersioning === "function") {
+  if (opts.strictVersioning) {
+    if (typeof ctx.remote.bucketVersioning !== "function")
+      throw new Error("无法核实桶版本控制状态，拒绝关键撤销写入");
+    const v = (await ctx.remote.bucketVersioning(opts.signal)) ?? "unknown";
+    if (v !== "disabled")
+      throw new Error(
+        `桶版本控制状态为 ${v}，撤销与 bootstrap 要求版控严格 disabled`
+      );
+  } else if (typeof ctx.remote.bucketVersioning === "function") {
     const v = (await ctx.remote.bucketVersioning(opts.signal)) ?? "unknown";
     if (v !== "disabled" && !(v === "unknown" && opts.allowUnknownVersioning))
       throw new Error(
@@ -316,8 +402,8 @@ type BootstrapLockRecord = {
   v: 1;
   vaultId: string;
   bootstrapId: string;
-  initialBytesSha256: string;
-  initialBytesLength: number;
+  initialBytesSha256?: string;
+  initialBytesLength?: number;
   startedByDeviceId: string;
   startedAtMs: number;
 };
@@ -332,8 +418,7 @@ async function readBootstrapLock(
     const p = JSON.parse(
       new TextDecoder().decode(obj.body)
     ) as BootstrapLockRecord;
-    if (p?.v !== 1 || typeof p.initialBytesSha256 !== "string")
-      throw new Error("bad");
+    if (p?.v !== 1 || typeof p.vaultId !== "string") throw new Error("bad");
     return p;
   } catch {
     throw new AdmissionCorruptError(
@@ -342,11 +427,95 @@ async function readBootstrapLock(
   }
 }
 
+const ADMISSION_BOOTSTRAP_INLINE_MAX_BYTES = 2 * 1024 * 1024;
+
+async function scanInitialHeadAdmits(
+  ctx: AdmissionContext,
+  signal?: AbortSignal
+): Promise<{
+  baseFloors: Record<string, number>;
+  initialAdmits: Array<{
+    deviceId: string;
+    seq: number;
+    commitSha256: string;
+  }>;
+}> {
+  const { remote, state, session } = ctx;
+  const headRefs = await listHeadRefs(
+    { remote, state },
+    { signal, legacy: "missing" }
+  );
+  const heads = (await readHeads({ remote, state }, headRefs, signal)).map(
+    (h) => h.head
+  );
+  for (const h of heads) {
+    if (h.status === "retired" && h.latestSeq === 0) continue;
+    if (h.minRetainedSeq > h.latestSeq + 1)
+      throw new Error("Head minRetainedSeq 不合法，拒绝 bootstrap");
+  }
+  const baseFloors: Record<string, number> = {};
+  const initialCommits = [] as Awaited<ReturnType<typeof readCommit>>[];
+  const initialAdmits: Array<{
+    deviceId: string;
+    seq: number;
+    commitSha256: string;
+  }> = [];
+  for (const h of [...heads].sort((a, b) =>
+    a.deviceId < b.deviceId ? -1 : 1
+  )) {
+    if (h.status === "retired" && h.latestSeq === 0 && !h.minRetainedSeq)
+      continue;
+    const floor = h.minRetainedSeq - 1;
+    baseFloors[h.deviceId] = Math.max(0, floor);
+    for (let seq = Math.max(1, h.minRetainedSeq); seq <= h.latestSeq; seq++) {
+      checkAbort(signal);
+      const ck = commitKey(h.deviceId, seq);
+      const obj = await remote.get(ck, { signal });
+      if (!obj) throw new Error(`bootstrap 缺少连续 commit 对象 ${ck}`);
+      const raw = new Uint8Array(obj.body);
+      const commitSha256 = await sha256(raw);
+      initialCommits.push(await readCommit(session, raw, h.deviceId, seq));
+      initialAdmits.push({ deviceId: h.deviceId, seq, commitSha256 });
+    }
+  }
+  const floorSeen: Record<string, number> = { ...baseFloors };
+  try {
+    orderCommits(initialCommits, floorSeen);
+  } catch (err) {
+    throw new Error(`初始 commit 因果闭包校验失败：${String(err)}`);
+  }
+  if (Object.values(baseFloors).some((v) => v > 0)) {
+    const candidates = [] as Awaited<ReturnType<typeof loadSnapshot>>[];
+    for (const obj of await remote.list(snapshotsRootFor(), { signal })) {
+      try {
+        candidates.push(
+          await loadSnapshot(
+            { remote, session } as unknown as SyncEngine,
+            obj,
+            signal
+          )
+        );
+      } catch {}
+    }
+    const ok = candidates.some(
+      (snap) =>
+        snap.guard === "strict-v1" &&
+        Object.entries(baseFloors).every(([d, f]) => (snap.seen[d] ?? 0) >= f)
+    );
+    if (!ok)
+      throw new Error(
+        "存在已归档旧 commit，但缺少覆盖 floor 的快照，拒绝 bootstrap"
+      );
+  }
+  return { baseFloors, initialAdmits };
+}
+
 export async function bootstrapEpoch1Admission(
   ctx: AdmissionContext,
   args: {
     confirmedByUser: boolean;
     allowUnknownVersioning?: boolean;
+    strictVersioning?: boolean;
     signal?: AbortSignal;
   }
 ): Promise<{ state: AdmissionState; alreadyInitialized: boolean }> {
@@ -359,168 +528,38 @@ export async function bootstrapEpoch1Admission(
   });
   if (existing) {
     await state.commit({
-      metaPut: {
-        admissionEnabled: true,
-        admissionCursor: admissionCursorOf(existing.state),
-      },
-      metaDelete: ["pendingAdmissionBootstrap"],
+      metaPut: { admissionEnabled: true },
+      metaDelete: ["admissionCursor", "pendingAdmissionBootstrap"],
+      admissionCursorPut: await cursorPutFor(ctx, existing.state),
     });
+    activeSet.add(state);
     return { state: existing.state, alreadyInitialized: true };
   }
 
-  const savedPending = await state.getMeta<{
-    bytesBase64: string;
-    sha256: string;
-    length: number;
-  }>("pendingAdmissionBootstrap");
-  const priorLock = await readBootstrapLock(remote, args.signal);
-  let initialBytes: Bytes;
-  let initialSha: string;
-
-  if (priorLock) {
-    if (!savedPending)
-      throw new AdmissionBootstrapInProgressError(
-        "远端存在其他进程创建的迁移锁，但本机没有对应初始字节；请稍后重试或用发起迁移的设备恢复"
-      );
-    initialBytes = b64ToBytes(savedPending.bytesBase64);
-    initialSha = await sha256(initialBytes);
-    if (
-      initialSha !== priorLock.initialBytesSha256 ||
-      initialBytes.byteLength !== priorLock.initialBytesLength ||
-      initialSha !== savedPending.sha256
-    )
-      throw new AdmissionCorruptError(
-        "本地待恢复 bootstrap 字节与远端迁移锁承诺不符"
-      );
-  } else {
+  let lock = await readBootstrapLock(remote, args.signal);
+  if (lock && lock.vaultId !== session.vaultId)
+    throw new AdmissionCorruptError(
+      "admission-bootstrap.lock vaultId 与本仓库不符"
+    );
+  if (!lock) {
     const approved =
       args.confirmedByUser ||
       (await state.getMeta<number>("admissionC8ConfirmedAtMs")) !== undefined;
     if (!approved) throw new AdmissionBootstrapConfirmationRequiredError();
     await assertOssWritePreconditions(ctx, {
       allowUnknownVersioning: args.allowUnknownVersioning,
+      strictVersioning: args.strictVersioning,
       signal: args.signal,
     });
-
-    const headRefs = await listHeadRefs(
-      { remote, state },
-      { signal: args.signal, legacy: "missing" }
-    );
-    const heads = (
-      await readHeads({ remote, state }, headRefs, args.signal)
-    ).map((h) => h.head);
-    for (const h of heads) {
-      if (h.status === "retired" && h.latestSeq === 0) continue;
-      if (h.minRetainedSeq > h.latestSeq + 1)
-        throw new Error("Head minRetainedSeq 不合法，拒绝 bootstrap");
-    }
-    const baseFloors: Record<string, number> = {};
-    const initialCommits = [] as Awaited<ReturnType<typeof readCommit>>[];
-    const initialAdmits: Array<{
-      deviceId: string;
-      seq: number;
-      commitSha256: string;
-    }> = [];
-    for (const h of [...heads].sort((a, b) =>
-      a.deviceId < b.deviceId ? -1 : 1
-    )) {
-      if (h.status === "retired" && h.latestSeq === 0 && !h.minRetainedSeq)
-        continue;
-      const floor = h.minRetainedSeq - 1;
-      baseFloors[h.deviceId] = Math.max(0, floor);
-      for (let seq = Math.max(1, h.minRetainedSeq); seq <= h.latestSeq; seq++) {
-        checkAbort(args.signal);
-        const ck = commitKey(h.deviceId, seq);
-        const obj = await remote.get(ck, { signal: args.signal });
-        if (!obj) throw new Error(`bootstrap 缺少连续 commit 对象 ${ck}`);
-        const raw = new Uint8Array(obj.body);
-        const commitSha256 = await sha256(raw);
-        initialCommits.push(await readCommit(session, raw, h.deviceId, seq));
-        initialAdmits.push({ deviceId: h.deviceId, seq, commitSha256 });
-      }
-    }
-    const floorSeen: Record<string, number> = { ...baseFloors };
-    try {
-      orderCommits(initialCommits, floorSeen);
-    } catch (err) {
-      throw new Error(`初始 commit 因果闭包校验失败：${String(err)}`);
-    }
-    if (Object.values(baseFloors).some((v) => v > 0)) {
-      const candidates = [] as Awaited<ReturnType<typeof loadSnapshot>>[];
-      for (const obj of await remote.list(snapshotsRootFor(), {
-        signal: args.signal,
-      })) {
-        try {
-          candidates.push(
-            await loadSnapshot(
-              { remote, session } as unknown as SyncEngine,
-              obj,
-              args.signal
-            )
-          );
-        } catch {}
-      }
-      const ok = candidates.some(
-        (snap) =>
-          snap.guard === "strict-v1" &&
-          Object.entries(baseFloors).every(([d, f]) => (snap.seen[d] ?? 0) >= f)
-      );
-      if (!ok)
-        throw new Error(
-          "存在已归档旧 commit，但缺少覆盖 floor 的快照，拒绝 bootstrap"
-        );
-    }
-
-    const prev0 = await admissionChainOriginHex();
-    const authKey = requireAuthKey(session);
-    const builtBytes: Bytes[] = [];
-    let prev = prev0;
-    const pushRow = async (fields: Record<string, unknown>) => {
-      const { bytes } = await buildAdmissionRow(authKey, prev, fields, {
-        epoch: 1,
-        epochId: null,
-        opId: randomUUID(),
-        ts: Date.now(),
-      });
-      builtBytes.push(bytes);
-      prev = await sha256(bytes);
-    };
-    await pushRow({ type: "bootstrap", mode: "epoch1-migration", baseFloors });
-    for (const a of initialAdmits) {
-      await pushRow({
-        type: "admit",
-        deviceId: a.deviceId,
-        seq: a.seq,
-        commitKey: commitKey(a.deviceId, a.seq),
-        commitSha256: a.commitSha256,
-      });
-    }
-    initialBytes = concat(...builtBytes);
-    if (initialBytes.byteLength > ADMISSION_BOOTSTRAP_MAX_BYTES)
-      throw new AdmissionBootstrapTooLargeError(initialBytes.byteLength);
-    initialSha = await sha256(initialBytes);
-
-    await assertOssWritePreconditions(ctx, {
-      allowUnknownVersioning: args.allowUnknownVersioning,
-      signal: args.signal,
-    });
+    // 锁前预检仅验证输入可读与因果闭包（超限由锁后外部清单确定性承载，不产生死锁）
+    await scanInitialHeadAdmits(ctx, args.signal);
     await state.commit({
-      metaPut: {
-        admissionC8ConfirmedAtMs: Date.now(),
-        pendingAdmissionBootstrap: {
-          bytesBase64: bytesToB64(initialBytes),
-          sha256: initialSha,
-          length: initialBytes.byteLength,
-        },
-      },
+      metaPut: { admissionC8ConfirmedAtMs: Date.now() },
     });
-
     const lockBody: BootstrapLockRecord = {
       v: 1,
       vaultId: session.vaultId,
       bootstrapId: randomUUID(),
-      initialBytesSha256: initialSha,
-      initialBytesLength: initialBytes.byteLength,
       startedByDeviceId: await state.deviceId(),
       startedAtMs: Date.now(),
     };
@@ -533,33 +572,99 @@ export async function bootstrapEpoch1Admission(
       );
     } catch (err) {
       if (
-        err instanceof RemoteError &&
-        (err.status === 409 || err.status === 412)
-      ) {
-        const winner = await readBootstrapLock(remote, args.signal);
-        if (!winner || winner.initialBytesSha256 !== initialSha)
-          throw new AdmissionBootstrapInProgressError(
-            "另一设备正在并发执行 admission 初始化，已停止本机本次迁移并稍后重读结果"
-          );
-      } else throw err;
+        !(
+          err instanceof RemoteError &&
+          (err.status === 409 || err.status === 412)
+        )
+      )
+        throw err;
     }
+    lock = await readBootstrapLock(remote, args.signal);
+    if (!lock || lock.vaultId !== session.vaultId)
+      throw new AdmissionBootstrapInProgressError(
+        "迁移锁创建结果未确认，请稍后重试"
+      );
   }
-  // 关键：必须用 appendObject(position=0) 创建 Appendable 对象，不能用 put
-  const append = remote.appendObject?.bind(remote);
-  if (!append) throw new Error("远端缺少 appendObject");
+
+  // 关键：永久锁已存在（OSS 强一致），锁后重取受屏障保护的权威 Head/commit 输入；
+  // 任何设备均可执行（不依赖本机 savedPending），appendObject(0) 胜者为准。
+  const scan = await scanInitialHeadAdmits(ctx, args.signal);
+  const prev0 = await admissionChainOriginHex();
+  const authKey = requireAuthKey(session);
+  const inlineParts: Bytes[] = [];
+  let prev = prev0;
+  const pushRow = async (
+    fields: Record<string, unknown>,
+    into: Bytes[]
+  ): Promise<void> => {
+    const { bytes } = await buildAdmissionRow(authKey, prev, fields, {
+      epoch: 1,
+      epochId: null,
+      opId: randomUUID(),
+      ts: Date.now(),
+    });
+    into.push(bytes);
+    prev = await sha256(bytes);
+  };
+  await pushRow(
+    {
+      type: "bootstrap",
+      mode: "epoch1-migration",
+      baseFloors: scan.baseFloors,
+    },
+    inlineParts
+  );
+  for (const a of scan.initialAdmits) {
+    await pushRow(
+      {
+        type: "admit",
+        deviceId: a.deviceId,
+        seq: a.seq,
+        commitKey: commitKey(a.deviceId, a.seq),
+        commitSha256: a.commitSha256,
+      },
+      inlineParts
+    );
+  }
+  let initialBytes = concat(...inlineParts);
+  if (initialBytes.byteLength > ADMISSION_BOOTSTRAP_INLINE_MAX_BYTES) {
+    const manifestRef = await uploadInitialAdmitsManifest(
+      remote,
+      scan.initialAdmits.map((a) => ({
+        deviceId: a.deviceId,
+        seq: a.seq,
+        commitKey: commitKey(a.deviceId, a.seq),
+        commitSha256: a.commitSha256,
+      })),
+      args.signal
+    );
+    prev = prev0;
+    const single: Bytes[] = [];
+    await pushRow(
+      {
+        type: "bootstrap",
+        mode: "epoch1-migration",
+        baseFloors: scan.baseFloors,
+        initialAdmitsManifest: manifestRef,
+      },
+      single
+    );
+    initialBytes = concat(...single);
+  }
   await assertOssWritePreconditions(ctx, {
     allowUnknownVersioning: args.allowUnknownVersioning,
+    strictVersioning: args.strictVersioning,
     signal: args.signal,
   });
+  const append = remote.appendObject?.bind(remote);
+  if (!append) throw new Error("远端缺少 appendObject");
   try {
     await append(
       admissionKeyFor(),
       0,
       initialBytes,
       "application/octet-stream",
-      {
-        signal: args.signal,
-      }
+      { signal: args.signal }
     );
   } catch (err) {
     if (err instanceof RemoteError && err.code === "ObjectNotAppendable") {
@@ -574,26 +679,27 @@ export async function bootstrapEpoch1Admission(
     if (!probe) {
       if (args.signal?.aborted) checkAbort(args.signal);
       if (!isAppendPositionConflict(err) && !ambiguousNetError(err)) throw err;
+      throw new AdmissionBootstrapInProgressError(
+        "admission 初始创建并发冲突或结果未知，稍后重试收敛"
+      );
     }
   }
-  const verified = await fullRead(ctx, { signal: args.signal });
-  const fullObj = await remote.get(admissionKeyFor(), { signal: args.signal });
-  if (!fullObj || verified.state.totalBytes < initialBytes.byteLength)
-    throw new AdmissionBootstrapInProgressError(
-      "admission 初始内容尚未完整可见"
-    );
-  const firstSlice = new Uint8Array(
-    fullObj.body.slice(0, initialBytes.byteLength)
-  );
-  if ((await sha256(firstSlice)) !== initialSha)
-    throw new AdmissionCorruptError("admission 初始前缀与本次初始化字节不一致");
+  let verified: AdmissionReadResult;
+  try {
+    verified = await fullRead(ctx, { signal: args.signal });
+  } catch (err) {
+    if (err instanceof AdmissionNotInitializedError)
+      throw new AdmissionBootstrapInProgressError(
+        "admission 初始内容尚未完整可见"
+      );
+    throw err;
+  }
   await state.commit({
-    metaPut: {
-      admissionEnabled: true,
-      admissionCursor: admissionCursorOf(verified.state),
-    },
-    metaDelete: ["pendingAdmissionBootstrap"],
+    metaPut: { admissionEnabled: true },
+    metaDelete: ["admissionCursor", "pendingAdmissionBootstrap"],
+    admissionCursorPut: await cursorPutFor(ctx, verified.state),
   });
+  activeSet.add(state);
   return { state: verified.state, alreadyInitialized: false };
 }
 
@@ -614,9 +720,23 @@ export async function ensureAdmissionForWrite(
   }
   if (ctx.session.protocolVersion !== 2 || !ctx.session.authKey) return false;
   if (!supportsHeadLog(ctx.remote)) return false;
-  if (await isAdmissionActive(ctx, opts.signal)) return true;
+  if (await isAdmissionActive(ctx, opts.signal)) {
+    await readAdmission(ctx, { signal: opts.signal });
+    return true;
+  }
   const lock = await ctx.remote.head(ADMISSION_BOOTSTRAP_LOCK_KEY, opts.signal);
-  if (lock) throw new AdmissionBootstrapInProgressError();
+  if (lock) {
+    const converged = await convergeEpoch1BootstrapIfLocked(
+      ctx,
+      opts.signal
+    ).catch((err) => {
+      if (opts.signal?.aborted) checkAbort(opts.signal);
+      throw err;
+    });
+    if (!converged) throw new AdmissionBootstrapInProgressError();
+    await readAdmission(ctx, { signal: opts.signal });
+    return true;
+  }
   return false;
 }
 
@@ -641,7 +761,13 @@ async function casAppendAdmission(
   opts: {
     signal?: AbortSignal;
     fullFirst?: boolean;
-    build: (st: AdmissionState) => Record<string, unknown>[] | null;
+    build?: (
+      st: AdmissionState
+    ) =>
+      | Promise<Record<string, unknown>[] | null>
+      | Record<string, unknown>[]
+      | null;
+    fixedBody?: { offset: number; body: Bytes };
     normalAdmitsOnly?: boolean;
   }
 ): Promise<AdmissionState> {
@@ -658,26 +784,36 @@ async function casAppendAdmission(
       signal: opts.signal,
       ...(opts.fullFirst && attempt === 1 ? { full: true } : {}),
     });
-    const fieldsList = opts.build(cur.state);
-    if (!fieldsList || fieldsList.length === 0) return cur.state;
-    let prevSha = cur.state.lastLineSha256;
-    const parts: Bytes[] = [];
-    for (const fields of fieldsList) {
-      const { bytes } = await buildAdmissionRow(authKey, prevSha, fields, {
-        epoch: cur.state.epoch,
-        epochId: cur.state.epochId,
-        opId: randomUUID(),
-        ts: Date.now(),
-      });
-      parts.push(bytes);
-      prevSha = await sha256(bytes);
+    let body: Bytes;
+    if (opts.fixedBody) {
+      if (cur.state.lastOffset > opts.fixedBody.offset) return cur.state;
+      if (cur.state.lastOffset !== opts.fixedBody.offset)
+        throw new AdmissionBootstrapInProgressError(
+          "固定字节追加的目标位置尚未就绪"
+        );
+      body = opts.fixedBody.body;
+    } else {
+      const fieldsList = opts.build ? await opts.build(cur.state) : null;
+      if (!fieldsList || fieldsList.length === 0) return cur.state;
+      let prevSha = cur.state.lastLineSha256;
+      const parts: Bytes[] = [];
+      for (const fields of fieldsList) {
+        const { bytes } = await buildAdmissionRow(authKey, prevSha, fields, {
+          epoch: cur.state.epoch,
+          epochId: cur.state.epochId,
+          opId: randomUUID(),
+          ts: Date.now(),
+        });
+        parts.push(bytes);
+        prevSha = await sha256(bytes);
+      }
+      body = concatBodies(parts);
     }
-    const body = concatBodies(parts);
-    if (cur.state.totalBytes + body.byteLength > ADMISSION_HARD_LIMIT)
+    if (cur.state.lastOffset + body.byteLength > ADMISSION_HARD_LIMIT)
       throw new Error("admission 日志已达 32 MiB 硬上限，拒绝追加");
     if (
       opts.normalAdmitsOnly &&
-      cur.state.totalBytes + body.byteLength > ADMISSION_NORMAL_LIMIT
+      cur.state.lastOffset + body.byteLength > ADMISSION_NORMAL_LIMIT
     )
       throw new Error(
         "admission 普通 admit 已达 24 MiB 预留边界，请切换纪元后继续写入"
@@ -685,7 +821,7 @@ async function casAppendAdmission(
     try {
       await append(
         key,
-        cur.state.lastOffset,
+        opts.fixedBody ? opts.fixedBody.offset : cur.state.lastOffset,
         body,
         "application/octet-stream",
         {
@@ -738,7 +874,7 @@ export async function admitOutboxCommit(
   await casAppendAdmission(e, {
     signal,
     normalAdmitsOnly: true,
-    build: (s) => {
+    build: async (s) => {
       const curSeq = s.admittedSeq[deviceId] ?? 0;
       if (curSeq >= row.seq) {
         const h = s.admittedHashes.get(admitHashKey(deviceId, row.seq));
@@ -749,10 +885,18 @@ export async function admitOutboxCommit(
         return null;
       }
       if (s.status !== "PUBLISHING") throw new EpochFrozenError(s.status);
-      if (curSeq + 1 !== row.seq)
-        throw new Error(
-          `Outbox 序号 ${row.seq} 与 admission frontier ${curSeq} 不连续`
-        );
+      // 每次 CAS 重读后的有效前缀上验证因果依赖与序号连续性；未就绪则本轮暂缓、保留 Outbox
+      if (curSeq + 1 !== row.seq) return null;
+      if (!row.commitBytes)
+        throw new Error("Outbox 缺少已冻结 commitBytes，拒绝 admit");
+      const rawCommit = new Uint8Array(row.commitBytes);
+      if ((await sha256(rawCommit)) !== commitSha256)
+        throw new Error("Outbox commitBytes 哈希与记录不符");
+      const commit = await readCommit(session, rawCommit, deviceId, row.seq);
+      const causalReady = Object.entries(commit.seen).every(
+        ([d, n]) => (s.admittedSeq[d] ?? 0) >= n
+      );
+      if (!causalReady) return null;
       return [
         {
           type: "admit",
@@ -776,7 +920,7 @@ export async function admitOutboxCommit(
         "Outbox commit 未能在冻结前进入 admission 有效前缀，保留 Outbox 待重试"
       );
     throw new Error(
-      "Outbox admit 未在 admission frontier 生效，保留 Outbox 待重试"
+      "Outbox admit 因果依赖未就绪或未在 frontier 生效，保留 Outbox 待重试"
     );
   }
   return { cursor: admissionCursorOf(fs2), state: fs2 };
@@ -788,6 +932,7 @@ export async function freezeAdmission(
     rotationId: string;
     targetEpoch: number;
     targetEpochId: string;
+    fixedRow?: { offset: number; bytes: Bytes };
     signal?: AbortSignal;
   }
 ): Promise<AdmissionState> {
@@ -795,26 +940,35 @@ export async function freezeAdmission(
   await casAppendAdmission(ctx, {
     signal: args.signal,
     fullFirst: true,
-    build: (s) => {
-      if (
-        s.status === "FROZEN" &&
-        s.activeFreeze?.rotationId === args.rotationId
-      )
-        return null;
-      if (s.status !== "PUBLISHING")
-        throw new EpochFrozenError(
-          s.status,
-          "已有其他密钥撤销正在冻结或提交，本次发起退出"
-        );
-      return [
-        {
-          type: "freeze",
-          rotationId: args.rotationId,
-          targetEpoch: args.targetEpoch,
-          targetEpochId: args.targetEpochId,
-        },
-      ];
-    },
+    ...(args.fixedRow
+      ? {
+          fixedBody: {
+            offset: args.fixedRow.offset,
+            body: args.fixedRow.bytes,
+          },
+        }
+      : {
+          build: (s: AdmissionState) => {
+            if (
+              s.status === "FROZEN" &&
+              s.activeFreeze?.rotationId === args.rotationId
+            )
+              return null;
+            if (s.status !== "PUBLISHING")
+              throw new EpochFrozenError(
+                s.status,
+                "已有其他密钥撤销正在冻结或提交，本次发起退出"
+              );
+            return [
+              {
+                type: "freeze",
+                rotationId: args.rotationId,
+                targetEpoch: args.targetEpoch,
+                targetEpochId: args.targetEpochId,
+              },
+            ];
+          },
+        }),
   });
   const after = (await readAdmission(ctx, { full: true, signal: args.signal }))
     .state;
@@ -895,22 +1049,69 @@ export async function commitIntentAdmission(
   await casAppendAdmission(ctx, {
     signal: args.signal,
     fullFirst: true,
-    build: (s) => {
+    build: async (s) => {
       if (s.activeFreeze?.rotationId !== args.rotationId)
         throw new EpochFrozenError(
           "COMMITTING",
           "当前 admission 冻结不属于本次轮换"
         );
+      // 铁证核验：直接读取真实 key-wrap 原始字节并核对候选绑定的前缀哈希
+      const rawObj = await ctx.remote.get(keyWrapV2LogPath, {
+        signal: args.signal,
+      });
+      const raw = rawObj
+        ? (new Uint8Array(rawObj.body) as Bytes)
+        : new Uint8Array(0);
+      if (raw.byteLength < args.candidate.expectedKeyWrapPosition)
+        throw new AdmissionCorruptError(
+          "key-wrap 日志长度小于候选位置（回退）"
+        );
+      const [fullSha, prefixSha] = await Promise.all([
+        sha256(raw),
+        sha256(raw.slice(0, args.candidate.expectedKeyWrapPosition)),
+      ]);
+      if (
+        fullSha !== args.candidate.sourceKeyWrapLogSha256 &&
+        prefixSha !== args.candidate.sourceKeyWrapLogSha256
+      )
+        throw new AdmissionCorruptError(
+          "候选 sourceKeyWrapLogSha256 与当前真实 key-wrap 前缀哈希不符"
+        );
+      const histMatch = s.intents.some(
+        (i) =>
+          i.rotationId === args.rotationId &&
+          i.candidateLineSha256 === args.candidate.candidateLineSha256 &&
+          i.expectedKeyWrapPosition ===
+            args.candidate.expectedKeyWrapPosition &&
+          i.targetEpochId === args.candidate.targetEpochId &&
+          i.rootRecordSha256 === args.candidate.rootRecordSha256
+      );
+      if (histMatch) return null;
       if (s.status === "COMMITTING") {
-        const li = s.lastIntent;
+        const prev = s.lastIntent;
+        if (!prev)
+          throw new AdmissionCorruptError("COMMITTING 缺少上一条有效 intent");
+        const pos = prev.expectedKeyWrapPosition;
+        if (pos >= raw.byteLength)
+          throw new Error(
+            "上一条 intent 的 key-wrap 争议位置仍空缺，禁止创建 revision+1"
+          );
+        let end = pos;
+        while (end < raw.byteLength && raw[end] !== 0x0a) end++;
+        if (end >= raw.byteLength)
+          throw new AdmissionCorruptError(
+            "争议位置存在残缺行，拒绝重包 revision+1"
+          );
+        const occLineSha = await sha256(raw.subarray(pos, end + 1));
         if (
-          li &&
-          li.targetEpochId === args.candidate.targetEpochId &&
-          li.rootRecordSha256 === args.candidate.rootRecordSha256 &&
-          li.candidateLineSha256 === args.candidate.candidateLineSha256 &&
-          li.expectedKeyWrapPosition === args.candidate.expectedKeyWrapPosition
+          occLineSha === args.candidate.candidateLineSha256 ||
+          occLineSha === prev.candidateLineSha256
         )
           return null;
+        if (args.candidate.expectedKeyWrapPosition !== raw.byteLength)
+          throw new AdmissionCorruptError(
+            "revision+1 新候选未绑定当前真实 key-wrap 尾部位置"
+          );
         return [
           {
             type: "commit-intent",
@@ -925,6 +1126,11 @@ export async function commitIntentAdmission(
           "FROZEN",
           "admission 未处于 FROZEN，不能提交 commit-intent"
         );
+      if (
+        args.candidate.expectedKeyWrapPosition < 0 ||
+        args.candidate.expectedKeyWrapPosition > raw.byteLength
+      )
+        throw new Error("初始 commit-intent 位置超出当前 key-wrap 有效尾部");
       return [
         {
           type: "commit-intent",
@@ -939,12 +1145,13 @@ export async function commitIntentAdmission(
     .state;
   if (
     after.status !== "COMMITTING" ||
-    after.lastIntent?.candidateLineSha256 !==
-      args.candidate.candidateLineSha256 ||
-    after.lastIntent.revision !==
-      (after.intents[after.intents.length - 1]?.revision ?? 1)
+    !after.intents.some(
+      (i) =>
+        i.candidateLineSha256 === args.candidate.candidateLineSha256 &&
+        i.expectedKeyWrapPosition === args.candidate.expectedKeyWrapPosition
+    )
   )
-    throw new Error("commit-intent 未生效或与最新 revision 不符");
+    throw new Error("commit-intent 未生效");
   return after;
 }
 
@@ -968,6 +1175,13 @@ export async function verifyEpochRotateAdmissionBinding(args: {
     args.sourceEpochId,
     args.signal
   );
+  if (args.state) {
+    const pin = await args.state.getV2VaultPin();
+    const genesis = pin ? pin.genesisSha256 : "no-genesis";
+    const mapKey = `${args.row.vaultId}:${genesis}:${args.sourceEpoch}:${args.sourceEpochId ?? "root"}`;
+    const saved = (await args.state.getAdmissionCursors())[mapKey];
+    if (saved) assertCursorPinnedOn(lines, computeAdmissionState(lines), saved);
+  }
   return matchIntentBinding(lines, args);
 }
 
@@ -985,13 +1199,13 @@ async function readFullAdmissionDirect(
   const bytes = asBytes(new Uint8Array(obj.body));
   if (bytes.byteLength > ADMISSION_HARD_LIMIT)
     throw new AdmissionCorruptError("源纪元 admission 超过硬上限");
-  return verifyAdmissionBytes(bytes, authKey, {
+  const physical = await verifyAdmissionBytes(bytes, authKey, {
     expectedEpoch: epoch,
     expectedEpochId: epochId,
     ...(!authKey ? { allowUnverifiedMac: true } : {}),
   });
+  return expandAdmissionLines(remote, physical, signal);
 }
-
 function matchIntentBinding(
   lines: readonly ParsedAdmissionLine[],
   args: {
@@ -1098,82 +1312,7 @@ export async function bootstrapNamespaceAdmission(
   if (r.state.admittedSeq[args.initialDeviceId] !== 1)
     throw new AdmissionCorruptError("新纪元 admission 初始 admit 未生效");
   await state.commit({
-    metaPut: { admissionCursor: admissionCursorOf(r.state) },
+    admissionCursorPut: await cursorPutFor(ctx, r.state),
   });
   return r.state;
-}
-
-export async function backfillAdmissionToHeads(
-  ctx: AdmissionContext,
-  opts: { signal?: AbortSignal } = {}
-): Promise<AdmissionState> {
-  await readAdmission(ctx, { full: true, signal: opts.signal });
-  for (let round = 0; round < 20; round++) {
-    checkAbort(opts.signal);
-    const refs = await listHeadRefs(
-      {
-        remote: ctx.remote,
-        state: ctx.state,
-        ...(ctx.session.epochId ? { epochId: ctx.session.epochId } : {}),
-      },
-      { legacy: "missing", signal: opts.signal }
-    );
-    const heads = await readHeads(
-      {
-        remote: ctx.remote,
-        state: ctx.state,
-        ...(ctx.session.epochId ? { epochId: ctx.session.epochId } : {}),
-      },
-      refs,
-      opts.signal
-    );
-    const cur0 = await readAdmission(ctx, { signal: opts.signal });
-    if (cur0.state.status !== "PUBLISHING") return cur0.state;
-    const missing: { deviceId: string; seq: number; commitSha256: string }[] =
-      [];
-    for (const { head } of heads) {
-      if (head.status === "retired") continue;
-      const from = (cur0.state.admittedSeq[head.deviceId] ?? 0) + 1;
-      for (
-        let seq = from;
-        seq <= head.latestSeq && missing.length < 100;
-        seq++
-      ) {
-        const ck = commitKeyFor(head.deviceId, seq, ctx.session.epochId);
-        const obj = await ctx.remote.get(ck, { signal: opts.signal });
-        if (!obj) throw new Error(`Backfill commit missing: ${ck}`);
-        missing.push({
-          deviceId: head.deviceId,
-          seq,
-          commitSha256: await sha256(new Uint8Array(obj.body) as Bytes),
-        });
-      }
-      if (missing.length >= 100) break;
-    }
-    if (!missing.length)
-      return (await readAdmission(ctx, { full: true, signal: opts.signal }))
-        .state;
-    await casAppendAdmission(ctx, {
-      signal: opts.signal,
-      normalAdmitsOnly: true,
-      build: (s) => {
-        if (s.status !== "PUBLISHING") return null;
-        const rows: Record<string, unknown>[] = [];
-        const seqCursor = { ...s.admittedSeq };
-        for (const m of missing) {
-          if (m.seq !== (seqCursor[m.deviceId] ?? 0) + 1) continue;
-          rows.push({
-            type: "admit",
-            deviceId: m.deviceId,
-            seq: m.seq,
-            commitKey: commitKeyFor(m.deviceId, m.seq, ctx.session.epochId),
-            commitSha256: m.commitSha256,
-          });
-          seqCursor[m.deviceId] = m.seq;
-        }
-        return rows;
-      },
-    });
-  }
-  return (await readAdmission(ctx, { signal: opts.signal })).state;
 }

@@ -84,6 +84,49 @@ export type AdmissionCursorMeta = {
   bootstrapLineSha256: string;
   epochKey?: string;
 };
+export type AdmissionCursorPut = {
+  mapKey: string;
+  cursor: AdmissionCursorMeta;
+};
+export type EpochReadyForSync = {
+  vaultId: string;
+  epoch: number;
+  epochId: string;
+  rootRecordSha256: string;
+};
+
+// 游标 map 单调合并：offset 只增不减；同 offset 链哈希冲突或 bootstrap 哈希不符直接拒绝
+export function mergeAdmissionCursorMaps(
+  current: unknown,
+  put: AdmissionCursorPut
+): Record<string, AdmissionCursorMeta> {
+  const base: Record<string, AdmissionCursorMeta> =
+    current && typeof current === "object" && !Array.isArray(current)
+      ? { ...(current as Record<string, AdmissionCursorMeta>) }
+      : {};
+  const prev = base[put.mapKey];
+  if (!prev) {
+    base[put.mapKey] = { ...put.cursor };
+    return base;
+  }
+  if (prev.bootstrapLineSha256 !== put.cursor.bootstrapLineSha256)
+    throw new Error("admission 游标 bootstrap 链起点哈希冲突");
+  if (put.cursor.offset > prev.offset) {
+    base[put.mapKey] = { ...put.cursor };
+  } else if (
+    put.cursor.offset === prev.offset &&
+    prev.lastLineSha256 !== put.cursor.lastLineSha256
+  ) {
+    throw new Error("admission 游标同 offset 尾部哈希不一致");
+  }
+  return base;
+}
+function applyCursorMergeInTx(m: IDBObjectStore, put: AdmissionCursorPut) {
+  const req = m.get("admissionCursors") as IDBRequest<unknown>;
+  req.onsuccess = () => {
+    m.put(mergeAdmissionCursorMaps(req.result, put), "admissionCursors");
+  };
+}
 export type V2InitDraft = {
   vaultId: string;
   genesisJson: string;
@@ -200,6 +243,7 @@ type Batch = {
   scopeSkipped?: ScopeSkipped;
   metaPut?: Record<string, unknown>;
   metaDelete?: string[];
+  admissionCursorPut?: AdmissionCursorPut;
   replaceFiles?: boolean;
   clearTextBaseCache?: boolean;
 };
@@ -284,6 +328,8 @@ function isAesKey(value: unknown): value is CryptoKey {
 function clearBlockReason(key: string, value: unknown): string | undefined {
   if (key === "epochJoinMarker" && value != null)
     return "存在未完成的纪元加入事务，必须先完成迁移或按其恢复流程处理后再重置或解绑";
+  if (key === "epochFreshInitMarker" && value != null)
+    return "存在未完成的新纪元空库初始化事务，必须先完成恢复后再重置或解绑";
   if (key === "epochCutoverGuard" && value != null)
     return "密钥撤销处于不可逆提交阶段，禁止清除本地状态";
   if ((key === "resolution" || key === "salvage") && value != null)
@@ -459,6 +505,17 @@ export class StateStore {
 
   async getMeta<T>(key: string): Promise<T | undefined> {
     return this.meta<T>(key);
+  }
+  async getAdmissionCursors(): Promise<Record<string, AdmissionCursorMeta>> {
+    const raw = await this.meta<unknown>("admissionCursors");
+    return raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, AdmissionCursorMeta>)
+      : {};
+  }
+  updateAdmissionCursor(put: AdmissionCursorPut): Promise<void> {
+    return write(this.db, ["meta"], (tx) => {
+      applyCursorMergeInTx(tx.objectStore("meta"), put);
+    });
   }
   getSeen() {
     return this.meta<Seen>("seen");
@@ -792,6 +849,7 @@ export class StateStore {
       ["bulkRestore", await this.getBulkRestore()],
       ["conflicts", await this.meta<unknown>("conflicts")],
       ["epochJoinMarker", await this.getMeta("epochJoinMarker")],
+      ["epochFreshInitMarker", await this.getMeta("epochFreshInitMarker")],
       ["epochCutoverGuard", await this.getMeta("epochCutoverGuard")],
     ];
     for (const [key, value] of entries) {
@@ -1366,6 +1424,7 @@ export class StateStore {
     rootRecordSha256: string;
     scopeSkipped: ScopeSkipped;
     admissionCursor?: unknown;
+    admissionCursorPut?: AdmissionCursorPut;
   }): Promise<void> {
     const rows = args.files.map((f) => ({
       path: normalizeSyncPath(f.path).path,
@@ -1412,6 +1471,8 @@ export class StateStore {
       m.delete("admissionCursor");
       if (args.admissionCursor !== undefined)
         m.put(args.admissionCursor, "admissionCursor");
+      if (args.admissionCursorPut)
+        applyCursorMergeInTx(m, args.admissionCursorPut);
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
     });
@@ -1432,6 +1493,8 @@ export class StateStore {
     extraMetaDelete?: string[];
     retainedUnrecovered?: unknown;
     conflicts?: ConflictEntry[];
+    ready?: EpochReadyForSync;
+    admissionCursorPut?: AdmissionCursorPut;
   }): Promise<void> {
     const nextConflicts = args.conflicts
       ? args.conflicts.map((entry) =>
@@ -1455,6 +1518,9 @@ export class StateStore {
         else m.delete("retainedUnrecoveredConflicts");
       }
       if (nextConflicts) m.put(nextConflicts, "conflicts");
+      if (args.ready !== undefined) m.put(args.ready, "epochReadyForSync");
+      if (args.admissionCursorPut)
+        applyCursorMergeInTx(m, args.admissionCursorPut);
     });
     if (nextConflicts) {
       this.conflictRows.clear();
@@ -1528,6 +1594,8 @@ export class StateStore {
       for (const key of batch.metaDelete ?? []) m.delete(key);
       for (const [k, v] of Object.entries(batch.metaPut ?? {})) m.put(v, k);
       if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
+      if (batch.admissionCursorPut)
+        applyCursorMergeInTx(m, batch.admissionCursorPut);
     });
     if (batch.replaceFiles) this.rows.clear();
     for (const path of remove) this.rows.delete(path);

@@ -14,6 +14,7 @@ import {
   prepareEpochCutover,
   sendEpochCutoverActivation,
 } from "../src/sync/epoch-cutover";
+import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
 import { EPOCH_JOIN_MARKER_META_KEY } from "../src/sync/epoch-join-guard";
 import { blobKeyFor } from "../src/sync/epoch-ns";
 import {
@@ -299,6 +300,10 @@ async function openFreshEpochDevice(
     disk as unknown as Disk,
     false
   );
+  await initFreshEpochDevice({
+    engine: eng,
+    verifyLocalDiskEmpty: async () => disk.files.size === 0,
+  });
   await eng.pull();
   return { st, session: u.session, disk, eng };
 }
@@ -559,18 +564,29 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     for (let i = 0; i < 20; i++)
       await pushLocal(v, `old/f${i}.md`, `v${i}`, 1000 + i);
     const act2 = await activateNext(v.remote, v.st, v.session, "pw-e2-sw4");
-    const s2 = act2.session;
+    const stE2 = await StateStore.open(`sweep-tnow-${crypto.randomUUID()}`);
+    const uE2 = await unlockVaultV2({
+      remote: v.remote,
+      state: stE2,
+      password: "pw-e2-sw4",
+      recoveryCard: act2.finalCardJson,
+    });
+    const s2 = uE2.session;
     const d2 = memDisk();
     const eng2 = await SyncEngine.open(
       v.remote,
-      v.st,
+      stE2,
       s2,
       d2 as unknown as Disk,
       false
     );
+    await initFreshEpochDevice({
+      engine: eng2,
+      verifyLocalDiskEmpty: async () => d2.files.size === 0,
+    });
     await eng2.pull();
     await pushEngine(eng2, d2, "extra.md", "extra-e2", 2000);
-    const row = v.st.files.get("extra.md");
+    const row = stE2.files.get("extra.md");
     if (row?.blob.kind !== "single") throw new Error("expected single blob");
     const blobKey = blobKeyFor(row.blob.blobId, s2.epochId);
     const savedBlob = await v.remote.get(blobKey);
@@ -578,7 +594,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     await expect(
       prepareEpochSweepPlan({
         remote: v.remote,
-        state: v.st,
+        state: stE2,
         session: s2,
         retiredEpoch: 1,
       })
@@ -586,7 +602,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     if (savedBlob)
       await v.remote.put(blobKey, savedBlob.body, "application/octet-stream");
 
-    await v.st.commit({
+    await stE2.commit({
       metaPut: {
         [EPOCH_JOIN_MARKER_META_KEY]: {
           txId: "t",
@@ -598,16 +614,16 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     await expect(
       prepareEpochSweepPlan({
         remote: v.remote,
-        state: v.st,
+        state: stE2,
         session: s2,
         retiredEpoch: 1,
       })
     ).rejects.toBeInstanceOf(EpochSweepGateError);
-    await v.st.commit({ metaDelete: [EPOCH_JOIN_MARKER_META_KEY] });
+    await stE2.commit({ metaDelete: [EPOCH_JOIN_MARKER_META_KEY] });
 
     const plan = await prepareEpochSweepPlan({
       remote: v.remote,
-      state: v.st,
+      state: stE2,
       session: s2,
       retiredEpoch: 1,
     });
@@ -625,7 +641,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     await expect(
       runEpochSweep({
         remote: v.remote,
-        state: v.st,
+        state: stE2,
         session: s2,
         planSha256: plan.planSha256,
       })
@@ -642,7 +658,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     await expect(
       runEpochSweep({
         remote: v.remote,
-        state: v.st,
+        state: stE2,
         session: s2,
         planSha256: plan.planSha256,
       })
@@ -651,7 +667,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
 
     const plan2 = await prepareEpochSweepPlan({
       remote: v.remote,
-      state: v.st,
+      state: stE2,
       session: s2,
       retiredEpoch: 1,
     });
@@ -659,7 +675,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     expect(plan2.candidateKeys).toContain(extraKey);
     const done = await runEpochSweep({
       remote: v.remote,
-      state: v.st,
+      state: stE2,
       session: s2,
       planSha256: plan2.planSha256,
     });

@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { assertEpochRefs } from "../core/epoch-refs";
 import { type BlobRef, Commit, type DeviceHead, type Op } from "../core/schema";
 import { type Bytes, utf8 } from "../crypto/bytes";
 import { decodeMetadata } from "../crypto/envelope";
@@ -58,6 +59,7 @@ export async function readCommit(
     (commit.seen[deviceId] ?? 0) >= seq
   )
     throw new Error("Invalid commit identity");
+  assertEpochRefs(commit.ops, session.epochId);
   return commit;
 }
 export function paths(op: Op) {

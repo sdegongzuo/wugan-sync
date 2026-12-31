@@ -34,22 +34,22 @@ import {
   ADMISSION_HARD_LIMIT,
   type AdmissionState,
   admitHashKey,
+  buildAdmissionRow,
   computeAdmissionState,
   EpochFrozenError,
   type ParsedAdmissionLine,
   verifyAdmissionBytes,
 } from "./admission";
 import {
-  backfillAdmissionToHeads,
   bootstrapNamespaceAdmission,
   type CommitIntentCandidate,
   commitIntentAdmission,
-  freezeAdmission,
   isAdmissionActive,
   openAdmission,
   probeAdmission,
   readAdmission,
 } from "./admission-io";
+import { expandAdmissionLines } from "./admission-manifest";
 import {
   deleteEpochBox,
   EpochBoxError,
@@ -147,6 +147,13 @@ export type EpochCutoverDraft = {
   freezeSent?: boolean;
   freezeLineSha256?: string;
   freezeOffset?: number;
+  freezeBytesBase64?: string;
+  freezeAttempts?: {
+    offset: number;
+    bytesBase64: string;
+    lineSha256: string;
+  }[];
+  c7CheckedAtMs?: number;
   frozenAdmissionFrontier?: Record<string, number>;
   frozenCommitHashes?: Record<string, string>;
   sourceWrapKeyVersion?: number;
@@ -260,6 +267,74 @@ export class EpochCutoverUncertainError extends Error {
     super(message);
     this.name = "EpochCutoverUncertainError";
   }
+}
+
+export async function assertStrictVersioningDisabled(
+  remote: RemoteStore,
+  signal?: AbortSignal
+): Promise<void> {
+  if (
+    remote.supportsAppendObject !== true ||
+    typeof remote.appendObject !== "function"
+  )
+    throw new EpochCutoverGateError("远端不支持 AppendObject，拒绝撤销写入");
+  if (typeof remote.bucketVersioning !== "function")
+    throw new EpochCutoverGateError(
+      "无法核实桶版本控制状态（缺少 bucketVersioning），拒绝撤销写入"
+    );
+  const v = (await remote.bucketVersioning(signal)) ?? "unknown";
+  if (v !== "disabled")
+    throw new EpochCutoverGateError(
+      `桶版本控制状态为 ${v}，撤销与清扫写入要求版控严格 disabled`
+    );
+}
+
+// 版控与 AppendObject 门禁包裹 RemoteStore 的全部真实写方法，每次写请求前实时校验
+export function strictWriteRemote(remote: RemoteStore): RemoteStore {
+  return new Proxy(remote, {
+    get(target, prop) {
+      if (prop === "put") {
+        const fn = target.put.bind(target);
+        return (...a: Parameters<typeof target.put>) =>
+          assertStrictVersioningDisabled(remote).then(() => fn(...a));
+      }
+      if (prop === "appendObject") {
+        const fn = target.appendObject;
+        if (!fn) return undefined;
+        const bound = fn.bind(target);
+        return (...a: Parameters<NonNullable<RemoteStore["appendObject"]>>) =>
+          assertStrictVersioningDisabled(remote).then(() => bound(...a));
+      }
+      if (prop === "delete") {
+        const fn = target.delete.bind(target);
+        return (...a: Parameters<typeof target.delete>) =>
+          assertStrictVersioningDisabled(remote).then(() => fn(...a));
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+}
+
+export async function assertLocalC7Clean(state: StateStore): Promise<void> {
+  if ((await state.outbox()).length)
+    throw new EpochCutoverGateError(
+      "C7 不满足：本机仍存在未发布 Outbox，拒绝切钥"
+    );
+  if ((await state.pending()).length)
+    throw new EpochCutoverGateError(
+      "C7 不满足：本机仍存在未处理 pending，拒绝切钥"
+    );
+  if (state.conflicts.size > 0)
+    throw new EpochCutoverGateError(
+      "C7 不满足：本机仍存在未解决冲突，拒绝切钥"
+    );
+  if ((await state.getResolution()) != null)
+    throw new EpochCutoverGateError(
+      "C7 不满足：本机存在未完成的冲突解决操作，拒绝切钥"
+    );
+  if (!(await state.snapshotTrusted()))
+    throw new EpochCutoverGateError("C7 不满足：本地快照基线不受信，拒绝切钥");
 }
 
 function mustWrapBytes(st: V2Effective): Bytes {
@@ -453,6 +528,7 @@ export async function prepareEpochCutover(args: {
   targetEpochId?: string;
   rotationId?: string;
   newDeviceId?: string;
+  verifyLocalClean?: () => Promise<boolean>;
   signal?: AbortSignal;
 }): Promise<{
   draft: CutoverPublicInfo;
@@ -492,9 +568,14 @@ export async function prepareEpochCutover(args: {
     throw new EpochCutoverGateError(
       "源纪元 admission 未处于 PUBLISHING，不能发起撤销"
     );
-  if (existing.state.totalBytes > ADMISSION_HARD_LIMIT - 256 * 1024)
+  if (existing.state.lastOffset > ADMISSION_HARD_LIMIT - 256 * 1024)
     throw new EpochCutoverGateError("admission 剩余控制预算不足，拒绝开始冻结");
   requireKeyWrapCapacityReserved(st);
+  await assertLocalC7Clean(state);
+  if (args.verifyLocalClean && !(await args.verifyLocalClean()))
+    throw new EpochCutoverGateError(
+      "本地磁盘存在未同步或未可信扫描的编辑，拒绝发起切钥"
+    );
 
   const prev = await peekEpochCutoverIndex(state);
   if (prev && prev.phase !== "aborted")
@@ -545,6 +626,7 @@ export async function prepareEpochCutover(args: {
       chunkSize: 4 * 1024 * 1024,
       phase: "prepared",
       finalCardConfirmed: false,
+      c7CheckedAtMs: Date.now(),
       ...(st.rootRecordSha256
         ? { sourceRootRecordSha256: st.rootRecordSha256 }
         : {}),
@@ -568,74 +650,71 @@ export async function freezeEpochCutover(args: {
   sourceSession: VaultSession;
   password: string;
   secretKeyEncoded: string;
+  verifyLocalClean?: () => Promise<boolean>;
   signal?: AbortSignal;
 }): Promise<CutoverPublicInfo> {
-  const { remote, state, sourceSession, signal } = args;
+  const { state, sourceSession, signal } = args;
+  const remote = strictWriteRemote(args.remote);
   const { draft, skE } = await mustLoadDraft({
     state,
     password: args.password,
     secretKeyEncoded: args.secretKeyEncoded,
   });
   const ctx = { remote, state, session: sourceSession };
-  let adm = await readAdmission(ctx, { full: true, signal });
+  const adm0 = await readAdmission(ctx, { full: true, signal });
   if (
-    (adm.state.status === "FROZEN" || adm.state.status === "COMMITTING") &&
-    adm.state.activeFreeze?.rotationId === draft.rotationId
+    (adm0.state.status === "FROZEN" || adm0.state.status === "COMMITTING") &&
+    adm0.state.activeFreeze?.rotationId === draft.rotationId
   ) {
     return finishFreezeDraft(
-      args.state,
+      state,
       draft,
       skE.raw,
       args.password,
-      adm.state,
-      adm.lines
+      adm0.state,
+      adm0.lines
     );
   }
   if (draft.phase !== "prepared" && !draft.freezeSent)
     throw new EpochCutoverGateError(
       "草稿已离开 prepared 阶段且未记录冻结，请核对 admission"
     );
-  if (adm.state.status !== "PUBLISHING")
+  await assertLocalC7Clean(state);
+  if (args.verifyLocalClean && !(await args.verifyLocalClean()))
+    throw new EpochCutoverGateError(
+      "C7 不满足：本地磁盘存在未同步或未可信扫描的编辑，拒绝冻结"
+    );
+  draft.c7CheckedAtMs = Date.now();
+  await persistDraft(state, draft, args.password, skE.raw);
+  if (adm0.state.status !== "PUBLISHING")
     throw new EpochFrozenError(
-      adm.state.status,
+      adm0.state.status,
       "已有其他密钥撤销占用 admission"
     );
-  await backfillAdmissionToHeads(ctx, { signal });
-  adm = await readAdmission(ctx, { full: true, signal });
-  if (adm.state.status !== "PUBLISHING")
-    throw new EpochFrozenError(adm.state.status);
 
   const st = await readEffectiveV2(remote, signal);
   if (!st || (st.epoch ?? 1) !== draft.fromEpoch)
     throw new EpochCutoverGateError("源纪元 key-wrap 在冻结前发生纪元变化");
   requireKeyWrapCapacityReserved(st);
-  draft.freezeSent = true;
   if (draft.fromEpoch >= 2 && st.rootRecordSha256)
     draft.sourceRootRecordSha256 = st.rootRecordSha256;
   draft.sourceWrapKeyVersion = st.keyVersion;
   draft.sourceWrapLogSha256 = await sha256(mustWrapBytes(st));
   await persistDraft(state, draft, args.password, skE.raw);
 
-  await freezeAdmission(ctx, {
-    rotationId: draft.rotationId,
-    targetEpoch: draft.targetEpoch,
-    targetEpochId: draft.targetEpochId,
-    signal,
+  // P1-1：每次发送前持久化完整字节与 offset；位置未证实被占时只原字节重发
+  await sendFreezeJournaled({
+    remote,
+    state,
+    sourceSession,
+    draft,
+    password: args.password,
+    skERaw: skE.raw,
+    ...(signal ? { signal } : {}),
   });
-  adm = await readAdmission(ctx, { full: true, signal });
-  if (
-    adm.state.status !== "FROZEN" &&
-    !(
-      adm.state.status === "COMMITTING" &&
-      adm.state.activeFreeze?.rotationId === draft.rotationId
-    )
-  )
-    throw new EpochFrozenError(
-      "FROZEN",
-      "freeze 未能在 admission 生效（可能被其他发起者抢占）"
-    );
+  const adm = await readAdmission(ctx, { full: true, signal });
   return finishFreezeDraft(
-    args.state,
+    state,
     draft,
     skE.raw,
     args.password,
@@ -644,6 +723,112 @@ export async function freezeEpochCutover(args: {
   );
 }
 
+async function sendFreezeJournaled(opts: {
+  remote: RemoteStore;
+  state: StateStore;
+  sourceSession: VaultSession;
+  draft: EpochCutoverDraft;
+  password: string;
+  skERaw: Bytes;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { remote, state, sourceSession, draft, password, skERaw, signal } =
+    opts;
+  if (!sourceSession.authKey)
+    throw new EpochCutoverGateError("缺少源纪元 authKey，无法构造 freeze");
+  if (!draft.freezeAttempts) {
+    draft.freezeAttempts =
+      draft.freezeOffset !== undefined &&
+      draft.freezeBytesBase64 &&
+      draft.freezeLineSha256
+        ? [
+            {
+              offset: draft.freezeOffset,
+              bytesBase64: draft.freezeBytesBase64,
+              lineSha256: draft.freezeLineSha256,
+            },
+          ]
+        : [];
+  }
+  const akey = admissionKeyFor(sourceSession.epochId);
+  for (let round = 0; round < 12; round++) {
+    checkAbort(signal);
+    const adm = await readAdmission(
+      { remote, state, session: sourceSession },
+      { full: true, signal }
+    );
+    const s = adm.state;
+    if (
+      (s.status === "FROZEN" || s.status === "COMMITTING") &&
+      s.activeFreeze?.rotationId === draft.rotationId
+    )
+      return;
+    const last = draft.freezeAttempts[draft.freezeAttempts.length - 1];
+    if (last && s.lastOffset < last.offset)
+      throw new EpochCutoverGateError(
+        "admission 日志长度回退（低于已发送 freeze 位置），fail-closed 停止"
+      );
+    if (s.status !== "PUBLISHING") throw new EpochFrozenError(s.status);
+    if (last && s.lastOffset === last.offset) {
+      // 位置仍空：只允许重发完全相同字节，绝不换位置或重算链哈希
+      try {
+        await remote.appendObject?.(
+          akey,
+          last.offset,
+          from64(last.bytesBase64),
+          "application/octet-stream",
+          { signal }
+        );
+      } catch {
+        checkAbort(signal);
+      }
+    } else {
+      // 旧位置确凿被占（或无未决发送）：才可生成新位置与新链哈希，发送前先持久化
+      const { bytes } = await buildAdmissionRow(
+        sourceSession.authKey,
+        s.lastLineSha256,
+        {
+          type: "freeze",
+          rotationId: draft.rotationId,
+          targetEpoch: draft.targetEpoch,
+          targetEpochId: draft.targetEpochId,
+        },
+        {
+          epoch: s.epoch,
+          epochId: s.epochId ?? null,
+          opId: crypto.randomUUID(),
+          ts: Date.now(),
+        }
+      );
+      const att = {
+        offset: s.lastOffset,
+        bytesBase64: base64(bytes),
+        lineSha256: await sha256(bytes),
+      };
+      draft.freezeAttempts = [...(draft.freezeAttempts ?? []), att];
+      draft.freezeSent = true;
+      draft.freezeOffset = att.offset;
+      draft.freezeLineSha256 = att.lineSha256;
+      draft.freezeBytesBase64 = att.bytesBase64;
+      await persistDraft(state, draft, password, skERaw);
+      try {
+        await remote.appendObject?.(
+          akey,
+          att.offset,
+          bytes,
+          "application/octet-stream",
+          { signal }
+        );
+      } catch {
+        checkAbort(signal);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new EpochCutoverUncertainError(
+    "freeze 发送结果未确认，草稿已记录全部 freeze 字节供恢复或放弃核验"
+  );
+}
 async function finishFreezeDraft(
   state: StateStore,
   draft: EpochCutoverDraft,
@@ -655,8 +840,15 @@ async function finishFreezeDraft(
   if (!s.activeFreeze || s.activeFreeze.rotationId !== draft.rotationId)
     throw new EpochCutoverGateError("冻结 activeFreeze 与草稿 rotationId 不符");
   const freezeLine = lines.find(
-    (l) => l.row.type === "freeze" && l.row.rotationId === draft.rotationId
+    (l) =>
+      l.row.type === "freeze" &&
+      l.row.rotationId === draft.rotationId &&
+      l.offset === s.activeFreeze?.offset
   );
+  if (!freezeLine)
+    throw new EpochCutoverGateError(
+      "未能在 admission 前缀中核验本次 freeze 行"
+    );
   if (draft.phase !== "committing" && draft.phase !== "activation-sent")
     draft.phase = "frozen";
   draft.freezeSent = true;
@@ -736,8 +928,19 @@ async function computeSourceBaseAndTree(args: {
             undefined
           )
         );
-        if (s.epochId !== undefined) continue;
+        if (s.epochId !== undefined || s.guard !== "strict-v1") continue;
+        const frozenF = draft.frozenAdmissionFrontier ?? {};
+        if (
+          !Object.entries(s.seen).every(
+            ([d, n]) => (s.seen[d] ?? 0) <= (frozenF[d] ?? 0)
+          )
+        )
+          continue;
         if (!Object.entries(floorSeq).every(([d, n]) => (s.seen[d] ?? 0) >= n))
+          continue;
+        if (
+          s.files.some((fl) => (fl.blob.epochId ?? undefined) !== fromEpochId)
+        )
           continue;
         if (!bestSnap || s.createdAtMs > bestSnap.createdAtMs)
           bestSnap = {
@@ -769,9 +972,17 @@ async function computeSourceBaseAndTree(args: {
       if (!obj) throw new Error(`冻结前沿内的 commit 缺失: ${ck}`);
       const raw = new Uint8Array(obj.body) as Bytes;
       const expectedHash = draft.frozenCommitHashes?.[admitHashKey(d, seq)];
-      if (expectedHash && (await sha256(raw)) !== expectedHash)
-        throw new Error(`冻结前沿 commit 密文哈希与 admission 不符: ${ck}`);
-      commits.push(await readCommit(sourceSession, raw, d, seq));
+      if (!expectedHash || (await sha256(raw)) !== expectedHash)
+        throw new Error(
+          `冻结前沿 commit 密文哈希缺失或与 admission 不符: ${ck}`
+        );
+      const cm = await readCommit(sourceSession, raw, d, seq);
+      for (const [sd, sn] of Object.entries(cm.seen))
+        if (sn > (draft.frozenAdmissionFrontier?.[sd] ?? 0))
+          throw new EpochCutoverGateError(
+            `冻结 commit 因果 seen 超出 frozenAdmissionFrontier（${sd}: ${sn}），拒绝构建根`
+          );
+      commits.push(cm);
     }
   }
   return foldTreeFromCommits({ commits, baseFiles, baseSeen, fromEpochId })
@@ -822,7 +1033,8 @@ export async function buildEpochCutoverRoot(args: {
   finalCardJson: string;
   rootFingerprint: string;
 }> {
-  const { remote, state, sourceSession, signal } = args;
+  const { state, sourceSession, signal } = args;
+  const remote = strictWriteRemote(args.remote);
   const { draft, skE } = await mustLoadDraft({
     state,
     password: args.password,
@@ -846,6 +1058,29 @@ export async function buildEpochCutoverRoot(args: {
     throw new EpochCutoverGateError(
       "源 admission 已不处于本次撤销冻结状态，拒绝构建激活候选"
     );
+  {
+    const fLine = adm.lines.find(
+      (l) =>
+        l.row.type === "freeze" &&
+        l.row.rotationId === draft.rotationId &&
+        l.offset === draft.freezeOffset
+    );
+    if (
+      !fLine ||
+      (draft.freezeLineSha256 && fLine.lineSha256 !== draft.freezeLineSha256)
+    )
+      throw new EpochCutoverGateError(
+        "草稿 freezeOffset 与 admission freeze 行哈希不符"
+      );
+    const ff = adm.state.frozenFrontier ?? {};
+    const df = draft.frozenAdmissionFrontier ?? {};
+    const keys = new Set([...Object.keys(ff), ...Object.keys(df)]);
+    for (const k of keys)
+      if ((ff[k] ?? 0) !== (df[k] ?? 0))
+        throw new EpochCutoverGateError(
+          "草稿 frozenAdmissionFrontier 与 admission 冻结前沿不一致"
+        );
+  }
 
   const {
     keys: keysE,
@@ -1159,7 +1394,8 @@ export async function enterEpochCutoverCommitting(args: {
   candidateLineSha256: string;
   alreadyActive: boolean;
 }> {
-  const { remote, state, sourceSession, signal } = args;
+  const { state, sourceSession, signal } = args;
+  const remote = strictWriteRemote(args.remote);
   const { draft, skE } = await mustLoadDraft({
     state,
     password: args.password,
@@ -1218,18 +1454,42 @@ export async function enterEpochCutoverCommitting(args: {
   });
 
   const s = adm.state;
-  const canReuse =
+  const rawWrapNow = mustWrapBytes(st);
+  const canResendSame =
     !args.forceRevision &&
+    s.status === "COMMITTING" &&
+    s.lastIntent?.candidateLineSha256 === draft.candidateLineSha256 &&
     !!draft.candidateActivationLine &&
-    !!draft.candidateLineSha256 &&
+    !!draft.candidateLineBytesBase64 &&
     !!draft.candidateKey &&
-    draft.committingRevision !== undefined &&
-    draft.keyWrapExpectedPosition === st.position &&
-    draft.cryptoWrapKeyVersion === st.keyVersion + 1 &&
-    (s.status === "FROZEN"
-      ? draft.committingRevision === 1
-      : s.lastRevision === draft.committingRevision &&
-        s.lastIntent?.candidateLineSha256 === draft.candidateLineSha256);
+    draft.keyWrapExpectedPosition !== undefined &&
+    st.position === draft.keyWrapExpectedPosition &&
+    rawWrapNow.byteLength === draft.keyWrapExpectedPosition;
+  const canReuse =
+    canResendSame ||
+    (!args.forceRevision &&
+      !!draft.candidateActivationLine &&
+      !!draft.candidateLineSha256 &&
+      !!draft.candidateKey &&
+      draft.committingRevision !== undefined &&
+      draft.keyWrapExpectedPosition === st.position &&
+      draft.cryptoWrapKeyVersion === st.keyVersion + 1 &&
+      (s.status === "FROZEN"
+        ? draft.committingRevision === 1
+        : s.lastRevision === draft.committingRevision &&
+          s.lastIntent?.candidateLineSha256 === draft.candidateLineSha256));
+  if (!canReuse && s.status === "COMMITTING") {
+    const prev = s.lastIntent;
+    if (!prev)
+      throw new EpochCutoverUncertainError(
+        "COMMITTING 缺少有效 intent，拒绝重包"
+      );
+    const occ = findLineStartAt(rawWrapNow, prev.expectedKeyWrapPosition);
+    if (!occ || rawWrapNow.byteLength <= prev.expectedKeyWrapPosition)
+      throw new EpochCutoverUncertainError(
+        "上一条 intent 的 key-wrap 位置仍空，禁止重包 revision+1，只允许原字节重发"
+      );
+  }
 
   let revision: number;
   let candidateLineText: string;
@@ -1238,7 +1498,9 @@ export async function enterEpochCutoverCommitting(args: {
   let candidateKey: string;
 
   if (canReuse) {
-    revision = draft.committingRevision as number;
+    revision = canResendSame
+      ? (s.lastIntent?.revision ?? draft.committingRevision ?? 1)
+      : (draft.committingRevision as number);
     candidateLineText = draft.candidateActivationLine as string;
     candidateBytes = from64(draft.candidateLineBytesBase64 as string);
     candidateLineSha256 = draft.candidateLineSha256 as string;
@@ -1371,7 +1633,8 @@ export async function sendEpochCutoverActivation(args: {
   effective: V2Effective;
   revision: number;
 }> {
-  const { remote, state, sourceSession, signal } = args;
+  const { state, sourceSession, signal } = args;
+  const remote = strictWriteRemote(args.remote);
   const { draft, skE } = await mustLoadDraft({
     state,
     password: args.password,
@@ -1434,80 +1697,107 @@ export async function sendEpochCutoverActivation(args: {
   }
 
   const pos = draft.keyWrapExpectedPosition;
-  let curSt = await readEffectiveV2(remote, signal);
-  if (!curSt) throw new Error("缺少 v2 密钥状态");
-  if (!exactLineAt(mustWrapBytes(curSt), pos, candidateBytes)) {
-    const firstAtPos = findLineStartAt(mustWrapBytes(curSt), pos);
-    if (firstAtPos) throw new EpochCutoverPositionPreemptedError();
-    const candidateRow = parse(
-      KeyWrapV2Entry,
-      JSON.parse(draft.candidateActivationLine as string)
-    );
-    try {
-      await commitV2KeyWrapEntry({
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    checkAbort(signal);
+    const curSt = await readEffectiveV2(remote, signal);
+    if (!curSt) throw new Error("缺少 v2 密钥状态");
+    const raw0 = mustWrapBytes(curSt);
+    if (raw0.byteLength < pos)
+      throw new EpochCutoverUncertainError(
+        "key-wrap 日志长度回退，拒绝继续发送"
+      );
+    if (exactLineAt(raw0, pos, candidateBytes))
+      return await finishFormalEpochSession({
         remote,
         state,
         st: curSt,
-        entry: candidateRow,
-        currentAuthKey: sourceSession.authKey,
-        readBackAuthKey: authKeyE,
-        readBackEpoch: draft.targetEpoch,
-        rawBodyOverride: candidateBytes,
-        assertWriteStillAllowed: async () => {
-          const c = await readAdmission(ctx, { signal });
-          if (
-            c.state.status !== "COMMITTING" ||
-            c.state.lastIntent?.candidateLineSha256 !==
-              draft.candidateLineSha256
-          )
-            throw new EpochCutoverGateError(
-              "发送前 admission 有效 intent 已变化，停止发送"
-            );
-        },
-        ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
-        ...(args.expectedTargetKey
-          ? { expectedTargetKey: args.expectedTargetKey }
+        password: args.password,
+        skERaw: skE.raw,
+        card: draft.finalCard,
+        ...(sourceSession.authKey
+          ? {
+              oldAuthKey: sourceSession.authKey,
+              oldAuthKeyEpoch: draft.fromEpoch,
+            }
           : {}),
-        ...(signal ? { signal } : {}),
+        onDone: async () => {
+          draft.phase = "activated";
+          await persistDraft(state, draft, args.password, skE.raw);
+        },
+        revision: draft.committingRevision ?? 1,
+        signal,
       });
+    const occ = findLineStartAt(raw0, pos);
+    if (raw0.byteLength > pos && occ) {
+      if ((await sha256(occ)) === draft.candidateLineSha256) continue;
+      throw new EpochCutoverPositionPreemptedError();
+    }
+    // 位置仍空：只重发持久化的原字节候选，绝不重包 revision+1
+    try {
+      if (attempt === 0) {
+        const candidateRow = parse(
+          KeyWrapV2Entry,
+          JSON.parse(draft.candidateActivationLine as string)
+        );
+        await commitV2KeyWrapEntry({
+          remote,
+          state,
+          st: curSt,
+          entry: candidateRow,
+          currentAuthKey: sourceSession.authKey,
+          readBackAuthKey: authKeyE,
+          readBackEpoch: draft.targetEpoch,
+          rawBodyOverride: candidateBytes,
+          assertWriteStillAllowed: async () => {
+            const c = await readAdmission(ctx, { signal });
+            if (
+              c.state.status !== "COMMITTING" ||
+              c.state.lastIntent?.candidateLineSha256 !==
+                draft.candidateLineSha256
+            )
+              throw new EpochCutoverGateError(
+                "发送前 admission 有效 intent 已变化，停止发送"
+              );
+          },
+          ...(args.ossWriteAuth ? { ossWriteAuth: args.ossWriteAuth } : {}),
+          ...(args.expectedTargetKey
+            ? { expectedTargetKey: args.expectedTargetKey }
+            : {}),
+          ...(signal ? { signal } : {}),
+        });
+      } else {
+        const cNow = await readAdmission(ctx, { signal });
+        if (
+          cNow.state.status !== "COMMITTING" ||
+          cNow.state.lastIntent?.candidateLineSha256 !==
+            draft.candidateLineSha256
+        )
+          throw new EpochCutoverGateError(
+            "admission 最新 intent 已变化，停止原字节重发"
+          );
+        await remote.appendObject?.(
+          keyWrapV2LogPath,
+          pos,
+          candidateBytes,
+          "application/x-ndjson",
+          { signal }
+        );
+      }
     } catch (err) {
-      if (signal?.aborted) throw err;
+      lastErr = err;
+      checkAbort(signal);
       if (
         err instanceof EpochCutoverGateError ||
         err instanceof EpochFrozenError
       )
         throw err;
-      // 冲突或未知结果统一落到下方原始字节裁决
     }
+    await new Promise((r) => setTimeout(r, 80));
   }
-
-  curSt = await readEffectiveV2(remote, signal);
-  if (!curSt) throw new Error("激活确认时缺少 v2 密钥状态");
-  const raw = mustWrapBytes(curSt);
-  if (exactLineAt(raw, pos, candidateBytes)) {
-    return finishFormalEpochSession({
-      remote,
-      state,
-      st: curSt,
-      password: args.password,
-      skERaw: skE.raw,
-      card: draft.finalCard,
-      ...(sourceSession.authKey
-        ? {
-            oldAuthKey: sourceSession.authKey,
-            oldAuthKeyEpoch: draft.fromEpoch,
-          }
-        : {}),
-      onDone: async () => {
-        draft.phase = "activated";
-        await persistDraft(state, draft, args.password, skE.raw);
-      },
-      revision: draft.committingRevision ?? 1,
-      signal,
-    });
-  }
-  if (findLineStartAt(raw, pos)) throw new EpochCutoverPositionPreemptedError();
-  throw new EpochCutoverUncertainError();
+  throw new EpochCutoverUncertainError(
+    `激活原字节有限重试后仍未确认落盘（保留草稿可继续恢复）${lastErr ? `: ${String(lastErr)}` : ""}`
+  );
 }
 
 async function finishFormalEpochSession(args: {
@@ -1571,7 +1861,8 @@ export async function abandonEpochCutover(args: {
   reason?: string;
   signal?: AbortSignal;
 }): Promise<{ abandoned: boolean }> {
-  const { remote, state, sourceSession, signal } = args;
+  const { state, sourceSession, signal } = args;
+  const remote = strictWriteRemote(args.remote);
   const { draft } = await mustLoadDraft({
     state,
     password: args.password,
@@ -1580,24 +1871,84 @@ export async function abandonEpochCutover(args: {
   if (draft.phase === "activated" || draft.activationSent)
     throw new EpochFrozenError("COMMITTING", "已发送激活，禁止放弃");
   const ctx = { remote, state, session: sourceSession };
-  const adm = await readAdmission(ctx, { full: true, signal });
-  if (adm.state.status === "COMMITTING")
-    throw new EpochFrozenError(
-      "COMMITTING",
-      "撤销已进入 COMMITTING，禁止 open 放弃"
-    );
-  if (adm.state.status === "FROZEN") {
-    const r = await openAdmission(ctx, {
-      rotationId: draft.rotationId,
-      ...(args.reason ? { reason: args.reason } : {}),
-      signal,
-    });
-    if (r.state.status !== "PUBLISHING")
+  const attempts =
+    draft.freezeAttempts ??
+    (draft.freezeOffset !== undefined &&
+    draft.freezeBytesBase64 &&
+    draft.freezeLineSha256
+      ? [
+          {
+            offset: draft.freezeOffset,
+            bytesBase64: draft.freezeBytesBase64,
+            lineSha256: draft.freezeLineSha256,
+          },
+        ]
+      : []);
+  const akey = admissionKeyFor(sourceSession.epochId);
+  let settled = false;
+  for (let round = 0; round < 12; round++) {
+    checkAbort(signal);
+    const adm = await readAdmission(ctx, { full: true, signal });
+    const s = adm.state;
+    if (s.status === "COMMITTING")
       throw new EpochFrozenError(
-        r.state.status,
-        "open 未能生效，撤销可能已进入 COMMITTING"
+        "COMMITTING",
+        "撤销已进入 COMMITTING，禁止 open 放弃"
       );
+    for (const a of attempts)
+      if (s.lastOffset < a.offset)
+        throw new EpochFrozenError(
+          "FROZEN",
+          "admission 日志长度回退，拒绝放弃删盒"
+        );
+    const pendingAtPos = attempts.filter((a) => s.lastOffset === a.offset);
+    if (pendingAtPos.length > 0) {
+      // 仍有发送位置为空（远端迟到请求可能未决）：先原字节补发确认位置被占，绝不盲目删盒
+      if (!sourceSession.authKey) throw new Error("缺少源纪元 authKey");
+      for (const pa of pendingAtPos) {
+        try {
+          await remote.appendObject?.(
+            akey,
+            pa.offset,
+            from64(pa.bytesBase64),
+            "application/octet-stream",
+            { signal }
+          );
+        } catch {
+          checkAbort(signal);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      continue;
+    }
+    if (s.status === "FROZEN") {
+      if (s.activeFreeze?.rotationId !== draft.rotationId)
+        throw new EpochFrozenError(
+          "FROZEN",
+          "admission 已被其他撤销冻结，拒绝代为 open 或删除草稿盒"
+        );
+      const r = await openAdmission(ctx, {
+        rotationId: draft.rotationId,
+        ...(args.reason ? { reason: args.reason } : {}),
+        signal,
+      });
+      if (r.state.status !== "PUBLISHING" || r.state.lastOffset <= s.lastOffset)
+        throw new EpochFrozenError(
+          r.state.status === "PUBLISHING" ? "FROZEN" : r.state.status,
+          "open 未能生效，撤销可能已进入 COMMITTING"
+        );
+      continue;
+    }
+    if (s.status === "PUBLISHING" && !s.activeFreeze) {
+      settled = true;
+      break;
+    }
   }
+  if (!settled)
+    throw new EpochFrozenError(
+      "FROZEN",
+      "本 rotation 全部未决 freeze 发送记录未确认收敛到 PUBLISHING，保留草稿盒"
+    );
   await deleteEpochBox({
     state,
     boxMetaKey: CUTOVER_BOX_META_KEY,
@@ -1606,7 +1957,6 @@ export async function abandonEpochCutover(args: {
   });
   return { abandoned: true };
 }
-
 function containsExactLine(raw: Bytes, needle: Bytes): boolean {
   if (needle.byteLength === 0 || raw.byteLength < needle.byteLength)
     return false;
@@ -1634,7 +1984,8 @@ export async function recoverCommittingEpoch(args: {
   resumed?: boolean;
   rebuilt?: boolean;
 }> {
-  const { remote, state, signal } = args;
+  const { state, signal } = args;
+  const remote = strictWriteRemote(args.remote);
   let card: EpochRecoveryCard;
   try {
     card = parse(EpochRecoveryCardSchema, JSON.parse(args.cardJson));
@@ -1673,7 +2024,8 @@ export async function recoverCommittingEpoch(args: {
     ...(sourceEpochId ? { expectedEpochId: sourceEpochId } : {}),
     ...(!oldAuthKey ? { allowUnverifiedMac: true } : {}),
   });
-  const s = computeAdmissionState(lines);
+  const logicalLines = await expandAdmissionLines(remote, lines, signal);
+  const s = computeAdmissionState(logicalLines);
   if (s.status !== "COMMITTING" || !s.lastIntent || !s.activeFreeze)
     throw new EpochCutoverGateError(
       "源纪元 admission 未处于 COMMITTING，不适用异机 COMMITTING 恢复"
@@ -1688,7 +2040,7 @@ export async function recoverCommittingEpoch(args: {
     throw new EpochCutoverGateError(
       "commit-intent 与恢复卡的 epochId/rootRecordSha256/epoch 不符"
     );
-  const intentRow = lines.find(
+  const intentRow = logicalLines.find(
     (l) => l.offset === intent.offset && l.row.type === "commit-intent"
   );
   if (!intentRow || intentRow.row.epoch !== sourceEpoch)
@@ -1836,11 +2188,23 @@ export async function recoverCommittingEpoch(args: {
         });
     }
 
-    if (
-      curWrapBytes.byteLength === intent.expectedKeyWrapPosition &&
-      curWrapBytes.byteLength === intent.sourceKeyWrapByteLength &&
-      (await sha256(curWrapBytes)) === intent.sourceKeyWrapLogSha256
-    ) {
+    // 位置仍空：只有限重试重发持久化原字节候选，绝不进入 revision+1
+    for (let retry = 0; retry < 4; retry++) {
+      checkAbort(signal);
+      const wNow = await readEffectiveV2(remote, signal);
+      if (!wNow) throw new Error("缺少 v2 密钥状态");
+      const rawNow = mustWrapBytes(wNow);
+      if (rawNow.byteLength < intent.expectedKeyWrapPosition)
+        throw new EpochCutoverUncertainError("key-wrap 日志长度回退，拒绝继续");
+      if (exactLineAt(rawNow, intent.expectedKeyWrapPosition, candidateBytes))
+        return await finishFormalEpochSession({
+          ...formalArgs(wNow),
+          revision: intent.revision,
+          resumed: true,
+        });
+      const lineAtPos = findLineStartAt(rawNow, intent.expectedKeyWrapPosition);
+      if (rawNow.byteLength > intent.expectedKeyWrapPosition && lineAtPos)
+        break; // 位置已被完整行占据，跳出原字节重试并核验占位铁证
       try {
         await remote.appendObject?.(
           keyWrapV2LogPath,
@@ -1849,35 +2213,38 @@ export async function recoverCommittingEpoch(args: {
           "application/x-ndjson",
           { signal }
         );
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        if (!isAppendPositionConflict(err)) {
-          /* 未知错误同样回读原始字节裁决 */
-        }
+      } catch {
+        checkAbort(signal);
       }
-      const stNow = await readEffectiveV2(remote, signal);
-      if (
-        stNow &&
-        exactLineAt(
-          mustWrapBytes(stNow),
-          intent.expectedKeyWrapPosition,
-          candidateBytes
-        )
-      ) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const stAfterRetry = await readEffectiveV2(remote, signal);
+    if (stAfterRetry) {
+      const rBytes = mustWrapBytes(stAfterRetry);
+      if (exactLineAt(rBytes, intent.expectedKeyWrapPosition, candidateBytes))
         return await finishFormalEpochSession({
-          ...formalArgs(stNow),
+          ...formalArgs(stAfterRetry),
           revision: intent.revision,
           resumed: true,
         });
-      }
     }
 
-    // position 确凿被其他行占据 → 需要旧纪元会话重包 revision + 1
+    // 仅当位置确凿被另一条完整合法行占据时才允许重包 revision+1
     if (!oldAuthKey || !oldSessionValid)
       throw new EpochCommittingNeedsOldKeyError();
     const stCur = await readEffectiveV2(remote, signal);
     if (!stCur || (stCur.epoch ?? 1) !== sourceEpoch)
       throw new EpochCutoverGateError("重包修订前源纪元已变化");
+    const rawCur = mustWrapBytes(stCur);
+    const occLine = findLineStartAt(rawCur, intent.expectedKeyWrapPosition);
+    if (
+      rawCur.byteLength <= intent.expectedKeyWrapPosition ||
+      !occLine ||
+      (await sha256(occLine)) === intent.candidateLineSha256
+    )
+      throw new EpochCutoverUncertainError(
+        "争议位置仍空或占位行与候选相同，禁止重包 revision+1"
+      );
     const sNow = await readAdmission(
       { remote, state, session: oldSessionValid },
       { full: true, signal }
@@ -1887,7 +2254,12 @@ export async function recoverCommittingEpoch(args: {
       sNow.state.activeFreeze?.rotationId !== intent.rotationId
     )
       throw new EpochFrozenError("COMMITTING");
-
+    if (
+      sNow.state.lastIntent?.candidateLineSha256 !== intent.candidateLineSha256
+    )
+      throw new EpochCutoverUncertainError(
+        "admission 已存在更新 revision，请重新发起恢复以最新 intent 为准"
+      );
     const newKeyVersion = stCur.keyVersion + 1;
     const newCrypto = await buildKeyWrapV2({
       password: args.password,
@@ -1950,9 +2322,12 @@ export async function recoverCommittingEpoch(args: {
       { remote, state, session: oldSessionValid },
       { full: true, signal }
     );
-    if (afterAdm.state.lastIntent?.candidateLineSha256 !== sha2)
+    if (
+      afterAdm.state.status !== "COMMITTING" ||
+      afterAdm.state.lastIntent?.candidateLineSha256 !== sha2
+    )
       throw new EpochCutoverUncertainError(
-        "新 revision commit-intent 未成为最新 intent"
+        "新 revision commit-intent 未成为最新 intent（可能有更新 revision），请重新恢复"
       );
 
     try {
