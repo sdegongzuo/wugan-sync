@@ -462,6 +462,7 @@ export interface Actions {
   importEpochCard?: () => void;
   showEpochCard?: () => void;
   openEpochJoin?: () => void;
+  openEpochArchive?: () => void;
   openEpochSweep?: () => void;
   getEpochSweepStatusSummary?: () => Promise<string>;
   clean: () => void;
@@ -1377,7 +1378,12 @@ export class SettingsTab extends PluginSettingTab {
           void this.lockNow();
         })
       );
-    if (a.openEpochCutover || a.importEpochCard || a.openEpochJoin) {
+    if (
+      a.openEpochCutover ||
+      a.importEpochCard ||
+      a.openEpochJoin ||
+      a.openEpochArchive
+    ) {
       const sec = new Setting(el)
         .setName("密钥纪元安全（撤销 / 恢复卡 / 对账）")
         .setDesc(
@@ -1398,6 +1404,12 @@ export class SettingsTab extends PluginSettingTab {
       if (a.openEpochJoin)
         sec.addButton((b) =>
           b.setButtonText("纪元加入对账").onClick(() => a.openEpochJoin?.())
+        );
+      if (a.openEpochArchive)
+        sec.addButton((b) =>
+          b
+            .setButtonText("导出旧对账归档")
+            .onClick(() => a.openEpochArchive?.())
         );
     }
     if (a.openEpochSweep) {

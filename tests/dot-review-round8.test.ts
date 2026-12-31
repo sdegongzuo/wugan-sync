@@ -73,6 +73,107 @@ async function count(engine: SyncEngine) {
   return Object.values(state.admittedSeq).reduce((a, b) => a + b, 0);
 }
 it.each([
+  "before",
+  "after",
+  "same",
+  "before-modify",
+  "after-modify",
+  "before-delete",
+  "after-delete",
+])(
+  "fresh uncertain %s",
+  async (stage) => {
+    const v = await setupE1Vault();
+    await edit(v, "B");
+    const cut = await activateCutover(v, pw(2));
+    const disk = memDisk();
+    const st = await StateStore.open(crypto.randomUUID());
+    const e2 = await enter(v, st, disk, cut, 2);
+    const apply = disk.apply.bind(disk);
+    disk.apply = async (...args) => {
+      if (!stage.startsWith("before")) await apply(...args);
+      throw Error("power");
+    };
+    await expect(
+      initFreshEpochDevice({
+        engine: e2.engine,
+        verifyLocalDiskEmpty: async () => true,
+      })
+    ).rejects.toThrow("power");
+    disk.apply = apply;
+    disk.files.set(path, { data: utf8("C"), mtimeMs: 20 });
+    const reopened = await reopen(st);
+    const remote = stage.endsWith("delete")
+      ? undefined
+      : stage.endsWith("modify")
+        ? "D"
+        : "B";
+    const target =
+      stage === "same"
+        ? await enter(v, reopened, disk, cut, 2)
+        : await enter(v, reopened, disk, await next(v, cut, 2, remote), 3);
+    const before = await count(target.engine);
+    await joinEpoch(
+      stage === "same" ? target : { ...target, priorSession: e2.engine.session }
+    );
+    expect(await count(target.engine)).toBe(before);
+    expect(decode(disk.files.get(path)!.data)).toBe("C");
+    expect(reopened.files.get(path)?.blob.plainSha256).toBe(
+      remote && (await sha256(utf8(remote)))
+    );
+    if (remote)
+      expect(reopened.getConflicts().some((c) => c.path === path)).toBe(true);
+    else
+      expect(
+        JSON.stringify(await reopened.getMeta("retainedUnrecoveredConflicts"))
+      ).toContain("Qw==");
+  },
+  180000
+);
+
+it.each(["before", "after"])(
+  "fresh rename %s",
+  async (stage) => {
+    const v = await setupE1Vault();
+    await edit(v, "B");
+    const cut = await activateCutover(v, pw(2));
+    const other = await openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const to = "renamed.md";
+    const op = { kind: "rename" as const, from: path, to };
+    await other.disk.apply(op);
+    await other.engine.change(op);
+    const disk = memDisk();
+    const st = await StateStore.open(crypto.randomUUID());
+    const e2 = await enter(v, st, disk, cut, 2);
+    const apply = disk.apply.bind(disk);
+    disk.apply = async (...args) => {
+      if (args[0].kind !== "rename") return apply(...args);
+      if (stage === "after") await apply(...args);
+      throw Error("power");
+    };
+    await expect(
+      initFreshEpochDevice({
+        engine: e2.engine,
+        verifyLocalDiskEmpty: async () => true,
+      })
+    ).rejects.toThrow("power");
+    disk.apply = apply;
+    const reopened = await reopen(st);
+    const newer = await activateCutover(
+      { ...other, remote: v.remote, password: pw(2) },
+      pw(3)
+    );
+    const target = await enter(v, reopened, disk, newer, 3);
+    const before = await count(target.engine);
+    await joinEpoch({ ...target, priorSession: e2.engine.session });
+    expect(await count(target.engine)).toBe(before);
+    expect(disk.files.has(path)).toBe(false);
+    expect(decode(disk.files.get(to)!.data)).toBe("B");
+  },
+  180000
+);
+
+it.each([
   ["delete", "baseline"],
   ["modify", "baseline"],
   ["edit", "baseline"],
@@ -139,13 +240,21 @@ it.each([
     const result = disk.files.get(path)?.data;
     const delta = (await count(e3.engine)) - before;
     console.log(action, result && decode(result), delta);
+    const editFirst = action === "edit" && stage === "first";
     expect(result && decode(result)).toBe(
       action === "edit" ? "C" : action === "modify" ? "D" : undefined
     );
-    expect(reopened.files.get(path)?.blob.plainSha256).toBe(
-      result && (await sha256(result))
-    );
-    expect(delta).toBe(action === "edit" ? 1 : 0);
+    if (editFirst) {
+      expect(reopened.files.get(path)).toBeUndefined();
+      expect(
+        JSON.stringify(await reopened.getMeta("retainedUnrecoveredConflicts"))
+      ).toContain("Qw==");
+    } else {
+      expect(reopened.files.get(path)?.blob.plainSha256).toBe(
+        result && (await sha256(result))
+      );
+    }
+    expect(delta).toBe(editFirst ? 0 : action === "edit" ? 1 : 0);
   },
   180000
 );

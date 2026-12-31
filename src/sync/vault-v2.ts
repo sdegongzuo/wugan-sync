@@ -65,7 +65,7 @@ import {
 } from "./admission-io";
 import { EPOCH_JOIN_MARKER_META_KEY } from "./epoch-join-guard";
 import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
-import { assertFreezeProof } from "./epoch-root";
+import { assertFreezeProof, verifyRootAuthTag } from "./epoch-root";
 import type { VaultSession } from "./vault";
 
 export const vaultV2GenesisPath = "wugan/vault-v2.json";
@@ -1203,6 +1203,30 @@ export async function authenticateEpoch<T = undefined>(
   const pin = await assertPinCompatible(state, effectiveSt);
   const E = v2EffectiveEpoch(effectiveSt);
   const epochId = effectiveSt.epochId;
+  const verifySessionRoot = async (authKey: CryptoKey) => {
+    if (E < 2) return;
+    if (!epochId || !effectiveSt.rootRecordSha256)
+      throw Error("缺少当前纪元认证根");
+    const key = rootRecordKeyFor(epochId);
+    if (effectiveSt.rootRecordKey !== key) throw Error("认证根路径不符");
+    const obj = await args.remote.get(key, { signal });
+    if (
+      !obj ||
+      (await sha256(new Uint8Array(obj.body))) !== effectiveSt.rootRecordSha256
+    )
+      throw Error("当前纪元认证根缺失或哈希不符");
+    const root = parse(
+      EpochRootRecord,
+      JSON.parse(decode(new Uint8Array(obj.body)))
+    );
+    if (
+      root.epoch !== E ||
+      root.epochId !== epochId ||
+      root.vaultId !== effectiveSt.vaultId
+    )
+      throw Error("当前纪元认证根身份不符");
+    await verifyRootAuthTag(authKey, root);
+  };
   const sameEpochPinned =
     !!pin &&
     (pin.epoch ?? 1) === E &&
@@ -1259,6 +1283,7 @@ export async function authenticateEpoch<T = undefined>(
       effectiveSt.crypto.keyCheck
     );
     await verifySegmentMacs(authKey, effectiveSt, E);
+    await verifySessionRoot(authKey);
     checkAbort(signal);
     await advancePin(state, effectiveSt);
     return {
@@ -1288,6 +1313,7 @@ export async function authenticateEpoch<T = undefined>(
           effectiveSt.crypto.keyCheck
         );
         await verifySegmentMacs(authKey, effectiveSt, E);
+        await verifySessionRoot(authKey);
         checkAbort(signal);
         const cb = args.onAuthenticated
           ? await args.onAuthenticated({
@@ -1343,6 +1369,7 @@ export async function authenticateEpoch<T = undefined>(
         effectiveSt.crypto.keyCheck
       );
       await verifySegmentMacs(authKey, effectiveSt, E, oldAk);
+      await verifySessionRoot(authKey);
       checkAbort(signal);
       const cb = args.onAuthenticated
         ? await args.onAuthenticated({

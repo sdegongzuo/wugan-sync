@@ -83,7 +83,7 @@ export function diskOrigin(
 ) {
   if (actual === target) return "target";
   if (!done && actual === before) return "before";
-  return "edited";
+  return done ? "edited" : "unknown";
 }
 
 export async function journalDisk(
@@ -136,6 +136,18 @@ export async function journalDisk(
                 done: false,
               },
             ];
+      if (op.kind === "rename") {
+        const source = state.files.get(op.from);
+        const blob = op.baseBlob ?? source?.blob;
+        if (blob && blob.plainSha256 === before) {
+          changes[1].blob = blob;
+          changes[1].mtimeMs = source?.mtimeMs ?? commit.createdAtMs;
+          changes[1].lastCommit = {
+            deviceId: commit.deviceId,
+            seq: commit.seq,
+          };
+        }
+      }
       if (op.kind === "put" && op.blob.plainSha256 === changes[0].target) {
         changes[0].blob = op.blob;
         changes[0].mtimeMs = op.mtimeMs;
@@ -143,16 +155,16 @@ export async function journalDisk(
       }
       for (const write of changes) {
         const previous = journal.writes.find((w) => w.path === write.path);
-        if (
-          previous &&
-          diskOrigin(
+        if (previous) {
+          const origin = diskOrigin(
             previous.before,
             previous.target,
             write.before,
             previous.done
-          ) === "edited"
-        )
-          throw Error("fresh 物化后存在新编辑，需三方对账");
+          );
+          if (origin === "edited" || origin === "unknown")
+            throw Error("fresh 物化后存在新编辑，需三方对账");
+        }
         journal.writes = journal.writes.filter((w) => w.path !== write.path);
         journal.writes.push(write);
       }

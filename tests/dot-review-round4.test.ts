@@ -264,8 +264,16 @@ async function runCrossEpochCleanAlignResume(
     confirmDeletes: true,
   });
   expect(jr3.status).toBe("completed");
-  expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(expectedSha);
+  expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(
+    userNewEdit ? shaB : expectedSha
+  );
   expect(decode((await v.disk.read("doc.md"))!.data)).toBe(expectedText);
+  if (userNewEdit)
+    expect(JSON.stringify(v.st.getConflicts())).toContain(
+      `"mode":"local-held"`
+    );
+  if (userNewEdit)
+    expect(JSON.stringify(v.st.getConflicts())).toContain(expectedSha);
   expect(await v.st.getMeta(EPOCH_SUPERSEDED_JOIN_BOX_META_KEY)).toBeTruthy();
   const admAfter = (
     await readAdmission(
@@ -279,8 +287,8 @@ async function runCrossEpochCleanAlignResume(
   );
   const newDev = await v.st.deviceId();
   if (userNewEdit) {
-    expect(admAfter.admittedSeq[newDev] ?? 0).toBeGreaterThanOrEqual(1);
-    expect(afterSum).toBeGreaterThan(beforeSum);
+    expect(admAfter.admittedSeq[newDev] ?? 0).toBe(0);
+    expect(afterSum).toBe(beforeSum);
   } else {
     expect(admAfter.admittedSeq[newDev] ?? 0).toBe(0);
     expect(afterSum).toBe(beforeSum);
@@ -336,7 +344,7 @@ describe("dot 第 4 轮复审：P0/P1 同步层真实链路", () => {
     await runCrossEpochCleanAlignResume("unchanged", false);
   }, 180_000);
 
-  it("P0-2 断电后用户真实新编辑跨 E3 join 保全新字节且不复活旧 A", async () => {
+  it("P0-2 断电后用户真实新编辑跨 E3 join 保全新字节为 held 且不覆盖远端 B", async () => {
     await runCrossEpochCleanAlignResume("newedit", true);
   }, 180_000);
 

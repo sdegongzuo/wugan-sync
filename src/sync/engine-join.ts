@@ -1746,19 +1746,38 @@ async function runEpochJoin(
         ? null
         : await freshJournal(state);
     const freshClean = new Map<string, string | null>();
+    const uncertainPaths = new Set<string>();
+    const sameFresh =
+      fresh &&
+      !sourceKnown &&
+      !oldOutbox.length &&
+      !crossEpochPlanIdx &&
+      fresh.vaultId === session.vaultId &&
+      fresh.epoch === session.epoch &&
+      fresh.epochId === session.epochId &&
+      fresh.rootRecordSha256 === session.rootRecordSha256 &&
+      pin?.vaultId === session.vaultId &&
+      pin.epoch === session.epoch &&
+      pin.epochId === session.epochId &&
+      pin.rootRecordSha256 === session.rootRecordSha256;
     for (const write of fresh?.writes ?? []) {
       if (
-        !fresh ||
-        !sourceKnown ||
-        fresh.vaultId !== source.vaultId ||
-        fresh.epoch !== source.epoch ||
-        fresh.epochId !== source.epochId ||
-        fresh.rootRecordSha256 !== source.rootRecordSha256
+        !sameFresh &&
+        (!fresh ||
+          !sourceKnown ||
+          fresh.vaultId !== source.vaultId ||
+          fresh.epoch !== source.epoch ||
+          fresh.epochId !== source.epochId ||
+          fresh.rootRecordSha256 !== source.rootRecordSha256)
       )
         throw new EpochJoinGateError("fresh 物化计划与本机来源不符");
       const current = await disk.read?.(write.path);
       const actual = current ? await sha256(current.data) : null;
       const origin = diskOrigin(write.before, write.target, actual, write.done);
+      if (origin === "unknown") {
+        uncertainPaths.add(write.path);
+        continue;
+      }
       if (origin !== "edited") freshClean.set(write.path, actual);
       if (origin === "before") continue;
       if (write.target === null) delete priorFiles[write.path];
@@ -2587,15 +2606,14 @@ async function runEpochJoin(
           continue;
         const rd = await disk.read?.(p);
         const curSha = rd ? await sha256(rd.data) : null;
-        if (
-          diskOrigin(
-            pi.expectedLocalSha256,
-            pi.planDiskSha256,
-            curSha,
-            false
-          ) === "before"
-        )
-          crossCleanExpected.set(p, curSha);
+        const origin = diskOrigin(
+          pi.expectedLocalSha256,
+          pi.planDiskSha256,
+          curSha,
+          false
+        );
+        if (origin === "unknown") uncertainPaths.add(p);
+        if (origin === "before") crossCleanExpected.set(p, curSha);
       }
     }
     const attachCapacityBytes = (p: string) => {
@@ -2612,6 +2630,35 @@ async function runEpochJoin(
     };
     for (const p of allPaths) {
       checkAbort(signal);
+      if (uncertainPaths.has(p)) {
+        const local = await disk.read?.(p);
+        const remoteRow = rRows[p];
+        const hash = local ? await sha256(local.data) : null;
+        if (hash !== (remoteRow?.blob.plainSha256 ?? null)) {
+          if (local && remoteRow) {
+            delete priorFiles[p];
+          } else {
+            retainedExtra.push({
+              path: p,
+              txId,
+              recordedAtMs: Date.now(),
+              sourceKind: "uncertain-materialization",
+              rawEntries: [
+                JSON.stringify({
+                  local: hash,
+                  remote: remoteRow?.blob ?? null,
+                }),
+              ],
+              ...(local
+                ? { inlineBytesBase64: encodeBytesBase64(local.data) }
+                : {}),
+              unrecovered: false,
+            });
+            deps.heldPathSet.add(p);
+            tx.heldConflictPaths.push(p);
+          }
+        }
+      }
       if (crossCleanExpected.has(p)) {
         const bR = rRows[p] ? { ...rRows[p] } : null;
         const expected = crossCleanExpected.get(p) ?? null;
@@ -2930,6 +2977,14 @@ async function archivedJoins(state: StateStore): Promise<ArchivedJoin[]> {
       throw new EpochJoinCorruptBoxError("旧 join 归档损坏或来源不符");
   }
   return archives;
+}
+
+export async function listArchivedJoins(state: StateStore) {
+  return (await archivedJoins(state)).map(({ marker, supersededAtMs }) => ({
+    txId: marker.txId,
+    epochId: marker.targetEpochId,
+    supersededAtMs,
+  }));
 }
 
 export async function readEpochJoinTx(args: {

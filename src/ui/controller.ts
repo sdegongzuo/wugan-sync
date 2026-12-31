@@ -114,6 +114,7 @@ import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
 import { composeDiagnostics } from "./diagnostics";
 import {
+  EpochArchiveModal,
   EpochCardDisplayModal,
   EpochCardImportModal,
   EpochCutoverWizardModal,
@@ -2870,6 +2871,10 @@ export class Controller implements Actions {
       },
     });
     modal.open();
+  }
+
+  openEpochArchive() {
+    new EpochArchiveModal(this.plugin.app, this.state).open();
   }
 
   openEpochJoin = () => {

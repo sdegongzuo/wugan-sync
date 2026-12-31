@@ -1,4 +1,4 @@
-import { type App, Modal, Notice, Setting } from "obsidian";
+import { type App, Modal, Notice, Platform, Setting } from "obsidian";
 import { parse } from "valibot";
 import {
   type EpochRecoveryCard,
@@ -15,6 +15,8 @@ import type { SyncEngine } from "../sync/engine";
 import {
   EpochJoinInProgressError,
   joinEpoch,
+  listArchivedJoins,
+  readEpochJoinTx,
   resumeEpochJoin,
 } from "../sync/engine-join";
 import {
@@ -835,6 +837,107 @@ export class EpochCutoverWizardModal extends Modal {
           });
         })
     );
+  }
+}
+
+export class EpochArchiveModal extends Modal {
+  constructor(
+    app: App,
+    private state: StateStore
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    this.setTitle("导出旧对账归档");
+    const el = this.contentEl;
+    el.createEl("p", {
+      text: "请保留对应纪元的旧密码和 Secret Key，直到确认独有保全材料已恢复。导出文件含明文笔记和附件（Base64），请安全保存。",
+    });
+    const status = el.createEl("p");
+    void listArchivedJoins(this.state)
+      .then((archives) => {
+        if (!archives.length) {
+          status.textContent = "本机没有旧对账归档";
+          return;
+        }
+        let archivedTxId = archives[0].txId;
+        let password = "";
+        let secretKeyEncoded = "";
+        new Setting(el).setName("旧对账事务").addDropdown((drop) => {
+          for (const item of archives)
+            drop.addOption(
+              item.txId,
+              `${item.epochId ?? "旧纪元"} · ${item.txId} · ${new Date(item.supersededAtMs).toLocaleString()}`
+            );
+          drop.setValue(archivedTxId).onChange((value) => {
+            archivedTxId = value;
+          });
+        });
+        new Setting(el).setName("旧密码").addText((t) => {
+          t.inputEl.type = "password";
+          t.onChange((value) => {
+            password = value;
+          });
+        });
+        new Setting(el).setName("旧 Secret Key").addText((t) => {
+          t.inputEl.type = "password";
+          t.onChange((value) => {
+            secretKeyEncoded = value;
+          });
+        });
+        new Setting(el).addButton((button) =>
+          button.setButtonText("解锁并导出 JSON").onClick(async () => {
+            button.setDisabled(true);
+            try {
+              const tx = await readEpochJoinTx({
+                state: this.state,
+                archivedTxId,
+                password,
+                secretKeyEncoded,
+              });
+              if (!tx) throw Error("归档不存在");
+              const files = Object.entries(tx.paths).flatMap(([path, entry]) =>
+                entry.plannedBytesInlineBase64 === undefined
+                  ? []
+                  : [{ path, bytesBase64: entry.plannedBytesInlineBase64 }]
+              );
+              const result = await exportText(
+                JSON.stringify({
+                  txId: tx.txId,
+                  epoch: tx.targetEpoch,
+                  epochId: tx.targetEpochId,
+                  files,
+                  retained: tx.retainedExtra,
+                  conflicts: tx.oldConflicts,
+                  baseInlineByPath: tx.baseInlineByPath,
+                }),
+                `wugan-archive-${tx.txId}.json`,
+                Platform.isMobile
+              );
+              status.textContent =
+                result === "cancelled"
+                  ? "已取消"
+                  : result === "manual"
+                    ? "导出失败"
+                    : result === "copied"
+                      ? "已复制到剪贴板"
+                      : "已导出，请确认保存位置";
+            } catch {
+              status.textContent = "无法解锁或导出，请检查对应纪元的凭据和归档";
+            } finally {
+              button.setDisabled(false);
+            }
+          })
+        );
+      })
+      .catch(() => {
+        status.textContent = "归档读取失败";
+      });
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 

@@ -33,6 +33,7 @@ import {
   commitKeyFor,
   rootRecordKeyFor,
 } from "../src/sync/epoch-ns";
+import { computeRootAuthTag } from "../src/sync/epoch-root";
 import {
   buildEpochRotateEntryV2,
   changeVaultPasswordV2,
@@ -390,7 +391,7 @@ describe("macV:2 key-wrap structure and rolling chain", () => {
   });
 });
 
-async function setupActivatedEpoch2() {
+async function setupActivatedEpoch2(legacyRoot = false) {
   const {
     remote,
     state,
@@ -410,17 +411,6 @@ async function setupActivatedEpoch2() {
   const masterE = random(32);
   const stBefore = await mustSt(remote);
   const rootRecordKey = rootRecordKeyFor(newEpochId);
-  const rootBytes = utf8(
-    JSON.stringify({ epoch: 2, epochId: newEpochId, v: 1 })
-  );
-  await remote.put(
-    rootRecordKey,
-    rootBytes.buffer as ArrayBuffer,
-    "application/json",
-    { createOnly: true }
-  );
-  const rootRecordSha256 = await sha256(rootBytes);
-
   const newCrypto = await buildKeyWrapV2({
     password: "pw-new",
     secretKeyRaw: skE,
@@ -435,6 +425,47 @@ async function setupActivatedEpoch2() {
     recoveryVersion: 1,
   });
   const newAuthKey = await deriveV2AuthKey(masterE);
+  const rootWithoutTag = {
+    formatVersion: 2 as const,
+    vaultId: stBefore.vaultId,
+    epoch: 2,
+    epochId: newEpochId,
+    rotationId,
+    genesisSha256: stBefore.genesisSha256,
+    fromEpoch: 1,
+    fromEpochId: stBefore.epochId ?? null,
+    sourceWrapKeyVersion: stBefore.keyVersion,
+    sourceWrapLogSha256: "0".repeat(64),
+    sourceFreeze: {
+      offset: 1,
+      lineSha256: "0".repeat(64),
+      commitHashesSha256: "0".repeat(64),
+    },
+    frozenFrontier: {},
+    snapshotKey: `wugan/e/${newEpochId}/snapshot.json`,
+    snapshotSha256: "0".repeat(64),
+    initialCommitKey: `wugan/e/${newEpochId}/commit/x`,
+    initialCommitSha256: "0".repeat(64),
+    filesManifestSha256: "0".repeat(64),
+    fileCount: 0,
+    createdAtMs: Date.now(),
+    createdByDeviceId: "dev-root",
+  };
+  const rootBytes = legacyRoot
+    ? utf8(JSON.stringify({ v: 1, epoch: 2, epochId: newEpochId }))
+    : utf8(
+        JSON.stringify({
+          ...rootWithoutTag,
+          authTag: await computeRootAuthTag(newAuthKey, rootWithoutTag),
+        })
+      );
+  await remote.put(
+    rootRecordKey,
+    rootBytes.buffer as ArrayBuffer,
+    "application/json",
+    { createOnly: true }
+  );
+  const rootRecordSha256 = await sha256(rootBytes);
   const entry = await buildEpochRotateEntryV2({
     st: stBefore,
     newCrypto,
@@ -577,6 +608,27 @@ describe("authenticateEpoch and activation binding", () => {
       secretKeyText: env.skEText,
     });
     expect(again.session.epochId).toBe(env.newEpochId);
+  });
+
+  it("会话认证入口拒绝旧格式根，即使本机已记录 appliedRootSha256", async () => {
+    const env = await setupActivatedEpoch2(true);
+    const st = await StateStore.open(`legacy-root-${crypto.randomUUID()}`);
+    await st.commit({
+      vaultId: env.sessionA.vaultId,
+      metaPut: { appliedRootSha256: env.rootRecordSha256 },
+    });
+    await expect(
+      unlockVaultV2({
+        remote: env.remote,
+        state: st,
+        password: "pw-new",
+        secretKeyText: env.skEText,
+        recoveryCard: JSON.stringify(env.card),
+      })
+    ).rejects.toThrow();
+    expect(await st.getMeta("appliedRootSha256")).toBe(env.rootRecordSha256);
+    expect((await st.getV2VaultPin())?.epoch ?? 1).toBe(1);
+    await st.close();
   });
 
   it("伪造 epoch-rotate 尾行（有合法 prevMac 与自签 mac 但无 commit-intent）不使旧纪元停服或切换", async () => {
