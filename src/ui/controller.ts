@@ -1,5 +1,10 @@
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
+import {
+  type DiagnosticEvent,
+  DiagnosticLog,
+  exportDiagnosticSummary,
+} from "../core/diagnostics";
 import { normalizeSyncPath } from "../core/path";
 import type { ConflictEntry } from "../core/schema";
 import { EpochRecoveryCard as EpochRecoveryCardSchema } from "../core/schema-v2";
@@ -12,7 +17,7 @@ import {
   V2PinConcurrentUpdateError,
 } from "../local/state-store";
 import { VaultAdapter } from "../local/vault-adapter";
-import { S3Store } from "../remote/s3-store";
+import { S3Store, type Transport } from "../remote/s3-store";
 import {
   type BucketVersioning,
   checkAbort,
@@ -31,7 +36,11 @@ import {
   resolveConflict,
   resolveConflictWithRemote,
 } from "../sync/conflicts";
-import { inspectTarget } from "../sync/connectivity";
+import {
+  captureDateHeader,
+  inspectTarget,
+  probeTarget,
+} from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
 import {
   type DeviceInfo,
@@ -265,6 +274,7 @@ export class Controller implements Actions {
   private issue?: ClassifiedError;
   private lastSync?: { atMs: number; pushed: number; pulled: number };
   private log = new ActivityLog();
+  private diagLog = new DiagnosticLog();
   private logPersist: Promise<void> = Promise.resolve();
   private deduper = new NoticeDeduper(60_000);
   private devices = new Map<string, DeviceInfo>();
@@ -309,6 +319,36 @@ export class Controller implements Actions {
     this.persistLog();
     this.notifyStatus();
   }
+  private persistDiagnostics() {
+    const snapshot = this.diagLog.snapshot();
+    this.logPersist = this.logPersist
+      .then(() => {
+        if (this.disposed) return;
+        return this.state.setDiagnosticLog(snapshot);
+      })
+      .catch(() => undefined);
+  }
+  private recordDiagnostic(
+    entry: Omit<DiagnosticEvent, "atMs" | "platform" | "provider"> & {
+      provider?: DiagnosticEvent["provider"];
+    }
+  ) {
+    this.diagLog.add({
+      ...entry,
+      platform: this.desktop ? "desktop" : "mobile",
+      provider: entry.provider ?? this.settings.provider,
+    });
+    this.persistDiagnostics();
+  }
+  exportDiagnostics = () =>
+    JSON.stringify(
+      exportDiagnosticSummary(this.diagLog.snapshot(), {
+        platform: this.desktop ? "desktop" : "mobile",
+        provider: this.settings.provider,
+      }),
+      null,
+      2
+    );
   subscribeStatus(listener: () => void) {
     this.statusListeners.add(listener);
     return () => {
@@ -396,6 +436,10 @@ export class Controller implements Actions {
       if (savedLog.length) this.log.load(savedLog);
     } catch {}
     try {
+      const savedDiag = await this.state.getDiagnosticLog();
+      if (savedDiag.length) this.diagLog.load(savedDiag);
+    } catch {}
+    try {
       this.lastSync = await this.state.getLastSync();
     } catch {}
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
@@ -425,10 +469,16 @@ export class Controller implements Actions {
       } else void this.restore().catch((e) => this.failed(e));
     });
   }
-  private store(settings = this.settings, credentials = this.credentials) {
+  private store(
+    settings = this.settings,
+    credentials = this.credentials,
+    transport?: Transport
+  ) {
+    const send: Transport = transport ?? ((req) => requestUrl(req));
     if (settings.provider === "webdav")
-      return new WebDavStore({ ...settings, ...credentials }, (req) =>
-        requestUrl(req)
+      return new WebDavStore(
+        { ...settings, ...credentials, mobile: Platform.isMobile },
+        send
       );
     return new S3Store(
       {
@@ -437,7 +487,7 @@ export class Controller implements Actions {
         ...credentials,
         mobile: Platform.isMobile,
       },
-      (req) => requestUrl(req)
+      send
     );
   }
   private async restore() {
@@ -610,11 +660,26 @@ export class Controller implements Actions {
           engine
         );
         await this.disk.refreshHidden();
+        const startedAt = Date.now();
         const summary = await cycle.run(signal, (p) => {
           this.syncingText = syncingLabel(p);
           this.renderStatus();
           progress(p);
         });
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        this.recordDiagnostic({
+          kind: "sync-ok",
+          durationMs,
+          pushed: summary.pushed,
+          pulled: summary.pulled,
+          mergedCount: summary.merged.length,
+          conflictCount: summary.conflicts.length,
+        });
+        if (summary.conflicts.length)
+          this.recordDiagnostic({
+            kind: "conflict",
+            conflictCount: summary.conflicts.length,
+          });
         this.syncingText = undefined;
         this.waiting = false;
         this.issue = undefined;
@@ -890,6 +955,17 @@ export class Controller implements Actions {
       return;
     }
     this.issue = c;
+    const rawStatus = (e as { status?: unknown } | null)?.status;
+    this.recordDiagnostic({
+      kind: "sync-fail",
+      errorCode: c.code,
+      ...(typeof rawStatus === "number" &&
+      Number.isInteger(rawStatus) &&
+      rawStatus >= 100 &&
+      rawStatus <= 599
+        ? { httpStatus: rawStatus }
+        : {}),
+    });
     this.recordLog({
       level: c.kind === "offline" || c.kind === "busy" ? "warn" : "error",
       summary: c.userMessage,
@@ -1580,15 +1656,40 @@ export class Controller implements Actions {
     }
   }
   async testConnection(settings: Settings, credentials: Credentials) {
-    const remote = this.store(settings, credentials);
+    let serverDateMs: number | undefined;
+    const remote = this.store(settings, credentials, async (req) => {
+      const response = await requestUrl(req);
+      const dateHeader = captureDateHeader(response.headers);
+      if (dateHeader) {
+        const parsed = Date.parse(dateHeader);
+        if (Number.isFinite(parsed)) serverDateMs = parsed;
+      }
+      return response;
+    });
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 15_000);
     try {
-      const state = await inspectTarget(remote, controller.signal);
-      const versioning =
-        remote instanceof S3Store
-          ? await remote.bucketVersioning(controller.signal)
-          : undefined;
+      const report = await probeTarget(remote, {
+        signal: controller.signal,
+        serverDateMs,
+      });
+      this.recordDiagnostic({
+        kind: "probe",
+        provider: settings.provider,
+        remoteState: report.target,
+        ...(report.versioning !== undefined
+          ? { versioning: report.versioning }
+          : {}),
+        ...(report.clockSkewMs !== undefined
+          ? { clockSkewMs: report.clockSkewMs }
+          : {}),
+      });
+      const state = report.target;
+      const versioning = report.versioning;
+      const skewNotice =
+        report.clockSkewWarning && report.clockSkewMs !== undefined
+          ? ` 本机时间与服务器偏差约 ${Math.round(Math.abs(report.clockSkewMs) / 60_000)} 分钟，建议校准系统时间。`
+          : "";
       const versionNotice =
         versioning === "unknown"
           ? " 未能核实 OSS 版本控制状态，请在控制台核实。"
@@ -1596,37 +1697,54 @@ export class Controller implements Actions {
       if (versioning === "enabled" || versioning === "suspended")
         return {
           ok: false,
-          message: `已连接到 OSS，但桶的版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，防覆盖保护无效。请先备份并核实现有仓库，勿直接切换到空桶。`,
+          message: `已连接到 OSS，但桶的版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，防覆盖保护无效。请先备份并核实现有仓库，勿直接切换到空桶。${skewNotice}`,
         };
       if (state === "existing")
         return {
           ok: true,
-          message: `连接成功：已找到现有仓库，输入同步口令即可解锁${versionNotice}`,
+          message: `连接成功：已找到现有仓库，输入同步口令即可解锁${versionNotice}${skewNotice}`,
         };
       if (state === "unrelated")
         return {
           ok: false,
-          message:
-            "远端前缀下已有无关对象但缺少仓库文件，请更换前缀或清空后重试",
+          message: `远端前缀下已有无关对象但缺少仓库文件，请更换前缀或清空后重试${skewNotice}`,
         };
       if (versioning === "unknown")
         return {
           ok: false,
-          message:
-            "已连接到 OSS，但未能核实桶版本控制状态，无法确认防覆盖保护有效。首次创建仓库需要 oss:GetBucketVersioning 权限，或在 OSS 控制台确认版本控制未开启后重试",
+          message: `已连接到 OSS，但未能核实桶版本控制状态，无法确认防覆盖保护有效。首次创建仓库需要 oss:GetBucketVersioning 权限，或在 OSS 控制台确认版本控制未开启后重试${skewNotice}`,
         };
       return {
         ok: true,
         message:
           "连接成功：远端为空，首次解锁将创建新仓库（需后端支持条件创建 If-None-Match / x-oss-forbid-overwrite）" +
-          versionNotice,
+          versionNotice +
+          skewNotice,
       };
     } catch (err) {
-      if (controller.signal.aborted)
+      if (controller.signal.aborted) {
+        this.recordDiagnostic({
+          kind: "probe",
+          provider: settings.provider,
+          errorCode: "timeout",
+        });
         return {
           ok: false,
           message: "连接测试超时（15 秒），请检查网络或服务地址",
         };
+      }
+      const rawStatus = (err as { status?: unknown } | null)?.status;
+      this.recordDiagnostic({
+        kind: "probe",
+        provider: settings.provider,
+        errorCode: classifyError(err).code,
+        ...(typeof rawStatus === "number" &&
+        Number.isInteger(rawStatus) &&
+        rawStatus >= 100 &&
+        rawStatus <= 599
+          ? { httpStatus: rawStatus }
+          : {}),
+      });
       return { ok: false, message: connectionError(err) };
     } finally {
       window.clearTimeout(timer);
@@ -1940,6 +2058,7 @@ export class Controller implements Actions {
       await this.plugin.saveData(this.settings);
       await this.disk.load();
       this.log.clear();
+      this.diagLog.clear();
       this.devices.clear();
       this.lastSync = undefined;
       this.lastProfileAt = 0;

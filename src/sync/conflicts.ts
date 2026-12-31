@@ -28,6 +28,34 @@ export interface LoadedConflict {
   currentText?: string;
   otherText?: string;
   isText: boolean;
+  canConcat: boolean;
+}
+
+const structuredTextExts = [
+  ".json",
+  ".canvas",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".xml",
+  ".svg",
+  ".base",
+];
+export function isStructuredTextPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return structuredTextExts.some((ext) => lower.endsWith(ext));
+}
+export function canConcatConflict(
+  loaded: Pick<LoadedConflict, "isText" | "currentText" | "otherText"> & {
+    entry: Pick<ConflictEntry, "path">;
+  }
+): boolean {
+  return (
+    loaded.isText &&
+    loaded.currentText !== undefined &&
+    loaded.otherText !== undefined &&
+    !isStructuredTextPath(loaded.entry.path)
+  );
 }
 
 export interface RemoteOverwritePlan {
@@ -237,6 +265,7 @@ export async function loadConflict(
     currentText,
     otherText,
     isText,
+    canConcat: isText && !isStructuredTextPath(entry.path),
   };
 }
 function numbered(path: string, n: number) {
@@ -519,6 +548,10 @@ export async function resolveConflict(
       loaded.otherText === undefined
     )
       throw new Error("二进制文件不支持拼接合并");
+    if (isStructuredTextPath(entry.path))
+      throw new Error(
+        "结构化文件不支持上下拼接，请保留单版、另存副本或手动编辑"
+      );
     const first = loaded.currentText.replace(/\n+$/, "");
     const second = loaded.otherText.replace(/^\n+/, "");
     nextBytes = utf8(

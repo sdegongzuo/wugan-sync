@@ -324,6 +324,7 @@ async function publishChunk(
   const blobs: OutboxEntry["blobs"] = [];
   const ops: Op[] = [];
   const sources: Bytes[] = [];
+  const verifiedHashes: (string | undefined)[] = [];
   const live = new Map<string, { blob: BlobRef } | null>();
   const current = (path: string) =>
     live.has(path) ? live.get(path) : (state.files.get(path) ?? null);
@@ -342,10 +343,12 @@ async function publishChunk(
       if (!source) throw new Error("Missing source");
       if (disk.exceedsLimit?.(source.length, path) === true)
         throw new Error("File exceeds local size limit");
-      const draft = await createFileDraft(source);
+      const knownHash = change.data ? change.expectedHash : undefined;
+      const draft = await createFileDraft(source, knownHash);
       if (change.expectedHash && draft.plainSha256 !== change.expectedHash)
         throw new Error("Local file changed");
       sources.push(source);
+      verifiedHashes.push(draft.plainSha256);
       blobs.push({
         ...draft,
         path,
@@ -448,7 +451,7 @@ async function publishChunk(
   }
   await state.commit({ outbox: [row] });
   if (retirementFailure) throw retirementFailure;
-  return advance(engine, row, { sources }, signal, onFileDone);
+  return advance(engine, row, { sources, verifiedHashes }, signal, onFileDone);
 }
 export async function publish(
   engine: SyncEngine,
@@ -845,7 +848,11 @@ async function isRowAdmitted(
 async function advance(
   engine: SyncEngine,
   row: OutboxEntry,
-  input: { sources?: Bytes[]; mtimeMs?: number },
+  input: {
+    sources?: Bytes[];
+    verifiedHashes?: (string | undefined)[];
+    mtimeMs?: number;
+  },
   signal?: AbortSignal,
   onFileDone?: () => void
 ) {
@@ -950,7 +957,8 @@ async function advance(
           await checkpoint;
         },
         engine.chunkWidth,
-        engine.session.epochId
+        engine.session.epochId,
+        input.verifiedHashes?.[b]
       );
       refs[b] = blob;
       onFileDone?.();

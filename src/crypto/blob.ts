@@ -7,10 +7,13 @@ import { base64, from64, type Keys } from "./keys";
 
 export type StoredObject = { blobId: string; bytes: Bytes };
 export type FileDraft = { fileSeedBase64: string; plainSha256: string };
-export async function createFileDraft(data: Bytes): Promise<FileDraft> {
+export async function createFileDraft(
+  data: Bytes,
+  knownPlainSha256?: string
+): Promise<FileDraft> {
   return {
     fileSeedBase64: base64(random(16)),
-    plainSha256: await sha256(data),
+    plainSha256: knownPlainSha256 ?? (await sha256(data)),
   };
 }
 
@@ -21,14 +24,15 @@ export async function packFile(
   draft: FileDraft,
   emit: (obj: StoredObject) => Promise<void>,
   width: 2 | 4 = 4,
-  epochId?: string
+  epochId?: string,
+  verifiedPlainSha256?: string
 ): Promise<BlobRef> {
   const aid = epochId ? aadVaultId(id, epochId) : id;
   const data = source;
   const plainSize = data.length;
   const { fileSeedBase64, plainSha256: expected } = draft;
   const seed = from64(fileSeedBase64);
-  const plainSha256 = await sha256(data);
+  const plainSha256 = verifiedPlainSha256 ?? (await sha256(data));
   if (base64(seed) !== fileSeedBase64 || plainSha256 !== expected)
     throw new Error("Stale file draft");
   async function store(bytes: Bytes) {

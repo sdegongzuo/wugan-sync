@@ -117,7 +117,7 @@ export async function applyCommit(
       const fold = name.toLowerCase();
       if (
         !state.files.has(name) &&
-        ![...state.files.values()].some((row) => row.foldPath === fold) &&
+        !state.findByFoldPath(fold) &&
         !(await disk.read?.(name))
       )
         return name;
@@ -474,11 +474,7 @@ export async function applyCommit(
       }
       const incoming = prefetched.get(op) ?? (await load(op.blob));
       checkAbort(signal);
-      const collision =
-        !prior &&
-        [...state.files.values()].find(
-          (row) => row.foldPath === path.toLowerCase()
-        );
+      const collision = !prior && state.findByFoldPath(path);
       if (collision) {
         const decision = caseCollision(
           {

@@ -6,6 +6,14 @@ import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { renameSteps } from "../sync/conflict-resolver";
 import type { Disk } from "../sync/engine";
 
+export function toArrayBuffer(bytes: Bytes): ArrayBuffer {
+  return bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+    ? bytes.buffer
+    : bytes.slice().buffer;
+}
+
 function statSize(file: TAbstractFile) {
   if (!("stat" in file)) return undefined;
   const size = (file as TFile).stat?.size;
@@ -808,7 +816,7 @@ export class VaultAdapter implements Disk {
     }
     if (!content) throw new Error("Missing content");
     const options = { mtime: op.mtimeMs };
-    if (!file) await vault.createBinary(path, content.slice().buffer, options);
+    if (!file) await vault.createBinary(path, toArrayBuffer(content), options);
     else if (path.toLowerCase().endsWith(".md") && current) {
       const before = decode(current.data);
       const next = decode(content);
@@ -821,6 +829,6 @@ export class VaultAdapter implements Disk {
         },
         options
       );
-    } else await vault.modifyBinary(file, content.slice().buffer, options);
+    } else await vault.modifyBinary(file, toArrayBuffer(content), options);
   }
 }

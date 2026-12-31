@@ -348,6 +348,8 @@ export class Cycle {
           overlay.set(to, { plainSha256: hash, mtimeMs: current.mtimeMs });
         }
       }
+      const maxBufferedBytes = 16 * 1024 * 1024;
+      let bufferedBytes = 0;
       for (const path of dirty) {
         checkAbort(signal);
         if (held.has(path) || skipped.has(path) || disk.ignored?.(path))
@@ -374,8 +376,12 @@ export class Cycle {
           const next = await sha256(actual.data);
           if (!has || next !== hash) {
             if (!has) createdPaths.add(path);
+            const bufferData =
+              bufferedBytes + actual.data.length <= maxBufferedBytes;
+            if (bufferData) bufferedBytes += actual.data.length;
             changes.push({
               path,
+              ...(bufferData ? { data: actual.data } : {}),
               expectedHash: next,
               size: actual.data.length,
               mtimeMs: actual.mtimeMs,

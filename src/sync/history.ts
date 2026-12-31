@@ -38,8 +38,7 @@ type TimelineEvent = HistoryVersion & {
   order: number;
   restorable: boolean;
 };
-const commitPattern =
-  /^wugan\/commits\/([a-zA-Z0-9_-]+)\/(\d{12})\.json\.gz\.enc$/;
+const relativeCommitPattern = /^([a-zA-Z0-9_-]+)\/(\d{12})\.json\.gz\.enc$/;
 const batchSize = 8;
 const indexCaches = new WeakMap<
   SyncEngine,
@@ -51,14 +50,13 @@ function stamp(ms: number) {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 async function loadIndexedCommits(engine: SyncEngine, signal?: AbortSignal) {
-  const list = await engine.remote.list(
-    commitsRootFor(engine.session.epochId),
-    { signal }
-  );
+  const root = commitsRootFor(engine.session.epochId);
+  const list = await engine.remote.list(root, { signal });
   const items: { deviceId: string; seq: number; key: string; etag: string }[] =
     [];
   for (const obj of list) {
-    const match = commitPattern.exec(obj.key);
+    if (!obj.key.startsWith(root)) continue;
+    const match = relativeCommitPattern.exec(obj.key.slice(root.length));
     if (!match) continue;
     items.push({
       deviceId: match[1],
@@ -385,10 +383,8 @@ export function readVersion(
   );
 }
 async function taken(engine: SyncEngine, name: string) {
-  const fold = name.toLowerCase();
   if (engine.state.files.has(name)) return true;
-  for (const row of engine.state.files.values())
-    if (row.foldPath === fold) return true;
+  if (engine.state.findByFoldPath(name)) return true;
   try {
     return !!(await engine.disk.read?.(name));
   } catch {

@@ -379,3 +379,48 @@ button.wugan-log-change-path:hover {
   font-weight: 600;
   padding: 6px 0;
 }
+.wugan-qr-warning {
+  color: var(--text-warning);
+  font-size: var(--font-ui-small);
+}
+.wugan-qr-container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 12px;
+  margin: 12px auto;
+  max-width: min(320px, 100%);
+  border: 1px solid var(--background-modifier-border);
+}
+.wugan-qr-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.wugan-qr-meta,
+.wugan-qr-status {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  word-break: break-word;
+}
+.wugan-qr-video {
+  display: block;
+  width: 100%;
+  max-width: 360px;
+  max-height: 280px;
+  margin: 8px auto;
+  border-radius: 8px;
+  background: #000000;
+  object-fit: cover;
+}
+.wugan-qr-paste {
+  margin: 8px 0 12px;
+}
+.wugan-qr-paste > summary {
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  padding: 4px 0;
+}

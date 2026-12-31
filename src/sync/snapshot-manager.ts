@@ -295,7 +295,7 @@ export async function catchup(
     Snapshot,
     "createdAtMs" | "deviceId" | "contentHash" | "seen" | "guard"
   >;
-  const valid: { choice: Choice; obj: RemoteObject }[] = [];
+  const valid: { choice: Choice; obj: RemoteObject; snapshot: Snapshot }[] = [];
   for (const obj of candidates) {
     checkAbort(signal);
     try {
@@ -320,6 +320,7 @@ export async function catchup(
           guard: snapshot.guard,
         },
         obj,
+        snapshot,
       });
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -338,7 +339,7 @@ export async function catchup(
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return [];
   }
-  const picked = await loadSnapshot(e, best.obj, signal);
+  const picked = best.snapshot;
   const target = new Map(picked.files.map((f) => [f.path, f]));
   if (e.bulkGuard) {
     const deletions: { kind: "delete"; path: string }[] = [];

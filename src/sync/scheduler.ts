@@ -70,6 +70,7 @@ export class Scheduler {
   private taskQueue: Promise<void> = Promise.resolve();
   private replay = false;
   private replayHooks?: RunHooks;
+  private replayWaiters: Array<() => void> = [];
   constructor(
     private appId: string,
     private state: StateStore,
@@ -260,15 +261,40 @@ export class Scheduler {
       () => undefined
     );
     return queued.finally(() => {
-      if (this.stopped) return;
+      if (this.stopped) {
+        this.replay = false;
+        this.replayHooks = undefined;
+        this.finishReplayWaiters();
+        return;
+      }
       if (this.pending && !this.hidden) this.schedule(400);
       else this.idle();
-      if (this.replay) {
-        this.replay = false;
-        const next = this.replayHooks;
-        this.replayHooks = undefined;
-        void this.now(next);
-      }
+      if (this.replay) void this.dispatchReplay();
+    });
+  }
+  private finishReplayWaiters() {
+    const waiters = this.replayWaiters;
+    this.replayWaiters = [];
+    for (const done of waiters) done();
+  }
+  private dispatchReplay(): Promise<void> {
+    if (this.stopped) {
+      this.replay = false;
+      this.replayHooks = undefined;
+      this.finishReplayWaiters();
+      return Promise.resolve();
+    }
+    if (!this.replay) {
+      this.finishReplayWaiters();
+      return Promise.resolve();
+    }
+    this.replay = false;
+    const next = this.replayHooks;
+    this.replayHooks = undefined;
+    const waiters = this.replayWaiters;
+    this.replayWaiters = [];
+    return this.now(next).finally(() => {
+      for (const done of waiters) done();
     });
   }
   now(hooks?: RunHooks): Promise<void> {
@@ -278,7 +304,9 @@ export class Scheduler {
     if (this.running) {
       this.replay = true;
       if (hooks) this.replayHooks = hooks;
-      return this.running;
+      return new Promise<void>((resolve) => {
+        this.replayWaiters.push(resolve);
+      });
     }
     this.clear();
     const hadEdits = this.pending;
@@ -290,7 +318,7 @@ export class Scheduler {
     this.last = Date.now();
     const controller = new AbortController();
     this.controller = controller;
-    this.running = withLock(this.appId, this.state, controller, (signal) =>
+    const run = withLock(this.appId, this.state, controller, (signal) =>
       this.run(signal, (progress) => hooks?.onProgress?.(progress))
     )
       .then((result) => hooks?.onSuccess?.(result))
@@ -307,23 +335,24 @@ export class Scheduler {
         }
       })
       .finally(() => {
-        this.running = undefined;
-        this.controller = undefined;
-        if (this.replay) {
-          this.replay = false;
-          const next = this.replayHooks;
-          this.replayHooks = undefined;
-          return this.now(next);
+        if (this.running === run) {
+          this.running = undefined;
+          this.controller = undefined;
         }
+        if (this.replay) return this.dispatchReplay();
         if (!this.pending) {
           this.idle();
           if (!this.focused) this.backoff = Math.min(2, this.backoff + 1);
         }
       });
-    return this.running;
+    this.running = run;
+    return run;
   }
   stop() {
     this.stopped = true;
+    this.replay = false;
+    this.replayHooks = undefined;
+    this.finishReplayWaiters();
     this.clear();
     this.controller?.abort();
     for (const remove of this.cleanup) remove();

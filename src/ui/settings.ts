@@ -39,6 +39,7 @@ import {
   ProgressNotice,
 } from "./messages";
 import { OSS_ENVIRONMENT_HINT } from "./oss-gate";
+import { QrPairExportModal, QrPairImportModal } from "./qr-pairing-modal";
 import { ConfirmOverwriteModal } from "./status-modal";
 
 export type { Credentials } from "./credentials";
@@ -468,6 +469,7 @@ export interface Actions {
   applyScope: (settings: Settings) => Promise<void>;
   clearIsolationBlock: () => Promise<void>;
   resetLocalIndex: () => Promise<void>;
+  exportDiagnostics?: () => string;
   unbindRemote: () => Promise<void>;
   desktop: boolean;
   statusSummary: () => string;
@@ -736,23 +738,35 @@ export class SettingsTab extends PluginSettingTab {
   private openEnable() {
     this.promptEnable();
   }
+  private applyImportedBundle(bundle: ConfigBundle) {
+    this.draft = {
+      ...scopePrefs(this.actions.settings),
+      confirmIncomingDeletes: this.actions.settings.confirmIncomingDeletes,
+      ...bundle.settings,
+    };
+    this.credentials = bundle.credentials;
+    this.refs = { ...this.fixedRefs };
+    this.syncSecrets();
+    this.refresh();
+    new Notice("已导入配置，请输入同步口令解锁并开始同步");
+    window.setTimeout(() => this.openEnable(), 0);
+  }
   private exportConfig() {
     const text = exportConfig(this.draft, this.resolvedCredentials());
     new ExportConfigModal(this.app, text).open();
   }
   private importConfig() {
     new ImportConfigModal(this.app, (bundle) => {
-      this.draft = {
-        ...scopePrefs(this.actions.settings),
-        confirmIncomingDeletes: this.actions.settings.confirmIncomingDeletes,
-        ...bundle.settings,
-      };
-      this.credentials = bundle.credentials;
-      this.refs = { ...this.fixedRefs };
-      this.syncSecrets();
-      this.refresh();
-      new Notice("已导入配置，请输入同步口令解锁并开始同步");
-      window.setTimeout(() => this.openEnable(), 0);
+      this.applyImportedBundle(bundle);
+    }).open();
+  }
+  private exportQrPairing() {
+    const text = exportConfig(this.draft, this.resolvedCredentials());
+    new QrPairExportModal(this.app, text).open();
+  }
+  private importQrPairing() {
+    new QrPairImportModal(this.app, (bundle) => {
+      this.applyImportedBundle(bundle);
     }).open();
   }
   private async lockNow() {
@@ -1101,7 +1115,7 @@ export class SettingsTab extends PluginSettingTab {
     ];
     items.push({
       name: "配置迁移",
-      desc: "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。包含同步范围规则，不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。",
+      desc: "桌面端与手机端均支持导出/导入加密配置，以及生成/扫描加密配对二维码自由配对。包含同步范围规则，不含同步口令、2SKD Secret Key 与本地密钥。",
       render: (setting) => {
         setting
           .addButton((b) =>
@@ -1109,6 +1123,16 @@ export class SettingsTab extends PluginSettingTab {
           )
           .addButton((b) =>
             b.setButtonText("导入配置").onClick(() => this.importConfig())
+          )
+          .addButton((b) =>
+            b
+              .setButtonText("生成配对二维码")
+              .onClick(() => this.exportQrPairing())
+          )
+          .addButton((b) =>
+            b
+              .setButtonText("扫码导入配对")
+              .onClick(() => this.importQrPairing())
           );
       },
     });
@@ -1423,7 +1447,7 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(el)
       .setName("配置迁移")
       .setDesc(
-        "导出默认要求设置加密口令生成加密配置（也可下载 JSON 文件）；明文导出需折叠展开并二次确认。包含同步范围规则，不含同步口令与本地密钥。新设备导入后输入同步口令即可开始同步。"
+        "桌面端与手机端均支持导出/导入加密配置，以及生成/扫描加密配对二维码自由配对。包含同步范围规则，不含同步口令、2SKD Secret Key 与本地密钥。"
       )
       .addButton((b) =>
         b.setButtonText("导出配置").onClick(() => {
@@ -1433,6 +1457,16 @@ export class SettingsTab extends PluginSettingTab {
       .addButton((b) =>
         b.setButtonText("导入配置").onClick(() => {
           this.importConfig();
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText("生成配对二维码").onClick(() => {
+          this.exportQrPairing();
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText("扫码导入配对").onClick(() => {
+          this.importQrPairing();
         })
       );
     if (a.desktop)
@@ -1483,5 +1517,22 @@ export class SettingsTab extends PluginSettingTab {
       "确认解绑当前远端仓库？将清除本机保存的仓库标识、加密子密钥和已存云存储凭据并停止同步；本地笔记与云端数据不会删除。若存在未解决冲突或未完成的恢复事务，本操作会被拒绝以保护仅存于冲突记录中的版本。",
       this.actions.unbindRemote
     );
+    if (this.actions.exportDiagnostics) {
+      const exportDiag = this.actions.exportDiagnostics;
+      const diagBtn = details.createEl("button", {
+        text: "复制匿名诊断摘要",
+      });
+      diagBtn.addEventListener("click", () => {
+        void (async () => {
+          const text = exportDiag();
+          const copied = await copyToClipboard(text);
+          new Notice(
+            copied
+              ? "已复制匿名诊断摘要（不含文件名、路径、路径哈希、凭据与服务地址）"
+              : "剪贴板不可用，请检查权限后重试"
+          );
+        })();
+      });
+    }
   }
 }
