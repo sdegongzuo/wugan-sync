@@ -3,8 +3,10 @@ import {
   compactActivityChanges,
   type SyncActivityChange,
 } from "../core/activity";
+import { cloneAttachmentState } from "../core/attachments";
 import { runBatch } from "../core/concurrency";
 import { normalizeSyncPath } from "../core/path";
+import { SpeedMeter, type SyncProgress } from "../core/progress";
 import {
   type BlobRef,
   type Commit,
@@ -31,7 +33,11 @@ import {
   isAdmissionActive,
   readAdmission,
 } from "./admission-io";
-import { applyCommit, type PullReport } from "./apply";
+import {
+  applyCommit,
+  type PullProgressTracker,
+  type PullReport,
+} from "./apply";
 import {
   type BulkGuard,
   confirmInboundDeletes,
@@ -79,6 +85,7 @@ import { hasV2Genesis, verifyV2WithCachedKeys } from "./vault-v2";
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
+  evictLocal?(path: string, expectedSha256: string): Promise<boolean>;
   ignored?(path: string): boolean;
   exceedsLimit?(size: number, path?: string): boolean;
   size?(path: string): Promise<number | null> | number | null;
@@ -231,7 +238,12 @@ export class SyncEngine {
       return publish(this, op, signal);
     });
   }
-  applyBatch(changes: Change[], signal?: AbortSignal, onFileDone?: () => void) {
+  applyBatch(
+    changes: Change[],
+    signal?: AbortSignal,
+    onFileDone?: () => void,
+    onProgress?: (progress: SyncProgress) => void
+  ) {
     return this.exclusive(async () => {
       this.assertWritable();
       await assertEpochReadyForSession(this.state, this.session, {
@@ -241,7 +253,7 @@ export class SyncEngine {
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
-      return publishMany(this, approved, signal, false, onFileDone);
+      return publishMany(this, approved, signal, false, onFileDone, onProgress);
     });
   }
   recover(signal?: AbortSignal, resolutionRecovery = false) {
@@ -301,6 +313,7 @@ export class SyncEngine {
         .filter((entry) => entry.mode === "local-held")
         .map((entry) => entry.path)
     );
+    const attachmentState = await state.getAttachmentState();
     const changes: Change[] = [];
     if (disk.read) {
       for (const path of salvage.affected) {
@@ -325,7 +338,8 @@ export class SyncEngine {
               size: actual.data.length,
               mtimeMs: actual.mtimeMs,
             });
-        } else if (row) changes.push({ kind: "delete", path });
+        } else if (row && !(path in attachmentState.entries))
+          changes.push({ kind: "delete", path });
       }
     }
     checkAbort(signal);
@@ -384,6 +398,16 @@ export class SyncEngine {
       const skipped: ScopeSkipped = {
         ...(await state.getScopeSkipped()),
       };
+      const attachmentState = cloneAttachmentState(
+        await state.getAttachmentState()
+      );
+      let attachmentDirty = false;
+      const clearAttachment = (path: string) => {
+        if (path in attachmentState.entries) {
+          delete attachmentState.entries[path];
+          attachmentDirty = true;
+        }
+      };
       const held = new Set(
         [...state.conflicts.values()]
           .filter((entry) => entry.mode === "local-held")
@@ -400,6 +424,7 @@ export class SyncEngine {
           delete skipped[path];
           skippedDirty = true;
         }
+        clearAttachment(path);
       };
       const queueLocal = (path: string, data: Bytes, mtimeMs: number) => {
         if (!local.some((item) => item.path === path))
@@ -455,6 +480,8 @@ export class SyncEngine {
       };
       for (const [path, entry] of Object.entries(skipped)) {
         checkAbort(signal);
+        // 1. Explicitly evicted attachments stay evicted even when mobile size caps change.
+        if (attachmentState.entries[path]?.status === "evicted") continue;
         if (entry.kind === "rename-source") {
           const target = entry.target;
           if (!target || held.has(target) || disk.ignored?.(target)) continue;
@@ -564,15 +591,17 @@ export class SyncEngine {
             clearSkip(item.path);
           }
         } finally {
-          if (skippedDirty || conflicts.length)
+          if (skippedDirty || conflicts.length || attachmentDirty)
             await state.commit({
               ...(skippedDirty ? { scopeSkipped: skipped } : {}),
+              ...(attachmentDirty ? { attachmentState } : {}),
               ...(conflicts.length ? { conflicts } : {}),
             });
         }
-      } else if (skippedDirty || conflicts.length)
+      } else if (skippedDirty || conflicts.length || attachmentDirty)
         await state.commit({
           ...(skippedDirty ? { scopeSkipped: skipped } : {}),
+          ...(attachmentDirty ? { attachmentState } : {}),
           ...(conflicts.length ? { conflicts } : {}),
         });
       checkAbort(signal);
@@ -589,12 +618,57 @@ export class SyncEngine {
       return restored;
     });
   }
+  private buildPullProgress(
+    ordered: Commit[],
+    folded: Map<Commit, Op[]>,
+    onProgress?: (progress: SyncProgress) => void
+  ): PullProgressTracker | undefined {
+    if (!onProgress) return undefined;
+    const attachmentState = this.state.getAttachmentStateSync();
+    let totalFiles = 0;
+    let totalBytes = 0;
+    for (const c of ordered) {
+      for (const op of folded.get(c) ?? []) {
+        if (op.kind !== "put") continue;
+        if (
+          this.disk.ignored?.(op.path) ||
+          this.disk.exceedsLimit?.(op.blob.plainSize, op.path) ||
+          attachmentState.entries[op.path]?.status === "evicted"
+        )
+          continue;
+        totalFiles++;
+        totalBytes += op.blob.plainSize;
+      }
+    }
+    const meter = new SpeedMeter();
+    meter.reset(0);
+    const tracker: PullProgressTracker = {
+      doneFiles: 0,
+      totalFiles,
+      doneBytes: 0,
+      totalBytes,
+      meter,
+      emit: onProgress,
+    };
+    if (totalFiles > 0) {
+      onProgress({
+        phase: "pull",
+        transferState: "transferring",
+        done: 0,
+        total: totalFiles,
+        bytesDone: 0,
+        bytesTotal: totalBytes,
+      });
+    }
+    return tracker;
+  }
   pull(
     signal?: AbortSignal,
     permit?: {
       allowFreshInitMarker?: boolean;
       readOnlyRootLoad?: boolean;
-    }
+    },
+    onProgress?: (progress: SyncProgress) => void
   ): Promise<PullReport> {
     return this.exclusive(async () => {
       if (!permit?.readOnlyRootLoad) {
@@ -610,10 +684,20 @@ export class SyncEngine {
       const readOnly = !!this.writeBlockedReason;
       const { remote, state, session } = this;
       if (await isAdmissionActive({ remote, state, session }, signal))
-        return await this.pullFromAdmission(signal, readOnly, permit);
+        return await this.pullFromAdmission(
+          signal,
+          readOnly,
+          permit,
+          onProgress
+        );
       await this.ensureMigrationBarrier(signal);
       if (await isAdmissionActive({ remote, state, session }, signal))
-        return await this.pullFromAdmission(signal, readOnly, permit);
+        return await this.pullFromAdmission(
+          signal,
+          readOnly,
+          permit,
+          onProgress
+        );
       if (!readOnly) {
         await this.ensureOssMigrated(signal);
         await this.requireNoResolution();
@@ -706,14 +790,25 @@ export class SyncEngine {
               undefined,
               permit?.allowFreshInitMarker
                 ? { allowFreshInitMarker: true }
-                : undefined
+                : undefined,
+              onProgress
             );
           seen = (await state.getSeen()) ?? {};
           etags = (await state.getHeadEtags()) ?? {};
           if (seen[this.deviceId] !== beforeResume) continue;
           if (gap || fresh) {
             catchupChanges.push(
-              ...(await catchup(this, listHeads, seen, false, gap, signal))
+              ...(await catchup(
+                this,
+                listHeads,
+                seen,
+                false,
+                gap,
+                signal,
+                undefined,
+                undefined,
+                onProgress
+              ))
             );
             this.checkedEmptyHeads = listHeads.length === 0;
             seen = (await state.getSeen()) ?? {};
@@ -823,6 +918,11 @@ export class SyncEngine {
         const pulledChanges: SyncActivityChange[] = [];
         const conflicts = new Map<string, ConflictEntry>();
         const resolvedConflicts = new Set<string>();
+        const pullProgress = this.buildPullProgress(
+          ordered,
+          folded,
+          onProgress
+        );
         let seenDirty = false;
         for (const c of ordered) {
           const ops = folded.get(c) ?? [];
@@ -831,7 +931,12 @@ export class SyncEngine {
             seenDirty = true;
             continue;
           }
-          const applied = await applyCommit(this, { ...c, ops }, signal);
+          const applied = await applyCommit(
+            this,
+            { ...c, ops },
+            signal,
+            pullProgress
+          );
           pulledChanges.push(...applied.changes);
           for (const p of applied.merged) merged.add(p);
           for (const id of applied.removeConflicts) {
@@ -853,6 +958,9 @@ export class SyncEngine {
             removeConflicts: applied.removeConflicts,
             ...(applied.scopeSkipped
               ? { scopeSkipped: applied.scopeSkipped }
+              : {}),
+            ...(applied.attachmentState
+              ? { attachmentState: applied.attachmentState }
               : {}),
             seen,
           });
@@ -880,7 +988,8 @@ export class SyncEngine {
   private async pullFromAdmission(
     signal: AbortSignal | undefined,
     readOnly: boolean,
-    permit?: { allowFreshInitMarker?: boolean; readOnlyRootLoad?: boolean }
+    permit?: { allowFreshInitMarker?: boolean; readOnlyRootLoad?: boolean },
+    onProgress?: (progress: SyncProgress) => void
   ): Promise<PullReport> {
     const { remote, state, session } = this;
     const ctx = { remote, state, session };
@@ -893,7 +1002,8 @@ export class SyncEngine {
           undefined,
           permit?.allowFreshInitMarker
             ? { allowFreshInitMarker: true }
-            : undefined
+            : undefined,
+          onProgress
         );
       } catch (err) {
         if (!(err instanceof EpochFrozenError)) throw err;
@@ -935,10 +1045,20 @@ export class SyncEngine {
     const catchupChanges: SyncActivityChange[] = [];
     if (fresh || floorGap) {
       catchupChanges.push(
-        ...(await catchup(this, [], seen, false, floorGap, signal, undefined, {
-          heads: frontierHeads,
-          cursor: admissionCursorOf(st),
-        }))
+        ...(await catchup(
+          this,
+          [],
+          seen,
+          false,
+          floorGap,
+          signal,
+          undefined,
+          {
+            heads: frontierHeads,
+            cursor: admissionCursorOf(st),
+          },
+          onProgress
+        ))
       );
       seen = (await state.getSeen()) ?? {};
       st = (await readAdmission(ctx, { signal })).state;
@@ -993,13 +1113,19 @@ export class SyncEngine {
     const pulledChanges: SyncActivityChange[] = [];
     const conflicts = new Map<string, ConflictEntry>();
     const resolvedConflicts = new Set<string>();
+    const pullProgress = this.buildPullProgress(ordered, folded, onProgress);
     for (const c of ordered) {
       const ops = folded.get(c) ?? [];
       if (!ops.length) {
         seen[c.deviceId] = c.seq;
         continue;
       }
-      const applied = await applyCommit(this, { ...c, ops }, signal);
+      const applied = await applyCommit(
+        this,
+        { ...c, ops },
+        signal,
+        pullProgress
+      );
       pulledChanges.push(...applied.changes);
       for (const p of applied.merged) merged.add(p);
       for (const id of applied.removeConflicts) {
@@ -1019,6 +1145,9 @@ export class SyncEngine {
         conflicts: applied.conflicts,
         removeConflicts: applied.removeConflicts,
         ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
+        ...(applied.attachmentState
+          ? { attachmentState: applied.attachmentState }
+          : {}),
         seen: { ...seen },
         admissionCursorPut: cursorPut,
         metaPut: { admissionEnabled: true },

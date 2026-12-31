@@ -1,6 +1,14 @@
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
 import {
+  cleanLinkTarget,
+  deriveAttachmentStatus,
+  isAttachmentExactFilePinned,
+  isAttachmentFilePinned,
+  isAttachmentFolderPinned,
+  resolveCloudAttachmentLink,
+} from "../core/attachments";
+import {
   type DiagnosticEvent,
   DiagnosticLog,
   type DiagnosticStage,
@@ -9,6 +17,12 @@ import {
   exportDiagnosticSummary,
 } from "../core/diagnostics";
 import { normalizeSyncPath } from "../core/path";
+import {
+  formatBytes,
+  ProgressThrottler,
+  progressHeadline,
+  progressStatusBarText,
+} from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import { EpochRecoveryCard as EpochRecoveryCardSchema } from "../core/schema-v2";
 import { createScopePolicy } from "../core/scope";
@@ -29,6 +43,14 @@ import {
 } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
 import { readAdmission } from "../sync/admission-io";
+import {
+  buildAttachmentOverview,
+  downloadAttachment as downloadCloudAttachment,
+  evictAttachment as evictCloudAttachment,
+  evictFolder as evictCloudFolder,
+  pinAttachment as pinCloudAttachment,
+  pinFolder as pinCloudFolder,
+} from "../sync/attachments";
 import {
   encodeBytesBase64,
   loadConflict,
@@ -196,25 +218,19 @@ function actionError(err: unknown) {
 }
 
 function syncingLabel(progress: SyncProgress) {
-  if (progress.phase === "pull") return "⟳ 拉取中";
-  if (progress.phase === "push" && progress.total)
-    return `⟳ 上传 ${progress.done ?? 0}/${progress.total}`;
-  return "⟳ 同步中";
+  return progressStatusBarText(progress);
 }
 
 function progressLabel(progress: SyncProgress) {
-  switch (progress.phase) {
-    case "pull":
-      return "正在拉取远端变更…";
-    case "push":
-      return progress.total
-        ? `正在上传 ${progress.done ?? 0}/${progress.total}…`
-        : "正在同步…";
-    case "snapshot":
-      return "正在生成快照…";
-    default:
-      return "正在检查远端…";
+  const headline = progressHeadline(progress);
+  if (progress.currentFile) {
+    const chunk =
+      progress.chunkTotal && progress.chunkTotal > 1
+        ? `（分片 ${progress.chunkDone ?? 0}/${progress.chunkTotal}）`
+        : "";
+    return `${headline} · ${progress.currentFile}${chunk}`;
   }
+  return `${headline}…`;
 }
 
 function summaryText(summary?: CycleSummary) {
@@ -275,6 +291,10 @@ export class Controller implements Actions {
   private ossPending?: "unknown";
   private loggedWriteBlock?: string;
   private syncingText?: string;
+  private currentProgress?: SyncProgress;
+  private lastTransferProgress?: SyncProgress;
+  private pausedByUser = false;
+  private progressThrottler = new ProgressThrottler(100);
   private waiting = false;
   private issue?: ClassifiedError;
   private lastSync?: { atMs: number; pushed: number; pulled: number };
@@ -498,6 +518,9 @@ export class Controller implements Actions {
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
     this.settings = publicSettings(stored ?? {});
     this.applyDiskScope();
+    this.disk.setPinnedMatcher((path) =>
+      isAttachmentFilePinned(this.state.getAttachmentStateSync(), path)
+    );
     this.credentials = (await this.state.getCredentials()) ?? this.credentials;
     this.renderStatus();
     this.disk.watch(this.plugin, (p, structural, old) => {
@@ -506,6 +529,38 @@ export class Controller implements Actions {
       this.renderStatus();
       this.scheduler.edit(structural);
     });
+    // 1. Intercept clicks on unresolved internal links or embeds pointing to cloud-only/evicted attachments.
+    this.plugin.registerDomEvent(
+      document,
+      "click",
+      (event) => {
+        if (event.defaultPrevented) return;
+        if (
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.altKey
+        )
+          return;
+        const target = event.target as HTMLElement | null;
+        const linkEl = target?.closest?.(
+          "a.internal-link, .cm-hmd-internal-link, .internal-embed"
+        ) as HTMLElement | null;
+        if (!linkEl) return;
+        const rawHref =
+          linkEl.getAttribute?.("data-href") ??
+          linkEl.getAttribute?.("src") ??
+          linkEl.textContent ??
+          "";
+        if (!rawHref.trim()) return;
+        const matched = this.matchUnlocalCloudAttachment(rawHref);
+        if (!matched) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void this.downloadAttachment(matched, { openAfter: true });
+      },
+      true
+    );
     this.plugin.registerEvent(
       this.plugin.app.workspace.on("file-open", () => {
         this.scheduler?.probe();
@@ -703,7 +758,13 @@ export class Controller implements Actions {
       async (signal, progress) => {
         if (this.bulkPaused)
           throw new Error("批量变更已暂停，请点击立即同步重新确认");
+        this.pausedByUser = false;
         this.syncingText = "⟳ 同步中";
+        this.currentProgress = {
+          phase: "probe",
+          transferState: "transferring",
+        };
+        this.progressThrottler.reset();
         this.waiting = false;
         this.issue = undefined;
         this.renderStatus();
@@ -715,6 +776,12 @@ export class Controller implements Actions {
         await this.disk.refreshHidden();
         const startedAt = Date.now();
         const summary = await cycle.run(signal, (p) => {
+          this.lastTransferProgress = p;
+          if (!this.progressThrottler.shouldEmit(p)) {
+            progress(p);
+            return;
+          }
+          this.currentProgress = p;
           this.syncingText = syncingLabel(p);
           this.renderStatus();
           progress(p);
@@ -736,6 +803,9 @@ export class Controller implements Actions {
             conflictCount: summary.conflicts.length,
           });
         this.syncingText = undefined;
+        this.currentProgress = undefined;
+        this.lastTransferProgress = undefined;
+        this.pausedByUser = false;
         this.waiting = false;
         this.issue = undefined;
         this.deduper.reset();
@@ -776,6 +846,24 @@ export class Controller implements Actions {
       this.settings.background,
       Platform.isMobile
     );
+    this.scheduler.onRetryState = (info) => {
+      if (this.pausedByUser) return;
+      if (!info) {
+        if (this.currentProgress?.transferState === "retrying") {
+          this.currentProgress = undefined;
+          this.renderStatus();
+        }
+        return;
+      }
+      const base = this.lastTransferProgress ?? { phase: "push" as const };
+      this.currentProgress = {
+        ...base,
+        transferState: "retrying",
+        retryInSeconds: info.retryInSeconds,
+        retryAttempt: info.retryAttempt,
+      };
+      this.renderStatus();
+    };
     if (this.ready) {
       this.scheduler.start();
       void this.prepareSession(engine);
@@ -995,15 +1083,18 @@ export class Controller implements Actions {
     const c = classifyError(e);
     this.syncingText = undefined;
     if (c.code === "editor-busy") {
+      this.currentProgress = undefined;
       this.waiting = true;
       this.renderStatus();
       this.scheduler?.edit(false);
       return;
     }
     if (c.code === "aborted") {
+      if (!this.pausedByUser) this.currentProgress = undefined;
       this.renderStatus();
       return;
     }
+    this.currentProgress = undefined;
     this.waiting = false;
     if (c.kind === "silent-retry") {
       this.renderStatus();
@@ -1118,10 +1209,24 @@ export class Controller implements Actions {
         tone: "muted",
       };
     }
+    if (this.pausedByUser)
+      return {
+        text: "⏸ 同步已暂停",
+        title: "已保留已完成分片，点击「继续」可断点续传",
+        tone: "muted",
+      };
+    if (this.currentProgress?.transferState === "retrying")
+      return {
+        text: progressStatusBarText(this.currentProgress),
+        title: progressHeadline(this.currentProgress),
+        tone: "warn",
+      };
     if (this.syncingText)
       return {
         text: this.syncingText,
-        title: "正在同步，点击查看详情",
+        title: this.currentProgress
+          ? progressHeadline(this.currentProgress)
+          : "正在同步，点击查看详情",
         tone: "syncing",
       };
     if (this.issue) {
@@ -1207,6 +1312,8 @@ export class Controller implements Actions {
     return {
       locked: this.locked,
       syncing: !!this.syncingText,
+      paused: this.pausedByUser,
+      progress: this.currentProgress,
       tone: info.tone,
       stateText: info.text,
       stateTitle: info.title,
@@ -1395,16 +1502,32 @@ export class Controller implements Actions {
       await this.disk.refreshHidden();
     } catch {}
     const hiddenTrusted = this.disk.hiddenStatus().trusted;
-    const [skipped, isolations, pending, outbox] = await Promise.all([
+    const [skipped, isolations, pending, outbox, attState] = await Promise.all([
       this.state.getScopeSkipped(),
       this.state.getIsolations(),
       this.state.pending(),
       this.state.outbox(),
+      this.state.getAttachmentState(),
     ]);
     const files = new Map<string, number>();
     for (const file of this.plugin.app.vault.getFiles())
       files.set(file.path, file.stat.size);
     for (const file of this.disk.hiddenFiles()) files.set(file.path, file.size);
+    const policy = this.scopePolicy();
+    const attachmentStates = new Map<string, "not-downloaded" | "evicted">();
+    for (const [path, row] of this.state.files) {
+      if (files.has(path)) continue;
+      const status = deriveAttachmentStatus({
+        path,
+        localExists: false,
+        tracked: true,
+        state: attState,
+        scopeSkipped: path in skipped,
+        exceedsLimit: this.disk.exceedsLimit(row.blob.plainSize, path),
+      });
+      if (status === "evicted" || status === "not-downloaded")
+        attachmentStates.set(path, status);
+    }
     return composeDiagnostics({
       files,
       pendingPush: this.cycle?.pendingPaths ?? [],
@@ -1414,12 +1537,301 @@ export class Controller implements Actions {
       ),
       waitLocal: pending.flatMap((row) => paths(row.op)),
       skippedPaths: Object.keys(skipped),
+      attachmentStates,
       isolations,
       ignoredByDisk: (path) => this.disk.ignored(path),
-      policy: this.scopePolicy(),
+      policy,
       trackedSize: (path) => this.state.files.get(path)?.blob.plainSize,
       hiddenTrusted,
     });
+  }
+  private matchUnlocalCloudAttachment(rawLink: string): string | undefined {
+    if (this.locked || !this.engine) return undefined;
+    const sourcePath = this.plugin.app.workspace.getActiveFile()?.path ?? "";
+    const cleaned = cleanLinkTarget(rawLink);
+    if (!cleaned) return undefined;
+    const existingLocal = this.plugin.app.metadataCache?.getFirstLinkpathDest?.(
+      cleaned,
+      sourcePath
+    );
+    if (existingLocal) return undefined;
+    const attState = this.state.getAttachmentStateSync();
+    const candidates: string[] = [];
+    for (const [path, row] of this.state.files) {
+      if (this.plugin.app.vault.getAbstractFileByPath(path)) continue;
+      const status = deriveAttachmentStatus({
+        path,
+        localExists: false,
+        tracked: true,
+        state: attState,
+        exceedsLimit: this.disk.exceedsLimit(row.blob.plainSize, path),
+      });
+      if (status === "not-downloaded" || status === "evicted")
+        candidates.push(path);
+    }
+    return resolveCloudAttachmentLink(candidates, rawLink, sourcePath);
+  }
+  isFilePinned(path: string): boolean {
+    return isAttachmentExactFilePinned(
+      this.state.getAttachmentStateSync(),
+      path
+    );
+  }
+  isFolderPinned(folder: string): boolean {
+    return isAttachmentFolderPinned(
+      this.state.getAttachmentStateSync(),
+      folder
+    );
+  }
+  pauseSync() {
+    if (!this.scheduler) return;
+    this.pausedByUser = true;
+    this.syncingText = undefined;
+    this.currentProgress = {
+      ...(this.lastTransferProgress ?? { phase: "push" }),
+      transferState: "paused",
+    };
+    this.scheduler.pauseByUser();
+    this.renderStatus();
+    new Notice("已暂停同步，已完成的分片已保留，点击「继续」可断点续传");
+  }
+  resumeSync() {
+    this.pausedByUser = false;
+    this.currentProgress = undefined;
+    this.sync();
+  }
+  togglePauseSync() {
+    if (this.pausedByUser) this.resumeSync();
+    else this.pauseSync();
+  }
+  async attachmentOverview() {
+    const engine = this.engine;
+    if (!engine)
+      return {
+        notDownloaded: [],
+        evicted: [],
+        pinnedFiles: [],
+        pinnedFolders: [],
+        totalNotDownloadedBytes: 0,
+        totalEvictedBytes: 0,
+      };
+    const localPaths = new Set(
+      this.plugin.app.vault
+        .getFiles()
+        .map((f) => normalizeSyncPath(f.path).path)
+    );
+    for (const file of this.disk.hiddenFiles()) localPaths.add(file.path);
+    return buildAttachmentOverview(engine, localPaths);
+  }
+  async downloadAttachment(
+    path: string,
+    opts?: { openAfter?: boolean; pin?: boolean }
+  ) {
+    const engine = this.engine;
+    if (!engine || !this.scheduler) {
+      new Notice("请先解锁同步后再下载云端附件");
+      throw new Error("请先解锁同步");
+    }
+    const target = normalizeSyncPath(path).path;
+    const progress = new ProgressNotice(`正在按需下载「${target}」…`);
+    this.progressThrottler.reset();
+    try {
+      const result = await this.scheduler.task(async (signal) => {
+        await this.verifySessionIntegrity(
+          signal,
+          { remote: engine.remote, session: engine.session },
+          engine
+        );
+        return downloadCloudAttachment(engine, target, {
+          signal,
+          pin: opts?.pin,
+          onProgress: (p) => {
+            this.lastTransferProgress = p;
+            if (this.progressThrottler.shouldEmit(p)) {
+              this.currentProgress = p;
+              this.syncingText = syncingLabel(p);
+              this.renderStatus();
+              progress.update(progressLabel(p));
+            }
+          },
+        });
+      });
+      this.currentProgress = undefined;
+      this.syncingText = undefined;
+      this.cycle?.clearDirty(result.path);
+      this.renderStatus();
+      const text =
+        result.status === "already-local"
+          ? `「${result.path}」已在本机`
+          : `已下载「${result.path}」（${formatBytes(result.size)}）`;
+      progress.done(text);
+      this.recordLog({ level: "info", summary: text, paths: [result.path] });
+      if (opts?.openAfter) {
+        const source = this.plugin.app.workspace.getActiveFile()?.path ?? "";
+        void this.plugin.app.workspace.openLinkText(result.path, source, false);
+      }
+    } catch (err) {
+      this.syncingText = undefined;
+      if (this.pausedByUser || classifyError(err).code === "aborted") {
+        if (!this.pausedByUser) this.currentProgress = undefined;
+        this.renderStatus();
+        progress.close();
+        return;
+      }
+      this.currentProgress = undefined;
+      this.renderStatus();
+      const text = `下载「${target}」失败：${actionError(err)}`;
+      progress.fail(text);
+      throw err;
+    }
+  }
+  async evictFile(path: string) {
+    const engine = this.engine;
+    if (!engine || !this.scheduler) {
+      new Notice("请先解锁同步");
+      throw new Error("请先解锁同步");
+    }
+    const target = normalizeSyncPath(path).path;
+    try {
+      const result = await this.scheduler.task((signal) =>
+        evictCloudAttachment(engine, target, { signal })
+      );
+      this.cycle?.clearDirty(result.path);
+      this.renderStatus();
+      const text = `已释放「${result.path}」本地空间（${formatBytes(result.freedBytes)}），云端副本已保留`;
+      new Notice(text);
+      this.recordLog({ level: "info", summary: text, paths: [result.path] });
+    } catch (err) {
+      const text = `释放失败：${actionError(err)}`;
+      new Notice(text, 6000);
+      throw err;
+    }
+  }
+  async evictFolder(folderPath: string) {
+    const engine = this.engine;
+    if (!engine || !this.scheduler) {
+      new Notice("请先解锁同步");
+      throw new Error("请先解锁同步");
+    }
+    const progress = new ProgressNotice(
+      `正在释放目录「${folderPath}」的本地空间…`
+    );
+    try {
+      const result = await this.scheduler.task((signal) =>
+        evictCloudFolder(engine, folderPath, { signal })
+      );
+      for (const p of result.evicted) this.cycle?.clearDirty(p);
+      this.renderStatus();
+      const summary = result.skipped.length
+        ? `已释放 ${result.evicted.length} 个文件（${formatBytes(result.freedBytes)}），跳过 ${result.skipped.length} 个未同步或冲突文件；云端副本已保留`
+        : `已释放目录「${folderPath}」共 ${result.evicted.length} 个文件（${formatBytes(result.freedBytes)}），云端副本已保留`;
+      progress.done(summary, 5000);
+      this.recordLog({ level: "info", summary });
+    } catch (err) {
+      progress.fail(`释放目录失败：${actionError(err)}`);
+      throw err;
+    }
+  }
+  async togglePinFile(path: string, pinned: boolean) {
+    const engine = this.engine;
+    if (!engine || !this.scheduler) {
+      new Notice("请先解锁同步");
+      throw new Error("请先解锁同步");
+    }
+    const target = normalizeSyncPath(path).path;
+    const progress = pinned
+      ? new ProgressNotice(`正在离线保留「${target}」…`)
+      : undefined;
+    try {
+      await this.scheduler.task((signal) =>
+        pinCloudAttachment(engine, target, pinned, {
+          signal,
+          onProgress: (p) => {
+            this.lastTransferProgress = p;
+            if (progress && this.progressThrottler.shouldEmit(p)) {
+              this.currentProgress = p;
+              this.syncingText = syncingLabel(p);
+              this.renderStatus();
+              progress.update(progressLabel(p));
+            }
+          },
+        })
+      );
+      this.currentProgress = undefined;
+      this.syncingText = undefined;
+      this.renderStatus();
+      const text = pinned
+        ? `已设为离线保留：「${target}」`
+        : `已取消离线保留：「${target}」`;
+      if (progress) progress.done(text);
+      else new Notice(text);
+      this.recordLog({ level: "info", summary: text, paths: [target] });
+    } catch (err) {
+      this.syncingText = undefined;
+      if (this.pausedByUser || classifyError(err).code === "aborted") {
+        if (!this.pausedByUser) this.currentProgress = undefined;
+        this.renderStatus();
+        progress?.close();
+        return;
+      }
+      this.currentProgress = undefined;
+      this.renderStatus();
+      const text = `操作失败：${actionError(err)}`;
+      if (progress) progress.fail(text);
+      else new Notice(text);
+      throw err;
+    }
+  }
+  async togglePinFolder(folderPath: string, pinned: boolean) {
+    const engine = this.engine;
+    if (!engine || !this.scheduler) {
+      new Notice("请先解锁同步");
+      throw new Error("请先解锁同步");
+    }
+    const progress = pinned
+      ? new ProgressNotice(`正在离线保留目录「${folderPath}」并下载缺失附件…`)
+      : undefined;
+    try {
+      const result = await this.scheduler.task((signal) =>
+        pinCloudFolder(engine, folderPath, pinned, {
+          signal,
+          onProgress: (p) => {
+            this.lastTransferProgress = p;
+            if (progress && this.progressThrottler.shouldEmit(p)) {
+              this.currentProgress = p;
+              this.syncingText = syncingLabel(p);
+              this.renderStatus();
+              progress.update(progressLabel(p));
+            }
+          },
+        })
+      );
+      this.currentProgress = undefined;
+      this.syncingText = undefined;
+      this.renderStatus();
+      const text = pinned
+        ? "downloaded" in result && result.downloaded.length
+          ? `已离线保留目录「${folderPath}」，并下载 ${result.downloaded.length} 个缺失附件（${formatBytes(result.bytes)}）`
+          : `已离线保留目录「${folderPath}」`
+        : `已取消目录「${folderPath}」的离线保留`;
+      if (progress) progress.done(text, 5000);
+      else new Notice(text);
+      this.recordLog({ level: "info", summary: text });
+    } catch (err) {
+      this.syncingText = undefined;
+      if (this.pausedByUser || classifyError(err).code === "aborted") {
+        if (!this.pausedByUser) this.currentProgress = undefined;
+        this.renderStatus();
+        progress?.close();
+        return;
+      }
+      this.currentProgress = undefined;
+      this.renderStatus();
+      const text = `操作失败：${actionError(err)}`;
+      if (progress) progress.fail(text);
+      else new Notice(text);
+      throw err;
+    }
   }
   private statusActions(): StatusActions {
     return {
@@ -1428,6 +1840,13 @@ export class Controller implements Actions {
       prioritize: (path) => this.prioritize(path),
       overwriteFile: (path) => this.overwriteFromRemote(path),
       sync: () => this.sync(),
+      pauseSync: () => this.pauseSync(),
+      resumeSync: () => this.resumeSync(),
+      attachments: () => this.attachmentOverview(),
+      downloadAttachment: (path, opts) => this.downloadAttachment(path, opts),
+      evictAttachment: (path) => this.evictFile(path),
+      pinAttachment: (path, pinned) => this.togglePinFile(path, pinned),
+      pinFolder: (folder, pinned) => this.togglePinFolder(folder, pinned),
       openSettings: () => this.openSettings(),
       lock: () => {
         void this.lock();
@@ -2090,6 +2509,9 @@ export class Controller implements Actions {
     this.unreadyEpochSession = undefined;
     this.unreadyEpochRemote = undefined;
     this.syncingText = undefined;
+    this.currentProgress = undefined;
+    this.lastTransferProgress = undefined;
+    this.pausedByUser = false;
     this.waiting = false;
     this.issue = undefined;
     this.renderStatus();
@@ -2215,6 +2637,7 @@ export class Controller implements Actions {
   private bulkPaused = false;
   sync() {
     this.bulkPaused = false;
+    this.pausedByUser = false;
     if (!this.scheduler) {
       new Notice(
         this.locked ? "请先在无感同步设置中解锁" : "同步尚未就绪，请稍后再试"

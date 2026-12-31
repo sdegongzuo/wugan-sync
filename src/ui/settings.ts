@@ -944,7 +944,7 @@ export class SettingsTab extends PluginSettingTab {
       },
       {
         name: "同步范围 · 移动端附件上限（MB）",
-        desc: "仅移动端生效：非文本附件超过上限时跳过入站写盘。",
+        desc: "仅移动端生效：超过上限的附件默认跳过入站写盘（标记为「尚未下载」）。点击笔记内链接可直接按需下载，也可通过右键菜单或状态面板为单个文件/整个目录设置离线保留，或释放本地空间保留云端。",
         visible: () => this.scopeRulesOpen,
         control: {
           type: "number",

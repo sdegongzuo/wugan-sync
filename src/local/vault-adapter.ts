@@ -86,6 +86,7 @@ export class VaultAdapter implements Disk {
   onIsolation?: (from: string, to: string) => void;
   onIsolationPaths?: (pairs: { from: string; to: string }[]) => void;
   private scope?: ReturnType<typeof createScopePolicy>;
+  private pinnedMatcher?: (path: string) => boolean;
   private isolations = new Map<string, string>();
   private persistChain: Promise<void> = Promise.resolve();
   private isolationPersistFailed = false;
@@ -188,6 +189,9 @@ export class VaultAdapter implements Disk {
     this.scope = scope;
     if (this.hasHiddenAdapter()) this.hiddenTrusted = false;
   }
+  setPinnedMatcher(matcher?: (path: string) => boolean) {
+    this.pinnedMatcher = matcher;
+  }
   private baseIgnored(path: string) {
     if (this.scope) return this.scope.ignored(path);
     const root = path.split("/")[0].toLowerCase();
@@ -202,7 +206,11 @@ export class VaultAdapter implements Disk {
     return resolved !== path && this.baseIgnored(resolved);
   }
   exceedsLimit(size: number, path = "") {
-    return this.scope ? this.scope.exceedsLimit(size, path) : false;
+    if (!this.scope) return false;
+    // 1. Pinned files/folders bypass the mobile inbound cap while keeping the desktop hard cap.
+    if (path && this.pinnedMatcher?.(path))
+      return this.scope.exceedsDesktopLimit(size);
+    return this.scope.exceedsLimit(size, path);
   }
   async size(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
@@ -755,6 +763,29 @@ export class VaultAdapter implements Disk {
     if (this.concealed(path))
       return (await this.hiddenStat(path))?.type === "file";
     return !!this.file(path);
+  }
+  async evictLocal(path: string, expectedSha256: string) {
+    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+      throw new Error("Protected local path");
+    if (this.concealed(path)) {
+      const current = await this.read(path);
+      if (!current) return false;
+      if ((await sha256(current.data)) !== expectedSha256)
+        throw new Error("Local file changed");
+      await this.app.vault.adapter.remove(path);
+      await this.refreshHiddenSnapshotEntry(path);
+      return true;
+    }
+    const file = this.file(path);
+    if (!file) return false;
+    const current = await this.read(path);
+    if (!current) return false;
+    if ((await sha256(current.data)) !== expectedSha256)
+      throw new Error("Local file changed");
+    // 2. Permanent local delete for explicit eviction frees mobile storage immediately without leaving a copy in .trash.
+    await this.app.vault.delete(file, true);
+    await this.pruneEmptyParents(path);
+    return true;
   }
   async apply(op: Op, content?: Bytes, expected?: string | null) {
     const { vault, workspace } = this.app;

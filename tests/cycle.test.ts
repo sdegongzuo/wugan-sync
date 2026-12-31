@@ -734,7 +734,8 @@ test("cycle summary reports pushed, pulled, merged and progress phases", async (
     conflicts: [],
   });
   expect(first.durationMs).toBeGreaterThanOrEqual(0);
-  expect(phases).toEqual(["probe", "pull", "push", "push", "snapshot"]);
+  const dedupedPhases = phases.filter((p, i) => i === 0 || p !== phases[i - 1]);
+  expect(dedupedPhases).toEqual(["probe", "pull", "push", "snapshot"]);
   const second = await new Cycle(b, diskB).run(signal);
   expect(second.pushed).toBe(0);
   expect(second.merged).toEqual([]);

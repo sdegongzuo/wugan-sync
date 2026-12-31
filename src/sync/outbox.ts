@@ -2,6 +2,7 @@ import { parse } from "valibot";
 import { canonicalJson } from "../core/canonical";
 import { runBatch } from "../core/concurrency";
 import { assertEpochRefs } from "../core/epoch-refs";
+import { SpeedMeter, type SyncProgress } from "../core/progress";
 import {
   BlobRef,
   CHUNK_SIZE,
@@ -118,6 +119,7 @@ async function rebuildChanges(
   signal?: AbortSignal
 ) {
   const { state, disk } = engine;
+  const attachmentState = await state.getAttachmentState();
   const changes: Change[] = [];
   if (!disk.read) return changes;
   for (const draft of row.blobs) {
@@ -134,7 +136,10 @@ async function rebuildChanges(
     if (edit) {
       if (disk.exceedsLimit?.(edit.data.length, draft.path) === true) continue;
       changes.push({ path: draft.path, ...edit });
-    } else if (state.files.has(draft.path))
+    } else if (
+      state.files.has(draft.path) &&
+      !(draft.path in attachmentState.entries)
+    )
       changes.push({ kind: "delete", path: draft.path });
   }
   for (const op of row.ops ?? []) {
@@ -260,13 +265,23 @@ async function assertJoinPermitMatches(
     throw new EpochJoinInProgressError();
 }
 
+type PushProgressTracker = {
+  doneFiles: number;
+  totalFiles: number;
+  doneBytes: number;
+  totalBytes: number;
+  meter: SpeedMeter;
+  emit: (progress: SyncProgress) => void;
+};
+
 async function publishChunk(
   engine: SyncEngine,
   changes: Change[],
   signal?: AbortSignal,
   allowPendingResolution = false,
   onFileDone?: () => void,
-  joinPermit?: JoinPublishPermit
+  joinPermit?: JoinPublishPermit,
+  progress?: PushProgressTracker
 ) {
   engine.assertWritable();
   await assertJoinPermitMatches(engine, joinPermit);
@@ -451,7 +466,14 @@ async function publishChunk(
   }
   await state.commit({ outbox: [row] });
   if (retirementFailure) throw retirementFailure;
-  return advance(engine, row, { sources, verifiedHashes }, signal, onFileDone);
+  return advance(
+    engine,
+    row,
+    { sources, verifiedHashes },
+    signal,
+    onFileDone,
+    progress
+  );
 }
 export async function publish(
   engine: SyncEngine,
@@ -466,9 +488,35 @@ export async function publishMany(
   changes: Change[],
   signal?: AbortSignal,
   allowPendingResolution = false,
-  onFileDone?: () => void
+  onFileDone?: () => void,
+  onProgress?: (progress: SyncProgress) => void
 ) {
   const commits: Commit[] = [];
+  const edits = changes.filter(isEdit);
+  const tracker: PushProgressTracker | undefined = onProgress
+    ? {
+        doneFiles: 0,
+        totalFiles: edits.length,
+        doneBytes: 0,
+        totalBytes: edits.reduce(
+          (sum, edit) => sum + (edit.size ?? edit.data?.length ?? 0),
+          0
+        ),
+        meter: new SpeedMeter(),
+        emit: onProgress,
+      }
+    : undefined;
+  tracker?.meter.reset(0);
+  if (tracker) {
+    tracker.emit({
+      phase: "push",
+      transferState: "transferring",
+      done: 0,
+      total: tracker.totalFiles,
+      bytesDone: 0,
+      bytesTotal: tracker.totalBytes,
+    });
+  }
   for (const chunk of chunkChanges(changes))
     commits.push(
       await publishChunk(
@@ -476,7 +524,9 @@ export async function publishMany(
         chunk,
         signal,
         allowPendingResolution,
-        onFileDone
+        onFileDone,
+        undefined,
+        tracker
       )
     );
   return commits;
@@ -570,7 +620,8 @@ export async function resume(
   signal?: AbortSignal,
   resolutionRecovery = false,
   joinPermit?: EpochJoinPermit,
-  opts?: { allowFreshInitMarker?: boolean }
+  opts?: { allowFreshInitMarker?: boolean },
+  onProgress?: (progress: SyncProgress) => void
 ): Promise<void> {
   engine.assertWritable();
   await assertJoinPermitMatches(engine, joinPermit);
@@ -583,6 +634,34 @@ export async function resume(
   await engine.ensureOssMigrated(signal);
   const { state, session, disk, remote } = engine;
   const pendingItems = await state.outbox();
+  const resumeTracker: PushProgressTracker | undefined =
+    onProgress && pendingItems.length
+      ? await (async () => {
+          let totalBytes = 0;
+          for (const item of pendingItems) {
+            for (const draft of item.blobs) {
+              const size = await disk.size?.(draft.path);
+              totalBytes +=
+                size !== null && size !== undefined
+                  ? size
+                  : (draft.baseBlob?.plainSize ?? 0);
+            }
+          }
+          const meter = new SpeedMeter();
+          meter.reset(0);
+          return {
+            doneFiles: 0,
+            totalFiles: pendingItems.reduce(
+              (sum, row) => sum + row.blobs.length,
+              0
+            ),
+            doneBytes: 0,
+            totalBytes,
+            meter,
+            emit: onProgress,
+          };
+        })()
+      : undefined;
   if (joinPermit) {
     for (const row of pendingItems) {
       if (row.joinTxId !== joinPermit.txId)
@@ -702,7 +781,14 @@ export async function resume(
       sources = found;
     }
     try {
-      await advance(engine, row, { sources, mtimeMs }, signal);
+      await advance(
+        engine,
+        row,
+        { sources, mtimeMs },
+        signal,
+        undefined,
+        resumeTracker
+      );
     } catch (err) {
       if (
         err instanceof EpochFrozenError ||
@@ -854,7 +940,8 @@ async function advance(
     mtimeMs?: number;
   },
   signal?: AbortSignal,
-  onFileDone?: () => void
+  onFileDone?: () => void,
+  progress?: PushProgressTracker
 ) {
   engine.assertWritable();
   const preAdmissionOn = await isAdmissionActive(engine, signal);
@@ -925,6 +1012,40 @@ async function advance(
       const draft = row.blobs[b];
       const source = input.sources?.[b];
       if (!source) throw new Error("Missing source");
+      const totalChunks =
+        source.length <= CHUNK_SIZE ? 1 : Math.ceil(source.length / CHUNK_SIZE);
+      const resumedIndices = draft.uploadedIndices.filter(
+        (idx) => idx < totalChunks
+      );
+      const resumedChunks = resumedIndices.length;
+      const isResuming = resumedChunks > 0;
+      const transferState = isResuming ? "resuming" : "transferring";
+      if (progress) {
+        if (progress.totalBytes < progress.doneBytes + source.length)
+          progress.totalBytes = progress.doneBytes + source.length;
+        const sample = progress.meter.sample(
+          progress.doneBytes,
+          progress.totalBytes
+        );
+        progress.emit({
+          phase: "push",
+          transferState,
+          done: progress.doneFiles,
+          total: progress.totalFiles,
+          bytesDone: progress.doneBytes,
+          bytesTotal: progress.totalBytes,
+          currentFile: draft.path,
+          chunkDone: resumedChunks,
+          chunkTotal: totalChunks,
+          ...(isResuming ? { resumedChunks } : {}),
+          ...sample,
+        });
+      }
+      let completedChunks = resumedChunks;
+      let completedFileBytes = resumedIndices.reduce((sum, idx) => {
+        if (source.length <= CHUNK_SIZE) return sum + source.length;
+        return sum + Math.min(CHUNK_SIZE, source.length - idx * CHUNK_SIZE);
+      }, 0);
       let index = 0;
       const blob = await packFile(
         keys,
@@ -949,6 +1070,38 @@ async function advance(
               chunk: obj.bytes[4] === 2,
             }
           );
+          if (obj.bytes[4] === 2 || source.length <= CHUNK_SIZE) {
+            completedChunks = Math.min(totalChunks, completedChunks + 1);
+            // 1. Derive exact plaintext bytes from the 18B header + 16B tag envelope to stay accurate across concurrent completions.
+            const partBytes =
+              source.length <= CHUNK_SIZE
+                ? source.length
+                : Math.max(0, obj.bytes.length - 34);
+            completedFileBytes = Math.min(
+              source.length,
+              completedFileBytes + partBytes
+            );
+            if (progress) {
+              const liveBytes = progress.doneBytes + completedFileBytes;
+              const sample = progress.meter.sample(
+                liveBytes,
+                progress.totalBytes
+              );
+              progress.emit({
+                phase: "push",
+                transferState,
+                done: progress.doneFiles,
+                total: progress.totalFiles,
+                bytesDone: liveBytes,
+                bytesTotal: progress.totalBytes,
+                currentFile: draft.path,
+                chunkDone: completedChunks,
+                chunkTotal: totalChunks,
+                ...(isResuming ? { resumedChunks } : {}),
+                ...sample,
+              });
+            }
+          }
           checkpoint = checkpoint.then(async () => {
             draft.uploadedIndices.push(i);
             draft.uploadedIndices.sort((a, b) => a - b);
@@ -961,6 +1114,33 @@ async function advance(
         input.verifiedHashes?.[b]
       );
       refs[b] = blob;
+      if (progress) {
+        progress.doneFiles = Math.min(
+          progress.totalFiles,
+          progress.doneFiles + 1
+        );
+        progress.doneBytes = Math.min(
+          progress.totalBytes,
+          progress.doneBytes + source.length
+        );
+        const sample = progress.meter.sample(
+          progress.doneBytes,
+          progress.totalBytes
+        );
+        progress.emit({
+          phase: "push",
+          transferState,
+          done: progress.doneFiles,
+          total: progress.totalFiles,
+          bytesDone: progress.doneBytes,
+          bytesTotal: progress.totalBytes,
+          currentFile: draft.path,
+          chunkDone: totalChunks,
+          chunkTotal: totalChunks,
+          ...(isResuming ? { resumedChunks } : {}),
+          ...sample,
+        });
+      }
       onFileDone?.();
       if (draft.path.toLowerCase().endsWith(".md") && blob.kind === "single") {
         try {

@@ -6,6 +6,13 @@ import {
   trimActivityEntry,
 } from "../core/activity";
 import {
+  type AttachmentState,
+  cloneAttachmentState,
+  emptyAttachmentState,
+  isAttachmentStateEmpty,
+  normalizeAttachmentState,
+} from "../core/attachments";
+import {
   DIAGNOSTIC_LOG_LIMIT,
   type DiagnosticEvent,
   parseDiagnosticLog,
@@ -274,6 +281,7 @@ type Batch = {
   bulkRestore?: string[] | null;
   resolution?: PendingResolution | null;
   scopeSkipped?: ScopeSkipped;
+  attachmentState?: AttachmentState;
   metaPut?: Record<string, unknown>;
   metaDelete?: string[];
   admissionCursorPut?: AdmissionCursorPut;
@@ -434,6 +442,7 @@ export class StateStore {
   private readonly rows = new Map<string, FileRow>();
   private readonly rowsByFoldPath = new Map<string, Set<string>>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
+  private attachmentStateCache: AttachmentState = emptyAttachmentState();
   private volatileKeys?: Keys;
   private volatileV2SecretKey?: {
     vaultId: string;
@@ -536,6 +545,11 @@ export class StateStore {
           } catch {}
         }
       }
+      const savedAttachmentState = await request<unknown>(
+        db.transaction("meta").objectStore("meta").get("attachmentState")
+      );
+      store.attachmentStateCache =
+        normalizeAttachmentState(savedAttachmentState);
       return store;
     } catch (e) {
       db.close();
@@ -678,6 +692,25 @@ export class StateStore {
   }
   async getScopeSkipped(): Promise<ScopeSkipped> {
     return (await this.meta<ScopeSkipped>("scopeSkipped")) ?? {};
+  }
+  getAttachmentStateSync(): AttachmentState {
+    return cloneAttachmentState(this.attachmentStateCache);
+  }
+  async getAttachmentState(): Promise<AttachmentState> {
+    const raw = await this.meta<unknown>("attachmentState");
+    const normalized = normalizeAttachmentState(raw);
+    this.attachmentStateCache = normalized;
+    return cloneAttachmentState(normalized);
+  }
+  setAttachmentState(next: AttachmentState) {
+    const normalized = normalizeAttachmentState(next);
+    return write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      if (isAttachmentStateEmpty(normalized)) m.delete("attachmentState");
+      else m.put(normalized, "attachmentState");
+    }).then(() => {
+      this.attachmentStateCache = normalized;
+    });
   }
   async getIsolations(): Promise<Record<string, string>> {
     return (await this.meta<Record<string, string>>("isolations")) ?? {};
@@ -1401,6 +1434,7 @@ export class StateStore {
         "ossUnknownVersioningAck",
         "protocolVersion",
         "v2VaultPin",
+        "attachmentState",
         "epochJoinSupersededBox",
         "retainedUnrecoveredConflicts",
         "admissionCursors",
@@ -1416,6 +1450,7 @@ export class StateStore {
     await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]), {
       requireEmptyOutbox: true,
     });
+    this.attachmentStateCache = emptyAttachmentState();
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
     this.volatileV2AuthKey = undefined;
@@ -1720,6 +1755,11 @@ export class StateStore {
           m.put(batch.scopeSkipped, "scopeSkipped");
         else m.delete("scopeSkipped");
       }
+      if (batch.attachmentState !== undefined) {
+        const normalized = normalizeAttachmentState(batch.attachmentState);
+        if (isAttachmentStateEmpty(normalized)) m.delete("attachmentState");
+        else m.put(normalized, "attachmentState");
+      }
       if (batch.clearTextBaseCache) tx.objectStore("textBaseCache").clear();
       for (const key of batch.metaDelete ?? []) m.delete(key);
       for (const [k, v] of Object.entries(batch.metaPut ?? {})) m.put(v, k);
@@ -1730,6 +1770,10 @@ export class StateStore {
     if (batch.replaceFiles) this.clearRows();
     for (const path of remove) this.deleteRow(path);
     for (const row of rows) this.setRow(row);
+    if (batch.attachmentState !== undefined)
+      this.attachmentStateCache = normalizeAttachmentState(
+        batch.attachmentState
+      );
     if (nextConflicts) {
       this.conflictRows.clear();
       for (const [id, entry] of nextConflicts) this.conflictRows.set(id, entry);

@@ -567,3 +567,128 @@ button.wugan-log-change-path:hover {
     grid-template-columns: 1fr;
   }
 }
+.wugan-progress-card {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wugan-progress-card.wugan-progress-retrying {
+  border-color: var(--text-warning);
+}
+.wugan-progress-card.wugan-progress-resuming {
+  border-color: var(--text-accent);
+}
+.wugan-progress-card.wugan-progress-paused {
+  opacity: 0.9;
+}
+.wugan-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--font-ui-small);
+}
+.wugan-progress-headline {
+  font-weight: 600;
+  min-width: 0;
+  word-break: break-word;
+}
+.wugan-progress-tag {
+  flex: 0 0 auto;
+  font-size: var(--font-ui-smaller);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+.wugan-progress-tag-transferring,
+.wugan-progress-tag-resuming {
+  color: var(--text-accent);
+}
+.wugan-progress-tag-retrying {
+  color: var(--text-warning);
+}
+.wugan-progress-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wugan-progress-bar {
+  flex: 1 1 auto;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--background-modifier-border);
+}
+.wugan-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  transition: width 160ms ease;
+}
+.wugan-progress-retrying .wugan-progress-fill {
+  background: var(--text-warning);
+}
+.wugan-progress-paused .wugan-progress-fill {
+  background: var(--text-muted);
+}
+.wugan-progress-percent {
+  flex: 0 0 auto;
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 32px;
+  text-align: right;
+}
+.wugan-progress-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+.wugan-progress-file {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+  word-break: break-all;
+}
+.wugan-progress-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+.wugan-attach-legend {
+  margin: 6px 0 8px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.wugan-attach-group-title {
+  margin: 8px 0 4px;
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+}
+.wugan-attach-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  background: var(--background-modifier-hover);
+}
+.wugan-attach-badge-not-downloaded {
+  color: var(--text-accent);
+}
+.wugan-attach-badge-evicted {
+  color: var(--text-warning);
+}
+.wugan-attach-badge-pinned {
+  color: var(--text-success);
+}
