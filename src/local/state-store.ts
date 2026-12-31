@@ -25,6 +25,7 @@ import {
   utf8,
 } from "../crypto/bytes";
 import type { Keys } from "../crypto/keys";
+import type { RetainedUnrecoveredRecord } from "../sync/epoch-join-guard";
 
 export type SecretStore = {
   getSecret(id: string): string | null;
@@ -277,6 +278,16 @@ type Batch = {
   replaceFiles?: boolean;
   clearTextBaseCache?: boolean;
 };
+const RETAINED_META_KEY = "retainedUnrecoveredConflicts";
+function parseRetainedRows(v: unknown): RetainedUnrecoveredRecord[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter(
+    (x): x is RetainedUnrecoveredRecord =>
+      !!x &&
+      typeof x === "object" &&
+      typeof (x as { path?: unknown }).path === "string"
+  );
+}
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
 const version = 2;
@@ -430,6 +441,7 @@ export class V2PinConcurrentUpdateError extends Error {
 export class StateStore {
   private readonly rows = new Map<string, FileRow>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
+  private retainedRows: RetainedUnrecoveredRecord[] = [];
   private volatileKeys?: Keys;
   private volatileV2SecretKey?: {
     vaultId: string;
@@ -456,6 +468,9 @@ export class StateStore {
     return [...this.conflictRows.values()].sort(
       (a, b) => b.detectedAtMs - a.detectedAtMs
     );
+  }
+  getRetainedUnrecovered(): RetainedUnrecoveredRecord[] {
+    return [...this.retainedRows];
   }
   static async open(
     appId: string,
@@ -492,6 +507,10 @@ export class StateStore {
           } catch {}
         }
       }
+      const savedRetained = await request<unknown>(
+        db.transaction("meta").objectStore("meta").get(RETAINED_META_KEY)
+      );
+      store.retainedRows = parseRetainedRows(savedRetained);
       return store;
     } catch (e) {
       db.close();
@@ -827,6 +846,7 @@ export class StateStore {
       tx.oncomplete = () => {
         this.rows.clear();
         this.conflictRows.clear();
+        if (!keepMeta.has(RETAINED_META_KEY)) this.retainedRows = [];
         resolve();
       };
       tx.onabort = () =>
@@ -1454,14 +1474,48 @@ export class StateStore {
     marker: unknown;
     expectedDataSha256: string;
     planIndex?: unknown;
+    retainedUnrecovered?: RetainedUnrecoveredRecord[];
+    conflicts?: ConflictEntry[];
+    removeConflicts?: string[];
+    extraMetaPut?: Record<string, unknown>;
+    extraMetaDelete?: string[];
   }): Promise<void> {
+    const touchConflicts =
+      !!args.conflicts?.length || !!args.removeConflicts?.length;
+    const nextConflicts = touchConflicts
+      ? new Map(this.conflictRows)
+      : undefined;
+    if (nextConflicts) {
+      for (const id of args.removeConflicts ?? []) nextConflicts.delete(id);
+      for (const entry of args.conflicts ?? []) {
+        const parsed = parse(ConflictEntry, {
+          ...entry,
+          path: normalizeSyncPath(entry.path).path,
+        });
+        nextConflicts.set(parsed.id, parsed);
+      }
+    }
     await write(this.db, ["meta"], (tx) => {
       const m = tx.objectStore("meta");
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
       if (args.planIndex !== undefined)
         m.put(args.planIndex, "epochJoinPlanIndexV1");
+      if (args.retainedUnrecovered !== undefined) {
+        if (args.retainedUnrecovered.length)
+          m.put(args.retainedUnrecovered, RETAINED_META_KEY);
+        else m.delete(RETAINED_META_KEY);
+      }
+      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) m.put(v, k);
+      for (const k of args.extraMetaDelete ?? []) m.delete(k);
+      if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
     });
+    if (nextConflicts) {
+      this.conflictRows.clear();
+      for (const [id, entry] of nextConflicts) this.conflictRows.set(id, entry);
+    }
+    if (args.retainedUnrecovered !== undefined)
+      this.retainedRows = parseRetainedRows(args.retainedUnrecovered);
     await this.verifyEpochJoinBoxPersisted(
       args.boxMetaKey,
       args.markerMetaKey,
@@ -1490,6 +1544,7 @@ export class StateStore {
     admissionCursor?: unknown;
     admissionCursorPut?: AdmissionCursorPut;
     planIndex?: unknown;
+    retainedUnrecovered?: RetainedUnrecoveredRecord[];
     extraMetaPut?: Record<string, unknown>;
     extraMetaDelete?: string[];
   }): Promise<void> {
@@ -1542,6 +1597,11 @@ export class StateStore {
         applyCursorMergeInTx(m, args.admissionCursorPut);
       if (args.planIndex !== undefined)
         m.put(args.planIndex, "epochJoinPlanIndexV1");
+      if (args.retainedUnrecovered !== undefined) {
+        if (args.retainedUnrecovered.length)
+          m.put(args.retainedUnrecovered, RETAINED_META_KEY);
+        else m.delete(RETAINED_META_KEY);
+      }
       for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) m.put(v, k);
       for (const k of args.extraMetaDelete ?? []) m.delete(k);
       m.put(args.boxVal, args.boxMetaKey);
@@ -1551,6 +1611,14 @@ export class StateStore {
     for (const row of rows) this.rows.set(row.path, row);
     this.conflictRows.clear();
     for (const entry of nextConflicts) this.conflictRows.set(entry.id, entry);
+    if (args.retainedUnrecovered !== undefined)
+      this.retainedRows = parseRetainedRows(args.retainedUnrecovered);
+    else if (args.extraMetaDelete?.includes(RETAINED_META_KEY))
+      this.retainedRows = [];
+    else if (args.extraMetaPut && RETAINED_META_KEY in args.extraMetaPut)
+      this.retainedRows = parseRetainedRows(
+        args.extraMetaPut[RETAINED_META_KEY]
+      );
     await this.verifyEpochJoinBoxPersisted(
       args.boxMetaKey,
       args.markerMetaKey,
@@ -1597,6 +1665,8 @@ export class StateStore {
       this.conflictRows.clear();
       for (const entry of nextConflicts) this.conflictRows.set(entry.id, entry);
     }
+    if (args.retainedUnrecovered !== undefined)
+      this.retainedRows = parseRetainedRows(args.retainedUnrecovered);
   }
 
   async commit(batch: Batch) {
@@ -1624,6 +1694,10 @@ export class StateStore {
         nextConflicts.set(parsed.id, parsed);
       }
     }
+    let nextRetained: RetainedUnrecoveredRecord[] | undefined;
+    if (batch.metaDelete?.includes(RETAINED_META_KEY)) nextRetained = [];
+    if (batch.metaPut && RETAINED_META_KEY in batch.metaPut)
+      nextRetained = parseRetainedRows(batch.metaPut[RETAINED_META_KEY]);
     const touchedStores = batch.clearTextBaseCache
       ? [...stores]
       : stores.slice(0, 4);
@@ -1675,6 +1749,7 @@ export class StateStore {
       this.conflictRows.clear();
       for (const [id, entry] of nextConflicts) this.conflictRows.set(id, entry);
     }
+    if (nextRetained !== undefined) this.retainedRows = nextRetained;
   }
   private touch(fn: (cache: IDBObjectStore, used: number) => void) {
     return write(this.db, ["textBaseCache", "meta"], (tx) => {

@@ -136,8 +136,6 @@ export async function applyCommit(
   const prefetched = new Map<Op, Bytes>();
   const retainedPaths = await getRetainedUnrecoveredPaths(state);
   for (const [index, op] of c.ops.entries()) {
-    if (retainedPaths.size && paths(op).some((p) => retainedPaths.has(p)))
-      continue;
     if (index % 16 === 0 && disk.size) {
       prefetched.clear();
       let remaining = engine.chunkWidth * 1024 * 1024;
@@ -148,6 +146,7 @@ export async function applyCommit(
           candidate.blob.kind !== "single" ||
           candidate.blob.plainSize > remaining ||
           candidate.path.startsWith(".") ||
+          retainedPaths.has(candidate.path) ||
           scopeIgnored(candidate.path) ||
           scopeExceeds(candidate.blob.plainSize, candidate.path) ||
           (await disk.size(candidate.path)) !== null
@@ -283,6 +282,107 @@ export async function applyCommit(
         );
       }
       accepted.push(op);
+      continue;
+    }
+    // 10-5 held 路径只暂停本地物化，已 admitted 的远端逻辑基线仍须推进
+    if (
+      op.kind === "rename" &&
+      (retainedPaths.has(op.from) || retainedPaths.has(op.to))
+    ) {
+      const heldFrom = retainedPaths.has(op.from);
+      const heldTo = retainedPaths.has(op.to);
+      acceptApplied(op);
+      const targetRow = state.files.get(op.to);
+      if (heldTo) {
+        if (!heldFrom && disk.read) {
+          const sourceActual = await readDisk(op.from);
+          const sourceSha = sourceActual
+            ? await sha256(sourceActual.data)
+            : null;
+          const baseSha =
+            op.baseBlob?.plainSha256 ?? prior?.blob.plainSha256 ?? null;
+          if (
+            sourceActual &&
+            sourceSha !== null &&
+            (baseSha === null || sourceSha === baseSha)
+          ) {
+            await disk.apply(
+              { kind: "delete", path: op.from, baseBlob: prior?.blob },
+              undefined,
+              sourceSha
+            );
+            changes.push({
+              direction: "pull",
+              action: "delete",
+              path: op.from,
+            });
+          }
+        }
+        continue;
+      }
+      if (!disk.read) continue;
+      const base = op.baseBlob ?? prior?.blob;
+      if (!base) continue;
+      const targetActual = await readDisk(op.to);
+      const targetSha = targetActual ? await sha256(targetActual.data) : null;
+      if (targetActual && targetSha === base.plainSha256) {
+        clearSkipped(op.to);
+        continue;
+      }
+      if (targetActual && targetSha !== null) {
+        const targetCommitted =
+          !!targetRow && targetSha === targetRow.blob.plainSha256;
+        if (!targetCommitted) {
+          clearSuperseded(op.to, targetSha);
+          const otherVer: ConflictVersion = {
+            inlineBase64: encodeBytesBase64(targetActual.data),
+            deviceId: engine.deviceId,
+            createdAtMs: targetActual.mtimeMs,
+            plainSha256: targetSha,
+            plainSize: targetActual.data.length,
+          };
+          const currentVer: ConflictVersion = {
+            blob: base,
+            deviceId: c.deviceId,
+            ...commitSeq,
+            createdAtMs: c.createdAtMs,
+            plainSha256: base.plainSha256,
+            plainSize: base.plainSize,
+          };
+          const entry: ConflictEntry = {
+            id: conflictId(op.to, otherVer.deviceId, "rename-target"),
+            path: op.to,
+            kind: "rename-target",
+            mode: "converged",
+            baseBlob: base,
+            current: currentVer,
+            other: otherVer,
+            detectedAtMs: Date.now(),
+          };
+          recordConflict(entry);
+          await state.commit({ conflicts: [entry] });
+        }
+      }
+      const bytes = await load(base);
+      checkAbort(signal);
+      await disk.apply(
+        { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+        bytes,
+        targetSha ?? null
+      );
+      clearSkipped(op.to);
+      if (!scopeIgnored(op.from)) clearSkipped(op.from);
+      changes.push({
+        direction: "pull",
+        action: "rename",
+        from: op.from,
+        path: op.to,
+      });
+      await cacheMd(engine, op.to, base, bytes);
+      continue;
+    }
+    if (op.kind !== "rename" && retainedPaths.has(op.path)) {
+      acceptApplied(op);
       continue;
     }
     const actual = await readDisk(path);

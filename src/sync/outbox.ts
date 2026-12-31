@@ -312,7 +312,13 @@ async function publishChunk(
       ? await state.getResolution()
       : null;
     const blocked = targets.find(
-      (p) => retainedPaths.has(p) && pendingResolution?.path !== p
+      (p) =>
+        retainedPaths.has(p) &&
+        pendingResolution?.path !== p &&
+        // 10-7 加入事务自身的计划回放只推送本 tx 产出的计划/材料，不被本轮即时持久化的保全记录误拦
+        !state
+          .getRetainedUnrecovered()
+          .some((r) => r.txId === joinPermit?.txId && r.path === p)
     );
     if (blocked !== undefined)
       throw new Error(

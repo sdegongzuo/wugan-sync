@@ -8,6 +8,7 @@ import {
 import type { ConflictEntry } from "../core/schema";
 import { remoteOverwritePlan } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
+import type { RetainedUnrecoveredRecord } from "../sync/epoch-join-guard";
 import type { DiagnosticRow } from "./diagnostics";
 import {
   type ActivityEntry,
@@ -33,10 +34,18 @@ export interface StatusSnapshot {
   remote: string;
   lastSync?: { atMs: number; pushed: number; pulled: number };
   conflicts: ConflictEntry[];
+  retained?: RetainedHeldGroup[];
   deviceId?: string;
   label?: (deviceId: string) => string;
   issue?: ClassifiedError;
   log: ActivityEntry[];
+}
+
+export interface RetainedHeldGroup {
+  path: string;
+  localPresent?: boolean;
+  remotePresent?: boolean;
+  records: RetainedUnrecoveredRecord[];
 }
 
 export interface StatusActions {
@@ -53,6 +62,11 @@ export interface StatusActions {
   resolveConflict: (entryId: string) => void;
   overwriteConflict: (entryId: string) => Promise<void>;
   overwriteAllConflicts: (entryIds: string[]) => void;
+  resolveRetained: (
+    path: string,
+    action: "keep-local" | "take-remote",
+    confirmRecordIndexes?: number[]
+  ) => Promise<void>;
   openDevices?: () => void;
 }
 
@@ -77,6 +91,58 @@ function conflictSignature(s: StatusSnapshot) {
       return `${item.id}:${item.path}:${item.mode}:${item.other.createdAtMs}:${who}`;
     })
     .join("|");
+}
+
+function retainedSignature(s: StatusSnapshot) {
+  return (s.retained ?? [])
+    .map(
+      (group) =>
+        `${group.path}:${group.localPresent ? 1 : 0}:${group.remotePresent ? 1 : 0}:${group.records
+          .map(
+            (r) =>
+              `${r.txId}:${r.sourceKind ?? ""}:${r.recordedAtMs}:${r.deleted ? 1 : 0}:${r.inlineBytesBase64?.length ?? 0}:${r.copyInlineBase64?.length ?? 0}`
+          )
+          .join(",")}`
+    )
+    .join("|");
+}
+function base64ByteLength(b64?: string) {
+  if (!b64) return null;
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+function previewInlineBytes(b64?: string) {
+  if (!b64 || b64.length > 16384) return "";
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    let cleaned = "";
+    for (const ch of new TextDecoder().decode(bytes)) {
+      const code = ch.charCodeAt(0);
+      cleaned += code < 0x20 || code === 0x7f ? " " : ch;
+    }
+    const text = cleaned.replace(/\s+/g, " ").trim();
+    return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+  } catch {
+    return "";
+  }
+}
+function retainedRecordLine(r: RetainedUnrecoveredRecord, index: number) {
+  const parts = [`记录 #${index + 1}`];
+  const size = base64ByteLength(r.inlineBytesBase64);
+  if (r.deleted) parts.push("删除意图");
+  else if (size !== null) parts.push(`保全内容 ${size} 字节`);
+  else parts.push("无字节记录");
+  const copySize = base64ByteLength(r.copyInlineBase64);
+  if (copySize !== null) parts.push(`另存副本 ${copySize} 字节`);
+  if (r.copyPath) parts.push(`副本路径：${r.copyPath}`);
+  parts.push(`来源：${r.sourceKind ?? "未标注"}`);
+  parts.push(`时间：${formatClock(r.recordedAtMs)}`);
+  if (r.unrecovered) parts.push("字节未恢复");
+  const preview = previewInlineBytes(r.inlineBytesBase64);
+  if (preview) parts.push(`预览：${preview}`);
+  return parts.join(" · ");
 }
 
 const LOG_PAGE_SIZE = 20;
@@ -119,6 +185,7 @@ export class ConfirmOverwriteModal extends Modal {
       description: string;
       sources?: string[];
       paths: string[];
+      details?: string[];
       confirmText: string;
       onConfirm: () => void;
       onCancel?: () => void;
@@ -143,6 +210,10 @@ export class ConfirmOverwriteModal extends Modal {
         list.createEl("li", { text: path });
       if (c.paths.length > 10)
         list.createEl("li", { text: `… 等共 ${c.paths.length} 个文件` });
+    }
+    if (c.details?.length) {
+      const list = root.createEl("ul", { cls: "wugan-overwrite-preview-list" });
+      for (const line of c.details) list.createEl("li", { text: line });
     }
     new Setting(root)
       .addButton((b) =>
@@ -261,7 +332,7 @@ export class StatusPanel {
     this.snapshot = next;
     this.renderOverview(next);
     this.renderIssue(next);
-    const nextConflictKey = conflictSignature(next);
+    const nextConflictKey = `${conflictSignature(next)}#${retainedSignature(next)}`;
     if (nextConflictKey !== this.conflictKey) {
       this.conflictKey = nextConflictKey;
       this.renderConflicts(next);
@@ -508,14 +579,21 @@ export class StatusPanel {
   private renderConflicts(s: StatusSnapshot) {
     clearTimers(this.conflictTimers);
     this.conflictsEl.empty();
-    if (!s.conflicts.length) {
+    const retainedGroups = s.retained ?? [];
+    const retainedPaths = new Set(retainedGroups.map((g) => g.path));
+    const conflictItems = s.conflicts.filter(
+      (item) => !retainedPaths.has(item.path)
+    );
+    if (!conflictItems.length && !retainedGroups.length) {
       this.conflictsEl.addClass("is-hidden");
       return;
     }
     this.conflictsEl.removeClass("is-hidden");
     const a = this.actions;
     const box = this.conflictsEl.createDiv();
-    const remaining = [...s.conflicts];
+    const remaining = [...conflictItems];
+    const remainingRetained = [...retainedGroups];
+    const totalCount = () => remaining.length + remainingRetained.length;
     let busy = false;
     let batchButton: ButtonComponent | undefined;
     const formatWho = (deviceId: string) =>
@@ -524,9 +602,12 @@ export class StatusPanel {
         : (s.label?.(deviceId) ??
           formatDeviceLabel(undefined, deviceId, s.deviceId));
     const header = new Setting(box)
-      .setName(`冲突收件箱（${remaining.length}）`)
-      .setDesc("未在笔记目录生成多余文件，可逐条处理或一键全部采用云端版本")
-      .addButton((b) => {
+      .setName(`冲突收件箱（${totalCount()}）`)
+      .setDesc(
+        "未在笔记目录生成多余文件，可逐条处理或一键全部采用云端版本；保全记录需明确选择保留本地或采用远端"
+      );
+    if (remaining.length) {
+      header.addButton((b) => {
         batchButton = b;
         b.setButtonText("全部用云端覆盖")
           .setWarning()
@@ -555,21 +636,24 @@ export class StatusPanel {
             }).open();
           });
       });
+    }
     header.settingEl.addClass("wugan-conflict-item");
     const updateCount = () => {
       const prefix = this.options?.compact ? "" : "当前状态：";
-      if (!remaining.length) {
+      const total = totalCount();
+      if (!total) {
         box.remove();
         this.conflictsEl.addClass("is-hidden");
         if (this.snapshot.stateText.includes("冲突"))
           this.stateTextEl?.setText(`${prefix}✓ 已同步`);
         return;
       }
-      header.setName(`冲突收件箱（${remaining.length}）`);
+      header.setName(`冲突收件箱（${total}）`);
+      batchButton?.setDisabled(!remaining.length || busy);
       if (this.snapshot.stateText.includes("冲突"))
-        this.stateTextEl?.setText(`${prefix}⚠ ${remaining.length} 个冲突`);
+        this.stateTextEl?.setText(`${prefix}⚠ ${total} 个冲突`);
     };
-    for (const item of s.conflicts) {
+    for (const item of conflictItems) {
       const who = formatWho(item.other.deviceId);
       const modeTag =
         item.mode === "local-held" ? "保留本地待合并" : "已保留较新版";
@@ -624,6 +708,94 @@ export class StatusPanel {
           })
         );
       row.settingEl.addClass("wugan-conflict-item");
+    }
+    for (const group of retainedGroups) {
+      const recordCount = group.records.length;
+      const stateBits = [
+        "保全待裁决",
+        group.localPresent ? "本机存在文件" : "本机无文件",
+        group.remotePresent ? "远端存在版本" : "远端无版本",
+        `${recordCount} 条保全记录`,
+      ];
+      const row = new Setting(box)
+        .setName(group.path)
+        .setDesc(stateBits.join(" · "));
+      row.settingEl.addClass("wugan-conflict-item");
+      const buttons: ButtonComponent[] = [];
+      const runResolve = async (
+        action: "keep-local" | "take-remote",
+        confirmRecordIndexes?: number[]
+      ) => {
+        busy = true;
+        batchButton?.setDisabled(true);
+        for (const btn of buttons) btn.setDisabled(true);
+        try {
+          await a.resolveRetained(group.path, action, confirmRecordIndexes);
+          const idx = remainingRetained.findIndex((g) => g.path === group.path);
+          if (idx >= 0) remainingRetained.splice(idx, 1);
+          row.settingEl.remove();
+          updateCount();
+        } catch (err) {
+          new Notice(message(err));
+          for (const btn of buttons) btn.setDisabled(false);
+          batchButton?.setDisabled(!remaining.length);
+        } finally {
+          busy = false;
+        }
+      };
+      const trigger = (action: "keep-local" | "take-remote") => {
+        if (busy || recordCount <= 1) return;
+        const keepLocal = action === "keep-local";
+        new ConfirmOverwriteModal(this.app, {
+          title: keepLocal ? "保留本地内容" : "采用远端版本",
+          description: keepLocal
+            ? `该路径存在 ${recordCount} 条待裁决保全记录，确认保留本机当前内容（无本机文件则保留删除意图）并放弃远端版本？`
+            : `该路径存在 ${recordCount} 条待裁决保全记录，确认采用远端当前版本（远端无版本则删除本机文件）？`,
+          paths: [group.path],
+          details: group.records.map((r, i) => retainedRecordLine(r, i)),
+          confirmText: keepLocal ? "确认保留本地" : "确认采用远端",
+          onConfirm: () => {
+            this.dismiss();
+            void a.resolveRetained(
+              group.path,
+              action,
+              group.records.map((_, i) => i)
+            );
+          },
+        }).open();
+      };
+      const addAction = (
+        action: "keep-local" | "take-remote",
+        idle: string,
+        confirm: string
+      ) => {
+        row.addButton((b) => {
+          buttons.push(b);
+          if (recordCount > 1) {
+            b.setButtonText(idle).onClick(() => trigger(action));
+            if (action === "take-remote") b.setWarning();
+            return;
+          }
+          this.armButton(
+            this.conflictTimers,
+            b,
+            idle,
+            confirm,
+            () => runResolve(action),
+            () => busy
+          );
+        });
+      };
+      addAction("keep-local", "保留本地", "确认保留本地");
+      addAction("take-remote", "采用远端", "确认采用远端");
+      if (group.localPresent)
+        row.addButton((b) =>
+          b.setButtonText("打开笔记").onClick(() => {
+            if (busy) return;
+            this.dismiss();
+            a.openFile(group.path);
+          })
+        );
     }
   }
 

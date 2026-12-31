@@ -10,6 +10,7 @@ import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
 import type { PendingResolution } from "../local/state-store";
 import { checkAbort } from "../remote/store";
+import { isAdmissionActive, readAdmission } from "./admission-io";
 import { shortConflictPath } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
 import {
@@ -291,6 +292,27 @@ async function retainedRemovalPatch(state: SyncEngine["state"], path: string) {
     ? { metaPut: { [RETAINED_UNRECOVERED_META_KEY]: remaining } }
     : { metaDelete: [RETAINED_UNRECOVERED_META_KEY] };
 }
+// 10-6 人工裁决前拉取并核验 admitted 逻辑基线已被本地 seen 完整覆盖
+async function pullAndVerifyBaseline(engine: SyncEngine, signal?: AbortSignal) {
+  await engine.pull(signal);
+  const ctx = {
+    remote: engine.remote,
+    state: engine.state,
+    session: engine.session,
+  };
+  if (!(await isAdmissionActive(ctx, signal))) return;
+  const adm = await readAdmission(ctx, {
+    full: true,
+    ...(signal ? { signal } : {}),
+  });
+  const seen = (await engine.state.getSeen()) ?? {};
+  for (const [deviceId, seq] of Object.entries(adm.state.admittedSeq)) {
+    if ((seen[deviceId] ?? 0) < seq)
+      throw new Error(
+        "无法确认最新远端逻辑基线已完整应用，已保留保全记录，请稍后重试"
+      );
+  }
+}
 async function failResolution(
   engine: SyncEngine,
   message: string
@@ -423,7 +445,8 @@ async function ensurePublished(
 async function resumeResolution(
   engine: SyncEngine,
   initial: PendingResolution,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { baselineVerified?: boolean }
 ): Promise<{ path: string; copyPath?: string }> {
   engine.assertWritable();
   await engine.guardWrite?.(signal);
@@ -431,6 +454,15 @@ async function resumeResolution(
   const { state } = engine;
   if ((await state.outbox()).length) await engine.recover(signal, true);
   let res = initial;
+  if (res.retainedPath && !opts?.baselineVerified) {
+    const ctx = {
+      remote: engine.remote,
+      state: engine.state,
+      session: engine.session,
+    };
+    if (await isAdmissionActive(ctx, signal))
+      await pullAndVerifyBaseline(engine, signal);
+  }
   const entry = state.conflicts.get(initial.entryId);
   if (!entry && !initial.retainedPath) {
     await state.commit({ resolution: null });
@@ -494,6 +526,7 @@ async function resumeResolution(
     );
   if (res.phase !== "pushing") {
     if (
+      !res.retainedPath &&
       entry &&
       entry.mode === "local-held" &&
       entry.other.blob &&
@@ -643,7 +676,8 @@ export async function resolveRetainedHeld(
   engine: SyncEngine,
   input: string,
   action: "keep-local" | "take-remote",
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { confirmRecordIndexes?: number[] }
 ): Promise<{ path: string; copyPath?: string }> {
   engine.assertWritable();
   await engine.guardWrite?.(signal);
@@ -666,6 +700,19 @@ export async function resolveRetainedHeld(
       )
     : [];
   if (!records.length) throw new Error("该路径不存在待裁决的保全记录");
+  if (records.length > 1) {
+    const idx = opts?.confirmRecordIndexes;
+    const valid =
+      Array.isArray(idx) &&
+      idx.length === records.length &&
+      new Set(idx).size === records.length &&
+      idx.every((v) => Number.isSafeInteger(v) && v >= 0 && v < records.length);
+    if (!valid)
+      throw new Error(
+        "该路径存在多条待裁决保全记录，请显式确认全部记录后再执行裁决"
+      );
+  }
+  await pullAndVerifyBaseline(engine, signal);
   const live = (await engine.disk.read?.(path)) ?? null;
   const liveSha = live ? await sha256(live.data) : null;
   checkAbort(signal);
@@ -716,7 +763,9 @@ export async function resolveRetainedHeld(
   };
   checkAbort(signal);
   await engine.state.commit({ resolution });
-  return resumeResolution(engine, resolution, signal);
+  return resumeResolution(engine, resolution, signal, {
+    baselineVerified: true,
+  });
 }
 
 export async function resolveConflictWithRemote(

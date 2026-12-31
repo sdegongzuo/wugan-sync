@@ -30,6 +30,7 @@ import {
   resolveAllConflictsWithRemote,
   resolveConflict,
   resolveConflictWithRemote,
+  resolveRetainedHeld,
 } from "../sync/conflicts";
 import { inspectTarget } from "../sync/connectivity";
 import { Cycle, type CycleSummary, type SyncProgress } from "../sync/cycle";
@@ -156,6 +157,7 @@ import {
 } from "./settings";
 import {
   ConfirmOverwriteModal,
+  type RetainedHeldGroup,
   type StatusActions,
   StatusModal,
   type StatusSnapshot,
@@ -1066,7 +1068,7 @@ export class Controller implements Actions {
       : "";
     return `状态：${info.text}${suffix}${time ? ` · 上次同步 ${time}` : ""}`;
   };
-  private statusSnapshot(): StatusSnapshot {
+  statusSnapshot(): StatusSnapshot {
     const info = this.statusInfo();
     const issue =
       this.issue &&
@@ -1083,11 +1085,39 @@ export class Controller implements Actions {
       remote: remoteLabel(this.settings),
       lastSync: this.lastSync,
       conflicts: this.state.getConflicts(),
+      retained: this.retainedGroups(),
       deviceId: this.engine?.deviceId,
       label: (deviceId: string) => this.deviceLabel(deviceId),
       issue,
       log: this.log.list(),
     };
+  }
+  private retainedGroups(): RetainedHeldGroup[] {
+    const records = this.state.getRetainedUnrecovered();
+    if (!records.length) return [];
+    const groups = new Map<string, RetainedHeldGroup>();
+    for (const record of records) {
+      let path = record.path;
+      try {
+        path = normalizeSyncPath(record.path).path;
+      } catch {}
+      let group = groups.get(path);
+      if (!group) {
+        let localPresent = false;
+        try {
+          localPresent = !!this.plugin.app.vault.getAbstractFileByPath(path);
+        } catch {}
+        group = {
+          path,
+          localPresent,
+          remotePresent: this.state.files.has(path),
+          records: [],
+        };
+        groups.set(path, group);
+      }
+      group.records.push(record);
+    }
+    return [...groups.values()].sort((a, b) => a.path.localeCompare(b.path));
   }
   private onStatusClick() {
     if (this.locked) {
@@ -1290,7 +1320,7 @@ export class Controller implements Actions {
       hiddenTrusted,
     });
   }
-  private statusActions(): StatusActions {
+  statusActions(): StatusActions {
     return {
       diagnostics: () => this.diagnostics(),
       allowFile: (path) => this.changeFileRule(path, true),
@@ -1315,6 +1345,8 @@ export class Controller implements Actions {
       overwriteConflict: (entryId) => this.overwriteConflictWithRemote(entryId),
       overwriteAllConflicts: (entryIds) =>
         this.overwriteAllConflictsWithRemote(entryIds),
+      resolveRetained: (path, action, confirmRecordIndexes) =>
+        this.resolveRetainedHeldWithAction(path, action, confirmRecordIndexes),
       openDevices: () => this.openDevices(),
     };
   }
@@ -1379,6 +1411,25 @@ export class Controller implements Actions {
       this.cycle?.clearDirty(done.path);
       this.renderStatus();
       const summary = `已用云端版本解决「${done.path}」的冲突并同步`;
+      this.recordLog({ level: "info", summary, paths: [done.path] });
+      new Notice(summary);
+    });
+  }
+  async resolveRetainedHeldWithAction(
+    path: string,
+    action: "keep-local" | "take-remote",
+    confirmRecordIndexes?: number[]
+  ) {
+    await this.runAction(async (current, signal) => {
+      const done = await resolveRetainedHeld(current, path, action, signal, {
+        ...(confirmRecordIndexes ? { confirmRecordIndexes } : {}),
+      });
+      this.cycle?.clearDirty(done.path);
+      this.renderStatus();
+      const summary =
+        action === "keep-local"
+          ? `已对「${done.path}」的保全记录选择保留本地并同步`
+          : `已对「${done.path}」的保全记录选择采用远端版本`;
       this.recordLog({ level: "info", summary, paths: [done.path] });
       new Notice(summary);
     });

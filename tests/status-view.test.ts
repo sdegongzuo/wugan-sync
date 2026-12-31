@@ -188,6 +188,7 @@ function makeActions(overrides: Partial<StatusActions> = {}): StatusActions {
     resolveConflict: vi.fn(),
     overwriteConflict: async () => {},
     overwriteAllConflicts: vi.fn(),
+    resolveRetained: async () => {},
     openDevices: vi.fn(),
     ...overrides,
   };

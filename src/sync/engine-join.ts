@@ -62,6 +62,7 @@ import {
   type EpochJoinReceiptsMap,
   getEpochFreshInitMarker,
   getRetainedUnrecoveredPaths,
+  isRetainedHeldRecord,
   parseEpochJoinMarker,
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
@@ -103,7 +104,38 @@ type JoinPlanIndexRecord = {
   baseInlineByPath: Record<string, string>;
   rFrontier: Record<string, number>;
   rRows: Record<string, JoinBaseR>;
+  heldConflictPaths?: string[];
+  retainedExtra?: RetainedUnrecoveredRecord[];
 };
+
+// 10-1 全局保全记录按内容键去重：同一 txId 整体替换，跨事务相同材料不重复
+function retainedRecordKey(r: RetainedUnrecoveredRecord): string {
+  const raw = [...(r.rawEntries ?? [])].sort().join("\u0001");
+  return JSON.stringify([
+    normalizeSyncPath(r.path).path,
+    r.sourceKind ?? "",
+    r.inlineBytesBase64 ?? "",
+    r.copyInlineBase64 ?? "",
+    r.deleted ? 1 : 0,
+    r.unrecovered ? 1 : 0,
+    raw,
+  ]);
+}
+function mergeRetainedForTx(
+  existing: RetainedUnrecoveredRecord[],
+  txId: string,
+  txRecords: RetainedUnrecoveredRecord[]
+): RetainedUnrecoveredRecord[] {
+  const base = existing.filter((r) => r.txId !== txId);
+  const seen = new Set(base.map(retainedRecordKey));
+  for (const r of txRecords) {
+    const k = retainedRecordKey(r);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    base.push(r);
+  }
+  return base;
+}
 
 function planIndexRecordFor(
   tx: EpochJoinTx,
@@ -128,6 +160,10 @@ function planIndexRecordFor(
     baseInlineByPath: { ...tx.baseInlineByPath },
     rFrontier: { ...tx.rFrontier },
     rRows: JSON.parse(JSON.stringify(tx.rRows)) as Record<string, JoinBaseR>,
+    heldConflictPaths: [...tx.heldConflictPaths],
+    retainedExtra: JSON.parse(
+      JSON.stringify(tx.retainedExtra ?? [])
+    ) as RetainedUnrecoveredRecord[],
   };
 }
 
@@ -179,6 +215,8 @@ function parsePlanIndexRecord(
         baseInlineByPath: {},
         rFrontier: {},
         rRows: {},
+        heldConflictPaths: [],
+        retainedExtra: [],
       },
       full: false,
     };
@@ -196,7 +234,15 @@ function parsePlanIndexRecord(
     !isRecord(raw.priorFiles) ||
     !isRecord(raw.baseInlineByPath) ||
     !isRecord(raw.rFrontier) ||
-    !isRecord(raw.rRows)
+    !isRecord(raw.rRows) ||
+    (raw.heldConflictPaths !== undefined &&
+      (!Array.isArray(raw.heldConflictPaths) ||
+        !raw.heldConflictPaths.every((x) => typeof x === "string"))) ||
+    (raw.retainedExtra !== undefined &&
+      (!Array.isArray(raw.retainedExtra) ||
+        !raw.retainedExtra.every(
+          (x) => isRecord(x) && typeof x.path === "string"
+        )))
   )
     return null;
   for (const pl of Object.values(raw.paths)) {
@@ -451,7 +497,8 @@ function toInlineVersion(v: ConflictVersion, bytes: Bytes): ConflictVersion {
 async function persistJoinBox(
   state: StateStore,
   boxSess: BoxSession,
-  tx: EpochJoinTx
+  tx: EpochJoinTx,
+  opts?: { conflicts?: ConflictEntry[]; removeConflicts?: string[] }
 ): Promise<void> {
   const rec = await sealEpochBoxWithKek({
     kek: boxSess.kek,
@@ -464,6 +511,12 @@ async function persistJoinBox(
     value: tx,
   });
   const dataHash = await sha256(rec.data);
+  // 10-2 未裁决保全与盒/marker/计划索引同一事务落账，独立于 join 完成
+  const retained = mergeRetainedForTx(
+    state.getRetainedUnrecovered(),
+    tx.txId,
+    tx.retainedExtra ?? []
+  );
   await state.writeEpochJoinBoxMarker({
     boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
     boxVal: rec,
@@ -476,6 +529,11 @@ async function persistJoinBox(
     },
     expectedDataSha256: dataHash,
     planIndex: planIndexRecordFor(tx, dataHash, tx.createdAtMs),
+    retainedUnrecovered: retained,
+    ...(opts?.conflicts?.length ? { conflicts: opts.conflicts } : {}),
+    ...(opts?.removeConflicts?.length
+      ? { removeConflicts: opts.removeConflicts }
+      : {}),
   });
 }
 
@@ -1167,7 +1225,10 @@ async function preserveUnknownJoinPath(args: {
   session: VaultSession;
   engine: SyncEngine;
   p: string;
-  save?: () => Promise<void>;
+  save?: (opts?: {
+    conflicts?: ConflictEntry[];
+    removeConflicts?: string[];
+  }) => Promise<void>;
 }): Promise<void> {
   const { tx, deps, session, p } = args;
   const state = deps.state;
@@ -1199,6 +1260,7 @@ async function preserveUnknownJoinPath(args: {
     ),
     record,
   ];
+  let conflictEntry: ConflictEntry | undefined;
   if (read && remoteRow) {
     const already = [
       ...state.conflicts.values(),
@@ -1249,7 +1311,7 @@ async function preserveUnknownJoinPath(args: {
         detectedAtMs: now,
       };
       deps.extraConflicts.set(`${cid}:${p}`, entry);
-      await state.commit({ conflicts: [entry] });
+      conflictEntry = entry;
     }
   }
   deps.heldPathSet.add(p);
@@ -1263,7 +1325,8 @@ async function preserveUnknownJoinPath(args: {
     ...(read ? { plannedBytesInlineBase64: encodeBytesBase64(read.data) } : {}),
     stage: "done",
   };
-  if (args.save) await args.save();
+  if (args.save)
+    await args.save(conflictEntry ? { conflicts: [conflictEntry] } : undefined);
 }
 
 function outboxCoversPath(
@@ -1300,7 +1363,10 @@ async function executeJoinLoop(ctx: {
     deviceId: tx.newDeviceId,
     fixedSeen: tx.rFrontier,
   };
-  const save = () => persistJoinBox(state, boxSess, tx);
+  const save = (opts?: {
+    conflicts?: ConflictEntry[];
+    removeConflicts?: string[];
+  }) => persistJoinBox(state, boxSess, tx, opts);
   const redecideCounts: Record<string, number> = {};
   const redecide = async (p: string) => {
     redecideCounts[p] = (redecideCounts[p] ?? 0) + 1;
@@ -1310,8 +1376,7 @@ async function executeJoinLoop(ctx: {
       );
     const d = await decideJoinPath(deps, p);
     tx.paths[p] = d.plan;
-    if (d.conflictEntry) await state.commit({ conflicts: [d.conflictEntry] });
-    await save();
+    await save(d.conflictEntry ? { conflicts: [d.conflictEntry] } : undefined);
   };
 
   for (let round = 0; round < 20; round++) {
@@ -1956,8 +2021,76 @@ async function runEpochJoin(
     const pin = await state.getV2VaultPin();
     const oldOutbox = await state.outbox();
     const oldLocalDeviceId = await state.deviceId();
+    // 10-3 跨纪元接续接管旧盒/索引中的 keep-conflict 与未裁决保全字节
+    const baseRetained = state.getRetainedUnrecovered();
+    const carriedHeldPaths = new Set<string>();
+    const carriedRetained: RetainedUnrecoveredRecord[] = [];
+    if (crossEpochPlanIdx) {
+      const idx = crossEpochPlanIdx;
+      for (const r of idx.retainedExtra ?? []) {
+        carriedRetained.push(r);
+        if (isRetainedHeldRecord(r))
+          carriedHeldPaths.add(normalizeSyncPath(r.path).path);
+      }
+      const covered = new Set<string>([
+        ...baseRetained.map((r) => normalizeSyncPath(r.path).path),
+        ...carriedRetained.map((r) => normalizeSyncPath(r.path).path),
+        ...state
+          .getConflicts()
+          .filter((c) => c.mode === "local-held")
+          .map((c) => normalizeSyncPath(c.path).path),
+      ]);
+      const synthCarried = async (p: string, pl?: JoinPathPlan) => {
+        if (covered.has(p)) return;
+        covered.add(p);
+        let bytes: Bytes | null = null;
+        if (pl?.plannedBytesInlineBase64) {
+          try {
+            bytes = decodeBytesBase64(pl.plannedBytesInlineBase64);
+          } catch {}
+        }
+        if (!bytes) {
+          const rd = await disk.read?.(p);
+          if (rd) bytes = rd.data;
+        }
+        carriedRetained.push({
+          path: p,
+          txId: idx.txId,
+          recordedAtMs: idx.recordedAtMs || Date.now(),
+          rawEntries: [
+            JSON.stringify({
+              carriedFromTxId: idx.txId,
+              intent: pl?.intent ?? "keep-conflict",
+              stage: pl?.stage ?? "done",
+            }),
+          ],
+          ...(bytes
+            ? { inlineBytesBase64: encodeBytesBase64(bytes) }
+            : { deleted: true }),
+          unrecovered: false,
+          sourceKind: "cross-epoch-keep-conflict",
+        });
+        carriedHeldPaths.add(p);
+      };
+      const normalizedPlans = new Map<string, JoinPathPlan>();
+      for (const [rawP, pl] of Object.entries(idx.paths)) {
+        const p = normalizeSyncPath(rawP).path;
+        normalizedPlans.set(p, pl);
+        if (pl.intent !== "keep-conflict") continue;
+        carriedHeldPaths.add(p);
+        await synthCarried(p, pl);
+      }
+      for (const hp of idx.heldConflictPaths ?? []) {
+        const p = normalizeSyncPath(hp).path;
+        carriedHeldPaths.add(p);
+        await synthCarried(p, normalizedPlans.get(p));
+      }
+    }
     // 9-9 上一纪元遗留的未裁决保全路径在本次 join 中仍为 held
-    const prevRetainedPaths = await getRetainedUnrecoveredPaths(state);
+    const prevRetainedPaths = new Set([
+      ...(await getRetainedUnrecoveredPaths(state)),
+      ...carriedHeldPaths,
+    ]);
     const prior = args.priorSession;
     const source =
       savedSource === undefined && pin && (pin.epoch ?? 1) < session.epoch
@@ -2505,7 +2638,7 @@ async function runEpochJoin(
       advancePriorToPlanTarget(deps, p, plan);
     // P1-6：R 并发幸存版本、未完成远端 pending/冲突 rename、resolution 生成自包含 held 冲突与真实字节保留记录
     const extraSourceConflicts: ConflictEntry[] = [];
-    const retainedExtra: RetainedUnrecoveredRecord[] = [];
+    const retainedExtra: RetainedUnrecoveredRecord[] = [...carriedRetained];
     for (const entry of staleCapacity) {
       retainedExtra.push({
         path: entry.path,
@@ -2848,6 +2981,7 @@ async function runEpochJoin(
       if (!resBytes && !tx.unrecoveredConflictPaths.includes(pPath))
         tx.unrecoveredConflictPaths.push(pPath);
     }
+    // 后文 unpublishedOutbox 循环继续向同一数组追加，必须保持别名
     tx.retainedExtra = retainedExtra;
     tx.preservedConflictIds = [
       ...preservation.preserved.map((c) => c.id),
@@ -3045,6 +3179,11 @@ async function runEpochJoin(
         cursor: admissionCursorOf(adm.state),
       },
       planIndex: planIndexRecordFor(tx, dataHash, Date.now()),
+      retainedUnrecovered: mergeRetainedForTx(
+        state.getRetainedUnrecovered(),
+        tx.txId,
+        tx.retainedExtra ?? []
+      ),
       extraMetaPut: {
         ...(crossEpochArchive
           ? { [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: crossEpochArchive }
@@ -3231,7 +3370,8 @@ async function runEpochJoin(
     });
   }
   newRetained.push(...(tx.retainedExtra ?? []));
-  const retainedAll = [...prevRetained, ...newRetained];
+  // 10-4 完成事务按当前 txId 替换并去重，避免与中途原子落账重复
+  const retainedAll = mergeRetainedForTx(prevRetained, tx.txId, newRetained);
   const unrecoveredByteCount = retainedAll.filter((r) => r.unrecovered).length;
   const targetAdm = await readAdmission(
     { remote, state, session },

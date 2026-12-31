@@ -298,6 +298,15 @@ export async function assertNoEpochJoinInProgress(
     throw new EpochJoinInProgressError();
 }
 
+// 10-8 仅真正处于未裁决状态的保全记录拦截路径；纯材料归档不阻断该路径的正常同步/落盘
+const ARCHIVAL_RETAINED_KINDS = new Set([
+  "unpublishedOutbox-blob",
+  "unpublishedOutbox-ops",
+  "join-intent",
+]);
+export function isRetainedHeldRecord(r: { sourceKind?: string }): boolean {
+  return !r.sourceKind || !ARCHIVAL_RETAINED_KINDS.has(r.sourceKind);
+}
 export function extractRetainedUnrecoveredPaths(v: unknown): Set<string> {
   const out = new Set<string>();
   if (Array.isArray(v)) {
@@ -305,7 +314,8 @@ export function extractRetainedUnrecoveredPaths(v: unknown): Set<string> {
       if (
         item &&
         typeof item === "object" &&
-        typeof (item as { path?: unknown }).path === "string"
+        typeof (item as { path?: unknown }).path === "string" &&
+        isRetainedHeldRecord(item as { sourceKind?: string })
       )
         out.add((item as { path: string }).path);
     }
