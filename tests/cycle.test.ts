@@ -449,7 +449,7 @@ test("large change sets split into commits of at most 256 ops", async () => {
     },
     lastCommit: { deviceId: "seed", seq: 1 },
   }));
-  await state.commit({ files: rows });
+  await state.commit({ files: rows, seen: { seed: 1 } });
   const disk = {
     list: () => [],
     async read() {

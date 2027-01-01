@@ -30,6 +30,11 @@ import {
   EpochFrozenError,
 } from "./admission";
 import {
+  applySurvivors,
+  planSurvivors,
+  preserveLiveVersions,
+} from "./admission-effects";
+import {
   AdmissionBootstrapInProgressError,
   admissionCursorMapKey,
   admissionCursorOf,
@@ -1156,6 +1161,14 @@ export class SyncEngine {
     const count = queue.length;
     const ordered = orderCommits(queue, seen);
     const folded = foldCommits(ordered, state.files);
+    const survivors = await planSurvivors(
+      this,
+      ordered,
+      folded,
+      seen,
+      consumedAdmission,
+      signal
+    );
     if (this.bulkGuard)
       await reviewBatch(
         this,
@@ -1188,7 +1201,9 @@ export class SyncEngine {
     const pullProgress = this.buildPullProgress(ordered, folded, onProgress);
     for (const c of ordered) {
       const ops = folded.get(c) ?? [];
-      if (!ops.length) {
+      const rows = survivors.restorations.get(c);
+      const groups = survivors.conflicts.get(c);
+      if (!ops.length && !rows && !groups) {
         seen[c.deviceId] = c.seq;
         continue;
       }
@@ -1198,6 +1213,17 @@ export class SyncEngine {
         signal,
         pullProgress
       );
+      if (rows)
+        await applySurvivors(
+          this,
+          c,
+          rows,
+          applied,
+          currentHeldPaths(),
+          signal
+        );
+      if (groups)
+        preserveLiveVersions(this, groups, applied, currentHeldPaths());
       pulledChanges.push(...applied.changes);
       for (const p of applied.merged) merged.add(p);
       for (const id of applied.removeConflicts) {

@@ -801,6 +801,99 @@ describe("第16轮认证裁决", () => {
     expect(await b.st.getResolution()).toBeUndefined();
     expect(await b.st.outbox()).toEqual([]);
   }, 240000);
+  it.each(["A-B", "B-A", "different-A-B", "different-B-A"])(
+    "第21轮 并发两次写入仅删除 B %s",
+    async (order) => {
+      const { Cycle } = await import("../src/sync/cycle");
+      const { evictAttachment, downloadAttachment } = await import(
+        "../src/sync/attachments"
+      );
+      const v = await setupE1Vault();
+      await pushAt(v, BIN, "V1", 10);
+      const cut = await activateCutover(v, "p21");
+      const open = () => openFreshE2Device(v.remote, cut.finalCardJson, "p21");
+      const a = await open(),
+        b = await open(),
+        c = await open();
+      const devices = order.endsWith("B-A") ? [b, a] : [a, b];
+      for (const [i, device] of devices.entries()) {
+        const deviceId =
+          i === 0
+            ? "00000000-0000-4000-8000-000000000001"
+            : "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        await device.st.commit({ metaPut: { deviceId } });
+        device.engine.deviceId = deviceId;
+      }
+      await evictAttachment(c.engine, BIN);
+
+      const once = await open(),
+        split = await open(),
+        onceEvicted = await open();
+      await evictAttachment(onceEvicted.engine, BIN);
+
+      const diff = order.startsWith("different");
+      const winner = diff ? "A" : "V1";
+      const first = order.endsWith("B-A") ? b : a;
+      const publish = async (dev: typeof a) => {
+        const value = dev === a ? winner : diff ? "B" : "V1";
+        dev.disk.files.set(BIN, { data: utf8(value), mtimeMs: 20 });
+        await dev.engine.pushResolution(BIN, utf8(value), 20);
+      };
+      await publish(first);
+      await c.engine.pull();
+      await split.engine.pull();
+      await publish(first === a ? b : a);
+      await c.engine.pull();
+      await split.engine.pull();
+      for (const device of [c, split]) {
+        expect(device.st.conflicts.size).toBe(1);
+        await new Cycle(device.engine, device.disk).run(
+          new AbortController().signal
+        );
+      }
+      b.disk.files.delete(BIN);
+      await b.engine.change({ kind: "delete", path: BIN });
+      const before = await count(c.engine);
+      for (const device of [c, split, once, onceEvicted, a, b]) {
+        const evicted = device === c || device === onceEvicted;
+        await device.engine.pull();
+        expect(device.st.files.get(BIN)?.lastCommit.deviceId).toBe(
+          a.engine.deviceId
+        );
+        expect(device.disk.files.has(BIN)).toBe(!evicted);
+        if (!evicted)
+          expect(decode(device.disk.files.get(BIN)!.data)).toBe(winner);
+        expect(
+          (await device.st.getAttachmentState()).entries[BIN]?.status
+        ).toBe(evicted ? "evicted" : undefined);
+        expect(!!(await device.st.getScopeSkipped())[BIN]).toBe(evicted);
+        const seen = await device.st.getSeen();
+        expect(seen?.[a.engine.deviceId]).toBe(1);
+        expect(seen?.[b.engine.deviceId]).toBe(2);
+        expect(device.st.conflicts.size).toBe(0);
+        expect(await device.st.getResolution()).toBeUndefined();
+        await new Cycle(device.engine, device.disk).run(
+          new AbortController().signal
+        );
+      }
+      await downloadAttachment(c.engine, BIN);
+      expect(decode(c.disk.files.get(BIN)!.data)).toBe(winner);
+      expect(await count(c.engine)).toBe(before);
+      const { createSnapshot } = await import("../src/sync/snapshot-manager");
+      await createSnapshot(split.engine);
+      const next = await activateCutover(
+        { ...split, remote: v.remote, password: "p21" },
+        "next21"
+      );
+      const fresh = await openFreshE2Device(
+        v.remote,
+        next.finalCardJson,
+        "next21"
+      );
+      expect(decode(fresh.disk.files.get(BIN)!.data)).toBe(winner);
+    },
+    180000
+  );
   it.each(["put-first", "delete-first"])(
     "第20轮 同摘要重新发布仍是独立版本 %s",
     async (order) => {

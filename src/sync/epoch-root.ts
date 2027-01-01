@@ -580,6 +580,7 @@ export async function loadEpochTreeAtFrontier(args: {
 }): Promise<{
   files: Map<string, EpochTreeFile>;
   concurrentConflicts: { path: string; blobs: BlobRef[] }[];
+  livePuts: Map<string, EpochTreeFile[]>;
   unresolvedConcurrentPaths: string[];
   frontier: Record<string, number>;
   rootSnapshotSeen: Record<string, number>;
@@ -712,11 +713,24 @@ export async function loadEpochTreeAtFrontier(args: {
   }
   const ordered = orderCommits(commits, { ...baseSeen });
   const folded = foldCommits(ordered, baseMap);
+  const livePuts = new Map<string, EpochTreeFile[]>();
   const survivingPuts = new Map<string, Map<string, BlobRef>>();
   for (const c of ordered) {
     const ops = folded.get(c) ?? [];
     for (const op of ops) {
       if (op.kind === "put") {
+        const versions = livePuts.get(op.path) ?? [];
+        versions.push({
+          path: op.path,
+          blob: op.blob,
+          mtimeMs: op.mtimeMs,
+          lastCommit: {
+            deviceId: c.deviceId,
+            seq: c.seq,
+            createdAtMs: c.createdAtMs,
+          },
+        });
+        livePuts.set(op.path, versions);
         const m = survivingPuts.get(op.path) ?? new Map<string, BlobRef>();
         m.set(
           op.blob.kind === "single" ? op.blob.blobId : op.blob.manifestBlobId,
@@ -737,6 +751,7 @@ export async function loadEpochTreeAtFrontier(args: {
   }
   return {
     files: baseRows,
+    livePuts,
     concurrentConflicts,
     unresolvedConcurrentPaths: unresolvedConcurrentPathsOf(ordered),
     frontier,
