@@ -343,7 +343,7 @@ export function unresolvedConcurrentPathsOf(
       (c) => !cs.some((o) => o !== c && versionCovered(o, c.deviceId, c.seq))
     );
     if (tips.length <= 1) continue;
-    // 19-1 唯一修改与基于其他内容的纯删除已有确定胜者。重命名、复合操作及多写入仍须裁决。
+    // 20-1 唯一写入与未见该版本的纯删除已有确定胜者，内容相同也适用。重命名、复合操作及多写入仍须裁决。
     const effects = tips.flatMap((c) =>
       c.ops.filter((op) =>
         op.kind === "rename" ? op.from === p || op.to === p : op.path === p
@@ -353,13 +353,7 @@ export function unresolvedConcurrentPathsOf(
     if (
       effects.length === tips.length &&
       puts.length === 1 &&
-      effects.every(
-        (op) =>
-          op.kind === "put" ||
-          (op.kind === "delete" &&
-            op.baseBlob &&
-            op.baseBlob.plainSha256 !== puts[0].blob.plainSha256)
-      )
+      effects.every((op) => op.kind !== "rename")
     )
       continue;
     out.push(p);

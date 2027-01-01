@@ -203,7 +203,8 @@ export function foldCommits(
     )
       return undefined;
     const baseBlob = effectiveBase(effect);
-    if (!deleteApplies(files.get(effect.path), baseBlob)) return undefined;
+    if (!deleteApplies(files.get(effect.path), baseBlob, effect.commit))
+      return undefined;
     return {
       kind: "delete",
       path: effect.path,
