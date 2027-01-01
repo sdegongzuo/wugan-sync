@@ -24,6 +24,7 @@ const mockEnv = vi.hoisted(() => {
     disabled: boolean;
     handler?: () => void;
     setButtonText: (t: string) => FakeButton;
+    setClass: (c: string) => FakeButton;
     setCta: () => FakeButton;
     setWarning: () => FakeButton;
     setDisabled: (d: boolean) => FakeButton;
@@ -131,6 +132,7 @@ const mockEnv = vi.hoisted(() => {
         b.text = t;
         return b;
       },
+      setClass: () => b,
       setCta: () => b,
       setWarning: () => b,
       setDisabled(d) {

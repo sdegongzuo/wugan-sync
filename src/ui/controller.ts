@@ -194,6 +194,7 @@ import { sameTarget } from "./same-target";
 import {
   type Actions,
   type Credentials,
+  type EpochSweepStatusInfo,
   Prompt,
   publicSettings,
   type Settings,
@@ -3932,7 +3933,7 @@ export class Controller implements Actions {
     }
   };
 
-  openEpochSweep = () => {
+  openEpochSweep = (onClose?: () => void) => {
     const engine = this.engine;
     if (!engine) {
       new Notice("请先解锁");
@@ -3953,31 +3954,57 @@ export class Controller implements Actions {
       state: this.state,
       getSession: () => session,
       runTask,
+      onClose,
     }).open();
   };
 
-  getEpochSweepStatusSummary = async (): Promise<string> => {
+  shouldSurfaceEpochSecurity = () =>
+    !this.explicitUserLock &&
+    Boolean(this.unreadyEpochSession && this.unreadyEpochRemote);
+
+  epochSecurityBadge = () =>
+    this.shouldSurfaceEpochSecurity() ? "有待完成的纪元加入对账" : null;
+
+  isEpochMulti = () =>
+    !this.locked &&
+    Boolean(this.engine?.session.epochId) &&
+    (this.engine?.session.epoch ?? 1) >= 2;
+
+  getEpochSweepStatus = async (): Promise<EpochSweepStatusInfo> => {
     try {
       const tx = await getEpochSweepTx(this.state);
-      if (!tx) return epochSweepStatusText({ kind: "preparing" });
+      if (!tx)
+        return {
+          kind: "preparing",
+          text: epochSweepStatusText({ kind: "preparing" }),
+        };
       if (tx.status === "active")
-        return epochSweepStatusText({
+        return {
           kind: "active",
+          text: epochSweepStatusText({
+            kind: "active",
+            retiredEpoch: tx.retiredEpoch,
+            deletedCount: tx.deletedCount,
+            totalCount: tx.candidateKeys.length,
+            planSha256: tx.planSha256,
+          }),
+        };
+      return {
+        kind: "completed",
+        text: epochSweepStatusText({
+          kind: "completed",
           retiredEpoch: tx.retiredEpoch,
           deletedCount: tx.deletedCount,
-          totalCount: tx.candidateKeys.length,
           planSha256: tx.planSha256,
-        });
-      return epochSweepStatusText({
-        kind: "completed",
-        retiredEpoch: tx.retiredEpoch,
-        deletedCount: tx.deletedCount,
-        planSha256: tx.planSha256,
-      });
+        }),
+      };
     } catch {
-      return "清扫状态暂不可用";
+      return { kind: "error", text: "清扫状态暂不可用" };
     }
   };
+
+  getEpochSweepStatusSummary = async (): Promise<string> =>
+    (await this.getEpochSweepStatus()).text;
 
   private manualFail(progress: ProgressNotice, err: unknown) {
     const text = actionError(err);

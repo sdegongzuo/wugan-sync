@@ -145,6 +145,11 @@ export function publicSettings(c: Partial<Settings>): Settings {
   };
 }
 
+export interface EpochSweepStatusInfo {
+  kind: "preparing" | "active" | "completed" | "error";
+  text: string;
+}
+
 export interface Actions {
   isLocked: () => boolean;
   settings: Settings;
@@ -170,8 +175,12 @@ export interface Actions {
   showEpochCard?: () => void;
   openEpochJoin?: () => void;
   openEpochArchive?: () => void;
-  openEpochSweep?: () => void;
+  openEpochSweep?: (onClose?: () => void) => void;
   getEpochSweepStatusSummary?: () => Promise<string>;
+  shouldSurfaceEpochSecurity?: () => boolean;
+  epochSecurityBadge?: () => string | null;
+  isEpochMulti?: () => boolean;
+  getEpochSweepStatus?: () => Promise<EpochSweepStatusInfo>;
   clean: () => void;
   applyScope: (settings: Settings) => Promise<void>;
   clearIsolationBlock: () => Promise<void>;
@@ -215,8 +224,21 @@ const connectionDirtyDesc =
   "有未保存的连接配置修改，请点击「保存连接并解锁」以保存并生效。";
 const vaultModeDesc =
   "仅对空前缀新建仓库生效；已有远端仓库自动按其原协议识别，切换不会改变现有仓库。";
-const epochSectionDesc =
-  "Secret Key 泄露时普通改密不可撤销其解密能力，需执行密钥纪元撤销（更换数据主密钥与 Secret Key）；其他设备导入新纪元恢复卡并完成对账。";
+const keyManagementDesc = "管理当前仓库的同步口令与本地会话锁定。";
+const recoveryV2Summary =
+  "仅限 2SKD：用恢复密钥重置口令，或轮换新恢复卡（轮换不撤销旧恢复密钥）。";
+const epochSectionSummary =
+  "Secret Key 泄露切新纪元、多设备恢复卡/对账与手动清扫（日常无需操作）";
+const epochCutoverSummary =
+  "更换数据主密钥与 Secret Key；发起本机须 C7 全净且桶版本控制为 disabled。";
+const epochExportCardSummary =
+  "导出当前新纪元恢复卡供其他设备解锁或并入；请离线保管，勿与 AK/SK 或口令同放。";
+const epochJoinSummary =
+  "将本机已有数据安全并入新纪元；未完成前拒绝普通同步与写入。";
+const epochArchiveSummary =
+  "查看并导出本机保存的历史纪元对账归档记录（离线可读）。";
+const epochSweepSummary =
+  "唯一允许远端 DELETE：仅清扫已退役旧纪元固定前缀，须桶版本控制 disabled。";
 const cleanupHint =
   "仅分析云端占用并预览可清理的对象，当前版本不会删除远端数据。";
 
@@ -256,13 +278,22 @@ export class SettingsTab extends PluginSettingTab {
   private testing = false;
   private reopen = false;
   private scopeRulesOpen = false;
+  private connectionOpen = false;
+  private epochSecurityOpen = false;
+  private epochSecurityUserToggled = false;
+  private epochSweepLoadedInSession = false;
+  private epochSweepLoadToken = 0;
+  private epochSweepState?: EpochSweepStatusInfo;
   private credentialsDirty = false;
   private quickSaveChain: Promise<void> = Promise.resolve();
   private scopeSummaryEl?: HTMLElement;
+  private connectionSummaryEl?: HTMLElement;
   private scopeSaveDescEl?: HTMLElement;
   private scopeSaveBtn?: ButtonComponent;
   private scopeDiscardBtn?: ButtonComponent;
   private connectionDescEl?: HTMLElement;
+  private epochSecurityDescEl?: HTMLElement;
+  private epochSweepStatusEl?: HTMLElement;
 
   constructor(
     app: App,
@@ -363,6 +394,9 @@ export class SettingsTab extends PluginSettingTab {
     this.scopeSaveBtn = undefined;
     this.scopeDiscardBtn = undefined;
     this.connectionDescEl = undefined;
+    this.connectionSummaryEl = undefined;
+    this.epochSecurityDescEl = undefined;
+    this.epochSweepStatusEl = undefined;
   }
 
   // 1. Update live DOM nodes directly so keystrokes never trigger full re-render or steal focus.
@@ -389,9 +423,18 @@ export class SettingsTab extends PluginSettingTab {
     }
   }
 
+  private connectionSummaryText() {
+    const dirty = this.isConnectionDirty() ? " · 有未保存的修改" : "";
+    return `${providerOptions[this.draft.provider] ?? this.draft.provider}${this.draft.bucket ? ` · ${this.draft.bucket}` : ""}${dirty}（日常无需修改）`;
+  }
+
   private syncConnectionDirtyUi() {
-    if (!this.connectionDescEl) return;
     const dirty = this.isConnectionDirty();
+    if (this.connectionSummaryEl) {
+      this.connectionSummaryEl.textContent = this.connectionSummaryText();
+      this.connectionSummaryEl.toggleClass?.("wugan-dirty-desc", dirty);
+    }
+    if (!this.connectionDescEl) return;
     this.connectionDescEl.textContent = dirty
       ? connectionDirtyDesc
       : encryptionDesc;
@@ -708,6 +751,7 @@ export class SettingsTab extends PluginSettingTab {
 
   private renderScopeSaveRow(setting: Setting) {
     this.scopeSaveDescEl = setting.descEl;
+    setting.settingEl?.addClass?.("wugan-wrap-controls");
     setting
       .addButton((b) => {
         this.scopeDiscardBtn = b;
@@ -720,31 +764,91 @@ export class SettingsTab extends PluginSettingTab {
     this.syncScopeSaveUi();
   }
 
-  private renderEpochSection(setting: Setting) {
-    const a = this.actions;
-    setting.settingEl?.addClass?.("wugan-wrap-controls");
-    if (a.openEpochCutover)
-      setting.addButton((b) =>
-        b
-          .setButtonText("密钥撤销（切新纪元）")
-          .onClick(() => a.openEpochCutover?.())
+  private appendSecurityNote(
+    descEl: HTMLElement | undefined,
+    summary: string,
+    body: string
+  ) {
+    if (!descEl?.createEl) return;
+    const details = descEl.createEl("details", { cls: "wugan-security-note" });
+    details.createEl("summary", { text: summary });
+    details.createEl("p", { text: body });
+  }
+
+  private epochSecuritySummaryText() {
+    if (this.epochSweepState?.kind === "active")
+      return "存在进行中的旧纪元清扫任务 · 点击展开查看进度或继续";
+    const badge = this.actions.epochSecurityBadge?.();
+    return badge ? `${badge} · 点击展开继续处理` : epochSectionSummary;
+  }
+
+  private syncEpochSweepStatusUi() {
+    if (this.epochSecurityDescEl?.isConnected) {
+      this.epochSecurityDescEl.textContent = this.epochSecuritySummaryText();
+      const alert =
+        this.epochSweepState?.kind === "active" ||
+        Boolean(this.actions.epochSecurityBadge?.());
+      this.epochSecurityDescEl.toggleClass?.("wugan-dirty-desc", alert);
+    }
+    if (this.epochSweepStatusEl?.isConnected && this.epochSweepState) {
+      this.epochSweepStatusEl.textContent = this.epochSweepState.text;
+      this.epochSweepStatusEl.toggleClass?.(
+        "wugan-sweep-status-active",
+        this.epochSweepState.kind === "active"
       );
-    if (a.importEpochCard)
-      setting.addButton((b) =>
-        b.setButtonText("导入纪元恢复卡").onClick(() => a.importEpochCard?.())
-      );
-    if (a.showEpochCard)
-      setting.addButton((b) =>
-        b.setButtonText("导出当前纪元恢复卡").onClick(() => a.showEpochCard?.())
-      );
-    if (a.openEpochJoin)
-      setting.addButton((b) =>
-        b.setButtonText("纪元加入对账").onClick(() => a.openEpochJoin?.())
-      );
-    if (a.openEpochArchive)
-      setting.addButton((b) =>
-        b.setButtonText("导出旧对账归档").onClick(() => a.openEpochArchive?.())
-      );
+    }
+  }
+
+  private prepareOpenState() {
+    if (this.reopen) {
+      this.reopen = false;
+      this.resetDraft();
+    }
+    if (
+      !this.epochSecurityUserToggled &&
+      !this.epochSecurityOpen &&
+      this.actions.shouldSurfaceEpochSecurity?.()
+    ) {
+      this.epochSecurityOpen = true;
+    }
+  }
+
+  private reloadEpochSweepStatus() {
+    this.epochSweepLoadedInSession = false;
+    this.ensureEpochSweepStatusLoaded();
+  }
+
+  private ensureEpochSweepStatusLoaded() {
+    if (this.epochSweepLoadedInSession) return;
+    this.epochSweepLoadedInSession = true;
+    const loader = this.actions.getEpochSweepStatus;
+    const legacyLoader = this.actions.getEpochSweepStatusSummary;
+    if (!loader && !legacyLoader) return;
+    const token = ++this.epochSweepLoadToken;
+    const promise: Promise<EpochSweepStatusInfo> = loader
+      ? loader()
+      : legacyLoader!().then((text) => ({ kind: "preparing", text }));
+    void promise.then(
+      (res) => {
+        if (token !== this.epochSweepLoadToken) return;
+        this.epochSweepState = res;
+        if (
+          res.kind === "active" &&
+          !this.epochSecurityUserToggled &&
+          !this.epochSecurityOpen
+        ) {
+          this.epochSecurityOpen = true;
+          this.refresh();
+          return;
+        }
+        this.syncEpochSweepStatusUi();
+      },
+      () => {
+        if (token !== this.epochSweepLoadToken) return;
+        this.epochSweepState = { kind: "error", text: "清扫状态读取失败" };
+        this.syncEpochSweepStatusUi();
+      }
+    );
   }
 
   private saveScope() {
@@ -763,6 +867,8 @@ export class SettingsTab extends PluginSettingTab {
   // 3. Single source of truth: both Obsidian 1.13+ native UI and legacy renderer consume these groups.
   getSettingDefinitions(): SettingDefinitionItem[] {
     const a = this.actions;
+    this.prepareOpenState();
+    this.ensureEpochSweepStatusLoaded();
     const hasSecurityActions = true;
     const groups: SettingDefinitionGroup[] = [
       {
@@ -787,9 +893,38 @@ export class SettingsTab extends PluginSettingTab {
         type: "group",
         id: "connection",
         heading: "连接与加密",
+        cls: "wugan-connection-card",
         items: [
           {
+            id: "connection-toggle",
+            name: "服务商、存储桶与密钥",
+            desc: this.connectionSummaryText(),
+            render: (setting) => {
+              this.connectionSummaryEl = setting.descEl;
+              setting.settingEl?.addClass?.("wugan-wrap-controls");
+              setting.settingEl?.addClass?.("wugan-connection-header");
+              setting.settingEl
+                ?.closest?.(".wugan-connection-card")
+                ?.toggleClass?.("is-open", this.connectionOpen);
+              setting.addButton((b) => {
+                b.setButtonText("测试连接").onClick(() => {
+                  void this.testConnection();
+                });
+                b.setTooltip?.(connectionHint);
+              });
+              setting.addButton((b) => {
+                b.setButtonText(this.connectionOpen ? "收起" : "展开")
+                  .setClass("wugan-collapse-btn")
+                  .onClick(() => {
+                    this.connectionOpen = !this.connectionOpen;
+                    this.refresh();
+                  });
+              });
+            },
+          },
+          {
             name: "服务商",
+            visible: () => this.connectionOpen,
             control: {
               type: "dropdown",
               key: "provider",
@@ -800,10 +935,11 @@ export class SettingsTab extends PluginSettingTab {
             id: "oss-env-hint",
             name: "阿里云 OSS 环境要求",
             desc: OSS_ENVIRONMENT_HINT,
-            visible: () => this.draft.provider === "oss",
+            visible: () => this.connectionOpen && this.draft.provider === "oss",
           },
           {
             name: "服务地址（含 https://，不含桶名）",
+            visible: () => this.connectionOpen,
             desc:
               this.draft.provider === "oss"
                 ? "阿里云 OSS 自动使用桶名子域名。例如地域 cn-hangzhou 的服务地址为 https://oss-cn-hangzhou.aliyuncs.com。"
@@ -812,48 +948,44 @@ export class SettingsTab extends PluginSettingTab {
           },
           {
             name: "区域（OSS 示例 cn-hangzhou）",
-            visible: () => this.draft.provider !== "webdav",
+            visible: () =>
+              this.connectionOpen && this.draft.provider !== "webdav",
             control: { type: "text", key: "region" },
           },
           {
             name: "存储桶",
-            visible: () => this.draft.provider !== "webdav",
+            visible: () =>
+              this.connectionOpen && this.draft.provider !== "webdav",
             control: { type: "text", key: "bucket" },
           },
           {
             name: "远端目录前缀（可选）",
+            visible: () => this.connectionOpen,
             control: { type: "text", key: "root" },
           },
           {
             name: "Access Key ID / WebDAV 用户名",
+            visible: () => this.connectionOpen,
             desc: credentialDesc,
             control: { type: "secret", key: "accessKeyId" },
           },
           {
             name: "Secret Access Key / WebDAV 应用密码",
+            visible: () => this.connectionOpen,
             desc: credentialDesc,
             control: { type: "secret", key: "secretAccessKey" },
           },
           {
             name: "使用桶名子域名",
             visible: () =>
-              this.draft.provider !== "webdav" && this.draft.provider !== "oss",
+              this.connectionOpen &&
+              this.draft.provider !== "webdav" &&
+              this.draft.provider !== "oss",
             control: { type: "toggle", key: "virtualHost" },
           },
           {
-            id: "connection-test",
-            name: "连接检查",
-            desc: connectionHint,
-            render: (setting) => {
-              setting.addButton((b) =>
-                b.setButtonText("测试连接").onClick(() => {
-                  void this.testConnection();
-                })
-              );
-            },
-          },
-          {
             name: "新建仓库密钥协议",
+            visible: () => this.connectionOpen,
             desc: vaultModeDesc,
             control: {
               type: "dropdown",
@@ -867,6 +999,7 @@ export class SettingsTab extends PluginSettingTab {
           {
             id: "encryption-unlock",
             name: "端到端加密",
+            visible: () => this.connectionOpen,
             desc: this.isConnectionDirty()
               ? connectionDirtyDesc
               : encryptionDesc,
@@ -936,12 +1069,12 @@ export class SettingsTab extends PluginSettingTab {
                 ?.closest?.(".wugan-scope-rules-card")
                 ?.toggleClass?.("is-open", open);
               setting.addButton((b) => {
-                b.setButtonText(this.scopeRulesOpen ? "收起" : "展开").onClick(
-                  () => {
+                b.setButtonText(this.scopeRulesOpen ? "收起" : "展开")
+                  .setClass("wugan-collapse-btn")
+                  .onClick(() => {
                     this.scopeRulesOpen = !this.scopeRulesOpen;
                     this.refresh();
-                  }
-                );
+                  });
               });
             },
           },
@@ -1024,13 +1157,20 @@ export class SettingsTab extends PluginSettingTab {
         type: "group",
         id: "security",
         heading: "密钥与安全",
+        cls: "wugan-security-card",
         visible: hasSecurityActions,
         items: [
           {
             id: "key-management",
             name: "密钥管理",
+            desc: keyManagementDesc,
             render: (setting) => {
-              setting.settingEl?.addClass?.("wugan-wrap-controls");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "改密边界说明",
+                "普通改密仅重新包裹同一主密钥，不撤销已解锁设备或已泄露 Secret Key 的解密能力；如 Secret Key 泄露，请使用下方「密钥撤销（切新纪元）」。"
+              );
               setting
                 .addButton((b) =>
                   b.setButtonText("修改口令").onClick(a.changePassword)
@@ -1045,28 +1185,38 @@ export class SettingsTab extends PluginSettingTab {
           {
             id: "upgrade-v2",
             name: "升级老库到 v2（2SKD）",
-            desc: "当前仓库为经典单口令 v1。升级会生成 Secret Key 与恢复卡并在远端原子写入 vault-v2.json（保留全部笔记与附件，无需重传；原 vault.json 保留作指纹锚点，升级后旧版 v1 客户端将无法继续写入）。WebDAV 等不支持原子条件写的后端不支持原地升级。",
+            desc: "原地升级为 2SKD（保留全部笔记无需重传），升级后旧版 v1 客户端将无法继续写入。",
             visible: () => Boolean(a.canUpgradeToV2?.() && a.upgradeToV2),
             render: (setting) => {
-              if (a.upgradeToV2) {
-                const upgrade = a.upgradeToV2;
-                setting.addButton((b) =>
-                  b
-                    .setButtonText("升级到 2SKD（v2）")
-                    .setCta()
-                    .onClick(() => upgrade())
-                );
-              }
+              if (!a.upgradeToV2) return;
+              const upgrade = a.upgradeToV2;
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "升级细节",
+                "升级会生成 Secret Key 与恢复卡并在远端原子写入 vault-v2.json，原 vault.json 保留作指纹锚点。WebDAV 等不支持原子条件写的后端不支持原地升级。"
+              );
+              setting.addButton((b) =>
+                b
+                  .setButtonText("升级到 2SKD（v2）")
+                  .setCta()
+                  .onClick(() => upgrade())
+              );
             },
           },
           {
             id: "recovery-v2",
             name: "2SKD 密钥恢复",
-            desc: "忘记口令时用 Recovery Key + Secret Key 重置新口令；轮换恢复密钥会生成新恢复卡并更新最新密钥包裹与恢复包裹版本，但不可变创世与历史日志中的旧包裹仍可被旧恢复密钥解开同一主密钥（不撤销旧恢复密钥解密能力；要彻底撤销需新建仓库迁移数据主密钥）。仅对 2SKD 仓库可用。",
+            desc: recoveryV2Summary,
             visible: () =>
               Boolean(a.recoverPasswordV2 || a.rotateRecoveryKeyV2),
             render: (setting) => {
-              setting.settingEl?.addClass?.("wugan-wrap-controls");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "恢复与轮换边界",
+                "忘记口令恢复需 Recovery Key + Secret Key（锁定态可用）。轮换恢复密钥会生成新恢复卡并更新最新包裹版本，但不可变创世与历史日志中的旧包裹仍可被旧恢复密钥解开同一主密钥；要彻底撤销旧恢复密钥与旧主密钥解密能力，请执行下方「密钥撤销（切新纪元）」（或迁移至全新仓库）。"
+              );
               if (a.recoverPasswordV2) {
                 const recover = a.recoverPasswordV2;
                 setting.addButton((b) =>
@@ -1075,52 +1225,196 @@ export class SettingsTab extends PluginSettingTab {
               }
               if (a.rotateRecoveryKeyV2) {
                 const rotate = a.rotateRecoveryKeyV2;
-                setting.addButton((b) =>
-                  b.setButtonText("轮换恢复密钥").onClick(() => rotate())
-                );
+                setting.addButton((b) => {
+                  b.setButtonText("轮换恢复密钥").onClick(() => rotate());
+                  if (a.isLocked()) {
+                    b.setDisabled(true);
+                    b.setTooltip?.("请先解锁 2SKD 仓库");
+                  }
+                });
               }
             },
           },
+        ],
+      },
+      {
+        type: "group",
+        id: "security-epoch",
+        cls: "wugan-epoch-security-card",
+        visible: () =>
+          Boolean(
+            a.openEpochCutover ||
+              a.importEpochCard ||
+              a.showEpochCard ||
+              a.openEpochJoin ||
+              a.openEpochArchive ||
+              a.openEpochSweep
+          ),
+        items: [
           {
-            id: "epoch-security",
-            name: "密钥纪元安全（密钥撤销 / 恢复卡 / 对账）",
-            desc: epochSectionDesc,
+            id: "epoch-security-toggle",
+            name: "密钥纪元安全与旧纪元清扫",
+            desc: this.epochSecuritySummaryText(),
+            render: (setting) => {
+              setting.settingEl?.addClass?.("wugan-epoch-security-header");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              setting.settingEl
+                ?.closest?.(".wugan-epoch-security-card")
+                ?.toggleClass?.("is-open", this.epochSecurityOpen);
+              this.epochSecurityDescEl = setting.descEl;
+              if (
+                this.epochSweepState?.kind === "active" ||
+                a.epochSecurityBadge?.()
+              ) {
+                setting.descEl?.toggleClass?.("wugan-dirty-desc", true);
+              }
+              if (a.importEpochCard) {
+                const importCard = a.importEpochCard;
+                setting.addButton((b) =>
+                  b.setButtonText("导入纪元恢复卡").onClick(() => importCard())
+                );
+              }
+              setting.addButton((b) =>
+                b
+                  .setButtonText(this.epochSecurityOpen ? "收起" : "展开")
+                  .setClass("wugan-collapse-btn")
+                  .onClick(() => {
+                    this.epochSecurityUserToggled = true;
+                    this.epochSecurityOpen = !this.epochSecurityOpen;
+                    this.refresh();
+                  })
+              );
+            },
+          },
+          {
+            id: "epoch-cutover",
+            name: "密钥撤销（切新纪元）",
+            desc: epochCutoverSummary,
             visible: () =>
-              Boolean(
-                a.openEpochCutover ||
-                  a.importEpochCard ||
-                  a.showEpochCard ||
-                  a.openEpochJoin ||
-                  a.openEpochArchive
-              ),
-            render: (setting) => this.renderEpochSection(setting),
+              this.epochSecurityOpen && Boolean(a.openEpochCutover),
+            render: (setting) => {
+              if (!a.openEpochCutover) return;
+              const cutover = a.openEpochCutover;
+              setting.settingEl?.addClass?.("wugan-epoch-subitem");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "切钥前提与威胁边界（C7 / C8 / C8-1）",
+                "发起前请确认其他设备均已升级至 0.4.0+ 或已停用（C8），且先完成普通同步（C7 仅只读核验，绝不自动 pull/push 删除差异）；所有撤销远端写入均要求桶版本控制严格为 disabled。安全边界（C8-1）：本协议仅约束 0.4.0+ 本插件客户端，不承诺阻止 0.3.x 旧版或持有桶 AK/SK 的外部程序。切钥向导会在准备与激活前再次强校验。"
+              );
+              setting.addButton((b) => {
+                b.setButtonText("密钥撤销（切新纪元）").onClick(() =>
+                  cutover()
+                );
+                if (a.isLocked()) {
+                  b.setDisabled(true);
+                  b.setTooltip?.("请先解锁 2SKD 仓库后再切新纪元");
+                }
+              });
+            },
+          },
+          {
+            id: "epoch-export-card",
+            name: "导出当前纪元恢复卡",
+            desc:
+              a.isLocked() || a.isEpochMulti?.() === false
+                ? "需已解锁、处于第 2 纪元及以上且本机保存 Secret Key 后可导出。"
+                : epochExportCardSummary,
+            visible: () => this.epochSecurityOpen && Boolean(a.showEpochCard),
+            render: (setting) => {
+              if (!a.showEpochCard) return;
+              const showCard = a.showEpochCard;
+              setting.settingEl?.addClass?.("wugan-epoch-subitem");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "恢复卡保管",
+                "恢复卡含当前纪元 Secret Key，须离线保管，切勿与云存储 AK/SK 或同步口令放在一起。"
+              );
+              setting.addButton((b) => {
+                b.setButtonText("导出当前纪元恢复卡").onClick(() => showCard());
+                if (a.isLocked() || a.isEpochMulti?.() === false) {
+                  b.setDisabled(true);
+                  b.setTooltip?.("需已解锁且处于第 2 纪元及以上");
+                }
+              });
+            },
+          },
+          {
+            id: "epoch-join",
+            name: "纪元加入对账",
+            desc: epochJoinSummary,
+            visible: () => this.epochSecurityOpen && Boolean(a.openEpochJoin),
+            render: (setting) => {
+              if (!a.openEpochJoin) return;
+              const join = a.openEpochJoin;
+              setting.settingEl?.addClass?.("wugan-epoch-subitem");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "并入规则（C-BOUND-3）",
+                "仅严格 fresh 空库可免三方加入对账；跨纪元未完成 epochReadyForSync 或存在 join/fresh 标记时，普通同步与写入口一律拒绝。若刚切纪元尚未并入，也可先点上方「导入纪元恢复卡」。"
+              );
+              setting.addButton((b) => {
+                b.setButtonText("纪元加入对账").onClick(() => join());
+                if (a.isLocked() && !a.shouldSurfaceEpochSecurity?.()) {
+                  b.setTooltip?.(
+                    "若已显式锁定请先解锁，或用「导入纪元恢复卡」继续对账"
+                  );
+                }
+              });
+            },
+          },
+          {
+            id: "epoch-archive",
+            name: "旧对账归档",
+            desc: epochArchiveSummary,
+            visible: () =>
+              this.epochSecurityOpen && Boolean(a.openEpochArchive),
+            render: (setting) => {
+              if (!a.openEpochArchive) return;
+              const archive = a.openEpochArchive;
+              setting.settingEl?.addClass?.("wugan-epoch-subitem");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              setting.addButton((b) =>
+                b.setButtonText("导出旧对账归档").onClick(() => archive())
+              );
+            },
           },
           {
             id: "epoch-sweep",
-            name: "旧纪元数据清扫（手动）",
-            desc: "手动清扫已被后续纪元取代的旧纪元固定前缀密文（唯一允许远端 DELETE 的功能；绝不删除未激活候选前缀，需桶版本控制 disabled）。被撤销者外拷副本与桶 AK/SK 泄露者不在承诺内。",
-            visible: () => Boolean(a.openEpochSweep),
+            name: "旧纪元数据清扫（手动 · 远端删除）",
+            desc: epochSweepSummary,
+            visible: () => this.epochSecurityOpen && Boolean(a.openEpochSweep),
             render: (setting) => {
-              const summaryEl = setting.descEl.createEl("p", {
-                text: "正在读取清扫状态…",
-              });
-              void a.getEpochSweepStatusSummary?.().then(
-                (text) => {
-                  summaryEl.textContent = text;
-                },
-                () => {
-                  summaryEl.textContent = "清扫状态读取失败";
-                }
+              if (!a.openEpochSweep) return;
+              const sweep = a.openEpochSweep;
+              setting.settingEl?.addClass?.("wugan-epoch-subitem");
+              setting.settingEl?.addClass?.("wugan-danger-row");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              this.appendSecurityNote(
+                setting.descEl,
+                "清扫前提与非承诺边界",
+                "绝不删除未激活候选前缀；仅删除已激活且被后续认证纪元取代的旧纪元固定前缀。生成计划、恢复执行及每批（≤50 key）删除前均须通过 PreSweepRecheck，新增残留须重新确认新 planSha256。被撤销者外拷副本与桶 AK/SK 泄露者不在承诺内，不宣称外部迟到写入已清除。"
               );
-              if (a.openEpochSweep) {
-                const fn = a.openEpochSweep;
-                setting.addButton((b) =>
-                  b
-                    .setButtonText("手动清扫旧纪元")
-                    .setWarning()
-                    .onClick(() => fn())
-                );
+              if (this.epochSweepState && setting.descEl?.createEl) {
+                const statusEl = setting.descEl.createEl("div", {
+                  cls: "wugan-sweep-status",
+                  text: this.epochSweepState.text,
+                });
+                if (this.epochSweepState.kind === "active")
+                  statusEl.addClass?.("wugan-sweep-status-active");
+                this.epochSweepStatusEl = statusEl;
               }
+              setting.addButton((b) => {
+                b.setButtonText("手动清扫旧纪元")
+                  .setWarning()
+                  .onClick(() => sweep(() => this.reloadEpochSweepStatus()));
+                if (a.isLocked() || a.isEpochMulti?.() === false) {
+                  b.setDisabled(true);
+                  b.setTooltip?.("需解锁且处于第 2 纪元及以上");
+                }
+              });
             },
           },
         ],
@@ -1179,6 +1473,7 @@ export class SettingsTab extends PluginSettingTab {
             desc: "仅清理本机同步元数据，绝不删除本地笔记或云端数据。",
             render: (setting) => {
               setting.settingEl.empty();
+              setting.settingEl?.addClass?.("wugan-wrap-controls");
               this.renderAdvanced(setting.settingEl);
             },
           },
@@ -1190,15 +1485,25 @@ export class SettingsTab extends PluginSettingTab {
 
   display() {
     this.scopeRulesOpen = false;
-    if (this.reopen) {
-      this.reopen = false;
-      this.resetDraft();
-    }
+    this.connectionOpen = false;
+    this.epochSecurityUserToggled = false;
+    this.epochSecurityOpen = false;
+    this.epochSweepLoadedInSession = false;
+    this.epochSweepLoadToken += 1;
+    this.epochSweepState = undefined;
+    this.prepareOpenState();
+    this.ensureEpochSweepStatusLoaded();
     this.renderLegacy();
   }
 
   hide() {
     this.scopeRulesOpen = false;
+    this.connectionOpen = false;
+    this.epochSecurityOpen = false;
+    this.epochSecurityUserToggled = false;
+    this.epochSweepLoadedInSession = false;
+    this.epochSweepLoadToken += 1;
+    this.epochSweepState = undefined;
     this.reopen = true;
     this.clearLiveRefs();
     super.hide();
@@ -1301,12 +1606,15 @@ export class SettingsTab extends PluginSettingTab {
     details.createEl("p", {
       text: "以下操作都不会删除本地笔记或云端对象。请仅在换桶、误删隔离文件或旧状态不可信时使用。",
     });
+    const actions = details.createDiv({
+      cls: "wugan-advanced-recovery-actions",
+    });
     const button = (
       text: string,
       confirmText: string,
       run: () => Promise<void>
     ) => {
-      details
+      actions
         .createEl("button", { text, cls: "mod-warning" })
         .addEventListener("click", () => {
           new ConfirmOverwriteModal(this.app, {
@@ -1336,14 +1644,14 @@ export class SettingsTab extends PluginSettingTab {
     );
     if (this.actions.openDiagnosticReport) {
       const openDiag = this.actions.openDiagnosticReport;
-      const viewDiagBtn = details.createEl("button", {
+      const viewDiagBtn = actions.createEl("button", {
         text: "查看诊断与预检报告",
       });
       viewDiagBtn.addEventListener("click", () => openDiag());
     }
     if (this.actions.exportDiagnostics) {
       const exportDiag = this.actions.exportDiagnostics;
-      const diagBtn = details.createEl("button", {
+      const diagBtn = actions.createEl("button", {
         text: "复制匿名诊断摘要",
       });
       diagBtn.addEventListener("click", () => {

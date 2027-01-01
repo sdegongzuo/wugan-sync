@@ -1177,6 +1177,7 @@ export class EpochSweepWizardModal extends Modal {
       state: StateStore;
       getSession: () => VaultSession | null;
       runTask: RunExclusiveTask;
+      onClose?: () => void;
     }
   ) {
     super(app);
@@ -1187,6 +1188,7 @@ export class EpochSweepWizardModal extends Modal {
   }
   onClose() {
     this.contentEl.empty();
+    this.deps.onClose?.();
   }
 
   private async refresh() {

@@ -23,6 +23,125 @@
   background-color: var(--background-secondary);
   padding-left: 24px;
 }
+.wugan-connection-card.is-open .wugan-connection-header {
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+button.wugan-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-accent);
+  background-color: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--button-radius, 8px);
+  font-weight: 500;
+}
+button.wugan-collapse-btn:hover {
+  background-color: var(--background-secondary);
+  border-color: var(--interactive-accent);
+}
+button.wugan-collapse-btn::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  flex-shrink: 0;
+  transform: rotate(-45deg) translate(-1px, -1px);
+  transform-origin: center;
+  transition: transform 0.18s ease;
+  margin-left: 2px;
+  margin-top: 2px;
+}
+.wugan-connection-card.is-open button.wugan-collapse-btn,
+.wugan-scope-rules-card.is-open button.wugan-collapse-btn {
+  background-color: var(--background-secondary);
+  border-color: var(--interactive-accent);
+}
+.wugan-connection-card.is-open button.wugan-collapse-btn::after,
+.wugan-scope-rules-card.is-open button.wugan-collapse-btn::after {
+  transform: rotate(45deg) translate(0, -1px);
+}
+.wugan-advanced-recovery {
+  width: 100%;
+  min-width: 0;
+}
+.wugan-advanced-recovery > summary {
+  cursor: pointer;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.wugan-advanced-recovery > p {
+  margin: 8px 0;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.wugan-advanced-recovery-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 8px;
+}
+.wugan-advanced-recovery-actions button {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  line-height: 1.4;
+  white-space: normal;
+  word-break: break-word;
+  text-align: left;
+  margin: 0;
+}
+.modal-content.wugan-config-picker {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.modal > .wugan-config-picker-footer {
+  flex: 0 0 auto;
+  background-color: var(--background-primary);
+  border-top: 1px solid var(--background-modifier-border);
+  padding: 8px 16px max(12px, env(safe-area-inset-bottom, 0px));
+}
+.modal > .wugan-config-picker-footer .setting-item-description {
+  color: var(--text-muted);
+}
+.modal
+  > .wugan-config-picker-footer
+  .setting-item-description.wugan-dirty-desc {
+  color: var(--text-warning);
+}
+.wugan-config-picker .wugan-name-changed {
+  color: var(--text-warning);
+}
+.wugan-changed-tag {
+  display: inline-block;
+  box-sizing: border-box;
+  height: 15px;
+  margin-left: 8px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 13px;
+  vertical-align: middle;
+  color: var(--text-warning);
+  background-color: color-mix(in srgb, var(--text-warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-warning) 35%, transparent);
+}
+@media (max-width: 600px) {
+  .modal > .wugan-config-picker-footer .setting-item-control {
+    flex-direction: row;
+  }
+  .modal > .wugan-config-picker-footer .setting-item-control button {
+    width: auto;
+    flex: 1 1 0;
+  }
+}
 .wugan-history-list {
   max-height: 40vh;
   overflow-y: auto;
@@ -712,4 +831,87 @@ button.wugan-log-change-path:hover {
 }
 .wugan-monospace-input {
   font-family: var(--font-monospace);
+}
+
+/* 密钥与安全：按钮行与纪元折叠卡（纯类 + Obsidian 变量，兼容原生与 legacy 渲染） */
+.setting-item.wugan-btn-row .setting-item-info {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.setting-item.wugan-btn-row .setting-item-control {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wugan-epoch-security-card.is-open .wugan-epoch-security-header {
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.wugan-epoch-security-card.is-open button.wugan-collapse-btn {
+  background-color: var(--background-secondary);
+  border-color: var(--interactive-accent);
+}
+.wugan-epoch-security-card.is-open button.wugan-collapse-btn::after {
+  transform: rotate(45deg) translate(0, -1px);
+}
+.wugan-epoch-security-card.is-open .setting-item.wugan-epoch-subitem {
+  background-color: var(--background-secondary);
+  padding-left: 24px;
+  border-left: 3px solid var(--interactive-accent);
+}
+.wugan-epoch-security-card.is-open
+  .setting-item.wugan-epoch-subitem.wugan-danger-row {
+  border-top: 1px solid var(--background-modifier-border);
+  border-left: 3px solid var(--text-error);
+}
+.wugan-sweep-status {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.wugan-sweep-status.wugan-sweep-status-active {
+  border-color: var(--text-warning);
+  color: var(--text-warning);
+}
+.wugan-security-note {
+  margin-top: 6px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.wugan-security-note > summary {
+  cursor: pointer;
+  color: var(--text-accent);
+  user-select: none;
+}
+.wugan-security-note > p {
+  margin: 4px 0 0;
+  line-height: 1.5;
+}
+@media (max-width: 600px) {
+  .setting-item.wugan-btn-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .wugan-epoch-security-card.is-open .setting-item.wugan-epoch-subitem {
+    padding-left: 14px;
+  }
+  .setting-item.wugan-btn-row .setting-item-control {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .setting-item.wugan-btn-row .setting-item-control button {
+    flex: 1 1 140px;
+    width: 100%;
+    height: auto;
+    min-height: 36px;
+    padding: 6px 10px;
+    white-space: normal;
+    word-break: break-word;
+    line-height: 1.35;
+  }
 }

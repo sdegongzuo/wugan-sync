@@ -1,4 +1,10 @@
-import { type App, Modal, Notice, Setting } from "obsidian";
+import {
+  type App,
+  type ButtonComponent,
+  Modal,
+  Notice,
+  Setting,
+} from "obsidian";
 import {
   type ConfigGroup,
   configGroups,
@@ -26,12 +32,35 @@ function update<T>(items: T[], value: T, enabled: boolean) {
   return next;
 }
 
+function diffSize(a: string[], b: string[]) {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  let n = 0;
+  for (const item of sa) if (!sb.has(item)) n++;
+  for (const item of sb) if (!sa.has(item)) n++;
+  return n;
+}
+
+export function countSelectionChanges(before: Selection, after: Selection) {
+  let total = 0;
+  for (const target of ["desktop", "mobile"] as const) {
+    total += diffSize(before.configGroups[target], after.configGroups[target]);
+    total += diffSize(before.pluginIds[target], after.pluginIds[target]);
+  }
+  return total;
+}
+
 export class ConfigSelectionModal extends Modal {
   private scopeDraft: Selection;
   private target: Target;
   private installed = new Map<string, string>();
   private status = "正在读取插件列表…";
   private saving = false;
+  private searchQuery = "";
+  private footerEl?: HTMLDivElement;
+  private readonly initialDraft: Selection;
+  private footerDescEl?: HTMLElement;
+  private footerSaveBtn?: ButtonComponent;
 
   constructor(
     app: App,
@@ -43,6 +72,38 @@ export class ConfigSelectionModal extends Modal {
     super(app);
     this.target = current;
     this.scopeDraft = configSelection(settings);
+    this.initialDraft = configSelection(settings);
+  }
+  private updateFooterStatus() {
+    const changes = countSelectionChanges(this.initialDraft, this.scopeDraft);
+    if (this.footerDescEl) {
+      const base = this.saving
+        ? "正在保存配置选择…"
+        : changes > 0
+          ? `有 ${changes} 项未保存的修改，${this.syncEnabled ? "保存后立即生效" : "保存后先落盘"}`
+          : this.syncEnabled
+            ? "暂无未保存的修改"
+            : "暂无未保存的修改（开启配置同步后保存才会同步）";
+      this.footerDescEl.textContent = base;
+      this.footerDescEl.toggleClass(
+        "wugan-dirty-desc",
+        changes > 0 && !this.saving
+      );
+    }
+    if (this.footerSaveBtn) {
+      this.footerSaveBtn.setDisabled(this.saving || changes === 0);
+      this.footerSaveBtn.setButtonText(this.saving ? "保存中…" : "保存选择");
+    }
+  }
+  private syncRowDirtyUi(row: Setting, before: boolean, after: boolean) {
+    const dirty = before !== after;
+    row.nameEl.toggleClass("wugan-name-changed", dirty);
+    if (dirty) {
+      if (!row.nameEl.querySelector(".wugan-changed-tag"))
+        row.nameEl.createSpan({ cls: "wugan-changed-tag", text: "已修改" });
+    } else {
+      row.nameEl.querySelector(".wugan-changed-tag")?.remove();
+    }
   }
   onOpen() {
     this.setTitle("选择同步配置");
@@ -69,6 +130,7 @@ export class ConfigSelectionModal extends Modal {
   private render() {
     const el = this.contentEl;
     el.empty();
+    this.footerEl?.remove();
     const target = this.target;
     const { configGroups: groups, pluginIds } = this.scopeDraft;
     new Setting(el)
@@ -89,14 +151,26 @@ export class ConfigSelectionModal extends Modal {
         });
       });
     for (const key of configGroups) {
-      new Setting(el)
+      const beforeGroups = this.initialDraft.configGroups[target];
+      const row = new Setting(el)
         .setName(labels[key])
-        .setDesc(key.endsWith(".json") ? key : `${key}/`)
-        .addToggle((t) =>
-          t.setValue(groups[target].includes(key)).onChange((on) => {
-            groups[target] = update(groups[target], key, on);
-          })
-        );
+        .setDesc(key.endsWith(".json") ? key : `${key}/`);
+      this.syncRowDirtyUi(
+        row,
+        beforeGroups.includes(key),
+        groups[target].includes(key)
+      );
+      row.addToggle((t) =>
+        t.setValue(groups[target].includes(key)).onChange((on) => {
+          groups[target] = update(groups[target], key, on);
+          this.syncRowDirtyUi(
+            row,
+            beforeGroups.includes(key),
+            groups[target].includes(key)
+          );
+          this.updateFooterStatus();
+        })
+      );
     }
     el.createEl("h3", { text: "社区插件单独授权（关闭全量插件同步时生效）" });
     el.createEl("p", {
@@ -110,6 +184,7 @@ export class ConfigSelectionModal extends Modal {
       type: "search",
       placeholder: "按插件 ID 搜索",
     });
+    search.value = this.searchQuery;
     search.hidden = ids.length === 0;
     const list = el.createDiv();
     const show = () => {
@@ -128,42 +203,69 @@ export class ConfigSelectionModal extends Modal {
         )
           warnings.push("可能含服务凭据，请特别留意");
         if (warnings.length) row.setDesc(warnings.join("。"));
+        const beforePlugins = this.initialDraft.pluginIds[target];
+        this.syncRowDirtyUi(
+          row,
+          beforePlugins.includes(id),
+          pluginIds[target].includes(id)
+        );
         row.addToggle((t) =>
           t.setValue(pluginIds[target].includes(id)).onChange((on) => {
             pluginIds[target] = update(pluginIds[target], id, on);
+            this.syncRowDirtyUi(
+              row,
+              beforePlugins.includes(id),
+              pluginIds[target].includes(id)
+            );
+            this.updateFooterStatus();
           })
         );
       }
       if (query && !list.childElementCount)
         list.createEl("p", { text: "没有匹配的插件。" });
     };
-    search.oninput = show;
+    search.oninput = () => {
+      this.searchQuery = search.value;
+      show();
+    };
     show();
-    new Setting(el)
+    const footerEl = this.modalEl.createDiv({
+      cls: "wugan-config-picker-footer",
+    });
+    this.footerEl = footerEl;
+    const footer = new Setting(footerEl)
       .setDesc(
         this.syncEnabled
           ? "点击保存后立即生效。"
           : "点击保存后立即落盘；开启 .obsidian 配置与插件同步后才会执行同步。"
       )
       .addButton((b) => b.setButtonText("取消").onClick(() => this.close()))
-      .addButton((b) =>
-        b
-          .setButtonText("保存选择")
+      .addButton((b) => {
+        this.footerSaveBtn = b;
+        b.setButtonText("保存选择")
           .setCta()
           .onClick(() => {
             if (this.saving) return;
+            if (
+              countSelectionChanges(this.initialDraft, this.scopeDraft) === 0
+            ) {
+              this.close();
+              return;
+            }
             this.saving = true;
-            b.setDisabled(true).setButtonText("保存中…");
+            this.updateFooterStatus();
             void Promise.resolve(this.submit(this.scopeDraft))
               .then(() => {
                 this.close();
               })
               .catch((err: unknown) => {
                 this.saving = false;
-                b.setDisabled(false).setButtonText("保存选择");
+                this.updateFooterStatus();
                 new Notice(err instanceof Error ? err.message : String(err));
               });
-          })
-      );
+          });
+      });
+    this.footerDescEl = footer.descEl;
+    this.updateFooterStatus();
   }
 }
