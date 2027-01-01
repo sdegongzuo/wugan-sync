@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { PULL_CURSOR, PULL_PLAN, StateStore } from "../src/local/state-store";
-import { decodeBytesBase64, encodeBytesBase64 } from "../src/sync/conflicts";
+import {
+  decodeBytesBase64,
+  encodeBytesBase64,
+  resolveRetainedHeld,
+} from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import type { Disk } from "../src/sync/engine";
 import { SyncEngine } from "../src/sync/engine";
@@ -10,6 +14,7 @@ import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
 import {
   RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
+  retainedConfirmationFor,
 } from "../src/sync/epoch-join-guard";
 import { unlockVaultV2 } from "../src/sync/vault-v2";
 import {
@@ -782,4 +787,335 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     expect(await reopened.getMeta(PULL_PLAN)).toBeDefined();
     reopened.close();
   }, 240000);
+
+  it.each([
+    ["same", "before", "none"],
+    ["same", "before", "mid-join-edit"],
+    ["same", "after-target", "none"],
+    ["same", "after-third", "none"],
+    ["same", "after-remove", "none"],
+    ["same", "started-still-before", "none"],
+    ["diff", "before", "none"],
+    ["diff", "after-target", "none"],
+    ["diff", "after-third", "none"],
+    ["diff", "after-remove", "none"],
+  ] as const)(
+    "第27轮 合并终态矩阵 M vs R=%s / %s / %s",
+    async (rel, stage, midEdit) => {
+      const { v, x, yId, ySt, yUnlock, yDisk, yEngine } = await setupE2Pair();
+      const BASE = "one\ntwo\nthree\n";
+      const LOCAL = "one\ntwo\nthree\nlocal\n";
+      const REMOTE = "ONE\ntwo\nthree\n";
+      const MERGED = utf8("ONE\ntwo\nthree\nlocal\n");
+      const THIRD = utf8("third-after-merge\n");
+
+      x.disk.files.set("p.md", { data: utf8(BASE), mtimeMs: 1 });
+      await x.engine.push("p.md", utf8(BASE), 1);
+      await yEngine.pull();
+
+      yDisk.files.set("p.md", { data: utf8(LOCAL), mtimeMs: 2 });
+      x.disk.files.set("p.md", { data: utf8(REMOTE), mtimeMs: 3 });
+      await x.engine.push("p.md", utf8(REMOTE), 3);
+
+      const origApply = yDisk.apply.bind(yDisk);
+      const origCommit = ySt.commit.bind(ySt);
+      yDisk.apply = async (...args) => {
+        if (stage === "before" || stage === "started-still-before")
+          throw Error("power");
+        await origApply(...args);
+        if (stage.startsWith("after-")) throw Error("power");
+      };
+      ySt.commit = async (batch) => {
+        if (
+          stage === "before" &&
+          batch.metaPut &&
+          PULL_CURSOR in batch.metaPut
+        ) {
+          const cur = batch.metaPut[PULL_CURSOR] as { started: boolean };
+          if (cur.started) throw Error("power");
+        }
+        await origCommit(batch);
+      };
+      await expect(yEngine.pull()).rejects.toThrow("power");
+      yDisk.apply = origApply;
+      ySt.commit = origCommit;
+      ySt.close();
+
+      if (stage === "after-third")
+        yDisk.files.set("p.md", { data: THIRD, mtimeMs: 4 });
+      if (stage === "after-remove") yDisk.files.delete("p.md");
+
+      // M == R：另一已同步设备独立发布与 M 完全相同的字节后再切 E3。
+      if (rel === "same") {
+        x.disk.files.set("p.md", { data: MERGED, mtimeMs: 5 });
+        await x.engine.push("p.md", MERGED, 5);
+      }
+
+      const cut3 = await activateCutover(
+        { ...x, remote: v.remote, password: PW2 },
+        PW3
+      );
+      const x3St = await StateStore.open(`x3-${crypto.randomUUID()}`);
+      const x3Unlock = await unlockVaultV2({
+        remote: v.remote,
+        state: x3St,
+        password: PW3,
+        recoveryCard: cut3.finalCardJson,
+      });
+      const x3Disk = memDisk();
+      const x3 = await SyncEngine.open(
+        v.remote,
+        x3St,
+        x3Unlock.session,
+        x3Disk as unknown as Disk,
+        false
+      );
+      await initFreshEpochDevice({
+        engine: x3,
+        verifyLocalDiskEmpty: async () => true,
+      });
+
+      const reopened = await StateStore.open(yId);
+      const u3 = await unlockVaultV2({
+        remote: v.remote,
+        state: reopened,
+        password: PW3,
+        recoveryCard: cut3.finalCardJson,
+      });
+      const y3 = await SyncEngine.open(
+        v.remote,
+        reopened,
+        u3.session,
+        yDisk as unknown as Disk,
+        false
+      );
+
+      let activeSt = reopened;
+      let activeY = y3;
+      if (midEdit === "mid-join-edit") {
+        const origJoinCommit = reopened.commitEpochJoin.bind(reopened);
+        reopened.commitEpochJoin = async (a) => {
+          await origJoinCommit(a);
+          throw Error("mid-join-power");
+        };
+        await expect(
+          joinEpoch({
+            engine: y3,
+            password: PW3,
+            secretKeyEncoded: cut3.skE,
+            priorSession: yUnlock.session,
+            confirmDeletes: true,
+          })
+        ).rejects.toThrow("mid-join-power");
+        reopened.close();
+        yDisk.files.set("p.md", { data: THIRD, mtimeMs: 6 });
+        activeSt = await StateStore.open(yId);
+        const u3b = await unlockVaultV2({
+          remote: v.remote,
+          state: activeSt,
+          password: PW3,
+          recoveryCard: cut3.finalCardJson,
+        });
+        activeY = await SyncEngine.open(
+          v.remote,
+          activeSt,
+          u3b.session,
+          yDisk as unknown as Disk,
+          false
+        );
+        expect(
+          (
+            await resumeEpochJoin({
+              engine: activeY,
+              password: PW3,
+              secretKeyEncoded: cut3.skE,
+              priorSession: yUnlock.session,
+              confirmDeletes: true,
+            })
+          ).status
+        ).toBe("completed");
+      } else {
+        expect(
+          (
+            await joinEpoch({
+              engine: y3,
+              password: PW3,
+              secretKeyEncoded: cut3.skE,
+              priorSession: yUnlock.session,
+              confirmDeletes: true,
+            })
+          ).status
+        ).toBe("completed");
+      }
+
+      const label = `${rel}/${stage}/${midEdit}`;
+      expect(await activeSt.getMeta(PULL_PLAN), label).toBeUndefined();
+      // 冷启动执行完整 Cycle，验证不会静默反向推送旧 L 覆盖 M。
+      await new Cycle(
+        activeY,
+        yDisk as unknown as ConstructorParameters<typeof Cycle>[1]
+      ).run(new AbortController().signal);
+      await x3.pull();
+
+      const retained = activeSt.getRetainedUnrecovered();
+      const expectedRemote = rel === "same" ? MERGED : utf8(REMOTE);
+      expect(
+        bytesEqual(
+          x3Disk.files.get("p.md")?.data ?? new Uint8Array(),
+          expectedRemote
+        ),
+        label
+      ).toBe(true);
+      expect((await activeSt.getSeen())?.[activeY.deviceId] ?? 0, label).toBe(
+        0
+      );
+
+      if (
+        rel === "same" &&
+        midEdit === "none" &&
+        (stage === "before" || stage === "after-target")
+      ) {
+        expect(retained, label).toHaveLength(0);
+        expect(
+          bytesEqual(yDisk.files.get("p.md")?.data ?? new Uint8Array(), MERGED),
+          label
+        ).toBe(true);
+      } else {
+        expect(
+          retained.some((r) => r.path === "p.md"),
+          `${label}: held 必须有持久保全记录`
+        ).toBe(true);
+        if (rel === "diff") {
+          expect(
+            await retainedContainsExactBytes(
+              retained,
+              "p.md",
+              MERGED,
+              "pull-write-merged"
+            ),
+            label
+          ).toBe(true);
+        }
+        if (stage === "after-third" || midEdit === "mid-join-edit") {
+          expect(
+            bytesEqual(
+              yDisk.files.get("p.md")?.data ?? new Uint8Array(),
+              THIRD
+            ),
+            label
+          ).toBe(true);
+          expect(
+            await retainedContainsExactBytes(
+              retained,
+              "p.md",
+              THIRD,
+              "uncertain-materialization"
+            ),
+            label
+          ).toBe(true);
+        }
+        if (stage === "after-remove") {
+          expect(yDisk.files.has("p.md"), label).toBe(false);
+          expect(
+            retained.some(
+              (r) =>
+                r.path === "p.md" &&
+                r.sourceKind === "uncertain-materialization" &&
+                r.deleted === true
+            ),
+            label
+          ).toBe(true);
+        }
+        if (stage === "started-still-before") {
+          expect(
+            bytesEqual(
+              yDisk.files.get("p.md")?.data ?? new Uint8Array(),
+              utf8(LOCAL)
+            ),
+            label
+          ).toBe(true);
+          expect(
+            await retainedContainsExactBytes(
+              retained,
+              "p.md",
+              utf8(LOCAL),
+              "uncertain-materialization"
+            ),
+            label
+          ).toBe(true);
+          // 连续再切 E4 后持久保全仍在，且显式裁决 take-remote 可收敛至 M。
+          const cut4 = await activateCutover(
+            {
+              st: x3St,
+              session: x3Unlock.session,
+              disk: x3Disk,
+              engine: x3,
+              remote: v.remote,
+              password: PW3,
+            },
+            "pw-e4-takeover"
+          );
+          activeSt.close();
+          const st4 = await StateStore.open(yId);
+          const u4 = await unlockVaultV2({
+            remote: v.remote,
+            state: st4,
+            password: "pw-e4-takeover",
+            recoveryCard: cut4.finalCardJson,
+          });
+          const y4 = await SyncEngine.open(
+            v.remote,
+            st4,
+            u4.session,
+            yDisk as unknown as Disk,
+            false
+          );
+          expect(
+            (
+              await joinEpoch({
+                engine: y4,
+                password: "pw-e4-takeover",
+                secretKeyEncoded: cut4.skE,
+                priorSession: u3.session,
+                confirmDeletes: true,
+              })
+            ).status
+          ).toBe("completed");
+          const held4 = st4
+            .getRetainedUnrecovered()
+            .filter((r) => r.path === "p.md");
+          expect(
+            await retainedContainsExactBytes(
+              held4,
+              "p.md",
+              utf8(LOCAL),
+              "uncertain-materialization"
+            ),
+            label
+          ).toBe(true);
+          await resolveRetainedHeld(y4, "p.md", "take-remote", undefined, {
+            confirmRecords: held4.map(retainedConfirmationFor),
+          });
+          expect(
+            bytesEqual(
+              yDisk.files.get("p.md")?.data ?? new Uint8Array(),
+              MERGED
+            ),
+            label
+          ).toBe(true);
+          expect(
+            st4.getRetainedUnrecovered().filter((r) => r.path === "p.md"),
+            label
+          ).toHaveLength(0);
+          st4.close();
+          x3St.close();
+          return;
+        }
+      }
+
+      activeSt.close();
+      x3St.close();
+    },
+    240000
+  );
 });

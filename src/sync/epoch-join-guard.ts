@@ -1,3 +1,4 @@
+import { normalizeSyncPath } from "../core/path";
 import type { BlobRef } from "../core/schema";
 import type { Seen } from "../core/vector";
 import type { EpochReadyForSync, StateStore } from "../local/state-store";
@@ -378,6 +379,41 @@ export async function getRetainedUnrecoveredPaths(
   return extractRetainedUnrecoveredPaths(
     await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY)
   );
+}
+
+// 27-1 统一逐路径终态不变量：任何清除 PULL_PLAN/PULL_CURSOR 或提交/完成 join 的边界，
+// 所有 held 路径必须至少有一条持久记录（非归档 retained、ConflictEntry、unrecovered 或 unresolvedRaw）支撑。
+export function assertDurableHeldPaths(args: {
+  heldPaths: Iterable<string>;
+  retained: readonly RetainedUnrecoveredRecord[];
+  conflicts: readonly { path: string }[];
+  unrecoveredPaths?: readonly string[];
+  unresolvedRaw?: readonly string[];
+  extraDurablePaths?: Iterable<string>;
+  context?: string;
+}): void {
+  const durable = new Set<string>();
+  for (const r of args.retained)
+    if (isRetainedHeldRecord(r)) durable.add(normalizeSyncPath(r.path).path);
+  for (const c of args.conflicts) durable.add(normalizeSyncPath(c.path).path);
+  for (const p of args.unrecoveredPaths ?? [])
+    durable.add(normalizeSyncPath(p).path);
+  for (const raw of args.unresolvedRaw ?? []) {
+    try {
+      const parsed = JSON.parse(raw) as { path?: string };
+      if (typeof parsed?.path === "string")
+        durable.add(normalizeSyncPath(parsed.path).path);
+    } catch {}
+  }
+  for (const p of args.extraDurablePaths ?? [])
+    durable.add(normalizeSyncPath(p).path);
+  for (const hp of args.heldPaths) {
+    const norm = normalizeSyncPath(hp).path;
+    if (!durable.has(norm))
+      throw new Error(
+        `${args.context ?? "终态不变量校验"}，held 路径缺少持久保全或冲突记录: ${norm}`
+      );
+  }
 }
 
 export type EpochJoinPermit = {

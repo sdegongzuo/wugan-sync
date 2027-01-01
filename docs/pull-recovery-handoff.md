@@ -4,7 +4,7 @@
 
 ## 接手先查
 
-1. 用下方命令定位最新主干。首次统一拉取事务的代码提交为 3b35a2f，CI 53073717832 因本文档表格格式失败；修正提交 3474742 的 CI [53074000793](https://github.com/sdegongzuo/wugan-sync/actions/runs/53074000793) 成功。第 25 轮 Dot（review25.txt）报跨纪元接管 `PullWrites` P0（`rename-target` 唯一未上传 L 在旧 `PULL_PLAN` 中随安装新纪元被删除）。第 26 轮已统一跨纪元 `PullWrites` 接管契约并补齐 23 组跨纪元恢复矩阵，验收以最新推送精确提交、CI 与原 Dot 会话结论为准。
+1. 用下方命令定位最新主干。首次统一拉取事务的代码提交为 3b35a2f，CI 53073717832 因本文档表格格式失败；修正提交 3474742 的 CI [53074000793](https://github.com/sdegongzuo/wugan-sync/actions/runs/53074000793) 成功。第 25 轮 Dot（review25.txt）报 `rename-target` 唯一未上传 L 在旧 `PULL_PLAN` 随安装新纪元被删除；第 26 轮 7964596 本地 91 文件 802/802 通过、CI [53075818931](https://github.com/sdegongzuo/wugan-sync/actions/runs/53075818931) 成功并关闭该 P0，但 Dot（review26.txt）抓出 `M == R` 且未开始写盘时的空壳 `held`（临时 `held` 在完成后消失导致冷启动 `Cycle` 反向推送旧 `L` 覆盖 `M`）。第 27 轮建立「逐路径终态不变量」（顺带抓出并修复 `effectiveOldPending` `rename` 副路径 `op.from` 缺少独立持久保全及双端字节读取覆盖缺陷）并补齐 10 组 `M == R` / `M != R` 终态矩阵（含连续 E3→E4 切钥、冷启动 `Cycle` 与显式 `resolveRetainedHeld`），验收以最新推送精确提交、CI 与原 Dot 会话结论为准。
 2. 上次明确未通过的是 223bafc。第 24 轮关闭了并发存活行的删除恢复问题，唯一遗留 P1 是普通因果写入在写盘后、seen 落账前断电。用户随后删除文件，旧版重拉会静默重建。此前各轮未通过的共同原因是局部测试只核验了当次输出，未证明分批、恢复和完整历史一致。
 3. 本次已把普通 admission 拉取和存活行恢复移到同一写盘边界。交接时不要重置索引或手动删除保全记录来消除错误。真实设备和独立非生产 OSS 冒烟另行验收，未发布版本、未替换用户正在运行的插件。
 
@@ -43,7 +43,8 @@ pnpm build:export
 pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 ```
 
-- 跨纪元接管矩阵（`tests/pull-plan-cross-epoch.test.ts`，共 23 例）覆盖：`rename-target` 唯一未上传 L 在 4 个断电窗口 × `none`/`third`/`remove` × 有无 `priorSession`（含 `commitEpochJoin` 后断电 `resumeEpochJoin`）、held 源重命名目标碰撞、重命名双端未上传（源 A + 目标 L）、文本合并输出 M（5 组合）、写盘后删除不复活、大小写碰撞待办 `pending rename`、干净 `put`/`delete`/`rename` 无空壳 `pull-write-v1` 残留、同纪元合并后编辑保留 M、损坏内联字节/缺游标 fail-closed。全部断言实际可恢复字节（sha256 + 逐字节相等），不只断言路径或 held 标记。
+- 终态不变量与固定种子状态机（`tests/sync-terminal-invariants.test.ts`，共 12 例）：含 `assertDurableHeldPaths` 负面单测、3 条关键锚点（同纪元大小写碰撞 `pending` 写后第三编辑、跨纪元重命名双端+E3→E4+裁决、`M == R` + `started-before-disk`+E3→E4+裁决）与 8 条固定种子随机轨迹（Mulberry32），每条轨迹均验证材料逐字节守恒（SHA-256）、无遗留计划与无空壳 `held`（`assertDurableHeldPaths` 收拢至 `src/sync/epoch-join-guard.ts` 同时守卫同纪元 `pull-writes.ts` 与跨纪元 `engine-join.ts`）、冷启动连续 `Cycle` 幂等不回退（第二轮严格 0 提交）与显式 `resolveRetainedHeld` 可裁决闭环。
+- 跨纪元接管矩阵（`tests/pull-plan-cross-epoch.test.ts`，共 33 例）覆盖：`rename-target` 唯一未上传 L 在 4 个断电窗口 × `none`/`third`/`remove` × 有无 `priorSession`（含 `commitEpochJoin` 后断电 `resumeEpochJoin`）、held 源重命名碰撞、重命名双端未上传（源 A + 目标 L）、文本合并输出 M（5 组合）、写盘后删除不复活、大小写碰撞待办 `pending rename`、干净 `put`/`delete`/`rename` 无空壳 `pull-write-v1` 残留、同纪元合并后编辑保留 M、损坏内联字节/缺游标 fail-closed，以及第 27 轮 `M == R` / `M != R` 终态归属矩阵（10 组合：写前/中途编辑/已物化/新编辑/删除/`started` 仍原前像、冷启动 `Cycle` 零误推、连续 E3→E4 与显式 `resolveRetainedHeld`）。全部断言实际可恢复字节（sha256 + 逐字节相等），不只断言路径或 held 标记。
 
 - 分批矩阵包含 4 组五事件历史，每组全部 16 种分批边界，分别在普通和已释放设备运行，共 128 条路径。每个消费点对照预期存活身份与认证树，检查冲突、实际内容、附件状态、seen。
 - 普通恢复矩阵包含写入、删除、重命名和 Markdown 合并，每类覆盖写前、写后、IDB 落账前后四个时点，分别保留盘面、写入第三内容、删除文件，共 48 个组合。重新打开数据库后重复拉取，核验保全与误推。

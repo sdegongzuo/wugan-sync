@@ -53,6 +53,7 @@ import {
   isCapacityPreserveRecord,
 } from "./epoch-cutover";
 import {
+  assertDurableHeldPaths as assertDurableHeldPathsShared,
   EPOCH_FRESH_INIT_MARKER_META_KEY,
   EPOCH_JOIN_BOX_META_KEY,
   EPOCH_JOIN_MARKER_META_KEY,
@@ -438,6 +439,29 @@ type BoxSession = {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function assertDurableHeldPaths(
+  heldPaths: string[],
+  retained: RetainedUnrecoveredRecord[],
+  conflicts: ConflictEntry[],
+  unrecoveredPaths: string[],
+  unresolvedRaw: string[]
+) {
+  try {
+    assertDurableHeldPathsShared({
+      heldPaths,
+      retained,
+      conflicts,
+      unrecoveredPaths,
+      unresolvedRaw,
+      context: "纪元加入违反终态不变量",
+    });
+  } catch (err) {
+    throw new EpochJoinGateError(
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 }
 
 export function validateEpochJoinTxShape(v: unknown): EpochJoinTx {
@@ -2899,17 +2923,30 @@ async function runEpochJoin(
     for (const rawP of effectiveOldPending) {
       if (!isRecord(rawP) || !isRecord(rawP.op)) continue;
       const op = rawP.op as Op;
-      const opPathsList = opPaths(op).map((p) => normalizeSyncPath(p).path);
+      const opPathsList = [
+        ...new Set(opPaths(op).map((p) => normalizeSyncPath(p).path)),
+      ];
       const mainPath = normalizeSyncPath(
         op.kind === "rename" ? op.to : op.path
       ).path;
-      let bytes: Bytes | null = null;
+      const bytesByPath = new Map<string, Bytes | null>();
       for (const cand of opPathsList) {
         try {
           const d = await disk.read?.(cand);
-          if (d && !bytes) bytes = d.data;
-        } catch {}
+          bytesByPath.set(cand, d ? d.data : null);
+        } catch {
+          bytesByPath.set(cand, null);
+        }
       }
+      let bytes: Bytes | null = bytesByPath.get(mainPath) ?? null;
+      if (!bytes)
+        for (const cand of opPathsList) {
+          const b = bytesByPath.get(cand);
+          if (b) {
+            bytes = b;
+            break;
+          }
+        }
       if (!bytes && op.kind === "put")
         bytes = await readSourceBlobPlain(op.blob);
       if (!bytes)
@@ -2987,6 +3024,24 @@ async function runEpochJoin(
       });
       if (!bytes && !tx.unrecoveredConflictPaths.includes(mainPath))
         tx.unrecoveredConflictPaths.push(mainPath);
+      // 26-14 rename 待办的副路径（op.from）同样进入 heldConflictPaths，必须逐路径落下持久保全记录。
+      for (const pth of opPathsList) {
+        if (pth === mainPath) continue;
+        let secBytes = bytesByPath.get(pth) ?? null;
+        if (!secBytes && priorFiles[pth])
+          secBytes = await readSourceBlobPlain(priorFiles[pth].blob);
+        retainedExtra.push({
+          path: pth,
+          txId: tx.txId,
+          recordedAtMs: Date.now(),
+          rawEntries: [stripped],
+          ...(secBytes
+            ? { inlineBytesBase64: encodeBytesBase64(secBytes) }
+            : { deleted: true }),
+          unrecovered: false,
+          sourceKind: op.kind === "rename" ? "oldPending-rename" : "oldPending",
+        });
+      }
     }
     if (isRecord(oldResolution)) {
       const res = oldResolution as unknown as PendingResolution;
@@ -3115,6 +3170,18 @@ async function runEpochJoin(
       ]),
     ].sort();
     const crossCleanExpected = freshClean;
+    if (pullTakeover) {
+      for (const [p, align] of pullTakeover.cleanAlignToTarget) {
+        if (
+          effectivePrevRetainedPaths.has(p) ||
+          uncertainPaths.has(p) ||
+          deps.heldPathSet.has(p)
+        )
+          continue;
+        if (rRows[p]?.blob.plainSha256 === align.targetSha256)
+          crossCleanExpected.set(p, align.expectedLocalSha256);
+      }
+    }
     if (crossEpochPlanIdx) {
       for (const [p, pi] of Object.entries(crossEpochPlanIdx.paths)) {
         if (effectivePrevRetainedPaths.has(p)) continue;
@@ -3249,6 +3316,19 @@ async function runEpochJoin(
       ...preservation.preserved,
       ...deps.extraConflicts.values(),
     ];
+    const nextRetainedForCommit = mergeRetainedForTx(
+      baseRetainedEffective,
+      tx.txId,
+      tx.retainedExtra ?? []
+    );
+    // 26-12 逐路径终态不变量：安装基线与删除旧 PULL_PLAN 前，所有 held 路径必须有持久记录支撑。
+    assertDurableHeldPaths(
+      tx.heldConflictPaths,
+      nextRetainedForCommit,
+      allConflicts,
+      tx.unrecoveredConflictPaths,
+      tx.unresolvedConflictsRaw
+    );
     const rec = await sealEpochBoxWithKek({
       kek,
       appId: state.vaultAppId,
@@ -3291,11 +3371,7 @@ async function runEpochJoin(
         cursor: admissionCursorOf(adm.state),
       },
       planIndex: planIndexRecordFor(tx, dataHash, Date.now()),
-      retainedUnrecovered: mergeRetainedForTx(
-        baseRetainedEffective,
-        tx.txId,
-        tx.retainedExtra ?? []
-      ),
+      retainedUnrecovered: nextRetainedForCommit,
       extraMetaPut: {
         ...(crossEpochArchive
           ? { [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: crossEpochArchive }
@@ -3494,6 +3570,14 @@ async function runEpochJoin(
   newRetained.push(...(tx.retainedExtra ?? []));
   // 10-4 完成事务按当前 txId 替换并去重，避免与中途原子落账重复
   const retainedAll = mergeRetainedForTx(prevRetained, tx.txId, newRetained);
+  // 26-13 完成 join 删除事务盒前再次校验终态不变量，禁止临时 held 消失后被旧盘面静默覆盖。
+  assertDurableHeldPaths(
+    tx.heldConflictPaths,
+    retainedAll,
+    state.getConflicts(),
+    tx.unrecoveredConflictPaths,
+    tx.unresolvedConflictsRaw
+  );
   const unrecoveredByteCount = retainedAll.filter((r) => r.unrecovered).length;
   const targetAdm = await readAdmission(
     { remote, state, session },

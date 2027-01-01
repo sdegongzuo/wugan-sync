@@ -14,6 +14,7 @@ import type { AdmissionState } from "./admission";
 import { conflictId, decodeBytesBase64, encodeBytesBase64 } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
 import {
+  assertDurableHeldPaths,
   RETAINED_UNRECOVERED_META_KEY as RETAINED,
   type RetainedUnrecoveredRecord,
 } from "./epoch-join-guard";
@@ -51,6 +52,10 @@ export type PullPlanAdvancePrior = {
   mtimeMs: number;
   lastCommit: FileRowInput["lastCommit"];
 };
+export type PullPlanCleanAlign = {
+  expectedLocalSha256: string | null;
+  targetSha256: string;
+};
 export type PullPlanTakeover = {
   planId: string;
   conflicts: ConflictEntry[];
@@ -58,6 +63,7 @@ export type PullPlanTakeover = {
   heldPaths: Set<string>;
   retained: RetainedUnrecoveredRecord[];
   advancePrior: Map<string, PullPlanAdvancePrior | null>;
+  cleanAlignToTarget: Map<string, PullPlanCleanAlign>;
 };
 const digest = async (f?: Local | null) => (f ? sha256(f.data) : null);
 const covers = (a: Seen, b: Seen) =>
@@ -360,20 +366,45 @@ async function execute(
   if (held.size && batch.pending?.length) {
     const kept: PendingItem[] = [];
     for (const p of batch.pending) {
-      const touched = paths(p.op);
+      const touched = [
+        ...new Set(paths(p.op).map((x) => normalizeSyncPath(x).path)),
+      ];
       if (touched.some((x) => held.has(x))) {
-        records.push({
-          path: touched[0],
-          txId: plan.id,
-          recordedAtMs: Date.now(),
-          sourceKind: "pull-write-pending",
-          unrecovered: false,
-          rawEntries: [JSON.stringify(p)],
-        });
+        const raw = JSON.stringify(p);
+        for (const tp of touched) {
+          const alreadyExpected = expected.has(tp);
+          const tpIgnored = !alreadyExpected && disk.ignored?.(tp) === true;
+          const tpLocal =
+            !alreadyExpected && !tpIgnored ? await disk.read(tp) : null;
+          records.push({
+            path: tp,
+            txId: plan.id,
+            recordedAtMs: Date.now(),
+            sourceKind: "pull-write-pending",
+            ...(!alreadyExpected
+              ? {
+                  deleted: !tpIgnored && !tpLocal,
+                  ...(tpLocal
+                    ? { inlineBytesBase64: encodeBytesBase64(tpLocal.data) }
+                    : {}),
+                }
+              : {}),
+            unrecovered: false,
+            rawEntries: [raw],
+          });
+        }
       } else kept.push(p);
     }
     batch.pending = kept;
   }
+  // 27-2 同纪元清除 PULL_PLAN/PULL_CURSOR 前强制校验逐路径终态不变量，禁止空壳 held 丢失。
+  assertDurableHeldPaths({
+    heldPaths: held,
+    retained: records,
+    conflicts: [...state.getConflicts(), ...(batch.conflicts ?? [])],
+    extraDurablePaths: (batch.pending ?? []).flatMap((p) => paths(p.op)),
+    context: "拉取物化提交违反终态不变量",
+  });
   checkAbort(signal);
   await state.commit({
     ...batch,
@@ -516,6 +547,71 @@ export async function takeoverPullPlanForJoin(args: {
   const conflicts: ConflictEntry[] = [];
   const pending: PendingItem[] = [];
   const advancePrior = new Map<string, PullPlanAdvancePrior | null>();
+  const cleanAlignToTarget = new Map<string, PullPlanCleanAlign>();
+
+  type PathSummary = {
+    firstBefore: string | null;
+    finalTarget: string | null;
+    lastStepIndex: number;
+    edges: Edge[];
+  };
+  const summary = new Map<string, PathSummary>();
+  for (const [i, step] of plan.steps.entries()) {
+    for (const edge of step.edges) {
+      const path = normalizeSyncPath(edge.path).path;
+      const cur = summary.get(path);
+      if (cur) {
+        cur.finalTarget = edge.target;
+        cur.lastStepIndex = i;
+        cur.edges.push(edge);
+      } else {
+        summary.set(path, {
+          firstBefore: edge.before,
+          finalTarget: edge.target,
+          lastStepIndex: i,
+          edges: [edge],
+        });
+      }
+    }
+  }
+  const protectedPaths = new Set(
+    cursor.protected.map((p) => normalizeSyncPath(p).path)
+  );
+  const pathObs = new Map<
+    string,
+    {
+      applied: boolean;
+      ignored: boolean;
+      local: Local | null;
+      curSha: string | null;
+      origin: ReturnType<typeof materializationOrigin>;
+      isProtected: boolean;
+    }
+  >();
+  for (const [path, info] of summary) {
+    const applied =
+      info.lastStepIndex < cursor.next ||
+      (info.lastStepIndex === cursor.next && cursor.started);
+    const ignored = disk.ignored?.(path) === true;
+    const local = ignored ? null : ((await disk.read?.(path)) ?? null);
+    const curSha = local ? await sha256(local.data) : null;
+    const origin = ignored
+      ? "unknown"
+      : materializationOrigin(
+          info.firstBefore,
+          info.finalTarget,
+          curSha,
+          applied
+        );
+    pathObs.set(path, {
+      applied,
+      ignored,
+      local,
+      curSha,
+      origin,
+      isProtected: protectedPaths.has(path),
+    });
+  }
 
   const existingById = new Map<string, ConflictEntry>();
   for (const c of existingConflicts) existingById.set(c.id, c);
@@ -584,7 +680,15 @@ export async function takeoverPullPlanForJoin(args: {
     conflicts.push(normalizedEntry);
   }
 
-  // 26-3 接管 step.merged（尚未上传的完整文本合并输出），核验摘要并与新纪元 R 比对。
+  // 26-4 接管 plan.batch.pending（例如大小写碰撞生成的待办重命名）。
+  for (const item of plan.batch.pending ?? []) {
+    if (!isPlainObject(item) || !isPlainObject(item.op))
+      throw Error("拉取物化计划待办操作损坏，已保留现场");
+    for (const p of paths(item.op)) heldPaths.add(normalizeSyncPath(p).path);
+    pending.push(item);
+  }
+
+  // 26-3 接管 step.merged（尚未上传的完整文本合并输出），核验摘要并与新纪元 R 比对，禁止空壳 held。
   for (const [stepIndex, step] of plan.steps.entries()) {
     if (step.merged === undefined) continue;
     const bytes = toBytes(step.merged);
@@ -595,8 +699,9 @@ export async function takeoverPullPlanForJoin(args: {
     if (mSha !== firstEdge.target)
       throw Error("拉取物化计划合并字节哈希不符，已保留现场");
     const path = normalizeSyncPath(firstEdge.path).path;
-    heldPaths.add(path);
-    if (mSha !== (rRows[path]?.blob.plainSha256 ?? null)) {
+    const rSha = rRows[path]?.blob.plainSha256 ?? null;
+    if (mSha !== rSha) {
+      heldPaths.add(path);
       retained.push({
         path,
         txId: plan.id,
@@ -619,66 +724,37 @@ export async function takeoverPullPlanForJoin(args: {
           }),
         ],
       });
+      continue;
     }
-  }
-
-  // 26-4 接管 plan.batch.pending（例如大小写碰撞生成的待办重命名）。
-  for (const item of plan.batch.pending ?? []) {
-    if (!isPlainObject(item) || !isPlainObject(item.op))
-      throw Error("拉取物化计划待办操作损坏，已保留现场");
-    for (const p of paths(item.op)) heldPaths.add(normalizeSyncPath(p).path);
-    pending.push(item);
+    // 26-10 M == R 时严禁空壳 held：盘面已为 M 则收敛；仍为未开始原前像则守卫对齐 M；其余由下方转持久保全。
+    const info = summary.get(path);
+    const obs = pathObs.get(path);
+    if (
+      !info ||
+      !obs ||
+      heldPaths.has(path) ||
+      obs.isProtected ||
+      obs.ignored ||
+      info.finalTarget !== mSha
+    )
+      continue;
+    if (obs.origin === "target") continue;
+    if (obs.origin === "before" && !obs.applied) {
+      cleanAlignToTarget.set(path, {
+        expectedLocalSha256: obs.curSha,
+        targetSha256: mSha,
+      });
+    }
   }
 
   // 26-5 按每条路径的起止边、游标进度与当前盘面统一分类。
-  type PathSummary = {
-    firstBefore: string | null;
-    finalTarget: string | null;
-    lastStepIndex: number;
-    edges: Edge[];
-  };
-  const summary = new Map<string, PathSummary>();
-  for (const [i, step] of plan.steps.entries()) {
-    for (const edge of step.edges) {
-      const path = normalizeSyncPath(edge.path).path;
-      const cur = summary.get(path);
-      if (cur) {
-        cur.finalTarget = edge.target;
-        cur.lastStepIndex = i;
-        cur.edges.push(edge);
-      } else {
-        summary.set(path, {
-          firstBefore: edge.before,
-          finalTarget: edge.target,
-          lastStepIndex: i,
-          edges: [edge],
-        });
-      }
-    }
-  }
-  const protectedPaths = new Set(
-    cursor.protected.map((p) => normalizeSyncPath(p).path)
-  );
   const batchFilesByPath = new Map<string, FileRowInput>();
   for (const row of plan.batch.files ?? [])
     batchFilesByPath.set(normalizeSyncPath(row.path).path, row);
 
   for (const [path, info] of summary) {
-    const applied =
-      info.lastStepIndex < cursor.next ||
-      (info.lastStepIndex === cursor.next && cursor.started);
-    const ignored = disk.ignored?.(path) === true;
-    const local = ignored ? null : ((await disk.read?.(path)) ?? null);
-    const curSha = local ? await sha256(local.data) : null;
-    const origin = ignored
-      ? "unknown"
-      : materializationOrigin(
-          info.firstBefore,
-          info.finalTarget,
-          curSha,
-          applied
-        );
-    const isProtected = protectedPaths.has(path);
+    const obs = pathObs.get(path)!;
+    const { ignored, local, curSha, origin, isProtected } = obs;
     const alreadyHeld = heldPaths.has(path);
     const batchRow = batchFilesByPath.get(path);
     const rowMatchesTarget =
@@ -718,8 +794,13 @@ export async function takeoverPullPlanForJoin(args: {
         });
       } else if (info.finalTarget === null && !alreadyHeld) {
         advancePrior.set(path, null);
-      } else if (info.finalTarget !== null && !rowMatchesTarget && local) {
-        // 26-6 目标盘面与认证行不一致（如本地修改后的重命名源被移至目标），必须保全当前真实字节。
+      } else if (
+        info.finalTarget !== null &&
+        !rowMatchesTarget &&
+        local &&
+        info.finalTarget !== (rRows[path]?.blob.plainSha256 ?? null)
+      ) {
+        // 26-6 目标盘面与认证行及新纪元 R 均不一致（如本地修改后的重命名源被移至目标），必须保全当前真实字节。
         heldPaths.add(path);
         retained.push(uncertainEntry());
       }
@@ -757,6 +838,15 @@ export async function takeoverPullPlanForJoin(args: {
     });
   }
 
+  // 26-11 终态不变量：所有接管后的 held 路径必须有至少一条持久记录支撑。
+  assertDurableHeldPaths({
+    heldPaths,
+    retained,
+    conflicts,
+    extraDurablePaths: pending.flatMap((item) => paths(item.op)),
+    context: "拉取物化接管违反终态不变量",
+  });
+
   return {
     planId: plan.id,
     conflicts,
@@ -764,5 +854,6 @@ export async function takeoverPullPlanForJoin(args: {
     heldPaths,
     retained,
     advancePrior,
+    cleanAlignToTarget,
   };
 }

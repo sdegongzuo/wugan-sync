@@ -1,0 +1,689 @@
+import { describe, expect, it } from "vitest";
+import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
+import { PULL_CURSOR, PULL_PLAN, StateStore } from "../src/local/state-store";
+import { decodeBytesBase64, resolveRetainedHeld } from "../src/sync/conflicts";
+import { Cycle } from "../src/sync/cycle";
+import type { Disk } from "../src/sync/engine";
+import { SyncEngine } from "../src/sync/engine";
+import { joinEpoch } from "../src/sync/engine-join";
+import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
+import {
+  assertDurableHeldPaths,
+  isRetainedHeldRecord,
+  type RetainedUnrecoveredRecord,
+  retainedConfirmationFor,
+} from "../src/sync/epoch-join-guard";
+import { unlockVaultV2 } from "../src/sync/vault-v2";
+import {
+  activateCutover,
+  memDisk,
+  openFreshE2Device,
+  setupE1Vault,
+} from "./epoch-round2-helpers";
+
+const PW2 = "pw-inv-e2";
+const PW3 = "pw-inv-e3";
+const PW4 = "pw-inv-e4";
+
+// Deterministic Mulberry32 PRNG for reproducible state-machine exploration.
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pick<T>(rng: () => number, items: readonly T[]): T {
+  return items[Math.floor(rng() * items.length)];
+}
+
+async function shaOf(data: Bytes): Promise<string> {
+  return sha256(data);
+}
+
+async function collectRecoverableDigests(
+  st: StateStore,
+  disk: ReturnType<typeof memDisk>,
+  path: string
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  const live = disk.files.get(path);
+  if (live) out.add(await shaOf(live.data));
+  // Case-collision copies on disk (e.g. "Note (conflict ...).md") count if exact bytes match.
+  const lowerBase = path.replace(/\.[^.]+$/, "").toLowerCase();
+  for (const [k, f] of disk.files) {
+    if (k.toLowerCase().startsWith(lowerBase)) out.add(await shaOf(f.data));
+  }
+  for (const r of st.getRetainedUnrecovered()) {
+    if (r.path !== path) continue;
+    if (r.inlineBytesBase64)
+      out.add(await shaOf(decodeBytesBase64(r.inlineBytesBase64) as Bytes));
+    if (r.copyInlineBase64)
+      out.add(await shaOf(decodeBytesBase64(r.copyInlineBase64) as Bytes));
+  }
+  for (const c of st.getConflicts()) {
+    if (c.path !== path) continue;
+    for (const v of [c.current, c.other, c.baseVersion]) {
+      if (v?.inlineBase64)
+        out.add(await shaOf(decodeBytesBase64(v.inlineBase64) as Bytes));
+    }
+  }
+  return out;
+}
+
+type MustSurvive = { path: string; bytes: Bytes; label: string };
+
+async function assertTerminalInvariants(args: {
+  label: string;
+  vaultId: string;
+  remote: Awaited<ReturnType<typeof setupE1Vault>>["remote"];
+  password: string;
+  cardJson: string;
+  disk: ReturnType<typeof memDisk>;
+  mustSurvive: MustSurvive[];
+  mustNotResurrect: string[];
+  expectNoLocalPush?: boolean;
+  expectedMergedRemote?: {
+    xDisk: ReturnType<typeof memDisk>;
+    xEngine: SyncEngine;
+    path: string;
+    bytes: Bytes;
+  };
+  maxAllowedInitialPush?: number;
+}) {
+  const st = await StateStore.open(args.vaultId);
+  try {
+    // 1. No leftover plans or pull-write-v1 placeholders.
+    expect(
+      await st.getMeta(PULL_PLAN),
+      `${args.label}: PULL_PLAN`
+    ).toBeUndefined();
+    expect(
+      await st.getMeta(PULL_CURSOR),
+      `${args.label}: PULL_CURSOR`
+    ).toBeUndefined();
+    const retained = st.getRetainedUnrecovered();
+    expect(
+      retained.some((r) => r.sourceKind === "pull-write-v1"),
+      `${args.label}: pull-write-v1 placeholder`
+    ).toBe(false);
+
+    // 2. Per-path durable ownership closure.
+    const heldPaths = new Set<string>();
+    for (const r of retained)
+      if (isRetainedHeldRecord(r)) heldPaths.add(r.path);
+    for (const c of st.getConflicts())
+      if (c.mode === "local-held") heldPaths.add(c.path);
+    assertDurableHeldPaths({
+      heldPaths,
+      retained,
+      conflicts: st.getConflicts(),
+      context: `${args.label}: durable ownership`,
+    });
+
+    // 3. Byte-for-byte + SHA-256 material conservation & no silent resurrection.
+    for (const item of args.mustSurvive) {
+      const wantSha = await shaOf(item.bytes);
+      const got = await collectRecoverableDigests(st, args.disk, item.path);
+      expect(
+        got.has(wantSha),
+        `${args.label}: missing bytes for ${item.label} (${item.path})`
+      ).toBe(true);
+    }
+    for (const p of args.mustNotResurrect) {
+      expect(
+        args.disk.files.has(p),
+        `${args.label}: deleted file resurrected (${p})`
+      ).toBe(false);
+    }
+
+    // 4. Cold-start Cycle & repeated pull must publish 0 unexpected commits and stay idempotent.
+    const unlock = await unlockVaultV2({
+      remote: args.remote,
+      state: st,
+      password: args.password,
+      recoveryCard: args.cardJson,
+    });
+    const engine = await SyncEngine.open(
+      args.remote,
+      st,
+      unlock.session,
+      args.disk as unknown as Disk,
+      false
+    );
+    const localSeqBefore = (await st.getSeen())?.[engine.deviceId] ?? 0;
+    await new Cycle(
+      engine,
+      args.disk as unknown as ConstructorParameters<typeof Cycle>[1]
+    ).run(new AbortController().signal);
+    const localSeqAfter = (await st.getSeen())?.[engine.deviceId] ?? 0;
+    if (args.maxAllowedInitialPush !== undefined) {
+      expect(
+        localSeqAfter - localSeqBefore,
+        `${args.label}: initial Cycle pushed too many commits`
+      ).toBeLessThanOrEqual(args.maxAllowedInitialPush);
+    } else if (args.expectNoLocalPush !== false) {
+      expect(
+        localSeqAfter,
+        `${args.label}: cold-start Cycle pushed unexpected commit`
+      ).toBe(localSeqBefore);
+    } else if (args.expectedMergedRemote) {
+      // Same-epoch un-uploaded merge M may legitimately push once, never reverting R.
+      expect(localSeqAfter).toBeLessThanOrEqual(localSeqBefore + 1);
+      await args.expectedMergedRemote.xEngine.pull();
+      const remoteGot = args.expectedMergedRemote.xDisk.files.get(
+        args.expectedMergedRemote.path
+      );
+      expect(
+        remoteGot ? await shaOf(remoteGot.data) : null,
+        `${args.label}: remote must match merged M, never stale L`
+      ).toBe(await shaOf(args.expectedMergedRemote.bytes));
+    }
+    // Second cold-start Cycle with no new edits must always publish exactly 0 commits.
+    await new Cycle(
+      engine,
+      args.disk as unknown as ConstructorParameters<typeof Cycle>[1]
+    ).run(new AbortController().signal);
+    const localSeqAfter2 = (await st.getSeen())?.[engine.deviceId] ?? 0;
+    expect(
+      localSeqAfter2,
+      `${args.label}: second cold-start Cycle must be strictly idempotent`
+    ).toBe(localSeqAfter);
+    await engine.pull();
+    for (const item of args.mustSurvive) {
+      const wantSha = await shaOf(item.bytes);
+      const got = await collectRecoverableDigests(st, args.disk, item.path);
+      expect(
+        got.has(wantSha),
+        `${args.label}: post-pull missing bytes for ${item.label} (${item.path})`
+      ).toBe(true);
+    }
+    for (const p of args.mustNotResurrect) {
+      expect(
+        args.disk.files.has(p),
+        `${args.label}: post-pull resurrected (${p})`
+      ).toBe(false);
+    }
+  } finally {
+    st.close();
+  }
+}
+
+async function setupE2Pair(tag: string) {
+  const v = await setupE1Vault();
+  const cut2 = await activateCutover(v, PW2);
+  const x = await openFreshE2Device(v.remote, cut2.finalCardJson, PW2);
+  const yId = `inv-${tag}-${crypto.randomUUID()}`;
+  const ySt = await StateStore.open(yId);
+  const yUnlock = await unlockVaultV2({
+    remote: v.remote,
+    state: ySt,
+    password: PW2,
+    recoveryCard: cut2.finalCardJson,
+  });
+  const yDisk = memDisk();
+  const yEngine = await SyncEngine.open(
+    v.remote,
+    ySt,
+    yUnlock.session,
+    yDisk as unknown as Disk,
+    false
+  );
+  await initFreshEpochDevice({
+    engine: yEngine,
+    verifyLocalDiskEmpty: async () => yDisk.files.size === 0,
+  });
+  return { v, cut2, x, yId, ySt, yUnlock, yDisk, yEngine };
+}
+
+type ScenarioKind =
+  | "rename-target"
+  | "rename-both"
+  | "merge-eq-r"
+  | "merge-ne-r"
+  | "case-collision-pending";
+
+type CrashWindow = "before-write" | "started-before-disk" | "after-disk";
+type DiskAfter = "none" | "third" | "delete";
+
+async function runTrajectory(args: {
+  label: string;
+  scenario: ScenarioKind;
+  crash: CrashWindow;
+  diskAfter: DiskAfter;
+  route: "same-epoch" | "cross-epoch";
+  secondCutover?: boolean;
+}) {
+  const { v, cut2, x, yId, ySt, yUnlock, yDisk, yEngine } = await setupE2Pair(
+    args.scenario
+  );
+  const mustSurvive: MustSurvive[] = [];
+  const mustNotResurrect: string[] = [];
+  let primaryPath = "q.dat";
+
+  const P = utf8(`P-${args.label}`);
+  const L = utf8(`L-${args.label}`);
+  const A = utf8(`A-${args.label}`);
+  const V1 = utf8(`V1-${args.label}`);
+  const V2 = utf8(`V2-${args.label}`);
+  const BASE = "HEAD\nline\nTAIL\n";
+  const LOCAL_TXT = "HEAD-L\nline\nTAIL\n";
+  const REMOTE_TXT = "HEAD\nline\nTAIL-R\n";
+  const MERGED_TXT = "HEAD-L\nline\nTAIL-R\n";
+  const THIRD = utf8(`THIRD-${args.label}`);
+
+  if (args.scenario === "rename-target" || args.scenario === "rename-both") {
+    primaryPath = "q.dat";
+    x.disk.files.set("p.dat", { data: P, mtimeMs: 1 });
+    await x.engine.push("p.dat", P, 1);
+    await yEngine.pull();
+    yDisk.files.set("q.dat", { data: L, mtimeMs: 2 });
+    mustSurvive.push({ path: "q.dat", bytes: L, label: "local-L" });
+    if (
+      args.scenario === "rename-both" &&
+      !(args.crash === "after-disk" && args.diskAfter !== "none")
+    ) {
+      yDisk.files.set("p.dat", { data: A, mtimeMs: 3 });
+      mustSurvive.push({ path: "p.dat", bytes: A, label: "local-A" });
+    } else if (args.scenario === "rename-both") {
+      // Still create local-A on p.dat; if user later overwrites/deletes q.dat
+      // after apply.ts already moved A into q.dat, only L (in PULL_PLAN) and THIRD must survive.
+      yDisk.files.set("p.dat", { data: A, mtimeMs: 3 });
+    }
+    await x.engine.change({ kind: "rename", from: "p.dat", to: "q.dat" });
+  } else if (args.scenario === "merge-eq-r" || args.scenario === "merge-ne-r") {
+    primaryPath = "m.md";
+    x.disk.files.set("m.md", { data: utf8(BASE), mtimeMs: 1 });
+    await x.engine.push("m.md", utf8(BASE), 1);
+    await yEngine.pull();
+    yDisk.files.set("m.md", { data: utf8(LOCAL_TXT), mtimeMs: 2 });
+    x.disk.files.set("m.md", { data: utf8(REMOTE_TXT), mtimeMs: 3 });
+    await x.engine.push("m.md", utf8(REMOTE_TXT), 3);
+    if (args.scenario === "merge-ne-r") {
+      mustSurvive.push({ path: "m.md", bytes: utf8(MERGED_TXT), label: "M" });
+    }
+  } else if (args.scenario === "case-collision-pending") {
+    primaryPath = "note.md";
+    yDisk.files.set("Note.md", { data: V1, mtimeMs: 1 });
+    await yEngine.push("Note.md", V1, 1);
+    x.disk.files.set("note.md", { data: V2, mtimeMs: 2 });
+    await x.engine.push("note.md", V2, 2);
+    mustSurvive.push({ path: "Note.md", bytes: V1, label: "V1" });
+    mustSurvive.push({ path: "note.md", bytes: V2, label: "V2" });
+  }
+
+  // Inject crash window into PullWrites.
+  const origCommit = ySt.commit.bind(ySt);
+  const origApply = yDisk.apply.bind(yDisk);
+  ySt.commit = async (batch) => {
+    if (
+      args.crash === "before-write" &&
+      batch.metaPut &&
+      PULL_CURSOR in batch.metaPut
+    ) {
+      await origCommit(batch);
+      throw Error("power");
+    }
+    if (
+      args.crash === "started-before-disk" &&
+      batch.metaPut &&
+      PULL_CURSOR in batch.metaPut
+    ) {
+      const cur = batch.metaPut[PULL_CURSOR] as { started?: boolean };
+      if (cur?.started) {
+        await origCommit(batch);
+        throw Error("power");
+      }
+    }
+    if (args.crash === "after-disk" && batch.seen) {
+      throw Error("power");
+    }
+    await origCommit(batch);
+  };
+  if (args.crash === "started-before-disk") {
+    yDisk.apply = async () => {
+      throw Error("power");
+    };
+  }
+  await expect(yEngine.pull()).rejects.toThrow("power");
+  ySt.commit = origCommit;
+  yDisk.apply = origApply;
+  ySt.close();
+
+  // Apply post-crash user disk action.
+  if (args.diskAfter === "third") {
+    yDisk.files.set(primaryPath, { data: THIRD, mtimeMs: 50 });
+    mustSurvive.push({ path: primaryPath, bytes: THIRD, label: "THIRD" });
+  } else if (args.diskAfter === "delete") {
+    yDisk.files.delete(primaryPath);
+    mustNotResurrect.push(primaryPath);
+  }
+
+  // For merge scenarios, verify M == R vs M != R remote advancement when crossing epochs.
+  if (args.route === "same-epoch") {
+    const st = await StateStore.open(yId);
+    const u = await unlockVaultV2({
+      remote: v.remote,
+      state: st,
+      password: PW2,
+      recoveryCard: cut2.finalCardJson,
+    });
+    const eng = await SyncEngine.open(
+      v.remote,
+      st,
+      u.session,
+      yDisk as unknown as Disk,
+      false
+    );
+    await eng.pull();
+    st.close();
+    const isSameEpochMergePush =
+      (args.scenario === "merge-eq-r" || args.scenario === "merge-ne-r") &&
+      args.diskAfter === "none";
+    const isSameEpochCaseCollision = args.scenario === "case-collision-pending";
+    await assertTerminalInvariants({
+      label: args.label,
+      vaultId: yId,
+      remote: v.remote,
+      password: PW2,
+      cardJson: cut2.finalCardJson,
+      disk: yDisk,
+      mustSurvive,
+      mustNotResurrect,
+      ...(isSameEpochCaseCollision
+        ? {
+            maxAllowedInitialPush: args.diskAfter === "none" ? 1 : 2,
+          }
+        : {}),
+      ...(isSameEpochMergePush
+        ? {
+            expectNoLocalPush: false,
+            expectedMergedRemote: {
+              xDisk: x.disk,
+              xEngine: x.engine,
+              path: "m.md",
+              bytes: utf8(MERGED_TXT),
+            },
+          }
+        : {}),
+    });
+    return;
+  }
+
+  // Cross-epoch route: optionally advance remote on X before E2->E3 cutover.
+  if (args.scenario === "merge-eq-r") {
+    x.disk.files.set("m.md", { data: utf8(MERGED_TXT), mtimeMs: 5 });
+    await x.engine.push("m.md", utf8(MERGED_TXT), 5);
+  } else if (args.scenario === "merge-ne-r") {
+    const other = utf8("REMOTE-OTHER\n");
+    x.disk.files.set("m.md", { data: other, mtimeMs: 5 });
+    await x.engine.push("m.md", other, 5);
+  }
+
+  const cut3 = await activateCutover(
+    { ...x, remote: v.remote, password: PW2 },
+    PW3
+  );
+  const st3 = await StateStore.open(yId);
+  const u3 = await unlockVaultV2({
+    remote: v.remote,
+    state: st3,
+    password: PW3,
+    recoveryCard: cut3.finalCardJson,
+  });
+  const y3 = await SyncEngine.open(
+    v.remote,
+    st3,
+    u3.session,
+    yDisk as unknown as Disk,
+    false
+  );
+  expect(
+    (
+      await joinEpoch({
+        engine: y3,
+        password: PW3,
+        secretKeyEncoded: cut3.skE,
+        priorSession: yUnlock.session,
+        confirmDeletes: true,
+      })
+    ).status
+  ).toBe("completed");
+  st3.close();
+
+  await assertTerminalInvariants({
+    label: `${args.label}:E3`,
+    vaultId: yId,
+    remote: v.remote,
+    password: PW3,
+    cardJson: cut3.finalCardJson,
+    disk: yDisk,
+    mustSurvive,
+    mustNotResurrect,
+  });
+
+  if (args.secondCutover) {
+    const x3St = await StateStore.open(`inv-x3-${crypto.randomUUID()}`);
+    const x3Unlock = await unlockVaultV2({
+      remote: v.remote,
+      state: x3St,
+      password: PW3,
+      recoveryCard: cut3.finalCardJson,
+    });
+    const x3Disk = memDisk();
+    const x3Eng = await SyncEngine.open(
+      v.remote,
+      x3St,
+      x3Unlock.session,
+      x3Disk as unknown as Disk,
+      false
+    );
+    await initFreshEpochDevice({
+      engine: x3Eng,
+      verifyLocalDiskEmpty: async () => x3Disk.files.size === 0,
+    });
+    const cut4 = await activateCutover(
+      {
+        st: x3St,
+        session: x3Unlock.session,
+        disk: x3Disk,
+        engine: x3Eng,
+        remote: v.remote,
+        password: PW3,
+      },
+      PW4
+    );
+    const st4 = await StateStore.open(yId);
+    const u4 = await unlockVaultV2({
+      remote: v.remote,
+      state: st4,
+      password: PW4,
+      recoveryCard: cut4.finalCardJson,
+    });
+    const y4 = await SyncEngine.open(
+      v.remote,
+      st4,
+      u4.session,
+      yDisk as unknown as Disk,
+      false
+    );
+    expect(
+      (
+        await joinEpoch({
+          engine: y4,
+          password: PW4,
+          secretKeyEncoded: cut4.skE,
+          priorSession: u3.session,
+          confirmDeletes: true,
+        })
+      ).status
+    ).toBe("completed");
+    st4.close();
+    x3St.close();
+
+    await assertTerminalInvariants({
+      label: `${args.label}:E4`,
+      vaultId: yId,
+      remote: v.remote,
+      password: PW4,
+      cardJson: cut4.finalCardJson,
+      disk: yDisk,
+      mustSurvive,
+      mustNotResurrect,
+    });
+
+    // Verify Invariant 4: held path can be explicitly resolved without deadlock.
+    const stRes = await StateStore.open(yId);
+    const heldForPrimary = stRes
+      .getRetainedUnrecovered()
+      .filter((r) => r.path === primaryPath && isRetainedHeldRecord(r));
+    if (heldForPrimary.length > 0) {
+      const uRes = await unlockVaultV2({
+        remote: v.remote,
+        state: stRes,
+        password: PW4,
+        recoveryCard: cut4.finalCardJson,
+      });
+      const yRes = await SyncEngine.open(
+        v.remote,
+        stRes,
+        uRes.session,
+        yDisk as unknown as Disk,
+        false
+      );
+      await resolveRetainedHeld(yRes, primaryPath, "take-remote", undefined, {
+        confirmRecords: heldForPrimary.map(retainedConfirmationFor),
+      });
+      expect(
+        stRes
+          .getRetainedUnrecovered()
+          .filter((r) => r.path === primaryPath && isRetainedHeldRecord(r)),
+        `${args.label}: retained cleared after take-remote`
+      ).toHaveLength(0);
+    }
+    stRes.close();
+  }
+}
+
+describe("终端不变量与固定种子状态机验收", () => {
+  it("assertDurableHeldPaths 拒绝空壳 held，放行有持久记录或归档外支撑的路径", () => {
+    expect(() =>
+      assertDurableHeldPaths({
+        heldPaths: ["ghost.md"],
+        retained: [],
+        conflicts: [],
+      })
+    ).toThrow("ghost.md");
+
+    const archivalOnly: RetainedUnrecoveredRecord[] = [
+      {
+        path: "ghost.md",
+        txId: "tx-1",
+        recordedAtMs: 1,
+        sourceKind: "join-intent",
+        unrecovered: false,
+        rawEntries: [],
+      },
+    ];
+    expect(() =>
+      assertDurableHeldPaths({
+        heldPaths: ["ghost.md"],
+        retained: archivalOnly,
+        conflicts: [],
+      })
+    ).toThrow("ghost.md");
+
+    expect(() =>
+      assertDurableHeldPaths({
+        heldPaths: ["a.md", "b.md"],
+        retained: [
+          {
+            path: "a.md",
+            txId: "tx-1",
+            recordedAtMs: 1,
+            sourceKind: "uncertain-materialization",
+            unrecovered: false,
+            rawEntries: [],
+          },
+        ],
+        conflicts: [{ path: "b.md" }],
+      })
+    ).not.toThrow();
+  });
+
+  // Fixed-seed model trajectories covering both same-epoch execute() and cross-epoch join/E4.
+  const rng = mulberry32(0x20270101);
+  const scenarios: ScenarioKind[] = [
+    "rename-target",
+    "rename-both",
+    "merge-eq-r",
+    "merge-ne-r",
+    "case-collision-pending",
+  ];
+  const crashes: CrashWindow[] = [
+    "before-write",
+    "started-before-disk",
+    "after-disk",
+  ];
+  const diskAfters: DiskAfter[] = ["none", "third", "delete"];
+
+  const matrix: Array<{
+    label: string;
+    scenario: ScenarioKind;
+    crash: CrashWindow;
+    diskAfter: DiskAfter;
+    route: "same-epoch" | "cross-epoch";
+    secondCutover?: boolean;
+  }> = [
+    // Guaranteed critical anchors (same-epoch multi-path pending + cross-epoch E3->E4 + resolve).
+    {
+      label: "anchor-same-case-collision-third",
+      scenario: "case-collision-pending",
+      crash: "after-disk",
+      diskAfter: "third",
+      route: "same-epoch",
+    },
+    {
+      label: "anchor-cross-rename-both-e4",
+      scenario: "rename-both",
+      crash: "after-disk",
+      diskAfter: "third",
+      route: "cross-epoch",
+      secondCutover: true,
+    },
+    {
+      label: "anchor-cross-merge-eq-r-started-e4",
+      scenario: "merge-eq-r",
+      crash: "started-before-disk",
+      diskAfter: "none",
+      route: "cross-epoch",
+      secondCutover: true,
+    },
+  ];
+
+  // Add 8 deterministic pseudo-random trajectories across all dimensions.
+  for (let i = 0; i < 8; i++) {
+    const scenario = pick(rng, scenarios);
+    const crash = pick(rng, crashes);
+    const diskAfter = pick(rng, diskAfters);
+    const route = rng() < 0.35 ? "same-epoch" : "cross-epoch";
+    matrix.push({
+      label: `seed-${i}-${scenario}-${crash}-${diskAfter}-${route}`,
+      scenario,
+      crash,
+      diskAfter,
+      route,
+    });
+  }
+
+  it.each(matrix)(
+    "不变量 1~4: $label",
+    async (spec) => {
+      await runTrajectory(spec);
+    },
+    240000
+  );
+});
