@@ -1,9 +1,12 @@
+import type { RequestUrlParam } from "obsidian";
 import { describe, expect, test } from "vitest";
+import { startLocalS3Server } from "../scripts/e2e/servers.mjs";
 import { random, utf8 } from "../src/crypto/bytes";
 import { open, seal } from "../src/crypto/envelope";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { S3Store } from "../src/remote/s3-store";
 import {
   type BucketVersioning,
   isTransientNetworkMessage,
@@ -297,4 +300,115 @@ describe("v1 to v2 in-place upgrade", () => {
       "fail-closed"
     );
   });
+});
+
+describe("Android requestUrl HEAD/GET 404 Stream closed workaround", () => {
+  test("mobile S3Store avoids HEAD and upgrades v1 to v2 even when 404 throws IOException Stream closed", async () => {
+    const server = await startLocalS3Server({ maxKeys: 10 });
+    const methods: string[] = [];
+    let failExistingOnce = false;
+    const androidTransport = async (req: RequestUrlParam) => {
+      const method = req.method ?? "GET";
+      methods.push(method);
+      const response = await fetch(req.url, {
+        method,
+        headers: req.headers,
+        body: req.body,
+        redirect: "error",
+      });
+      const isObjectReq = !new URL(req.url).searchParams.has("list-type");
+      if (isObjectReq && response.status === 404) {
+        throw new Error("Request Failed. IOException Stream closed");
+      }
+      if (
+        failExistingOnce &&
+        isObjectReq &&
+        method === "GET" &&
+        response.status === 200
+      ) {
+        throw new Error("Request Failed. IOException Stream closed");
+      }
+      const headers: Record<string, string> = {};
+      for (const [k, v] of response.headers) headers[k] = v;
+      return {
+        status: response.status,
+        headers,
+        arrayBuffer: await response.arrayBuffer(),
+      };
+    };
+
+    try {
+      const cfg = {
+        provider: "s3" as const,
+        endpoint: server.endpoint,
+        bucket: server.bucket,
+        region: server.region,
+        root: "android-upgrade",
+        accessKeyId: server.accessKeyId,
+        secretAccessKey: server.secretAccessKey,
+      };
+      const mobileRemote = new S3Store(
+        { ...cfg, mobile: true },
+        androidTransport
+      );
+      const desktopRemote = new S3Store(
+        { ...cfg, mobile: false },
+        androidTransport
+      );
+
+      const { keys, meta } = await createVault("android-pw-1");
+      await mobileRemote.put(
+        "wugan/vault.json",
+        utf8(JSON.stringify(meta)).buffer as ArrayBuffer,
+        "application/json",
+        { createOnly: true }
+      );
+
+      // 1. mobile head() 查不存在对象和已存在对象都不发 HEAD
+      expect(await mobileRemote.head("wugan/vault-v2.json")).toBeNull();
+      const existingHead = await mobileRemote.head("wugan/vault.json");
+      expect(existingHead?.key).toBe("wugan/vault.json");
+      expect(existingHead?.size).toBeGreaterThan(0);
+      expect(methods).not.toContain("HEAD");
+
+      // 2. desktop head() 遇 HEAD 404 -> Stream closed 自动回退 ListObjectsV2
+      expect(await desktopRemote.head("wugan/vault-v2.json")).toBeNull();
+      expect(methods).toContain("HEAD");
+
+      // 3. get() 对不存在对象（404 -> Stream closed）确认返回 null
+      expect(await mobileRemote.get("wugan/missing.json")).toBeNull();
+
+      // 4. get() 对已存在对象遇 Stream closed 不误判为 null，保留原错
+      failExistingOnce = true;
+      await expect(mobileRemote.get("wugan/vault.json")).rejects.toThrow(
+        "Stream closed"
+      );
+      failExistingOnce = false;
+
+      // 5. 模拟 Android 404 必抛 Stream closed 下完成完整 v1 -> v2 升级
+      const state = await StateStore.open(`android-up-${crypto.randomUUID()}`);
+      await state.commit({ vaultId: meta.vaultId });
+      await state.setKeys(keys);
+      await state.setProtocolVersion(1);
+      await prepareV1ToV2UpgradeDraft({
+        remote: mobileRemote,
+        state,
+        password: "android-pw-1",
+        updateMode: "if-match-object",
+        iterations: ITER,
+      });
+      const upgraded = await commitPreparedV1ToV2Upgrade({
+        remote: mobileRemote,
+        state,
+        password: "android-pw-1",
+      });
+      expect(upgraded.session.protocolVersion).toBe(2);
+      expect(upgraded.session.vaultId).toBe(meta.vaultId);
+      expect((await mobileRemote.head("wugan/vault-v2.json"))?.key).toBe(
+        "wugan/vault-v2.json"
+      );
+    } finally {
+      await server.close();
+    }
+  }, 30000);
 });

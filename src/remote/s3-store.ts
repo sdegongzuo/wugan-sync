@@ -10,6 +10,7 @@ import {
   type BucketVersioning,
   type BucketVersioningProbe,
   checkAbort,
+  isTransientNetworkMessage,
   type Options,
   type PutOptions,
   type RangeGetResult,
@@ -52,6 +53,14 @@ function info(key: string, response: Response, size?: number): RemoteObject {
     modifiedAtMs: Date.parse(headers.get("last-modified") ?? "") || Date.now(),
   };
 }
+function isStreamClosedError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    !(err instanceof RemoteError) &&
+    isTransientNetworkMessage(err.message) &&
+    /Stream closed|IOException/i.test(err.message)
+  );
+}
 export class S3Store implements RemoteStore {
   async probeBucketVersioning(
     signal?: AbortSignal
@@ -60,7 +69,10 @@ export class S3Store implements RemoteStore {
     try {
       const response = await this.request("GET", "", {
         query: { versioning: "" },
-        headers: { "cache-control": "no-cache" },
+        headers: {
+          "cache-control": "no-cache",
+          "accept-encoding": "identity",
+        },
         signal,
       });
       const root = xml(response).VersioningConfiguration;
@@ -158,7 +170,13 @@ export class S3Store implements RemoteStore {
           let response: Response;
           try {
             response = await withTimeout(
-              () => this.send({ ...signed, method, body, throw: false }),
+              () =>
+                this.send({
+                  ...signed,
+                  method,
+                  ...(body !== undefined ? { body } : {}),
+                  throw: false,
+                }),
               undefined,
               signal
             );
@@ -226,7 +244,11 @@ export class S3Store implements RemoteStore {
     const tokens = new Set<string>();
     for (;;) {
       const page = xml(
-        await this.request("GET", "", { query, signal })
+        await this.request("GET", "", {
+          query,
+          headers: { "accept-encoding": "identity" },
+          signal,
+        })
       ).ListBucketResult;
       if (!isRecord(page)) throw new Error("Invalid list response");
       const truncated = xmlText(page.IsTruncated);
@@ -269,6 +291,13 @@ export class S3Store implements RemoteStore {
       query["continuation-token"] = token;
     }
   }
+  private async lookupViaList(
+    key: string,
+    signal?: AbortSignal
+  ): Promise<RemoteObject | null> {
+    const items = await this.list(key, { signal, maxKeys: 1 });
+    return items.find((o) => o.key === key) ?? null;
+  }
   private async lookup(method: string, key: string, options: Request) {
     if (!key) throw new Error("Empty object key");
     try {
@@ -280,12 +309,26 @@ export class S3Store implements RemoteStore {
         e.code !== "NoSuchBucket"
       )
         return null;
+      if (isStreamClosedError(e)) {
+        try {
+          if ((await this.lookupViaList(key, options.signal)) === null) {
+            return null;
+          }
+        } catch {}
+      }
       throw e;
     }
   }
   async head(key: string, signal?: AbortSignal) {
-    const r = await this.lookup("HEAD", key, { signal });
-    return r && info(key, r);
+    if (!key) throw new Error("Empty object key");
+    if (this.config.mobile) return this.lookupViaList(key, signal);
+    try {
+      const r = await this.lookup("HEAD", key, { signal });
+      return r && info(key, r);
+    } catch (e) {
+      if (isStreamClosedError(e)) return this.lookupViaList(key, signal);
+      throw e;
+    }
   }
   async get(key: string, { signal, etag }: Options & { etag?: string } = {}) {
     const r = await this.lookup("GET", key, {
