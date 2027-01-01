@@ -502,6 +502,50 @@ export async function ensureEpochRootApplied(
   return true;
 }
 
+export async function epochOneBase(
+  remote: RemoteStore,
+  session: VaultSession,
+  floors: Record<string, number>,
+  frontier: Record<string, number>,
+  signal?: AbortSignal
+) {
+  // 16-1 完整历史从空树重放，只有历史被截断时才允许用可信快照补足前缀。
+  if (!Object.values(floors).some((n) => n > 0)) return null;
+  let best: Snapshot | null = null;
+  for (const obj of await remote.list(snapshotsRootFor(undefined), {
+    signal,
+  })) {
+    checkAbort(signal);
+    try {
+      const s = await loadSnapshot(
+        { remote, session } as unknown as SyncEngine,
+        obj,
+        signal
+      );
+      if (s.guard !== "strict-v1" || s.epochId !== undefined) continue;
+      if (!Object.entries(floors).every(([d, n]) => (s.seen[d] ?? 0) >= n))
+        continue;
+      if (
+        !Object.entries(s.seen).every(
+          ([d, n]) => (s.seen[d] ?? 0) <= (frontier[d] ?? 0)
+        )
+      )
+        continue;
+      if (s.files.some((f) => (f.blob.epochId ?? undefined) !== undefined))
+        continue;
+      if (!best || s.createdAtMs > best.createdAtMs) best = s;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+  if (!best)
+    throw new Error(
+      "epoch 1 admission floor 超出任何可信基线快照，拒绝计算逻辑树"
+    );
+
+  return best;
+}
+
 export async function loadEpochTreeAtFrontier(args: {
   remote: RemoteStore;
   state: StateStore;
@@ -605,42 +649,16 @@ export async function loadEpochTreeAtFrontier(args: {
     baseSeen = { ...verified.snapshot.seen };
     addBase(verified.snapshot.files, verified.snapshot.createdAtMs);
   } else {
-    // 14-1 E1 已 bootstrap：可信基线为覆盖 floor 且不超认证前沿的 strict-v1 快照；无 floor 则空基座
-    const floors = admState.floorSeq;
-    if (Object.values(floors).some((n) => n > 0)) {
-      let best: Snapshot | null = null;
-      for (const obj of await remote.list(snapshotsRootFor(undefined), {
-        signal,
-      })) {
-        checkAbort(signal);
-        try {
-          const s = await loadSnapshot(
-            { remote, session } as unknown as SyncEngine,
-            obj,
-            signal
-          );
-          if (s.guard !== "strict-v1" || s.epochId !== undefined) continue;
-          if (!Object.entries(floors).every(([d, n]) => (s.seen[d] ?? 0) >= n))
-            continue;
-          if (
-            !Object.entries(s.seen).every(
-              ([d, n]) => (s.seen[d] ?? 0) <= (frontier[d] ?? 0)
-            )
-          )
-            continue;
-          if (s.files.some((f) => (f.blob.epochId ?? undefined) !== undefined))
-            continue;
-          if (!best || s.createdAtMs > best.createdAtMs) best = s;
-        } catch (err) {
-          if (signal?.aborted) throw err;
-        }
-      }
-      if (!best)
-        throw new Error(
-          "epoch 1 admission floor 超出任何可信基线快照，拒绝计算逻辑树"
-        );
-      baseSeen = { ...best.seen };
-      addBase(best.files, best.createdAtMs);
+    const base = await epochOneBase(
+      remote,
+      session,
+      admState.floorSeq,
+      frontier,
+      signal
+    );
+    if (base) {
+      baseSeen = { ...base.seen };
+      addBase(base.files, base.createdAtMs);
     }
   }
   const commits: Commit[] = [];

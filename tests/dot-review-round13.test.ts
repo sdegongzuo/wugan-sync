@@ -680,3 +680,30 @@ describe("dot round13 授权前像、认证逻辑行与已消费前沿规范化"
     expect(decode((await h.disk.read(P))!.data)).toBe("C");
   }, 240000);
 });
+it("第16轮认证裁决 retained 采用远端先收敛并发版本", async () => {
+  const pw: Pw = (n) => "r16-held-" + n;
+  const h = await establishCleanHeld("r16-held", pw, "edit");
+  const fresh = () => openFreshE2Device(h.v.remote, h.cut.finalCardJson, pw(2));
+  const x = await fresh(),
+    y = await fresh();
+  await pushP(x, "D", 30);
+  await pushP(y, "E", 40);
+  await h.engine.pull();
+  const before = await count(h.engine);
+  const sha = h.st.files.get(P)!.blob.plainSha256;
+  await resolveRetainedHeld(h.engine, P, "take-remote", undefined, {
+    confirmRecords: heldConfirmations(h.st),
+  });
+  expect(await count(h.engine)).toBe(before + 1);
+  expect(heldConfirmations(h.st)).toEqual([]);
+  expect(await sha256((await h.disk.read(P))!.data)).toBe(sha);
+  expect(
+    (
+      await loadEpochTreeAtFrontier({
+        remote: h.v.remote,
+        state: h.st,
+        session: h.engine.session,
+      })
+    ).unresolvedConcurrentPaths
+  ).toEqual([]);
+}, 240000);

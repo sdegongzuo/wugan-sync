@@ -19,8 +19,10 @@ import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import { isRetainedHeldRecord } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
+import { loadEpochTreeAtFrontier } from "./epoch-root";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import { type HeadRef, readHeads } from "./head-store";
+import { sameLogicalRow } from "./logical-reduce";
 import { commitKey, commits, required } from "./protocol";
 export const snapshots = "wugan/snapshots/";
 export const snapshotsRootFor = (epochId?: string) =>
@@ -85,6 +87,25 @@ export async function createSnapshot(
   if (blocked) throw new Error(`${blocked}，解决或同步完成后再生成快照`);
   const { state, deviceId, session, remote } = e;
   const seen = (await state.getSeen()) ?? {};
+  if (await isAdmissionActive(e, signal)) {
+    const tree = await loadEpochTreeAtFrontier({
+      remote,
+      state,
+      session,
+      signal,
+    });
+    if (
+      tree.unresolvedConcurrentPaths.length ||
+      Object.keys({ ...seen, ...tree.frontier }).some(
+        (d) => (seen[d] ?? 0) !== (tree.frontier[d] ?? 0)
+      ) ||
+      tree.files.size !== state.files.size ||
+      [...tree.files].some(
+        ([p, row]) => !sameLogicalRow(row, state.files.get(p))
+      )
+    )
+      throw new Error("本地状态与认证树不一致或存在并发版本，无法生成可信快照");
+  }
   const createdAtMs = Date.now();
   const snapshot = v.parse(schema, {
     formatVersion: 1,

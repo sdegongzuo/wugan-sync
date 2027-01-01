@@ -12,7 +12,11 @@ import { SpeedMeter, type SyncProgress } from "../core/progress";
 import { unpackFile } from "../crypto/blob";
 import { sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
+import { isAdmissionActive } from "./admission-io";
 import type { SyncEngine } from "./engine";
+import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
+import { loadEpochTreeAtFrontier } from "./epoch-root";
+import { sameLogicalRow } from "./logical-reduce";
 import { blobKey, paths, required } from "./protocol";
 
 export interface AttachmentItemView {
@@ -59,6 +63,34 @@ export interface FolderDownloadResult {
 function assertNotIgnored(engine: SyncEngine, path: string) {
   if (engine.disk.ignored?.(path))
     throw new Error(`「${path}」在忽略或系统保护范围内，无法执行此操作`);
+}
+
+async function checkedAttachment(
+  engine: SyncEngine,
+  path: string,
+  signal?: AbortSignal
+) {
+  const { state, remote, session } = engine;
+  if (
+    (await getRetainedUnrecoveredPaths(state)).has(path) ||
+    (await state.getResolution())?.path === path
+  )
+    throw new Error("附件正在等待冲突裁决，请先完成裁决");
+  const row = state.files.get(path);
+  if (row && (await isAdmissionActive(engine, signal))) {
+    const tree = await loadEpochTreeAtFrontier({
+      remote,
+      state,
+      session,
+      signal,
+    });
+    if (
+      tree.unresolvedConcurrentPaths.includes(path) ||
+      !sameLogicalRow(tree.files.get(path), row)
+    )
+      throw new Error("附件与认证云端状态不一致，请先同步并处理冲突");
+  }
+  return row;
 }
 
 async function assertNoPendingOps(engine: SyncEngine, path: string) {
@@ -109,7 +141,7 @@ export async function downloadAttachment(
 ): Promise<DownloadResult> {
   const path = normalizeSyncPath(rawPath).path;
   assertNotIgnored(engine, path);
-  const row = engine.state.files.get(path);
+  const row = await checkedAttachment(engine, path, opts?.signal);
   if (!row) throw new Error(`云端同步索引中未找到「${path}」`);
   const { signal, onProgress } = opts ?? {};
   const ctx = opts?.batchContext;
@@ -217,7 +249,7 @@ export async function evictAttachment(
   const path = normalizeSyncPath(rawPath).path;
   const fold = normalizeSyncPath(rawPath).foldPath;
   assertNotIgnored(engine, path);
-  const row = engine.state.files.get(path);
+  const row = await checkedAttachment(engine, path, opts?.signal);
   if (!row) throw new Error(`「${path}」尚未同步到云端，无法释放本地空间`);
   await assertNoPendingOps(engine, path);
   checkAbort(opts?.signal);

@@ -328,11 +328,23 @@ async function publishChunk(
     const pendingResolution = allowPendingResolution
       ? await state.getResolution()
       : null;
-    // 12-8 held 路径只放行显式 retained keep-local pending，且纪元与已确认记录须恰好覆盖当前 held 记录
+    // 16-3 采用远端仅可发布已绑定的单路径认证版本。
     const pendingAllowsHeld = (p: string) => {
       if (!pendingResolution || pendingResolution.path !== p) return false;
       if (!pendingResolution.retainedPath) return false;
-      if (pendingResolution.retainedAction !== "keep-local") return false;
+      if (pendingResolution.retainedAction !== "keep-local") {
+        const rc = pendingResolution.remoteResolutionCommit;
+        if (
+          pendingResolution.retainedAction !== "take-remote" ||
+          !rc?.frontier ||
+          rc.done ||
+          !rc.seq ||
+          changes.length !== 1 ||
+          !isEdit(changes[0]) ||
+          !changes[0].data
+        )
+          return false;
+      }
       if (
         (pendingResolution.retainedEpochId ?? "") !==
         (engine.session.epochId ?? "")
@@ -366,6 +378,20 @@ async function publishChunk(
       throw new Error(
         `路径处于未裁决保全状态，需显式人工裁决后才能提交: ${blocked}`
       );
+  }
+  const decision = allowPendingResolution ? await state.getResolution() : null;
+  if (decision?.remoteResolutionCommit) {
+    const rc = decision.remoteResolutionCommit;
+    const edit = changes[0];
+    if (
+      rc.done ||
+      changes.length !== 1 ||
+      !isEdit(edit) ||
+      edit.path !== decision.path ||
+      !edit.data ||
+      (await sha256(edit.data)) !== rc.targetSha256
+    )
+      throw new Error("裁决提交与授权内容不符");
   }
   let gcEpoch = 0;
   if (!retirementFailure) {
@@ -736,6 +762,18 @@ export async function resume(
       throw new Error("Unexpected outbox sequence");
     const exists = await verify(engine, row, signal);
     if (
+      resolutionRecovery &&
+      row.commitSent === false &&
+      !exists &&
+      row.state === "Preparing"
+    ) {
+      const pending = await state.getResolution();
+      if (pending?.remoteResolutionCommit?.seq === row.seq) {
+        await state.commit({ removeOutbox: [row.seq] });
+        continue;
+      }
+    }
+    if (
       !exists &&
       ["CommitUploaded", "HeadUploaded", "Ack"].includes(row.state)
     )
@@ -1043,7 +1081,23 @@ async function advance(
   async function persist(stage: OutboxEntry["state"]) {
     checkAbort(signal);
     row.state = stage;
-    await state.commit({ outbox: [row] });
+    const pending =
+      stage === "BlobsUploaded" ? await state.getResolution() : null;
+    const rc = pending?.remoteResolutionCommit;
+    if (pending && rc) {
+      if (rc.seq !== seq || rc.done || !row.commitBytesSha256)
+        throw new Error("无效的裁决提交候选");
+      await state.commit({
+        outbox: [row],
+        resolution: {
+          ...pending,
+          remoteResolutionCommit: {
+            ...rc,
+            commitSha256: row.commitBytesSha256,
+          },
+        },
+      });
+    } else await state.commit({ outbox: [row] });
   }
   let c: Commit | undefined;
   let bytes: Bytes | undefined;
@@ -1257,6 +1311,34 @@ async function advance(
     assertEpochRefs(c.ops, engine.session.epochId);
     await waitSweep(engine, signal);
     await assertActive(engine, signal);
+    const pending = await state.getResolution();
+    const rc = pending?.remoteResolutionCommit;
+    if (pending && rc) {
+      const op = c.ops[0];
+      if (
+        rc.done ||
+        rc.seq !== seq ||
+        !rc.commitSha256 ||
+        rc.commitSha256 !== row.commitBytesSha256 ||
+        c.ops.length !== 1 ||
+        op.kind !== "put" ||
+        op.path !== pending.path ||
+        op.blob.plainSha256 !== rc.targetSha256 ||
+        !rc.frontier ||
+        Object.keys({ ...c.seen, ...rc.frontier }).some(
+          (d) => (c.seen[d] ?? 0) !== (rc.frontier?.[d] ?? 0)
+        )
+      )
+        throw new Error("裁决候选与持久化授权不符");
+      if (row.commitSent === false) {
+        const live = await engine.disk.read?.(pending.path);
+        const actual = live ? await sha256(live.data) : null;
+        if (actual !== pending.diskSha256) {
+          await state.commit({ removeOutbox: [seq], resolution: null });
+          throw new Error("裁决授权后文件已被再次修改，已取消未发送的提交");
+        }
+      }
+    }
     if (!row.commitSent) {
       row.commitSent = true;
       await state.commit({ outbox: [row] });

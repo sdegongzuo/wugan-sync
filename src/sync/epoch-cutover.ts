@@ -9,7 +9,7 @@ import {
 } from "../core/schema-v2";
 import { packFile, unpackFile } from "../crypto/blob";
 import { type Bytes, decode, random, sha256 } from "../crypto/bytes";
-import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
+import { encodeMetadata } from "../crypto/envelope";
 import { base64, from64 } from "../crypto/keys";
 import {
   formatRecoveryKey,
@@ -71,6 +71,7 @@ import {
   computeFilesManifestSha256,
   computeRootAuthTag,
   type EpochTreeFile,
+  epochOneBase,
   foldTreeFromCommits,
   freezeProof,
   putImmutableVerified,
@@ -80,11 +81,7 @@ import {
 } from "./epoch-root";
 import { appendHeadLog, listHeadRefs } from "./head-store";
 import { blobKey, readCommit, required } from "./protocol";
-import {
-  SnapshotSchema,
-  snapshotObjectKey,
-  snapshotsRootFor,
-} from "./snapshot-manager";
+import { snapshotObjectKey } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
 import {
   assertWrapLogAppendCapacity,
@@ -1206,61 +1203,16 @@ async function computeSourceBaseAndTree(args: {
       { remote, state: args.state, session: sourceSession },
       { signal }
     );
-    const floorSeq = adm.state.floorSeq;
-    const candidates = await remote.list(snapshotsRootFor(undefined), {
-      signal,
-    });
-    let bestSnap: {
-      files: EpochTreeFile[];
-      seen: Record<string, number>;
-      createdAtMs: number;
-    } | null = null;
-    for (const obj of candidates) {
-      const robj = await remote.get(obj.key, { signal });
-      if (!robj) continue;
-      try {
-        const raw = new Uint8Array(robj.body) as Bytes;
-        const s = parse(
-          SnapshotSchema,
-          await decodeMetadata(
-            sourceSession.keys.metaKey,
-            draft.vaultId,
-            5,
-            raw,
-            undefined
-          )
-        );
-        if (s.epochId !== undefined || s.guard !== "strict-v1") continue;
-        const frozenF = draft.frozenAdmissionFrontier ?? {};
-        if (
-          !Object.entries(s.seen).every(
-            ([d, n]) => (s.seen[d] ?? 0) <= (frozenF[d] ?? 0)
-          )
-        )
-          continue;
-        if (!Object.entries(floorSeq).every(([d, n]) => (s.seen[d] ?? 0) >= n))
-          continue;
-        if (
-          s.files.some((fl) => (fl.blob.epochId ?? undefined) !== fromEpochId)
-        )
-          continue;
-        if (!bestSnap || s.createdAtMs > bestSnap.createdAtMs)
-          bestSnap = {
-            files: s.files,
-            seen: s.seen,
-            createdAtMs: s.createdAtMs,
-          };
-      } catch (err) {
-        if (signal?.aborted) throw err;
-      }
-    }
-    if (bestSnap) {
-      for (const f of bestSnap.files) baseFiles.set(f.path, f);
-      baseSeen = { ...bestSnap.seen };
-    } else if (Object.values(floorSeq).some((n) => n > 0)) {
-      throw new EpochCutoverGateError(
-        "epoch 1 admission floor 超出任何可用基线快照，拒绝构建根"
-      );
+    const base = await epochOneBase(
+      remote,
+      sourceSession,
+      adm.state.floorSeq,
+      draft.frozenAdmissionFrontier,
+      signal
+    );
+    if (base) {
+      for (const f of base.files) baseFiles.set(f.path, f);
+      baseSeen = { ...base.seen };
     }
   }
 

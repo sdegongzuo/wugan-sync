@@ -286,11 +286,13 @@ export type PendingResolution = {
   retainedFinalize?: RetainedFinalizePlan;
   // 13-2 采用当前认证云端状态（含已删除）：授权前像与物化计划，不发布复活提交
   remoteLatest?: true;
+  fileOverwrite?: true;
   remoteFinalize?: RetainedFinalizePlan;
   // 14-3 互斥持久化授权类型：历史动作裁决、保全裁决与采用云端最新不可相互恢复
   authorizationKind?: "history" | "retained" | "remote-latest";
   // 14-4 多并发 tip 冲突时，采用最新须先持久化并发布覆盖全部 tips 的认证裁决提交
   remoteResolutionCommit?: {
+    frontier?: Seen;
     done: boolean;
     seq?: number;
     commitSha256?: string;

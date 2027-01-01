@@ -161,6 +161,7 @@ import {
   resolutionActionKey,
   resolveConflict,
   resolveConflictWithRemote,
+  resumePendingResolution,
 } from "../src/sync/conflicts";
 import {
   type Disk,
@@ -450,7 +451,7 @@ describe("dot round14 认证状态读取、授权互斥、冻结规范化与并�
     ).rejects.toThrow("power-before-apply");
     v.disk.apply = origApply;
     v.disk.files.set(P, { data: utf8("C"), mtimeMs: 90 });
-    let st = await reopen(v.st);
+    const st = await reopen(v.st);
     const target = await enter(v, st, v.disk, cut, pw, 2);
     const { joinEpoch: join2 } = await import("../src/sync/engine-join");
     const r = await join2({
@@ -669,4 +670,120 @@ describe("dot round14 认证状态读取、授权互斥、冻结规范化与并�
     expect(B.st.conflicts.has(currentConflict!.id)).toBe(true);
     expect(decode((await B.disk.read(BIN))!.data)).toBe("C");
   }, 300000);
+});
+describe("第16轮认证裁决", () => {
+  it("无冲突远端删除不能用旧行覆盖本地或生成陈旧快照", async () => {
+    const v = await setupE1Vault();
+    await pushAt(v, BIN, "V1", 10);
+    const R = await cutoverDevice(v, "r16-delete");
+    v.disk.files.set(BIN, { data: utf8("V2"), mtimeMs: 20 });
+    R.disk.files.delete(BIN);
+    await R.engine.change({ kind: "delete", path: BIN });
+    await v.engine.pull();
+    expect(v.st.conflicts.size).toBe(0);
+    await expect(overwriteFileFromRemote(v.engine, BIN)).rejects.toThrow();
+    expect(decode((await v.disk.read(BIN))!.data)).toBe("V2");
+    const { createSnapshot } = await import("../src/sync/snapshot-manager");
+    await expect(createSnapshot(v.engine)).rejects.toThrow(/认证/);
+    const { evictAttachment, downloadAttachment } = await import(
+      "../src/sync/attachments"
+    );
+    await expect(evictAttachment(v.engine, BIN)).rejects.toThrow(/认证/);
+    await expect(downloadAttachment(v.engine, BIN)).rejects.toThrow(/认证/);
+    // 16-4 模拟旧客户端生成的快照，seen 已消费删除而 files 仍含 V1。
+    const { encodeMetadata } = await import("../src/crypto/envelope");
+    const { snapshotObjectKey } = await import("../src/sync/snapshot-manager");
+    const snapshot = {
+      formatVersion: 1 as const,
+      guard: "strict-v1" as const,
+      vaultId: v.session.vaultId,
+      deviceId: v.engine.deviceId,
+      createdAtMs: Date.now(),
+      seen: (await v.st.getSeen())!,
+      files: [...v.st.files.values()],
+    };
+    expect(snapshot.files.some((row) => row.path === BIN)).toBe(true);
+    const raw = await encodeMetadata(
+      v.session.keys.metaKey,
+      v.session.vaultId,
+      5,
+      snapshot
+    );
+    await v.remote.put(
+      snapshotObjectKey({ ...snapshot, contentHash: await sha256(raw) }),
+      raw.buffer,
+      "application/octet-stream"
+    );
+    const cut = await activateCutover(R, "r16-next");
+    const fresh = await openFreshE2Device(
+      v.remote,
+      cut.finalCardJson,
+      "r16-next"
+    );
+    expect(fresh.st.files.has(BIN)).toBe(false);
+    expect(await fresh.disk.read(BIN)).toBeNull();
+  }, 240000);
+  async function concurrent() {
+    const pw: Pw = (n) => "r16-tips-" + n;
+    const { v, cut } = await setupCleanAlign("r16", pw);
+    const fresh = () => openFreshE2Device(v.remote, cut.finalCardJson, pw(2));
+    const base = await fresh();
+    await pushAt(base, BIN, "base", 10);
+    const x = await fresh(),
+      y = await fresh();
+    const [a, z] = x.engine.deviceId < y.engine.deviceId ? [x, y] : [y, x];
+    const b = await fresh();
+    b.disk.files.set(BIN, { data: utf8("C"), mtimeMs: 20 });
+    await pushAt(z, BIN, "E", 30);
+    await pushAt(a, BIN, "D", 40);
+    return { a, b };
+  }
+  it("converged 胜者与认证树顺序相反仍可选择最新", async () => {
+    const { a } = await concurrent();
+    await a.engine.pull();
+    const c = [...a.st.conflicts.values()].find((e) => e.path === BIN)!;
+    expect(c.mode).toBe("converged");
+    await resolveConflictWithRemote(a.engine, c.id);
+    await a.engine.pull();
+    expect(decode((await a.disk.read(BIN))!.data)).toBe("E");
+    expect(a.st.conflicts.size).toBe(0);
+  }, 240000);
+  it.each(["pending", "frozen", "admit", "accounted"])(
+    "中断于 %s 后编辑或删除不授权新提交",
+    async (stage) => {
+      const { b } = await concurrent();
+      await b.engine.pull();
+      const c = [...b.st.conflicts.values()].find((e) => e.path === BIN)!;
+      const before = await count(b.engine);
+      const commit = b.st.commit.bind(b.st);
+      b.st.commit = async (batch) => {
+        const stop =
+          (stage === "pending" && batch.resolution?.remoteLatest) ||
+          (stage === "frozen" &&
+            batch.outbox?.[0]?.state === "BlobsUploaded") ||
+          ((stage === "admit" || stage === "accounted") &&
+            batch.removeOutbox?.length);
+        if (stop && stage === "admit") throw new Error("power");
+        await commit(batch);
+        if (stop) throw new Error("power");
+      };
+      await expect(resolveConflictWithRemote(b.engine, c.id)).rejects.toThrow(
+        "power"
+      );
+      b.st.commit = commit;
+      const edit = stage === "pending" || stage === "accounted";
+      if (edit) b.disk.files.set(BIN, { data: utf8("X"), mtimeMs: 80 });
+      else b.disk.files.delete(BIN);
+      await expect(resumePendingResolution(b.engine)).rejects.toThrow();
+      expect(await count(b.engine)).toBe(
+        before + Number(stage === "admit" || stage === "accounted")
+      );
+      expect(await b.st.outbox()).toEqual([]);
+      expect(await b.st.getResolution()).toBeUndefined();
+      expect(b.st.conflicts.has(c.id)).toBe(true);
+      expect(b.disk.files.has(BIN)).toBe(edit);
+      if (edit) expect(decode((await b.disk.read(BIN))!.data)).toBe("X");
+    },
+    240000
+  );
 });
