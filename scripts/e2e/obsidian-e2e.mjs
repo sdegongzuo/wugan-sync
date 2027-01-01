@@ -369,11 +369,102 @@ async function clearNotices(page) {
   });
 }
 
+async function completeRecoveryCardIfPresent(page, timeoutMs = 20_000) {
+  const result = await page.waitFor(
+    () => {
+      const docs = new Set([document]);
+      for (const d of [
+        window.app?.setting?.containerEl?.ownerDocument,
+        window.app?.setting?.activeTab?.containerEl?.ownerDocument,
+        window.activeDocument,
+      ]) {
+        if (d) docs.add(d);
+      }
+      const titles = [...docs].flatMap((d) =>
+        Array.from(d.querySelectorAll(".modal-title")).map((el) =>
+          (el.textContent ?? "").trim()
+        )
+      );
+      if (titles.some((t) => t.includes("备份 2SKD 恢复卡")))
+        return "recovery-card";
+      if (!titles.some((t) => t.includes("解锁或创建仓库")))
+        return "unlock-closed";
+      return "";
+    },
+    [],
+    { timeoutMs, label: "unlock or 2SKD recovery card" }
+  );
+  if (result !== "recovery-card") return null;
+
+  const secretKey = await page.call(() => {
+    const docs = new Set([document]);
+    for (const d of [
+      window.app?.setting?.containerEl?.ownerDocument,
+      window.app?.setting?.activeTab?.containerEl?.ownerDocument,
+      window.activeDocument,
+    ]) {
+      if (d) docs.add(d);
+    }
+    const modal = [...docs]
+      .flatMap((d) => Array.from(d.querySelectorAll(".modal")))
+      .find((m) =>
+        (m.querySelector(".modal-title")?.textContent ?? "").includes(
+          "备份 2SKD 恢复卡"
+        )
+      );
+    if (!modal) throw new Error("2SKD recovery card modal missing");
+    const skPara = Array.from(modal.querySelectorAll("p")).find((p) =>
+      (p.textContent ?? "").includes("Secret Key（日常解锁用）：")
+    );
+    const match = /Secret Key（日常解锁用）：\s*(\S+)/.exec(
+      skPara?.textContent ?? ""
+    );
+    if (!match) throw new Error("Secret Key text missing in recovery card");
+    const sk = match[1];
+    const lastGroup = sk.split("-").pop() ?? "";
+    const input = modal.querySelector("input");
+    if (!input) throw new Error("Recovery card confirmation input missing");
+    input.value = lastGroup;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    const btn = Array.from(modal.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").includes("已离线备份，确认继续")
+    );
+    if (!btn || btn.disabled || typeof btn.click !== "function")
+      throw new Error("Recovery card confirm button missing or disabled");
+    btn.click();
+    return sk;
+  });
+
+  await page.waitFor(
+    () => {
+      const docs = new Set([document]);
+      for (const d of [
+        window.app?.setting?.containerEl?.ownerDocument,
+        window.app?.setting?.activeTab?.containerEl?.ownerDocument,
+        window.activeDocument,
+      ]) {
+        if (d) docs.add(d);
+      }
+      return ![...docs].some((d) =>
+        Array.from(d.querySelectorAll(".modal-title")).some((el) => {
+          const t = el.textContent ?? "";
+          return t.includes("备份 2SKD 恢复卡") || t.includes("解锁或创建仓库");
+        })
+      );
+    },
+    [],
+    { timeoutMs: 25_000, label: "2SKD recovery card and unlock closed" }
+  );
+  return secretKey;
+}
+
 async function importConfigViaUI(
   page,
   configText,
   encryptPassword,
-  syncPassword
+  syncPassword,
+  secretKey = null
 ) {
   await openSettingsTab(page);
   await clickButton(page, "导入配置");
@@ -505,28 +596,15 @@ async function importConfigViaUI(
     return;
   }
 
-  await submitPromptModal(page, "解锁或创建仓库", [syncPassword]);
-  await page.waitFor(
-    () => {
-      const docs = new Set([document]);
-      for (const d of [
-        window.app?.setting?.containerEl?.ownerDocument,
-        window.app?.setting?.activeTab?.containerEl?.ownerDocument,
-        window.activeDocument,
-      ]) {
-        if (d) docs.add(d);
-      }
-      return ![...docs].some((d) =>
-        Array.from(d.querySelectorAll(".modal-title")).some((el) =>
-          (el.textContent ?? "").includes("解锁或创建仓库")
-        )
-      );
-    },
-    [],
-    { timeoutMs: 20_000, label: "unlock prompt closed" }
+  await submitPromptModal(
+    page,
+    "解锁或创建仓库",
+    secretKey ? [syncPassword, secretKey] : [syncPassword]
   );
+  const createdSecretKey = await completeRecoveryCardIfPresent(page, 25_000);
   await closeAllModals(page);
   await waitStatusContains(page, "✓ 已同步", 25_000);
+  return createdSecretKey;
 }
 
 async function waitNoticeAny(page, candidates, timeoutMs = 20_000) {
@@ -607,6 +685,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
   const vaultADir = join(workDir, "vault-a");
   const vaultBDir = join(workDir, "vault-b");
   const davWorkDir = join(workDir, "dav-run");
+  let s3SecretKey = null;
   let mainChild = null;
   let davChild = null;
   const pages = [];
@@ -704,25 +783,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
         await waitNoticeContains(pageA, "连接成功", 15_000);
         await clickButton(pageA, "保存并解锁");
         await submitPromptModal(pageA, "解锁或创建仓库", ["pw-e2e-v1"]);
-        await pageA.waitFor(
-          () => {
-            const docs = new Set([document]);
-            for (const d of [
-              window.app?.setting?.containerEl?.ownerDocument,
-              window.app?.setting?.activeTab?.containerEl?.ownerDocument,
-              window.activeDocument,
-            ]) {
-              if (d) docs.add(d);
-            }
-            return ![...docs].some((d) =>
-              Array.from(d.querySelectorAll(".modal-title")).some((el) =>
-                (el.textContent ?? "").includes("解锁或创建仓库")
-              )
-            );
-          },
-          [],
-          { timeoutMs: 20_000, label: "Vault A unlock complete" }
-        );
+        s3SecretKey = await completeRecoveryCardIfPresent(pageA, 25_000);
         await waitStatusContains(pageA, "✓ 已同步", 25_000);
 
         await clickButton(pageA, "导出配置");
@@ -804,7 +865,8 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
           pageB,
           encryptedConfigText,
           "cfg-pass-2026",
-          "pw-e2e-v1"
+          "pw-e2e-v1",
+          s3SecretKey
         );
       }
     );
@@ -820,7 +882,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
         await clearNotices(pageA);
         await clickButton(pageA, "保存并解锁");
         await submitPromptModal(pageA, "解锁或创建仓库", ["incorrect-e2e"]);
-        await waitNoticeContains(pageA, "同步口令不正确");
+        await waitNoticeAny(pageA, ["同步口令不正确", "口令或 Secret Key 不正确"]);
         await closeAllModals(pageA);
         await syncAndWait(pageA);
         await pageA.call(async (bigB64) => {
@@ -1386,6 +1448,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
               WUGAN_USER: s3.accessKeyId,
               WUGAN_SECRET: s3.secretAccessKey,
               WUGAN_PASSWORD: "pw-e2e-v2",
+              ...(s3SecretKey ? { WUGAN_SECRET_KEY: s3SecretKey } : {}),
             },
           }
         );
@@ -1677,7 +1740,29 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
             secretAccessKey: dav.password,
           },
         });
-        await importConfigViaUI(dPageA, davBundle, "", "dav-pw-1");
+        // 2SKD requires explicit supportsPutIfMatch; WebDAV intentionally defaults read-only for v2, so create a classic v1 WebDAV vault.
+        await importConfigViaUI(dPageA, davBundle, "", null);
+        await openSettingsTab(dPageA);
+        await dPageA.call(() => {
+          const container =
+            window.app?.setting?.activeTab?.containerEl ?? document;
+          const setting = Array.from(
+            container.querySelectorAll(".setting-item")
+          ).find((el) =>
+            (el.querySelector(".setting-item-name")?.textContent ?? "").includes(
+              "新建仓库密钥协议"
+            )
+          );
+          const select = setting?.querySelector("select");
+          if (!select) throw new Error("vaultMode dropdown missing");
+          select.value = "password-only";
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await clickButton(dPageA, "保存并解锁");
+        await submitPromptModal(dPageA, "解锁或创建仓库", ["dav-pw-1"]);
+        await completeRecoveryCardIfPresent(dPageA, 25_000);
+        await closeAllModals(dPageA);
+        await waitStatusContains(dPageA, "✓ 已同步", 25_000);
         await importConfigViaUI(dPageB, davBundle, "", "dav-pw-1");
 
         await dPageA.call(async () => {
