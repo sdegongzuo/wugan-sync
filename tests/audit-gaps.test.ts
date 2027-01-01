@@ -131,20 +131,15 @@ test("dist/export.mjs subprocess E2E: --verify-only, --include-config, --config-
   const work = await mkdtemp(join(tmpdir(), "wugan-export-e2e-"));
   const state = await StateStore.open(`export-e2e-${crypto.randomUUID()}`);
   try {
-    const bundlePath = join("dist", "export.mjs");
-    const scriptPath = (await exists(bundlePath))
-      ? bundlePath
-      : join(work, "export.mjs");
-    if (scriptPath !== bundlePath) {
-      await build({
-        entryPoints: ["tools/export-cli.mjs"],
-        platform: "node",
-        format: "esm",
-        bundle: true,
-        target: "node22",
-        outfile: scriptPath,
-      });
-    }
+    const scriptPath = join(work, "export.mjs");
+    await build({
+      entryPoints: ["tools/export-cli.mjs"],
+      platform: "node",
+      format: "esm",
+      bundle: true,
+      target: "node22",
+      outfile: scriptPath,
+    });
 
     const remote = new WebDavStore(
       {
