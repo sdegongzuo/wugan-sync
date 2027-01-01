@@ -882,7 +882,10 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
         await clearNotices(pageA);
         await clickButton(pageA, "保存并解锁");
         await submitPromptModal(pageA, "解锁或创建仓库", ["incorrect-e2e"]);
-        await waitNoticeAny(pageA, ["同步口令不正确", "口令或 Secret Key 不正确"]);
+        await waitNoticeAny(pageA, [
+          "同步口令不正确",
+          "口令或 Secret Key 不正确",
+        ]);
         await closeAllModals(pageA);
         await syncAndWait(pageA);
         await pageA.call(async (bigB64) => {
@@ -1749,9 +1752,9 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
           const setting = Array.from(
             container.querySelectorAll(".setting-item")
           ).find((el) =>
-            (el.querySelector(".setting-item-name")?.textContent ?? "").includes(
-              "新建仓库密钥协议"
-            )
+            (
+              el.querySelector(".setting-item-name")?.textContent ?? ""
+            ).includes("新建仓库密钥协议")
           );
           const select = setting?.querySelector("select");
           if (!select) throw new Error("vaultMode dropdown missing");
