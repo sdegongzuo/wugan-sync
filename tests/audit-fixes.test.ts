@@ -319,9 +319,9 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
     let runCount = 0;
     let releaseTask!: () => void;
     let releaseReplay!: () => void;
-    const taskStarted = new Promise<void>((r) => {
-      // resolved inside task fn
-      setTimeout(r, 0);
+    let markReplayEntered!: () => void;
+    const replayEntered = new Promise<void>((r) => {
+      markReplayEntered = r;
     });
     let markTaskEntered!: () => void;
     const taskEntered = new Promise<void>((r) => {
@@ -332,6 +332,7 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
       state,
       async () => {
         runCount++;
+        markReplayEntered();
         await new Promise<void>((r) => {
           releaseReplay = r;
         });
@@ -347,7 +348,6 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
       });
     });
     await taskEntered;
-    await taskStarted;
 
     let manualSucceeded = false;
     let manualPromiseSettled = false;
@@ -365,8 +365,7 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
     // Finish background task; manual replay starts but hasn't finished yet
     releaseTask();
     await taskPromise;
-    await Promise.resolve();
-    await Promise.resolve();
+    await replayEntered;
     expect(runCount).toBe(1);
     expect(manualSucceeded).toBe(false);
     expect(manualPromiseSettled).toBe(false);
