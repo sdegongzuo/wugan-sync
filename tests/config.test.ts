@@ -218,7 +218,7 @@ test("scope survives encrypted transfer and excludes unrelated fields", async ()
     { maxFileSizeMb: 0 },
     { ignorePrefixes: [42] },
     { syncObsidianConfig: "true" },
-    { configGroups: { desktop: ["plugins"], mobile: [] } },
+    { configGroups: { desktop: ["unknown-group"], mobile: [] } },
   ])
     expect(() =>
       importConfig(JSON.stringify({ ...legacy, scope: invalid }))

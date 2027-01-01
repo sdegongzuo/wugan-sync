@@ -118,20 +118,57 @@ test("scope policy combines fixed ignores, user prefixes/suffixes, obsidian whit
     ".obsidian/app.json",
     ".obsidian/appearance.json",
     ".obsidian/hotkeys.json",
-    ".obsidian/community-plugins.json",
     ".obsidian/core-plugins.json",
     ".obsidian/snippets/a.css",
     ".obsidian/themes/night/theme.css",
+    ".obsidian/.platform/desktop/community-plugins.json",
+    ".obsidian/.platform/desktop/plugins/other/data.json",
+    ".obsidian/.platform/desktop/plugins/other/main.js",
+    ".obsidian/.platform/desktop/plugins/other/manifest.json",
   ])
     expect(whitelist.ignored(path)).toBe(false);
   for (const path of [
     ".obsidian/workspace.json",
     ".obsidian/workspace-mobile.json",
+    ".obsidian/community-plugins.json",
     ".obsidian/plugins/wugan-sync/data.json",
     ".obsidian/plugins/other/data.json",
+    ".obsidian/.platform/desktop/plugins/wugan-sync/data.json",
+    ".obsidian/.platform/desktop/plugins/other/.git/config",
+    ".obsidian/.platform/desktop/plugins/other/.hotreload",
+    ".obsidian/.platform/mobile/community-plugins.json",
+    ".obsidian/.platform/mobile/plugins/other/data.json",
     ".obsidian/community-plugins.json.bak",
   ])
     expect(whitelist.ignored(path)).toBe(true);
+  expect(whitelist.toSyncPath(".obsidian/community-plugins.json")).toBe(
+    ".obsidian/.platform/desktop/community-plugins.json"
+  );
+  expect(whitelist.toSyncPath(".obsidian/plugins/other/main.js")).toBe(
+    ".obsidian/.platform/desktop/plugins/other/main.js"
+  );
+  expect(
+    whitelist.toLocalPath(".obsidian/.platform/desktop/plugins/other/main.js")
+  ).toBe(".obsidian/plugins/other/main.js");
+  const mobileWhitelist = createScopePolicy({
+    syncObsidianConfig: true,
+    mobile: true,
+  });
+  expect(mobileWhitelist.toSyncPath(".obsidian/plugins/other/main.js")).toBe(
+    ".obsidian/.platform/mobile/plugins/other/main.js"
+  );
+  expect(
+    mobileWhitelist.ignored(".obsidian/.platform/desktop/plugins/other/main.js")
+  ).toBe(true);
+  expect(
+    mobileWhitelist.ignored(".obsidian/.platform/mobile/plugins/other/main.js")
+  ).toBe(false);
+  expect(createScopePolicy().ignored(".obsidian/app.json")).toBe(false);
+  expect(
+    createScopePolicy({ syncObsidianConfig: false }).ignored(
+      ".obsidian/app.json"
+    )
+  ).toBe(true);
 
   const desktop = createScopePolicy({ maxFileSizeMb: 1 });
   expect(desktop.exceedsLimit(1024 * 1024, "a.bin")).toBe(false);
@@ -171,6 +208,7 @@ test("outbound scope excludes new files and never deletes already synced paths",
     createScopePolicy({
       ignorePrefixes: ["docs/archive"],
       ignoreSuffixes: [".bak"],
+      syncObsidianConfig: false,
       maxFileSizeMb: 1,
     })
   );
@@ -186,6 +224,7 @@ test("outbound scope excludes new files and never deletes already synced paths",
     createScopePolicy({
       ignorePrefixes: ["docs/archive", "keep"],
       ignoreSuffixes: [".bak"],
+      syncObsidianConfig: false,
       maxFileSizeMb: 1,
     })
   );
@@ -255,7 +294,7 @@ test("inbound scope skips disk writes and reconcileScope materializes after wide
   stateB.close();
 });
 
-test("platform config choices cannot grant plugin code, workspace or self", () => {
+test("platform config choices keep plugin code, workspace, self and other platform isolated when plugins group is off", () => {
   const root = ".obsidian-mobile";
   const options = {
     configDir: root,
@@ -270,14 +309,20 @@ test("platform config choices cannot grant plugin code, workspace or self", () =
     },
     allowPaths: [
       "plugins/example/main.js",
+      ".platform/desktop/plugins/example/main.js",
+      ".platform/mobile/community-plugins.json",
       "workspace.json",
       "plugins/wugan-sync/data.json",
+      ".platform/desktop/plugins/wugan-sync/data.json",
       "hotkeys.json",
     ].map((p) => `${root}/${p}`),
   };
   const desktop = createScopePolicy(options);
   const mobile = createScopePolicy({ ...options, mobile: true });
-  for (const relative of ["app.json", "plugins/example/data.json"]) {
+  for (const relative of [
+    "app.json",
+    ".platform/desktop/plugins/example/data.json",
+  ]) {
     const path = `${root}/${relative}`;
     expect(desktop.ignored(path)).toBe(false);
     expect(mobile.ignored(path)).toBe(true);
@@ -288,11 +333,15 @@ test("platform config choices cannot grant plugin code, workspace or self", () =
   expect(mobile.ignored(`${root}/themes/a/theme.css`)).toBe(false);
   expect(desktop.ignored(`${root}/themes/a/theme.css`)).toBe(true);
   for (const p of [
+    "community-plugins.json",
+    "plugins/example/data.json",
     "plugins/wugan-sync/data.json",
-    "plugins/example/main.js",
-    "plugins/example/manifest.json",
-    "plugins/example/cache/data.json",
-    "plugins/other/data.json",
+    ".platform/desktop/plugins/wugan-sync/data.json",
+    ".platform/desktop/plugins/example/main.js",
+    ".platform/desktop/plugins/example/manifest.json",
+    ".platform/desktop/plugins/example/cache/data.json",
+    ".platform/desktop/plugins/other/data.json",
+    ".platform/mobile/community-plugins.json",
     "workspace.json",
     "hotkeys.json",
   ])

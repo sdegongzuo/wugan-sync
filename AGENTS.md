@@ -12,7 +12,7 @@
 
 ### 同步行为
 
-- 支持从空库开始。默认忽略 `.obsidian/**`，配置按平台选择，社区插件的 `data.json` 逐插件授权。
+- 支持从空库开始。默认开启 `.obsidian` 配置与插件同步（显式关闭的老配置保留原值），永久排除 `workspace*.json` 与 `plugins/wugan-sync/**`；基础配置（`app.json`、`appearance.json`、`hotkeys.json`、`core-plugins.json`、`snippets/`、`themes/`）双端共用，`community-plugins.json` 与 `plugins/`（含本体与 `data.json`）通过 `<configDir>/.platform/<desktop|mobile>/...` 按端自动隔离，关闭全量插件分组后仍支持逐插件授权 `data.json`。
 - 桌面窗口隐藏后，本地变更仍触发同步，无变更时不轮询。移动端进入后台时温和中止同步，回到前台后检查远端变化。
 - 并发修改优先于删除，无法安全合并时保留双方版本。批量删除和修改默认需要确认。
 - 正式版云端清理仅开放存储分析与只读预览，禁止常规/自动后台云端清扫与任何未激活候选前缀删除；唯一例外是密钥纪元撤销后用户手动确认且通过 `PreSweepRecheck` 的已退役旧纪元固定前缀清扫。

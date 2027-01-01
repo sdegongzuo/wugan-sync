@@ -576,12 +576,30 @@ test("root dotfiles are scanned while config subtrees follow the scope policy", 
   enabled.setScope(createScopePolicy({ syncObsidianConfig: true }));
   await enabled.scanHidden();
   expect(new Set(onCalls)).toEqual(
-    new Set(["", ".obsidian", ".obsidian/snippets", ".obsidian/themes"])
+    new Set([
+      "",
+      ".obsidian",
+      ".obsidian/snippets",
+      ".obsidian/themes",
+      ".obsidian/plugins",
+      ".obsidian/plugins/other",
+    ])
   );
-  expect(onCalls).not.toContain(".obsidian/plugins");
   enabled.setScope(
     createScopePolicy({
       syncObsidianConfig: true,
+      configGroups: {
+        desktop: [
+          "app.json",
+          "appearance.json",
+          "hotkeys.json",
+          "core-plugins.json",
+          "community-plugins.json",
+          "snippets",
+          "themes",
+        ],
+        mobile: [],
+      },
       ignoreSuffixes: [".md"],
       ignorePrefixes: [".obsidian/themes"],
       allowPaths: [".obsidian/themes/dark.css"],
@@ -600,10 +618,11 @@ test("root dotfiles are scanned while config subtrees follow the scope policy", 
   ]);
 });
 
-test("plugin settings sync only by consent, replay and preserve concurrent edits", async () => {
-  const path = ".obsidian/plugins/example/data.json";
+test("plugin settings sync only by consent when plugins group is off, replay and preserve concurrent edits", async () => {
+  const localPath = ".obsidian/plugins/example/data.json";
+  const syncPath = ".obsidian/.platform/desktop/plugins/example/data.json";
   const a = lowLevelApp({
-    [path]: '{"n":1}',
+    [localPath]: '{"n":1}',
     ".obsidian/plugins/example/main.js": "code",
     ".obsidian/plugins/example/cache/data.json": "cache",
     ".obsidian/plugins/other/data.json": "secret",
@@ -622,6 +641,7 @@ test("plugin settings sync only by consent, replay and preserve concurrent edits
       disk.setScope(
         createScopePolicy({
           syncObsidianConfig: true,
+          configGroups: { desktop: ["app.json"], mobile: [] },
           pluginIds: { desktop: on ? ["example"] : [], mobile: [] },
         })
       );
@@ -635,26 +655,127 @@ test("plugin settings sync only by consent, replay and preserve concurrent edits
   const right = await setup(b.app, "plugins-right");
   expect((await left.scope(false)).pushed).toBe(0);
   expect((await left.scope(true)).pushed).toBe(1);
-  expect(left.disk.list().map((row) => row.path)).toEqual([path]);
+  expect(left.disk.list().map((row) => row.path)).toEqual([syncPath]);
   await right.scope(false);
-  expect(b.files.has(path)).toBe(false);
+  expect(b.files.has(localPath)).toBe(false);
   await right.scope(true);
-  expect(storedText(b.files.get(path)?.data)).toBe('{"n":1}');
+  expect(storedText(b.files.get(localPath)?.data)).toBe('{"n":1}');
   expect((await right.scope(false)).pushed).toBe(0);
-  a.files.set(path, { data: utf8('{"n":22}'), mtime: a.touch() });
+  a.files.set(localPath, { data: utf8('{"n":22}'), mtime: a.touch() });
   await left.scope(true);
   await right.scope(false);
-  expect(storedText(b.files.get(path)?.data)).toBe('{"n":1}');
+  expect(storedText(b.files.get(localPath)?.data)).toBe('{"n":1}');
   await right.scope(true);
-  expect(storedText(b.files.get(path)?.data)).toBe('{"n":22}');
-  a.files.set(path, { data: utf8('{"n":33}'), mtime: a.touch() });
-  b.files.set(path, { data: utf8('{"n":44}'), mtime: b.touch() });
+  expect(storedText(b.files.get(localPath)?.data)).toBe('{"n":22}');
+  a.files.set(localPath, { data: utf8('{"n":33}'), mtime: a.touch() });
+  b.files.set(localPath, { data: utf8('{"n":44}'), mtime: b.touch() });
   await left.scope(true);
   const result = await right.scope(true);
-  expect(result.conflicts.some((entry) => entry.path === path)).toBe(true);
-  expect(storedText(b.files.get(path)?.data)).toBe('{"n":44}');
+  expect(result.conflicts.some((entry) => entry.path === syncPath)).toBe(true);
+  expect(storedText(b.files.get(localPath)?.data)).toBe('{"n":44}');
   left.store.close();
   right.store.close();
+});
+
+test("default config and plugins sync shared files across platforms while keeping community plugins isolated", async () => {
+  const deskA = lowLevelApp({
+    ".obsidian/app.json": '{"vim":true}',
+    ".obsidian/snippets/shared.css": "body{}",
+    ".obsidian/community-plugins.json": '["desk-only"]',
+    ".obsidian/plugins/desk-only/main.js": "desk-code",
+    ".obsidian/plugins/desk-only/data.json": '{"desk":1}',
+    ".obsidian/plugins/desk-only/.git/config": "ignored",
+    ".obsidian/plugins/wugan-sync/data.json": "self-secret",
+    ".obsidian/workspace.json": '{"win":1}',
+  });
+  const deskB = lowLevelApp({});
+  const mobC = lowLevelApp({
+    ".obsidian/community-plugins.json": '["mob-only"]',
+    ".obsidian/plugins/mob-only/main.js": "mob-code",
+    ".obsidian/plugins/mob-only/data.json": '{"mob":1}',
+    ".obsidian/plugins/wugan-sync/data.json": "mob-secret",
+    ".obsidian/workspace-mobile.json": '{"mob":1}',
+  });
+  const mobD = lowLevelApp({});
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const signal = new AbortController().signal;
+  const setup = async (app: App, id: string, mobile: boolean) => {
+    const store = await StateStore.open(id);
+    const disk = new VaultAdapter(app, store);
+    disk.setScope(createScopePolicy({ mobile }));
+    await disk.scanHidden();
+    const engine = await SyncEngine.open(remote, store, session, disk);
+    const cycle = new Cycle(engine, disk);
+    return { store, disk, cycle };
+  };
+  const a = await setup(deskA.app, "split-desk-a", false);
+  const b = await setup(deskB.app, "split-desk-b", false);
+  const c = await setup(mobC.app, "split-mob-c", true);
+  const d = await setup(mobD.app, "split-mob-d", true);
+
+  await a.cycle.run(signal);
+  await c.cycle.run(signal);
+  await b.cycle.run(signal);
+  await d.cycle.run(signal);
+
+  expect(storedText(deskB.files.get(".obsidian/app.json")?.data)).toBe(
+    '{"vim":true}'
+  );
+  expect(
+    storedText(deskB.files.get(".obsidian/snippets/shared.css")?.data)
+  ).toBe("body{}");
+  expect(
+    storedText(deskB.files.get(".obsidian/community-plugins.json")?.data)
+  ).toBe('["desk-only"]');
+  expect(
+    storedText(deskB.files.get(".obsidian/plugins/desk-only/main.js")?.data)
+  ).toBe("desk-code");
+  expect(
+    storedText(deskB.files.get(".obsidian/plugins/desk-only/data.json")?.data)
+  ).toBe('{"desk":1}');
+  expect(deskB.files.has(".obsidian/plugins/desk-only/.git/config")).toBe(
+    false
+  );
+  expect(deskB.files.has(".obsidian/plugins/wugan-sync/data.json")).toBe(false);
+  expect(deskB.files.has(".obsidian/workspace.json")).toBe(false);
+  expect(deskB.files.has(".obsidian/plugins/mob-only/main.js")).toBe(false);
+
+  expect(storedText(mobD.files.get(".obsidian/app.json")?.data)).toBe(
+    '{"vim":true}'
+  );
+  expect(
+    storedText(mobD.files.get(".obsidian/snippets/shared.css")?.data)
+  ).toBe("body{}");
+  expect(
+    storedText(mobD.files.get(".obsidian/community-plugins.json")?.data)
+  ).toBe('["mob-only"]');
+  expect(
+    storedText(mobD.files.get(".obsidian/plugins/mob-only/main.js")?.data)
+  ).toBe("mob-code");
+  expect(
+    storedText(mobD.files.get(".obsidian/plugins/mob-only/data.json")?.data)
+  ).toBe('{"mob":1}');
+  expect(mobD.files.has(".obsidian/plugins/wugan-sync/data.json")).toBe(false);
+  expect(mobD.files.has(".obsidian/workspace-mobile.json")).toBe(false);
+  expect(mobD.files.has(".obsidian/plugins/desk-only/main.js")).toBe(false);
+
+  expect(
+    storedText(mobC.files.get(".obsidian/community-plugins.json")?.data)
+  ).toBe('["mob-only"]');
+  expect(mobC.files.has(".obsidian/plugins/desk-only/main.js")).toBe(false);
+
+  // Check remote/state keys use .platform/<desktop|mobile>/
+  expect(
+    a.store.files.has(".obsidian/.platform/desktop/community-plugins.json")
+  ).toBe(true);
+  expect(
+    c.store.files.has(".obsidian/.platform/mobile/community-plugins.json")
+  ).toBe(true);
+  expect(b.store.files.has(".obsidian/plugins/desk-only/main.js")).toBe(false);
+
+  for (const x of [a, b, c, d]) x.store.close();
 });
 
 test("cycle catches hidden changes made by another writer during inbound apply", async () => {

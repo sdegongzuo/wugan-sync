@@ -101,7 +101,7 @@ export function scopeSettings(c: Partial<Settings>) {
       2048,
       scopeDefaults.mobileMaxAttachmentMb
     ),
-    syncObsidianConfig: c.syncObsidianConfig === true,
+    syncObsidianConfig: c.syncObsidianConfig !== false,
     ...configSelection(c),
   };
 }
@@ -609,7 +609,7 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "mobileMaxAttachmentMb")
       return this.draft.mobileMaxAttachmentMb ?? 5;
     if (key === "syncObsidianConfig")
-      return this.draft.syncObsidianConfig === true;
+      return this.draft.syncObsidianConfig !== false;
     return undefined;
   }
   setControlValue(key: string, value: unknown): void {
@@ -779,9 +779,12 @@ export class SettingsTab extends PluginSettingTab {
   private configPicker(setting: Setting) {
     const target = this.actions.desktop ? "desktop" : "mobile";
     const selection = configSelection(this.draft);
+    const pluginSummary = selection.configGroups[target].includes("plugins")
+      ? "全部其他插件（本体与 data.json，按端隔离）"
+      : `${selection.pluginIds[target].length} 个插件 data.json`;
     setting
       .setDesc(
-        `${this.actions.desktop ? "桌面端" : "移动端"}已选 ${selection.configGroups[target].length} 项基础设置、${selection.pluginIds[target].length} 个插件配置。插件可能包含凭据，需在本机勾选。`
+        `${this.actions.desktop ? "桌面端" : "移动端"}已选 ${selection.configGroups[target].length} 项配置分组；插件范围：${pluginSummary}。`
       )
       .addButton((b) =>
         b.setButtonText("选择同步配置").onClick(() => {
@@ -955,8 +958,8 @@ export class SettingsTab extends PluginSettingTab {
         },
       },
       {
-        name: "同步范围 · 白名单同步 .obsidian 配置",
-        desc: "默认关闭。开启后按本机平台的选择同步。工作区布局和无感同步自身始终排除。",
+        name: "同步范围 · 同步 .obsidian 配置与插件",
+        desc: "默认开启。基础配置与外观桌面/移动共用；社区插件启用列表与插件目录（含插件本体与 data.json）按桌面/移动自动分开同步。工作区布局和无感同步自身始终排除。",
         control: { type: "toggle", key: "syncObsidianConfig" },
       },
       {
@@ -1358,12 +1361,12 @@ export class SettingsTab extends PluginSettingTab {
     }
     syncScopeToggle();
     new Setting(el)
-      .setName("同步范围 · 白名单同步 .obsidian 配置")
+      .setName("同步范围 · 同步 .obsidian 配置与插件")
       .setDesc(
-        "默认关闭。开启后按本机平台的选择同步。工作区布局和无感同步自身始终排除。"
+        "默认开启。基础配置与外观桌面/移动共用；社区插件启用列表与插件目录（含插件本体与 data.json）按桌面/移动自动分开同步。工作区布局和无感同步自身始终排除。"
       )
       .addToggle((t) =>
-        t.setValue(!!config.syncObsidianConfig).onChange((v) => {
+        t.setValue(config.syncObsidianConfig !== false).onChange((v) => {
           config.syncObsidianConfig = v;
         })
       );

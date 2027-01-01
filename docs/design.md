@@ -478,9 +478,9 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
 
 ### 7.3 `.obsidian/` 同步边界与默认忽略规则
 
-- **永久强制忽略（不可关闭）**：`.git/**`、`.trash/**`、`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`、`*.tmp`、`.obsidian/plugins/wugan-sync/data.json`、`.obsidian/workspace.json`、`.obsidian/workspace-mobile.json`。
-- **配置目录默认忽略**。桌面和移动端可分别勾选 `app.json`、`appearance.json`、`hotkeys.json`、`community-plugins.json`、`core-plugins.json`、`snippets/**` 和 `themes/**`。旧设置保留这七项。配置迁移携带两组基础选项。
-- **社区插件**仅允许当前配置目录下本机所选的 `plugins/<id>/data.json`。插件 ID 授权默认空，按平台保存在本机，导入配置不变更已有授权。工作区布局、无感同步自身和插件程序始终排除。同步完整文件，冲突沿用非 Markdown 双保留。
+- **永久强制忽略（不可关闭）**：`.git/**`、`.trash/**`、`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`、`*.tmp`、`<configDir>/plugins/wugan-sync/**`（含 `.platform/<desktop|mobile>/plugins/wugan-sync/**`）、`<configDir>/workspace*.json`、另一平台 `.platform/<other>/**` 与未分流的旧 `<configDir>/community-plugins.json` / `<configDir>/plugins/**`。
+- **配置与插件默认开启（显式设为 `false` 的老设备保留原值）**。桌面和移动端可分别勾选 8 组：`app.json`、`appearance.json`、`hotkeys.json`、`core-plugins.json`、`community-plugins.json`、`snippets/**`、`themes/**` 和 `plugins/**`。其中 `app.json`、`appearance.json`、`hotkeys.json`、`core-plugins.json`、`snippets/**`、`themes/**` 在桌面与移动之间共用；`community-plugins.json` 与 `plugins/**` 自动映射到 `<configDir>/.platform/<desktop|mobile>/...` 按端独立同步，两边均使用默认 `.obsidian` 时也互不覆盖。
+- **社区插件**在开启 `plugins` 分组时同步当前配置目录下其他插件的文件（含 `main.js`、`manifest.json`、`styles.css`、`data.json`，跳过点开头文件/子目录与 `wugan-sync`）；关闭 `plugins` 分组时仍可按平台逐插件授权 `plugins/<id>/data.json`（插件 ID 授权默认空，按平台保存在本机，导入配置不变更已有授权）。工作区布局和无感同步自身始终排除。同步完整文件，冲突沿用非 Markdown 双保留。
 - **隐藏文件**通过 `vault.adapter` 读写。根目录点文件也会参与扫描。扫描失败时保留上次快照，阻止用不完整列表推断删除。入站写入只更新目标路径的快照，后续扫描仍会发现其他路径上的并发变更。
 - **范围规则**先检查系统保护和配置白名单。精确路径 `allowPaths` 可覆盖自定义忽略前缀和后缀，不能绕过系统保护、隔离或体积限制。配置迁移的可选 `scope` 块包含这些规则、桌面与移动大小限制及配置同步开关。缺失的字段沿用本机设置。
 

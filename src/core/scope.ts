@@ -8,9 +8,13 @@ export const configGroups = [
   "community-plugins.json",
   "snippets",
   "themes",
+  "plugins",
 ] as const;
 export type ConfigGroup = (typeof configGroups)[number];
 export type PlatformLists<T> = { desktop: T[]; mobile: T[] };
+
+const PLATFORM_DIR = ".platform";
+const PLATFORM_SPLIT_FILES = new Set(["community-plugins.json"]);
 
 export function validPluginId(id: string) {
   if (
@@ -132,8 +136,10 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       .replace(/^\/+|\/+$/g, "")
       .normalize("NFC")
       .toLowerCase() || ".obsidian";
+  const configDirParts = configDir.split("/");
   const selection = configSelection(settings);
   const platform = settings.mobile ? "mobile" : "desktop";
+  const syncConfig = settings.syncObsidianConfig !== false;
   const groups = new Set<string>(selection.configGroups[platform]);
   const plugins = new Set(selection.pluginIds[platform]);
   const prefixes = normalizeIgnoreList(
@@ -169,6 +175,52 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       return "";
     }
   }
+  function isPlatformSplitRel(relFold: string[]) {
+    if (!relFold.length) return false;
+    return (
+      (relFold.length === 1 && PLATFORM_SPLIT_FILES.has(relFold[0])) ||
+      relFold[0] === "plugins"
+    );
+  }
+  function splitConfig(input: string) {
+    try {
+      const normalized = normalizeSyncPath(input);
+      const origParts = normalized.path.split("/");
+      const foldParts = normalized.foldPath.split("/");
+      if (
+        foldParts.length <= configDirParts.length ||
+        !configDirParts.every((part, idx) => foldParts[idx] === part)
+      )
+        return null;
+      return {
+        path: normalized.path,
+        localPrefix: origParts.slice(0, configDirParts.length).join("/"),
+        relOrig: origParts.slice(configDirParts.length),
+        relFold: foldParts.slice(configDirParts.length),
+      };
+    } catch {
+      return null;
+    }
+  }
+  function toSyncPath(input: string) {
+    const info = splitConfig(input);
+    if (!info) return input;
+    if (isPlatformSplitRel(info.relFold))
+      return `${info.localPrefix}/${PLATFORM_DIR}/${platform}/${info.relOrig.join("/")}`;
+    return info.path;
+  }
+  function toLocalPath(input: string) {
+    const info = splitConfig(input);
+    if (!info) return input;
+    if (
+      info.relFold[0] === PLATFORM_DIR &&
+      info.relFold[1] === platform &&
+      info.relFold.length >= 3 &&
+      isPlatformSplitRel(info.relFold.slice(2))
+    )
+      return `${info.localPrefix}/${info.relOrig.slice(2).join("/")}`;
+    return info.path;
+  }
   function ignored(input: string, protectedOnly = false) {
     const foldPath = fold(input);
     if (!foldPath) return true;
@@ -194,16 +246,34 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       const rel = foldPath.slice(configDir.length + 1);
       if (!rel) return true;
       if (!rel.includes("/") && /^workspace.*\.json$/.test(rel)) return true;
-      if (!settings.syncObsidianConfig) return true;
-      const allowed =
-        (!rel.includes("/") && rel.endsWith(".json") && groups.has(rel)) ||
-        (groups.has("snippets") && rel.startsWith("snippets/")) ||
-        (groups.has("themes") && rel.startsWith("themes/")) ||
-        (segments.length === 4 &&
-          segments[1] === "plugins" &&
-          plugins.has(segments[2]) &&
-          segments[3] === "data.json");
-      if (!allowed) return true;
+      const relParts = rel.split("/");
+      // 1. Platform-split entries live under .platform/<desktop|mobile>/ so both platforms keep independent lists and plugin trees.
+      if (relParts[0] === PLATFORM_DIR) {
+        if (relParts.length < 3 || relParts[1] !== platform) return true;
+        if (!syncConfig) return true;
+        const inner = relParts.slice(2);
+        if (inner.length === 1 && PLATFORM_SPLIT_FILES.has(inner[0])) {
+          if (!groups.has(inner[0])) return true;
+        } else if (inner[0] === "plugins") {
+          if (inner.length < 3 || !validPluginId(inner[1])) return true;
+          if (inner.slice(2).some((s) => s.startsWith("."))) return true;
+          const allowed = groups.has("plugins")
+            ? true
+            : inner.length === 3 &&
+              plugins.has(inner[1]) &&
+              inner[2] === "data.json";
+          if (!allowed) return true;
+        } else return true;
+      } else {
+        // 2. Unsplit legacy community-plugins.json and plugins/ paths stay ignored so desktop and mobile never overwrite each other.
+        if (isPlatformSplitRel(relParts)) return true;
+        if (!syncConfig) return true;
+        const allowed =
+          (!rel.includes("/") && rel.endsWith(".json") && groups.has(rel)) ||
+          (groups.has("snippets") && rel.startsWith("snippets/")) ||
+          (groups.has("themes") && rel.startsWith("themes/"));
+        if (!allowed) return true;
+      }
     }
     if (protectedOnly || allowedPaths.has(foldPath)) return false;
     if (
@@ -243,10 +313,21 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
   }
   return {
     ignored: (path: string) => ignored(path),
+    toSyncPath,
+    toLocalPath,
     mayDescend(dir: string) {
-      const path = fold(dir);
-      if (settings.syncObsidianConfig && path === `${configDir}/plugins`)
-        return plugins.size > 0;
+      const syncDir = toSyncPath(dir);
+      const path = fold(syncDir);
+      const pluginRoot = `${configDir}/${PLATFORM_DIR}/${platform}/plugins`;
+      if (path === pluginRoot)
+        return syncConfig && (groups.has("plugins") || plugins.size > 0);
+      if (path.startsWith(`${pluginRoot}/`)) {
+        const inner = path.slice(pluginRoot.length + 1).split("/");
+        if (!validPluginId(inner[0])) return false;
+        if (inner.slice(1).some((s) => s.startsWith("."))) return false;
+        if (groups.has("plugins")) return syncConfig;
+        return syncConfig && inner.length === 1 && plugins.has(inner[0]);
+      }
       return !ignored(`${path}/data.json`, true);
     },
     protectedPath: (path: string) => ignored(path, true),

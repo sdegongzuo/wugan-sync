@@ -35,7 +35,7 @@ Passphrase changes use a conditional write (`If-Match` on the current `vault.jso
 
 ## Privacy and vault access
 
-Wugan Sync enumerates vault paths through Obsidian's Vault API and uses the storage adapter for hidden files. Root-level dotfiles can sync. Add sensitive paths such as `.env` to the ignore list before connecting. Syncing selected Obsidian settings is opt-in, and per-plugin `data.json` files sync only when you enable each plugin individually—those files may contain API keys or tokens, so review them first. File contents, filenames, and directory paths are encrypted locally before upload and are sent only to the storage endpoint you configure. The storage service can still observe object sizes, counts, upload times, and device IDs and sequence numbers in heads/metadata envelopes. The plugin does not collect telemetry.
+Wugan Sync enumerates vault paths through Obsidian's Vault API and uses the storage adapter for hidden files. Root-level dotfiles can sync. Add sensitive paths such as `.env` to the ignore list before connecting. Syncing Obsidian configuration and plugins is enabled by default for new setups (existing configs that explicitly disabled it keep their setting): shared settings (`app.json`, `appearance.json`, `hotkeys.json`, `core-plugins.json`, `snippets/`, `themes/`) sync across platforms, while `community-plugins.json` and `plugins/` (including plugin code and `data.json`, excluding `wugan-sync`, `workspace*.json`, and dot-prefixed entries inside plugin folders) are automatically isolated per platform under `<configDir>/.platform/<desktop|mobile>/...`. Turning off the `plugins` group switches back to per-plugin `data.json` opt-in. Note that synced plugin `data.json` files may contain API keys, tokens, or local paths, and Obsidian may need a restart to load updated plugins; disable config/plugin sync or exclude specific plugin paths if you prefer not to sync them. File contents, filenames, and directory paths are encrypted locally before upload and are sent only to the storage endpoint you configure. The storage service can still observe object sizes, counts, upload times, and device IDs and sequence numbers in heads/metadata envelopes. The plugin does not collect telemetry.
 
 End-to-end encryption protects data in transit and in cloud storage, not data from other plugins running inside the same unlocked Obsidian instance. Changing the sync password re-wraps the vault master key without revoking devices that have already unlocked and derived subkeys.
 
@@ -73,9 +73,9 @@ pnpm check            # Biome check
 
 - **迁移到新设备**　在「配置迁移」中加密导出，导入后输入同步口令。导出包含云存储凭据和同步范围规则，不包含同步口令或本机密钥。旧配置缺少的范围字段沿用本机设置。
 - **排查未同步文件**　打开「无感同步状态 → 未同步 / 已跳过」查看原因。自定义忽略规则可选「仅放行此文件」，体积上限和系统保护仍生效。文件右键菜单还可查看云端历史、加入同步忽略或优先同步。
-- **控制隐藏文件**　根目录点文件可能参与同步，连接前请把 `.env` 等敏感文件加入忽略列表。默认跳过 `.obsidian`。
-- **同步 Obsidian 配置**　在两台设备分别打开「同步范围 → 白名单同步 .obsidian 配置」，点「选择同步配置」，按桌面端或移动端选择基础设置和社区插件，点「应用选择」后保存范围设置。旧版已开启的七项保持不变。迁移配置会携带两端的基础选项，社区插件的授权仅保存在本机。
-- **社区插件**　需自行安装。仅同步勾选插件的完整 `data.json`，不传插件代码、缓存、工作区布局和无感同步自身。风险提示根据插件 ID 判断，不能识别或过滤所有密钥。勾选前请检查文件，接收后可能需要重启 Obsidian。取消勾选不会清除云端历史。
+- **控制隐藏文件**　根目录点文件可能参与同步，连接前请把 `.env` 等敏感文件加入忽略列表。`.obsidian` 工作区布局（`workspace*.json`）与无感同步自身始终排除。
+- **同步 Obsidian 配置与插件**　新配置默认开启「同步范围 → 同步 .obsidian 配置与插件」（已显式关闭的老配置保留原值）。基础配置（`app.json`、`appearance.json`、`hotkeys.json`、`core-plugins.json`、`snippets/`、`themes/`）在桌面与移动之间共用；`community-plugins.json` 与 `plugins/`（含插件本体与 `data.json`）自动映射到 `<configDir>/.platform/<desktop|mobile>/...` 按端隔离，两边均使用默认 `.obsidian` 时也互不覆盖。可点「选择同步配置」分别调整桌面与移动端分组；迁移配置携带两端基础选项，逐插件授权仅保存在本机。
+- **社区插件**　开启 `plugins` 分组时会同步其他插件的文件与完整 `data.json`（跳过 `wugan-sync` 及插件目录内点开头文件/子目录）。关闭该分组后，可按插件单独勾选 `data.json`。`data.json` 可能包含密钥、令牌或本地路径，风险提示仅根据插件 ID 判断，不能识别或过滤所有密钥；接收插件更新后可能需要重启 Obsidian。移动端默认文本体积上限（512 KB）同样适用于 `.js`/`.css`/`.json`，体积较大的插件如需在移动端同步可调高该上限。
 - **处理批量变更**　已跟踪文件的修改和删除合计达到 20 个，或至少 5 个且超过已跟踪文件的 20%，会弹出清单。选择「从云端恢复」会丢弃清单中的本地修改，按本机上次同步的版本恢复。关闭弹窗会暂停本次会话的自动同步，点击「立即同步」可重新确认。云端批量删除默认也需确认，关闭该开关后仅提醒。
 - **云端存储分析与清理预览（仅桌面）**　运行「云端存储分析与手动清理（先预览）」查看空间占用、最大文件与候选清理清单。当前版本严格只读，不删除任何远端对象。
 - **阿里云 OSS**　Head 写入 `wugan/heads-log/` 分代 AppendObject 日志，改密追加 `wugan/vault-meta.ndjson`；旧仓库升级后自动迁移并保留历史数据。桶版本控制开启或暂停时仅允许只读解锁，无法核实时新建仓库会被拒绝，已有仓库解锁时需明确确认风险。真实云端清理仅提供只读预览。

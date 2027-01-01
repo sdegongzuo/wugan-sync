@@ -12,9 +12,10 @@ const labels: Record<ConfigGroup, string> = {
   "appearance.json": "外观",
   "hotkeys.json": "快捷键",
   "core-plugins.json": "核心插件启用列表",
-  "community-plugins.json": "社区插件启用列表",
+  "community-plugins.json": "社区插件启用列表（按端隔离）",
   snippets: "CSS 片段",
   themes: "主题文件",
+  plugins: "社区插件本体与配置（按端隔离）",
 };
 type Selection = ReturnType<typeof configSelection>;
 type Target = keyof Selection["pluginIds"];
@@ -95,9 +96,9 @@ export class ConfigSelectionModal extends Modal {
           })
         );
     }
-    el.createEl("h3", { text: "社区插件配置" });
+    el.createEl("h3", { text: "社区插件单独授权（关闭全量插件同步时生效）" });
     el.createEl("p", {
-      text: "仅同步所选插件的完整 data.json，可能包含密钥、令牌或本地路径。请先检查内容，只勾选信任的插件。插件本体需另行安装，接收后可能需要重启 Obsidian。",
+      text: "开启上方“社区插件本体与配置”时会按桌面/移动分别同步其他插件的全部文件与 data.json（仍排除无感同步自身）。关闭该项后，仅同步下方勾选插件的 data.json。data.json 可能包含密钥、令牌或本地路径，请注意风险；接收插件更新后可能需要重启 Obsidian。",
     });
     if (this.status) el.createEl("p", { text: this.status });
     const ids = [

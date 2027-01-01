@@ -212,14 +212,21 @@ export class VaultAdapter implements Disk {
       return this.scope.exceedsDesktopLimit(size);
     return this.scope.exceedsLimit(size, path);
   }
+  private toSyncPath(path: string) {
+    return this.scope ? this.scope.toSyncPath(path) : path;
+  }
+  private toLocalPath(path: string) {
+    return this.scope ? this.scope.toLocalPath(path) : path;
+  }
   async size(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
       return null;
-    if (this.concealed(path)) {
-      const stat = await this.hiddenStat(path);
+    const local = this.toLocalPath(path);
+    if (this.concealed(local)) {
+      const stat = await this.hiddenStat(local);
       return stat?.type === "file" ? stat.size : null;
     }
-    const file = this.file(path);
+    const file = this.file(local);
     return file ? file.stat.size : null;
   }
   private mayDescend(dir: string) {
@@ -331,19 +338,22 @@ export class VaultAdapter implements Disk {
         this.hiddenTrusted = true;
         if (!previous || !notify) return;
         for (const [path, stat] of next) {
-          if (!this.insideIsolation(path) && this.ignored(path)) continue;
+          const syncPath = this.toSyncPath(path);
+          if (!this.insideIsolation(path) && this.ignored(syncPath)) continue;
           const old = previous.get(path);
-          if (!old) notify(path, true, undefined, stat.size);
+          if (!old) notify(syncPath, true, undefined, stat.size);
           else if (old.mtimeMs !== stat.mtimeMs || old.size !== stat.size)
-            notify(path, false, undefined, stat.size);
+            notify(syncPath, false, undefined, stat.size);
         }
-        for (const path of previous.keys())
+        for (const path of previous.keys()) {
+          const syncPath = this.toSyncPath(path);
           if (
             !next.has(path) &&
             !this.isolations.has(path) &&
-            !this.ignored(path)
+            !this.ignored(syncPath)
           )
-            notify(path, true);
+            notify(syncPath, true);
+        }
       } catch (err) {
         this.hiddenTrusted = false;
         throw err;
@@ -468,13 +478,15 @@ export class VaultAdapter implements Disk {
         mtimeMs: f.stat.mtime,
         size: f.stat.size,
       }));
-    for (const [path, stat] of this.hiddenSnapshot ?? [])
-      if (!this.ignored(path)) listed.push({ path, ...stat });
+    for (const [path, stat] of this.hiddenSnapshot ?? []) {
+      const syncPath = this.toSyncPath(path);
+      if (!this.ignored(syncPath)) listed.push({ path: syncPath, ...stat });
+    }
     return listed;
   }
   hiddenFiles() {
     return [...(this.hiddenSnapshot ?? [])].map(([path, stat]) => ({
-      path,
+      path: this.toSyncPath(path),
       size: stat.size,
     }));
   }
@@ -576,27 +588,31 @@ export class VaultAdapter implements Disk {
     if (atTarget && !("stat" in atTarget))
       await this.isolateLocal(target, atTarget);
   }
-  async read(path: string) {
-    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
-      throw new Error("Protected local path");
-    if (this.concealed(path)) {
-      const before = await this.hiddenStat(path);
+  private async readLocal(localPath: string) {
+    if (this.concealed(localPath)) {
+      const before = await this.hiddenStat(localPath);
       if (before?.type !== "file") return null;
       const data = new Uint8Array(
-        await this.app.vault.adapter.readBinary(path)
+        await this.app.vault.adapter.readBinary(localPath)
       );
-      const after = await this.hiddenStat(path);
+      const after = await this.hiddenStat(localPath);
       if (!after || after.mtime !== before.mtime || after.size !== before.size)
         throw new Error("Local file changed");
       return { data, mtimeMs: before.mtime };
     }
-    const file = this.file(path);
+    const f = this.app.vault.getAbstractFileByPath(localPath);
+    const file = f && "stat" in f ? (f as TFile) : null;
     if (!file) return null;
     const mtimeMs = file.stat.mtime;
     const data = new Uint8Array(await this.app.vault.readBinary(file));
-    if (file.stat.mtime !== mtimeMs || file.path.normalize("NFC") !== path)
+    if (file.stat.mtime !== mtimeMs || file.path.normalize("NFC") !== localPath)
       throw new Error("Local file changed");
     return { data, mtimeMs };
+  }
+  async read(path: string) {
+    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+      throw new Error("Protected local path");
+    return this.readLocal(this.toLocalPath(path));
   }
   private async folders(path: string) {
     const parts = path.split("/");
@@ -700,7 +716,7 @@ export class VaultAdapter implements Disk {
       await this.prepareTarget(target);
       await this.folders(target);
     }
-    const current = await this.read(path);
+    const current = await this.readLocal(path);
     const digest = current ? await sha256(current.data) : null;
     guard?.();
     if (expected !== undefined && expected !== digest)
@@ -760,49 +776,60 @@ export class VaultAdapter implements Disk {
   async exists(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
       return false;
-    if (this.concealed(path))
-      return (await this.hiddenStat(path))?.type === "file";
-    return !!this.file(path);
+    const local = this.toLocalPath(path);
+    if (this.concealed(local))
+      return (await this.hiddenStat(local))?.type === "file";
+    return !!this.file(local);
   }
   async evictLocal(path: string, expectedSha256: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
       throw new Error("Protected local path");
-    if (this.concealed(path)) {
-      const current = await this.read(path);
+    const local = this.toLocalPath(path);
+    if (this.concealed(local)) {
+      const current = await this.readLocal(local);
       if (!current) return false;
       if ((await sha256(current.data)) !== expectedSha256)
         throw new Error("Local file changed");
-      await this.app.vault.adapter.remove(path);
-      await this.refreshHiddenSnapshotEntry(path);
+      await this.app.vault.adapter.remove(local);
+      await this.refreshHiddenSnapshotEntry(local);
       return true;
     }
-    const file = this.file(path);
+    const file = this.file(local);
     if (!file) return false;
-    const current = await this.read(path);
+    const current = await this.readLocal(local);
     if (!current) return false;
     if ((await sha256(current.data)) !== expectedSha256)
       throw new Error("Local file changed");
     // 2. Permanent local delete for explicit eviction frees mobile storage immediately without leaving a copy in .trash.
     await this.app.vault.delete(file, true);
-    await this.pruneEmptyParents(path);
+    await this.pruneEmptyParents(local);
     return true;
   }
   async apply(op: Op, content?: Bytes, expected?: string | null) {
     const { vault, workspace } = this.app;
     const path = op.kind === "rename" ? op.from : op.path;
     const target = op.kind === "rename" ? op.to : path;
+    const localPath = this.toLocalPath(path);
+    const localTarget = this.toLocalPath(target);
     const guard = () => {
       const active = (workspace.getActiveFile()?.path ?? "").normalize("NFC");
-      this.guard.check([path, target].includes(active));
+      this.guard.check([localPath, localTarget].includes(active));
     };
     guard();
     if (this.ignored(target) || (op.kind === "rename" && this.ignored(path)))
       throw new Error("Protected local path");
     if (
-      this.concealed(target) ||
-      (op.kind === "rename" && this.concealed(path))
+      this.concealed(localTarget) ||
+      (op.kind === "rename" && this.concealed(localPath))
     ) {
-      await this.applyHidden(op, path, target, content, expected, guard);
+      await this.applyHidden(
+        op,
+        localPath,
+        localTarget,
+        content,
+        expected,
+        guard
+      );
       return;
     }
     if (op.kind !== "delete") {
