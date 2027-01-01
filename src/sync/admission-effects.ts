@@ -1,3 +1,4 @@
+import { absenceReason } from "../core/attachments";
 import type {
   Commit,
   ConflictEntry,
@@ -5,6 +6,7 @@ import type {
   Op,
 } from "../core/schema";
 import { type Seen, versionCovered } from "../core/vector";
+import { sha256 } from "../crypto/bytes";
 import type { AdmissionState } from "./admission";
 import { applyCommit } from "./apply";
 import { conflictId } from "./conflicts";
@@ -24,7 +26,7 @@ export async function planSurvivors(
   admissionState: AdmissionState,
   signal?: AbortSignal
 ) {
-  const candidates = new Map<string, Commit>();
+  const destructive = new Set<string>();
   const touched = new Map<string, Commit>();
   const cursor = { ...seen };
   const tracked = new Set(
@@ -41,10 +43,9 @@ export async function planSurvivors(
       for (const path of paths(op))
         if (concurrent || touched.has(path) || tracked.has(path))
           touched.set(path, c);
-    if (!concurrent) continue;
     for (const op of c.ops)
       if (op.kind !== "put")
-        candidates.set(op.kind === "rename" ? op.from : op.path, c);
+        destructive.add(op.kind === "rename" ? op.from : op.path);
   }
   const restorations = new Map<Commit, EpochTreeFile[]>();
   const conflicts = new Map<Commit, VersionGroup[]>();
@@ -67,10 +68,18 @@ export async function planSurvivors(
     conflicts.set(c, groups);
   }
   const protectedSources = new Set<string>();
-  for (const [path, c] of candidates) {
+  const planned = new Set<string>();
+  for (const [path, c] of touched) {
     const winner = tree.files.get(path);
+    if (!winner) continue;
+    const live = tree.livePuts.get(path);
     if (
-      !winner ||
+      (live?.length === 1 && !tree.unresolvedConcurrentPaths.includes(path)) ||
+      (live?.length && destructive.has(path))
+    ) {
+      planned.add(path);
+    } else if (
+      !destructive.has(path) ||
       (seen[winner.lastCommit.deviceId] ?? 0) < winner.lastCommit.seq
     )
       continue;
@@ -83,6 +92,7 @@ export async function planSurvivors(
     for (const [commit, ops] of folded) {
       const next: Op[] = [];
       for (const op of ops) {
+        if (op.kind === "put" && planned.has(op.path)) continue;
         if (op.kind === "delete" && protectedSources.has(op.path)) continue;
         if (op.kind === "rename" && protectedSources.has(op.from)) {
           const blob = op.baseBlob ?? state.files.get(op.from)?.blob;
@@ -110,50 +120,52 @@ export async function applySurvivors(
 ) {
   const { state } = engine;
   const scope = {
+    exact: true,
     skipped: applied.scopeSkipped ?? (await state.getScopeSkipped()),
     attachments: applied.attachmentState ?? (await state.getAttachmentState()),
   };
   for (const row of rows) {
     const { path, blob, mtimeMs, lastCommit } = row;
     const prior = state.files.get(path);
-    if (!sameLogicalRow(prior, row)) {
-      if (held.has(path)) applied.files.push(row);
-      else {
-        const part = await applyCommit(
-          engine,
-          {
-            formatVersion: 1,
-            vaultId: engine.session.vaultId,
-            deviceId: lastCommit.deviceId,
-            seq: lastCommit.seq,
-            createdAtMs: lastCommit.createdAtMs ?? mtimeMs,
-            seen: {},
-            ops: [
-              {
-                kind: "put",
-                path,
-                blob,
-                mtimeMs,
-                ...(prior ? { baseBlob: prior.blob } : {}),
-              },
-            ],
-          },
-          signal,
-          undefined,
-          scope
-        );
-        if (part.scopeSkipped)
-          applied.scopeSkipped = scope.skipped = part.scopeSkipped;
-        if (part.attachmentState)
-          applied.attachmentState = scope.attachments = part.attachmentState;
-        applied.files.push(...part.files);
-        applied.pending.push(...part.pending);
-        applied.changes.push(...part.changes);
-        applied.conflicts.push(...part.conflicts);
-        applied.removeConflicts.push(...part.removeConflicts);
-        applied.merged.push(...part.merged);
-      }
+    if (held.has(path)) {
+      if (!sameLogicalRow(prior, row)) applied.files.push(row);
+      continue;
     }
+    const part = await applyCommit(
+      engine,
+      {
+        formatVersion: 1,
+        vaultId: engine.session.vaultId,
+        deviceId: lastCommit.deviceId,
+        seq: lastCommit.seq,
+        createdAtMs: lastCommit.createdAtMs ?? mtimeMs,
+        seen: {},
+        ops: [
+          {
+            kind: "put",
+            path,
+            blob,
+            mtimeMs,
+            ...(prior ? { baseBlob: prior.blob } : {}),
+          },
+        ],
+      },
+      signal,
+      undefined,
+      scope
+    );
+    if (part.scopeSkipped)
+      applied.scopeSkipped = scope.skipped = part.scopeSkipped;
+    if (part.attachmentState)
+      applied.attachmentState = scope.attachments = part.attachmentState;
+    if (part.conflicts.some((x) => x.path === path && x.mode === "local-held"))
+      applied.files.push(row);
+    else applied.files.push(...part.files);
+    applied.pending.push(...part.pending);
+    applied.changes.push(...part.changes);
+    applied.conflicts.push(...part.conflicts);
+    applied.removeConflicts.push(...part.removeConflicts);
+    applied.merged.push(...part.merged);
   }
 }
 
@@ -172,6 +184,10 @@ export async function reconcileLiveVersions(
     plainSha256: row.blob.plainSha256,
   });
   const pending = await engine.state.getResolution();
+  const skipped =
+    applied.scopeSkipped ?? (await engine.state.getScopeSkipped());
+  const attachments =
+    applied.attachmentState ?? (await engine.state.getAttachmentState());
   for (const { path, versions: group } of groups) {
     if (
       pending?.path === path ||
@@ -179,6 +195,50 @@ export async function reconcileLiveVersions(
       applied.conflicts.some((x) => x.path === path && x.mode === "local-held")
     )
       continue;
+    if (group.length === 1) {
+      const winner = group[0];
+      const current =
+        applied.files.find((f) => f.path === path) ??
+        engine.state.files.get(path);
+      if (
+        !sameLogicalRow(current, winner) ||
+        applied.removeFiles.includes(path)
+      )
+        throw Error("认证存活版本未安装，拒绝推进同步进度");
+      const disk = engine.disk;
+      const reason = absenceReason(
+        winner.blob,
+        skipped[path],
+        attachments.entries[path],
+        !!disk.ignored?.(path),
+        !!disk.exceedsLimit?.(winner.blob.plainSize, path)
+      );
+      if (reason !== "ignored") {
+        if (!disk.read) throw Error("无法核对存活版本的本地内容");
+        const actual = await disk.read(path);
+        if (!actual && !reason) throw Error("存活版本缺少物化证明");
+        if (actual) {
+          const digest = await sha256(actual.data);
+          if (digest !== winner.blob.plainSha256) {
+            applied.conflicts.push({
+              id: conflictId(path, winner.lastCommit.deviceId, "edit"),
+              path,
+              kind: "edit",
+              mode: "local-held",
+              current: {
+                deviceId: engine.deviceId,
+                createdAtMs: actual.mtimeMs,
+                plainSha256: digest,
+                plainSize: actual.data.length,
+              },
+              other: version(winner),
+              detectedAtMs: Date.now(),
+            });
+            continue;
+          }
+        }
+      }
+    }
     // 22-1 仅对有明确因果身份的普通版本冲突作集合对账，保留本地保全和人工授权。
     const live = (v: ConflictVersion) =>
       group.some(
@@ -187,13 +247,20 @@ export async function reconcileLiveVersions(
           row.lastCommit.seq === v.seq &&
           row.blob.plainSha256 === v.plainSha256
       );
+    const selected =
+      applied.files.find((f) => f.path === path) ??
+      engine.state.files.get(path);
     const obsolete = (x: ConflictEntry) =>
       x.path === path &&
       x.mode === "converged" &&
       x.kind === "edit" &&
       x.current.seq !== undefined &&
       x.other.seq !== undefined &&
-      (group.length < 2 || !live(x.current) || !live(x.other));
+      (group.length < 2 ||
+        !live(x.current) ||
+        !live(x.other) ||
+        x.current.deviceId !== selected?.lastCommit.deviceId ||
+        x.current.seq !== selected?.lastCommit.seq);
     applied.conflicts = applied.conflicts.filter((x) => !obsolete(x));
     for (const x of engine.state.conflicts.values()) {
       if (
@@ -204,10 +271,9 @@ export async function reconcileLiveVersions(
         applied.removeConflicts.push(x.id);
     }
     if (group.length < 2) continue;
-    const current =
-      applied.files.find((f) => f.path === path) ??
-      engine.state.files.get(path);
-    if (!current || !group.some((v) => sameLogicalRow(v, current))) continue;
+    const current = selected;
+    if (!current || !group.some((v) => sameLogicalRow(v, current)))
+      throw Error("本地行未匹配存活版本，拒绝推进同步进度");
     for (const other of group) {
       if (sameLogicalRow(other, current)) continue;
       const id = conflictId(path, other.lastCommit.deviceId, "edit");

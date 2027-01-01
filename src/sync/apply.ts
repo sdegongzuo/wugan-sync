@@ -66,6 +66,7 @@ export async function applyCommit(
   signal?: AbortSignal,
   progress?: PullProgressTracker,
   scope?: {
+    exact?: boolean;
     skipped: Awaited<ReturnType<SyncEngine["state"]["getScopeSkipped"]>>;
     attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
   }
@@ -792,6 +793,7 @@ export async function applyCommit(
           : { deviceId: engine.deviceId, createdAtMs: actual.mtimeMs };
         let merged: string | undefined;
         if (
+          !scope?.exact &&
           path.toLowerCase().endsWith(".md") &&
           (!op.baseBlob || op.baseBlob.kind === "single")
         ) {

@@ -801,6 +801,100 @@ describe("第16轮认证裁决", () => {
     expect(await b.st.getResolution()).toBeUndefined();
     expect(await b.st.outbox()).toEqual([]);
   }, 240000);
+  it.each([true, false])(
+    "第23轮 混合前缀只见 B，迟到 A 与 B 删除同批，aFirst=%s",
+    async (aFirst) => {
+      const { Cycle } = await import("../src/sync/cycle");
+      const { evictAttachment, downloadAttachment } = await import(
+        "../src/sync/attachments"
+      );
+      const v = await setupE1Vault();
+      await pushAt(v, BIN, "base", 10);
+      const cut = await activateCutover(v, "p23");
+      const open = () => openFreshE2Device(v.remote, cut.finalCardJson, "p23");
+      const a = await open(),
+        b = await open(),
+        z = await open(),
+        edited = await open(),
+        raced = await open(),
+        evicted = await open(),
+        normal = await open();
+      for (const [i, dev] of (aFirst ? [a, b] : [b, a]).entries()) {
+        const deviceId = "00000000-0000-4000-8000-00000000000" + (i + 1);
+        await dev.st.commit({ metaPut: { deviceId } });
+        dev.engine.deviceId = deviceId;
+      }
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60000);
+      try {
+        await pushAt(b, BIN, "B", 30);
+      } finally {
+        clock.mockRestore();
+      }
+      for (const dev of [z, edited, evicted, normal, raced])
+        await dev.engine.pull();
+      await evictAttachment(evicted.engine, BIN);
+      edited.disk.files.set(BIN, { data: utf8("unsaved-local"), mtimeMs: 40 });
+      const apply = raced.disk.apply.bind(raced.disk);
+      raced.disk.apply = async (...args) => {
+        await apply(...args);
+        raced.disk.files.set(BIN, { data: utf8("unsaved-local"), mtimeMs: 41 });
+      };
+      await pushAt(a, BIN, "A", 20);
+      b.disk.files.delete(BIN);
+      await b.engine.change({ kind: "delete", path: BIN });
+      const before = await count(z.engine);
+      const commit = z.st.commit.bind(z.st);
+      z.st.commit = async (batch) => {
+        const final =
+          batch.seen?.[b.engine.deviceId] === 2 &&
+          batch.seen?.[a.engine.deviceId] === 1;
+        if (final && aFirst) throw Error("power");
+        await commit(batch);
+        if (final && !aFirst) throw Error("power");
+      };
+      await expect(z.engine.pull()).rejects.toThrow("power");
+      z.st.commit = commit;
+      z.engine = await SyncEngine.open(
+        v.remote,
+        z.st,
+        z.session,
+        z.disk as unknown as Disk,
+        false
+      );
+      for (const dev of [normal, z, evicted, edited, raced]) {
+        await dev.engine.pull();
+        expect(dev.st.files.get(BIN)?.lastCommit.deviceId).toBe(
+          a.engine.deviceId
+        );
+        if (dev === edited || dev === raced)
+          expect([...dev.st.conflicts.values()]).toContainEqual(
+            expect.objectContaining({ path: BIN, mode: "local-held" })
+          );
+        else expect(dev.st.conflicts.size).toBe(0);
+        if (dev === evicted) {
+          expect(dev.disk.files.has(BIN)).toBe(false);
+          expect(
+            (await dev.st.getAttachmentState()).entries[BIN]?.plainSha256
+          ).toBe(await sha256(utf8("A")));
+        } else
+          expect(decode(dev.disk.files.get(BIN)!.data)).toBe(
+            dev === edited || dev === raced ? "unsaved-local" : "A"
+          );
+        await new Cycle(dev.engine, dev.disk).run(new AbortController().signal);
+      }
+      expect(await count(z.engine)).toBe(before);
+      await downloadAttachment(evicted.engine, BIN);
+      expect(decode(evicted.disk.files.get(BIN)!.data)).toBe("A");
+      const fresh = await open();
+      expect(decode(fresh.disk.files.get(BIN)!.data)).toBe("A");
+      const value = decode(z.disk.files.get(BIN)!.data) + "-local";
+      await pushAt(z, BIN, value, 50);
+      await fresh.engine.pull();
+      expect(decode(fresh.disk.files.get(BIN)!.data)).toBe("A-local");
+    },
+    180000
+  );
   it("第22轮 所有并发写入都已被各自删除，无存活冲突", async () => {
     const v = await setupE1Vault();
     await pushAt(v, BIN, "V1", 10);
