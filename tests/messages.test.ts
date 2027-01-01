@@ -91,6 +91,11 @@ test("classifyError maps auth, network and fatal errors", () => {
     new Error("Failed to fetch"),
     new Error("network timeout"),
     new Error("ERR_CONNECTION_REFUSED"),
+    new Error("Request Failed. IOException Stream closed"),
+    new Error("Request Failed. SocketTimeoutException"),
+    new Error("Request Failed. UnknownHostException"),
+    new Error("java.io.EOFException: Unexpected end of stream"),
+    new Error("Broken pipe"),
   ]) {
     const c = classifyError(err);
     expect(c).toMatchObject({
@@ -100,6 +105,9 @@ test("classifyError maps auth, network and fatal errors", () => {
     });
     expect(c.userMessage).toContain("网络");
   }
+  expect(
+    classifyError(new Error("Request Failed. 403 Forbidden")).kind
+  ).not.toBe("offline");
   expect(classifyError(new Error("仓库标识不一致"))).toMatchObject({
     kind: "fatal",
     code: "vault-mismatch",

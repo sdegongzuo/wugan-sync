@@ -128,19 +128,22 @@ export function genesisMacBytes(g: {
   recoveryWrap: RecoveryWrapV2 | null;
   createdAtMs: number;
   createdByDeviceId: string;
+  migratedFromV1?: { v1VaultSha256: string };
 }): Bytes {
-  return utf8(
-    JSON.stringify([
-      "wugan-genesis-v2-mac-v1",
-      g.vaultId,
-      g.updateMode,
-      g.keyVersion,
-      cryptoTuple(g.crypto),
-      recTuple(g.recoveryWrap),
-      g.createdAtMs,
-      g.createdByDeviceId,
-    ])
-  );
+  const fields: unknown[] = [
+    "wugan-genesis-v2-mac-v1",
+    g.vaultId,
+    g.updateMode,
+    g.keyVersion,
+    cryptoTuple(g.crypto),
+    recTuple(g.recoveryWrap),
+    g.createdAtMs,
+    g.createdByDeviceId,
+  ];
+  if (g.migratedFromV1 !== undefined) {
+    fields.push(["migrated-from-v1", g.migratedFromV1.v1VaultSha256]);
+  }
+  return utf8(JSON.stringify(fields));
 }
 
 export type EntryMacFields = {

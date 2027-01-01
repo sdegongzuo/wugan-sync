@@ -38,6 +38,7 @@ import { S3Store, type Transport } from "../remote/s3-store";
 import {
   type BucketVersioning,
   checkAbort,
+  isTransientNetworkMessage,
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
@@ -133,11 +134,14 @@ import {
 import {
   assertNoMixedGenesis,
   changeVaultPasswordV2,
+  commitPreparedV1ToV2Upgrade,
   commitPreparedVaultV2,
   derivePriorSessionForJoin,
   EpochChangedError,
   hasV1Genesis,
   hasV2Genesis,
+  inspectMigratedV1Genesis,
+  prepareV1ToV2UpgradeDraft,
   prepareVaultV2Draft,
   readEffectiveV2,
   recoverPasswordV2 as recoverPasswordV2Vault,
@@ -255,8 +259,11 @@ async function metadata(remote: RemoteStore, signal?: AbortSignal) {
 function isTransientReadFailure(err: unknown): boolean {
   if (err instanceof RemoteError) return true;
   if (!(err instanceof Error) || err instanceof V2LogCorruptError) return false;
-  return /Failed to fetch|fetch failed|NetworkError|Load failed|net::ERR_|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i.test(
-    err.message
+  return (
+    isTransientNetworkMessage(err.message) ||
+    /Failed to fetch|fetch failed|NetworkError|Load failed|net::ERR_|ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i.test(
+      err.message
+    )
   );
 }
 
@@ -297,6 +304,7 @@ export class Controller implements Actions {
   private writeBlockReason?: string;
   private ossPending?: "unknown";
   private loggedWriteBlock?: string;
+  private v1UpgradeNoticed = false;
   private syncingText?: string;
   private currentProgress?: SyncProgress;
   private lastTransferProgress?: SyncProgress;
@@ -704,6 +712,16 @@ export class Controller implements Actions {
       return;
     }
     await this.start(remote, { keys, vaultId, protocolVersion: 1 });
+    if (
+      !this.v1UpgradeNoticed &&
+      (remote.supportsPutIfMatch === true || this.settings.provider === "oss")
+    ) {
+      this.v1UpgradeNoticed = true;
+      new Notice(
+        "当前为经典单口令 v1 仓库，可在设置页点击「升级到 2SKD（v2）」原地无损升级（无需重传数据）",
+        8000
+      );
+    }
   }
   private async start(
     remote: RemoteStore,
@@ -933,6 +951,16 @@ export class Controller implements Actions {
       } else {
         v1HasV2 = await hasV2Genesis(remote, signal);
         if (!v1HasV2) v1Meta = await metadata(remote, signal);
+        else {
+          const info = await inspectMigratedV1Genesis(remote, signal).catch(
+            () => ({ migrated: false as const })
+          );
+          if (info.migrated) {
+            throw new Error(
+              "该仓库已升级到 2SKD（v2），请在设置中重新解锁并输入原口令 + 升级时保存的 Secret Key 接入（无需重传数据）"
+            );
+          }
+        }
       }
       checkAbort(signal);
     } catch (err) {
@@ -2415,10 +2443,7 @@ export class Controller implements Actions {
         const proto = await this.state.getProtocolVersion();
         const v2Exists = await hasV2Genesis(remote, signal);
         const v1Exists = await hasV1Genesis(remote, signal);
-        if (v2Exists && v1Exists)
-          throw new Error(
-            "远端同时存在 v1（vault.json）与 v2（vault-v2.json）创世文件，拒绝混用或降级连接"
-          );
+        if (v2Exists && v1Exists) await assertNoMixedGenesis(remote, signal);
         if ((pin || proto === 2) && !v2Exists)
           throw new Error(
             "本机已钉扎 v2 双秘密仓库，但远端缺少 vault-v2.json，疑似删除或降级回滚，拒绝回退 v1"
@@ -2835,6 +2860,138 @@ export class Controller implements Actions {
       isV2
         ? "2SKD 改密会递增密钥版本并重新生成「口令 + Secret Key」包裹，Recovery Key 保持不变。若 Secret Key 未泄露，单纯旧口令泄露随之失效；但本操作不更换数据主密钥，也不撤销已泄密的 Secret Key、Recovery Key 或已解锁设备（历史日志仍保留旧包裹）。改密超时请勿立即换另一新口令重试。"
         : "改密只更换主密钥的包裹口令，不轮换主密钥，也不撤销知道旧口令者的解密能力（OSS 改密日志会永久保留历史包裹记录）。如需撤销访问请重建仓库。"
+    ).open();
+  };
+  canUpgradeToV2 = () =>
+    !this.disposed &&
+    !this.locked &&
+    this.engine?.session.protocolVersion === 1 &&
+    (this.engine.remote.supportsPutIfMatch === true ||
+      this.settings.provider === "oss");
+  upgradeToV2 = () => {
+    const engine = this.engine;
+    const settings = this.settings;
+    if (!engine || this.locked || this.disposed) {
+      new Notice("请先解锁当前 v1 仓库后再执行升级");
+      return;
+    }
+    if (engine.session.protocolVersion !== 1) {
+      new Notice("当前仓库已经是 2SKD（v2），无需升级");
+      return;
+    }
+    if (this.manual) {
+      new Notice("操作进行中，请稍后再试");
+      return;
+    }
+    const remote = engine.remote;
+    const updateMode =
+      settings.provider === "oss" || remote.supportsAppendObject === true
+        ? "oss-append-log"
+        : "if-match-object";
+    if (
+      updateMode === "if-match-object" &&
+      remote.supportsPutIfMatch !== true
+    ) {
+      new Notice(
+        "当前存储不支持原子条件写（If-Match），无法原地安全升级为 2SKD（v2）",
+        8000
+      );
+      return;
+    }
+    new Prompt(
+      this.plugin.app,
+      "升级老库到 2SKD（v2）",
+      ["当前仓库口令"],
+      async ([password]) => {
+        if (this.manual) throw new Error("操作进行中，请稍后再试");
+        const owner = new AbortController();
+        const upgradeGen = this.lockGeneration;
+        this.manual = owner;
+        let upgraded = false;
+        let paused = false;
+        try {
+          if (settings.provider === "oss") {
+            const versioning =
+              (await remote.bucketVersioning?.(owner.signal)) ?? "unknown";
+            if (versioning !== "disabled")
+              throw new Error(
+                `升级到 2SKD 仓库要求 OSS 桶版本控制明确未开启（disabled），当前为 ${versioning}`
+              );
+          }
+          const { draft, reused } = await prepareV1ToV2UpgradeDraft({
+            remote,
+            state: this.state,
+            password,
+            updateMode,
+            deviceId: await this.state.deviceId(),
+            targetKey: ossTargetKey(settings),
+            signal: owner.signal,
+          });
+          const confirmed = await this.confirmV2RecoveryCard({
+            title: "备份 2SKD 恢复卡后再升级老库",
+            vaultId: draft.vaultId,
+            genesisSha256: await sha256(utf8(draft.genesisJson)),
+            secretKey: draft.secretKeyEncoded,
+            recoveryKey: draft.recoveryKeyEncoded,
+          });
+          checkAbort(owner.signal);
+          if (!confirmed) {
+            if (!reused) await this.state.clearV2InitDraft();
+            throw new Error(
+              reused
+                ? "已取消本次确认，未写入 vault-v2.json（保留原升级草稿与 Secret Key 供重试）"
+                : "已取消升级，未向远端写入任何数据"
+            );
+          }
+          await this.pause();
+          paused = true;
+          checkAbort(owner.signal);
+          let nextSession: VaultSession | undefined;
+          let nextBlock: string | undefined;
+          await this.exclusive(async (signal) => {
+            const out = await commitPreparedV1ToV2Upgrade({
+              remote,
+              state: this.state,
+              password,
+              signal,
+            });
+            upgraded = true;
+            nextSession = out.session;
+            nextBlock =
+              this.writeBlockReason ??
+              v2IfMatchReadOnlyReason(out.effective, remote);
+            await this.state.setKeys(out.session.keys);
+            await this.state.setProtocolVersion(2);
+          }, owner);
+          if (
+            nextSession &&
+            !owner.signal.aborted &&
+            !this.disposed &&
+            this.lockGeneration === upgradeGen
+          ) {
+            this.v1UpgradeNoticed = true;
+            await this.start(remote, nextSession, owner.signal, nextBlock, () =>
+              this.assertEpochOwnerLive(owner, upgradeGen)
+            );
+            this.recordLog({
+              level: "info",
+              summary:
+                "已原地升级为 2SKD（v2）仓库；其他设备请使用原口令 + 新恢复卡 Secret Key 接入",
+            });
+            new Notice(
+              "已成功升级为 2SKD（v2）仓库！其他设备请使用原口令 + 新恢复卡的 Secret Key 解锁接入。",
+              10000
+            );
+            this.renderStatus();
+          }
+        } finally {
+          if (this.manual === owner) this.manual = undefined;
+          if (paused && !upgraded && this.engine === engine && !this.disposed) {
+            await this.restart(engine);
+          }
+        }
+      },
+      "原地升级会保留全部笔记、附件与本地同步状态，无需重传数据，也不删除云端原有对象（vault.json 保留作指纹锚点）。升级后旧版 v1 客户端将无法继续写入，请妥善保存即将生成的恢复卡与 Secret Key。"
     ).open();
   };
   recoverPasswordV2 = () => {

@@ -630,7 +630,7 @@ WebDAV 实现同一 `RemoteStore` 接口。服务地址指向已有的 HTTPS 集
 
 - **2SKD（Two-Secret Key Derivation）是双秘密密钥派生，不是 MFA（多因素身份认证）**：日常解锁需要「同步口令 + Secret Key」两个秘密因子共同参与 KEK 派生。它不替代系统账户认证，也不改变云存储授权模型。
 - **v1 与 v2 完全隔离、同一前缀绝不混用**：v1 老仓库继续使用 `wugan/vault.json` + `wugan/vault-meta.ndjson`（OSS）/ `If-Match` 覆盖（S3/R2），代码路径、18B 信封、HKDF 子密钥（`wugan-content-v1` / `wugan-meta-v1`）与 IndexedDB 五张表全部不变，且 v1 正常运行不产生任何 v2 对象。
-- **新建默认 v2，但不自动迁移旧库**：空目标前缀且未显式选择「经典单口令 v1」时创建 v2；已存在 v1 仓库的前缀绝不因升级自动变成 v2，已绑定 v1 的本机也不因远端出现 v2 对象而自动切换。
+- **新建默认 v2，老库支持显式原地无损升级**：空目标前缀且未显式选择「经典单口令 v1」时创建 v2；已有 v1 仓库升级插件后默认仍按 v1 兼容同步，不会未经用户确认悄悄修改远端。在支持原子条件写的后端（OSS `disabled` 或 S3/R2 `If-Match`），用户可通过设置页「升级老库到 v2（2SKD）」一键生成 Secret Key 与恢复卡，用同一 `vaultId` 与同一 `vaultMasterKey` 原子创建带 `migratedFromV1.v1VaultSha256`（受 `genesisMac` 保护）的 `wugan/vault-v2.json`，保留原 `vault.json` 作指纹锚点且零数据重传；升级后旧 v1 客户端被 `vault-v2.json` 拒绝写入，其他设备以原口令 + 新 Secret Key 无缝切换。
 - **全新无指纹设备只提供首次认证信任（TOFU）**：已钉扎设备能检测创世替换、回滚与同版本分叉；从未见过该仓库的新设备在首次输入口令 + SK 解锁时建立信任并落本地钉扎，恢复卡与确认弹窗展示 `vaultId` 与创世 `genesisSha256`（原始 JSON 字节 SHA-256 hex）供交叉核对。
 
 ### 15.2 远端对象与互斥规则

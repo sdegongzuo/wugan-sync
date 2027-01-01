@@ -63,6 +63,11 @@ export const VaultV2Genesis = v.strictObject({
   genesisMac: base64(32),
   createdAtMs: positiveInt,
   createdByDeviceId: SafeIdV2,
+  migratedFromV1: v.optional(
+    v.strictObject({
+      v1VaultSha256: hashHex,
+    })
+  ),
 });
 export type VaultV2Genesis = v.InferOutput<typeof VaultV2Genesis>;
 

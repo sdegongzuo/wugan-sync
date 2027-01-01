@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { VaultMeta } from "../core/schema";
 import {
   type EpochRecoveryCard,
   EpochRecoveryCard as EpochRecoveryCardSchema,
@@ -16,6 +17,7 @@ import {
   sha256,
   utf8,
 } from "../crypto/bytes";
+import { withVaultMaster } from "../crypto/keys";
 import {
   formatRecoveryKey,
   formatSecretKey,
@@ -67,6 +69,7 @@ import { EPOCH_JOIN_MARKER_META_KEY } from "./epoch-join-guard";
 import { admissionKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import { assertFreezeProof, verifyRootAuthTag } from "./epoch-root";
 import type { VaultSession } from "./vault";
+import { readEffectiveVaultMeta } from "./vault";
 
 export const vaultV2GenesisPath = "wugan/vault-v2.json";
 export const keyWrapV2LogPath = "wugan/key-wrap-v2.ndjson";
@@ -545,14 +548,49 @@ async function projectEffectivePrefix(
   return out;
 }
 
+async function readV1GenesisObject(remote: RemoteStore, signal?: AbortSignal) {
+  const obj = await remote.get(vaultV1GenesisPath, { signal });
+  if (!obj) return null;
+  const bytes = new Uint8Array(obj.body) as Bytes;
+  let meta: VaultMeta;
+  try {
+    meta = parse(VaultMeta, JSON.parse(decode(bytes)));
+  } catch {
+    throw new Error("v1 创世对象 schema 无效");
+  }
+  return { meta, bytes, v1VaultSha256: await sha256(bytes) };
+}
+
+export async function inspectMigratedV1Genesis(
+  remote: RemoteStore,
+  signal?: AbortSignal
+): Promise<{ migrated: boolean; vaultId?: string }> {
+  const g = await readGenesisObject(remote, signal);
+  if (!g?.genesis.migratedFromV1) return { migrated: false };
+  return { migrated: true, vaultId: g.genesis.vaultId };
+}
+
 export async function assertNoMixedGenesis(
   remote: RemoteStore,
   signal?: AbortSignal
 ) {
-  if (await hasV1Genesis(remote, signal))
-    throw new Error(
-      "检测到 v1（vault.json）与 v2（vault-v2.json）创世对象同时存在，已 fail-closed 拒绝连接"
-    );
+  const v1 = await remote.get(vaultV1GenesisPath, { signal });
+  if (!v1) return;
+  const v2 = await readGenesisObject(remote, signal);
+  if (v2?.genesis.migratedFromV1) {
+    const v1Bytes = new Uint8Array(v1.body) as Bytes;
+    const v1Sha = await sha256(v1Bytes);
+    if (v1Sha === v2.genesis.migratedFromV1.v1VaultSha256) {
+      let v1Meta: VaultMeta | undefined;
+      try {
+        v1Meta = parse(VaultMeta, JSON.parse(decode(v1Bytes)));
+      } catch {}
+      if (v1Meta && v1Meta.vaultId === v2.genesis.vaultId) return;
+    }
+  }
+  throw new Error(
+    "检测到 v1（vault.json）与 v2（vault-v2.json）创世对象同时存在，已 fail-closed 拒绝连接"
+  );
 }
 
 async function assertPinCompatible(state: StateStore, st: V2Effective) {
@@ -2446,4 +2484,259 @@ export async function recoverPasswordV2(args: {
     },
   });
   return { session: out.session, effective: out.effective };
+}
+
+export async function prepareV1ToV2UpgradeDraft(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  password: string;
+  deviceId?: string;
+  secretKeyRaw?: Bytes;
+  recoveryKeyRaw?: Bytes | null;
+  iterations?: number;
+  updateMode: "oss-append-log" | "if-match-object";
+  targetKey?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  draft: Parameters<StateStore["setV2InitDraft"]>[0];
+  genesis: VaultV2Genesis;
+  reused: boolean;
+}> {
+  const { remote, state, signal } = args;
+  checkAbort(signal);
+  if (!args.password) throw new Error("请输入当前仓库口令");
+  if (await hasV2Genesis(remote, signal))
+    throw new Error(
+      "远端已存在 v2 创世对象（vault-v2.json），无需升级；请直接使用口令与 Secret Key 解锁"
+    );
+  const v1Base = await readV1GenesisObject(remote, signal);
+  if (!v1Base) throw new Error("远端不存在 v1 仓库创世对象（vault.json）");
+  const effectiveV1 = await readEffectiveVaultMeta(remote, signal);
+  if (effectiveV1.meta.vaultId !== v1Base.meta.vaultId)
+    throw new Error("v1 仓库元数据 vaultId 与创世不一致，拒绝升级");
+  const boundVaultId = await state.getVaultId();
+  if (boundVaultId && boundVaultId !== v1Base.meta.vaultId)
+    throw new Error("本机绑定仓库与远端 v1 仓库不一致，拒绝升级");
+  const existingPin = await state.getV2VaultPin();
+  if (existingPin)
+    throw new Error("本机已存在 2SKD 钉扎状态，拒绝重复升级 v1 创世");
+
+  const existingDraft = await state.getV2InitDraft();
+  if (existingDraft) {
+    if (
+      existingDraft.targetKey &&
+      args.targetKey &&
+      existingDraft.targetKey !== args.targetKey
+    )
+      throw new Error(
+        "存在绑定其他远端目标的未确认 2SKD 创世草稿，已保留原草稿不覆盖；请先切回原目标确认"
+      );
+    const existingGenesis = parse(
+      VaultV2Genesis,
+      JSON.parse(existingDraft.genesisJson)
+    );
+    if (
+      !existingGenesis.migratedFromV1 ||
+      existingGenesis.vaultId !== v1Base.meta.vaultId ||
+      existingGenesis.migratedFromV1.v1VaultSha256 !== v1Base.v1VaultSha256
+    )
+      throw new Error(
+        "存在其他仓库或非升级用途的未确认 2SKD 创世草稿，已拒绝覆盖"
+      );
+    if (existingGenesis.updateMode !== args.updateMode)
+      throw new Error(
+        "存在更新模式不同的未确认 2SKD 升级草稿，已拒绝覆盖原 Secret Key"
+      );
+    try {
+      const existingSk = await parseSecretKey(existingDraft.secretKeyEncoded);
+      await withUnlockedMasterV2(
+        {
+          password: args.password,
+          secretKeyRaw: existingSk.raw,
+          crypto: existingGenesis.crypto,
+          vaultId: existingGenesis.vaultId,
+          keyVersion: 1,
+        },
+        async (_m, keys) => {
+          await verifyKeyCheckValue(
+            keys.metaKey,
+            existingGenesis.vaultId,
+            existingGenesis.crypto.keyCheck
+          );
+        }
+      );
+    } catch {
+      throw new Error(
+        "存在未确认的升级草稿且口令与草稿不符，已拒绝覆盖重抽 Secret Key；请使用原口令重试"
+      );
+    }
+    return { draft: existingDraft, genesis: existingGenesis, reused: true };
+  }
+
+  const skRaw = args.secretKeyRaw ?? random(16);
+  const skEncoded = await formatSecretKey(skRaw);
+  const recoveryRaw =
+    args.recoveryKeyRaw === undefined ? random(32) : args.recoveryKeyRaw;
+  const recoveryEncoded = recoveryRaw
+    ? await formatRecoveryKey(recoveryRaw)
+    : null;
+
+  return withVaultMaster(effectiveV1.meta, args.password, async (master) => {
+    const vaultId = v1Base.meta.vaultId;
+    const cryptoWrap = await buildKeyWrapV2({
+      password: args.password,
+      secretKeyRaw: skRaw,
+      master,
+      vaultId,
+      keyVersion: 1,
+      ...(args.iterations !== undefined ? { iterations: args.iterations } : {}),
+    });
+    const recoveryWrap = recoveryRaw
+      ? await buildRecoveryWrapV2({
+          recoveryKeyRaw: recoveryRaw,
+          master,
+          vaultId,
+          recoveryVersion: 1,
+        })
+      : null;
+    const authKey = await deriveV2AuthKey(master);
+    const base = {
+      formatVersion: 2 as const,
+      updateMode: args.updateMode,
+      vaultId,
+      keyVersion: 1 as const,
+      crypto: cryptoWrap,
+      recoveryWrap,
+      createdAtMs: Date.now(),
+      createdByDeviceId: args.deviceId ?? randomUUID(),
+      migratedFromV1: { v1VaultSha256: v1Base.v1VaultSha256 },
+    };
+    const genesisMac = await computeGenesisMac(authKey, base);
+    const genesis = parse(VaultV2Genesis, { ...base, genesisMac });
+    const genesisJson = JSON.stringify(genesis);
+    const draft = {
+      vaultId,
+      genesisJson,
+      secretKeyEncoded: skEncoded,
+      recoveryKeyEncoded: recoveryEncoded,
+      ...(args.targetKey !== undefined ? { targetKey: args.targetKey } : {}),
+    };
+    await state.setV2InitDraft(draft);
+    return { draft, genesis, reused: false };
+  });
+}
+
+export async function commitPreparedV1ToV2Upgrade(args: {
+  remote: RemoteStore;
+  state: StateStore;
+  password: string;
+  signal?: AbortSignal;
+}): Promise<V2UnlockResult> {
+  const { remote, state, signal } = args;
+  checkAbort(signal);
+  const draft = await state.getV2InitDraft();
+  if (!draft) throw new Error("缺少待提交的 v1→v2 升级草稿，请重新发起升级");
+  const genesis = parse(VaultV2Genesis, JSON.parse(draft.genesisJson));
+  if (!genesis.migratedFromV1)
+    throw new Error("当前草稿不是 v1→v2 升级草稿，已拒绝提交");
+  const updateMode = genesis.updateMode;
+  if (updateMode === "oss-append-log") {
+    if (
+      remote.supportsAppendObject !== true ||
+      typeof remote.appendObject !== "function"
+    )
+      throw new Error(
+        "当前存储适配器不支持 OSS 追加模式，无法升级为该 v2 仓库"
+      );
+  } else if (
+    remote.supportsPutIfMatch !== true ||
+    remote.supportsAppendObject === true
+  ) {
+    throw new Error(
+      "当前存储不支持原子条件写（If-Match），无法原地安全升级为 2SKD 仓库"
+    );
+  }
+  if (remote.supportsAppendObject === true && updateMode !== "oss-append-log")
+    throw new Error("OSS 后端必须使用 oss-append-log 模式升级为 v2 仓库");
+
+  const rawGenesis = utf8(draft.genesisJson) as Bytes;
+  const expectedGenesisSha = await sha256(rawGenesis);
+  const existing = await readGenesisObject(remote, signal);
+  if (existing) {
+    if (existing.genesisSha256 !== expectedGenesisSha) {
+      await state.clearV2InitDraft();
+      throw new Error(
+        "并发升级冲突：远端已由其他设备升级为 v2，请使用该设备保存的 Secret Key 重新解锁"
+      );
+    }
+    return finishCommittedGenesis(
+      remote,
+      state,
+      draft,
+      genesis,
+      args.password,
+      signal
+    );
+  }
+
+  const v1Base = await readV1GenesisObject(remote, signal);
+  if (
+    !v1Base ||
+    v1Base.meta.vaultId !== genesis.vaultId ||
+    v1Base.v1VaultSha256 !== genesis.migratedFromV1.v1VaultSha256
+  )
+    throw new Error(
+      "远端 v1 vault.json 在升级确认期间已变更或缺失，已拒绝写入 vault-v2.json"
+    );
+
+  if (updateMode === "oss-append-log" || remote.supportsAppendObject === true)
+    await assertOssGenesisVersioningDisabled(remote, signal);
+
+  try {
+    await remote.put(
+      vaultV2GenesisPath,
+      rawGenesis.buffer as ArrayBuffer,
+      "application/json",
+      { signal, createOnly: true }
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (isUnsupportedConditionalWrite(err))
+      throw new Error("存储服务不支持原子创建保护，已拒绝升级为 v2 仓库");
+    let after: Awaited<ReturnType<typeof readGenesisObject>> = null;
+    try {
+      after = await readGenesisObject(remote, signal);
+    } catch {}
+    if (after) {
+      if (after.genesisSha256 === expectedGenesisSha)
+        return finishCommittedGenesis(
+          remote,
+          state,
+          draft,
+          genesis,
+          args.password,
+          signal
+        );
+      await state.clearV2InitDraft();
+      throw new Error(
+        "并发升级冲突：远端已由其他设备升级为 v2，请使用该设备保存的 Secret Key 重新解锁"
+      );
+    }
+    if (isConditionalConflict(err)) {
+      throw new Error(
+        "升级写入冲突但未回读到创世对象，请稍后重试同一恢复卡材料"
+      );
+    }
+    throw new Error(
+      "升级请求超时或结果未知：请保留恢复卡材料，稍后重试以确认同一 vault-v2.json 是否已生效（不会更换 Secret Key）"
+    );
+  }
+  return finishCommittedGenesis(
+    remote,
+    state,
+    draft,
+    genesis,
+    args.password,
+    signal
+  );
 }

@@ -165,6 +165,11 @@ export function requestRetryPolicy(
     return "unsafe-write";
   return "write";
 }
+const TRANSIENT_NETWORK_RE =
+  /^(?:Failed to fetch|fetch failed|NetworkError(?:\s+when attempting to fetch resource\.?)?|Load failed|net::ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_CHANGED|INTERNET_DISCONNECTED|TIMED_OUT|CONNECTION_REFUSED|NAME_NOT_RESOLVED)|Request Failed\.\s*(?:[a-zA-Z0-9_$.]*\.)?(?:IOException|SocketException|SocketTimeoutException|EOFException|UnknownHostException|ConnectException|SSLHandshakeException|SSLException|ProtocolException|InterruptedIOException|HttpRetryException)\b|(?:java\.(?:io|net)\.|javax\.net\.ssl\.)?(?:IOException|SocketException|SocketTimeoutException|EOFException|UnknownHostException|ConnectException|SSLHandshakeException|SSLException|ProtocolException|InterruptedIOException)\b|Unexpected end of stream|Stream closed|Broken pipe|Connection reset(?: by peer)?|Software caused connection abort)/i;
+export function isTransientNetworkMessage(message: string): boolean {
+  return TRANSIENT_NETWORK_RE.test(message.trim());
+}
 export async function retry<T>(
   run: () => Promise<T>,
   signal?: AbortSignal,
@@ -190,9 +195,7 @@ export async function retry<T>(
               (policy === "read" && [500, 502, 504].includes(e.status))
           : policy === "read" &&
             e instanceof Error &&
-            /^(Failed to fetch|fetch failed|NetworkError when attempting to fetch resource\.?|net::ERR_(CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_CHANGED|INTERNET_DISCONNECTED))$/i.test(
-              e.message
-            );
+            isTransientNetworkMessage(e.message);
       if (attempt >= 3 || !transient) throw e;
       await delay(base * 2 ** attempt * (0.5 + Math.random()), signal);
     }

@@ -20,6 +20,13 @@ import { WebDavStore } from "../src/remote/webdav-store";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { connect } from "../src/sync/vault";
+import {
+  assertNoMixedGenesis,
+  changeVaultPasswordV2,
+  commitPreparedV1ToV2Upgrade,
+  prepareV1ToV2UpgradeDraft,
+  unlockVaultV2,
+} from "../src/sync/vault-v2";
 import { restoreFiles } from "../tools/export";
 
 const execFileAsync = promisify(execFile);
@@ -314,3 +321,166 @@ test("local HTTP WebDAV end-to-end two-device convergence and read-only restore"
     await server.close();
   }
 }, 30000);
+
+test("local HTTP S3 end-to-end two-device v1 to v2 in-place upgrade with large file and offline edit", async () => {
+  const server = await startLocalS3Server({ maxKeys: 4 });
+  const stateA = await StateStore.open(`http-up-a-${crypto.randomUUID()}`);
+  const stateB = await StateStore.open(`http-up-b-${crypto.randomUUID()}`);
+  try {
+    const config = {
+      provider: "s3" as const,
+      endpoint: server.endpoint,
+      bucket: server.bucket,
+      region: server.region,
+      root: "vault/upgrade",
+      accessKeyId: server.accessKeyId,
+      secretAccessKey: server.secretAccessKey,
+    };
+    const remoteA = new S3Store(config, httpTransport);
+    const remoteB = new S3Store(config, httpTransport);
+    const signal = new AbortController().signal;
+
+    // 1. 先以 v1 建库并同步中文笔记与 >4 MiB 大分片附件
+    const sessionA1 = await connect(remoteA, "pw-v1");
+    const sessionB1 = await connect(remoteB, "pw-v1");
+    expect(sessionA1.protocolVersion).toBe(1);
+    expect(sessionB1.vaultId).toBe(sessionA1.vaultId);
+    await stateA.commit({ vaultId: sessionA1.vaultId });
+    await stateA.setKeys(sessionA1.keys);
+    await stateA.setProtocolVersion(1);
+    await stateB.commit({ vaultId: sessionB1.vaultId });
+    await stateB.setKeys(sessionB1.keys);
+    await stateB.setProtocolVersion(1);
+
+    const filesA = new Map<string, Bytes>();
+    const filesB = new Map<string, Bytes>();
+    const diskA = memoryDisk(filesA);
+    const diskB = memoryDisk(filesB);
+    const engineA1 = await SyncEngine.open(remoteA, stateA, sessionA1, diskA);
+    const engineB1 = await SyncEngine.open(remoteB, stateB, sessionB1, diskB);
+    const cycleA1 = new Cycle(engineA1, diskA);
+    const cycleB1 = new Cycle(engineB1, diskB);
+
+    const big = new Uint8Array(CHUNK_SIZE + 1024);
+    for (let i = 0; i < big.length; i += 4096) big[i] = (i / 4096) & 255;
+    filesA.set("目录/老库笔记.md", utf8("初始正文\n"));
+    filesA.set("附件/大图.bin", big);
+    await cycleA1.run(signal);
+    await cycleB1.run(signal);
+    expect(filesB.get("目录/老库笔记.md")).toEqual(
+      filesA.get("目录/老库笔记.md")
+    );
+    expect(await sha256(filesB.get("附件/大图.bin") ?? utf8(""))).toBe(
+      await sha256(big)
+    );
+
+    // 2. 设备 A 离线编辑，设备 B 原地升级为 v2（If-None-Match: *）
+    filesA.set("目录/A离线.md", utf8("升级前 A 离线新增"));
+    cycleA1.notify("目录/A离线.md");
+
+    const { draft } = await prepareV1ToV2UpgradeDraft({
+      remote: remoteB,
+      state: stateB,
+      password: "pw-v1",
+      updateMode: "if-match-object",
+      targetKey: "s3://upgrade",
+      signal,
+    });
+    const upgradedB = await commitPreparedV1ToV2Upgrade({
+      remote: remoteB,
+      state: stateB,
+      password: "pw-v1",
+      signal,
+    });
+    await stateB.setKeys(upgradedB.session.keys);
+    await stateB.setProtocolVersion(2);
+
+    // 3. 原 vault.json 保留且旧 v1 客户端拒绝连接
+    expect(await remoteB.head("wugan/vault.json", signal)).not.toBeNull();
+    await expect(
+      assertNoMixedGenesis(remoteB, signal)
+    ).resolves.toBeUndefined();
+    await expect(connect(remoteA, "pw-v1", signal)).rejects.toThrow(
+      "vault-v2.json"
+    );
+
+    // 4. 设备 B 在 v2 下继续同步新文件
+    const engineB2 = await SyncEngine.open(
+      remoteB,
+      stateB,
+      upgradedB.session,
+      diskB
+    );
+    const cycleB2 = new Cycle(engineB2, diskB);
+    filesB.set("目录/B升级后.md", utf8("B 在 v2 新增"));
+    cycleB2.notify("目录/B升级后.md");
+    await cycleB2.run(signal);
+
+    // 5. 设备 A 使用原口令 + 新 Secret Key 解锁接入，不清空本地状态
+    const unlockedA = await unlockVaultV2({
+      remote: remoteA,
+      state: stateA,
+      password: "pw-v1",
+      secretKeyText: draft.secretKeyEncoded,
+      signal,
+    });
+    expect(unlockedA.session.vaultId).toBe(sessionA1.vaultId);
+    expect(unlockedA.session.protocolVersion).toBe(2);
+    await stateA.setKeys(unlockedA.session.keys);
+    await stateA.setProtocolVersion(2);
+
+    const engineA2 = await SyncEngine.open(
+      remoteA,
+      stateA,
+      unlockedA.session,
+      diskA
+    );
+    const cycleA2 = new Cycle(engineA2, diskA);
+    await cycleA2.run(signal);
+    await cycleB2.run(signal);
+
+    // 6. 校验双端字节一致 & 升级后可正常 v2 在线改密
+    expect(await sha256(filesA.get("目录/B升级后.md") ?? utf8(""))).toBe(
+      await sha256(utf8("B 在 v2 新增"))
+    );
+    expect(await sha256(filesB.get("目录/A离线.md") ?? utf8(""))).toBe(
+      await sha256(utf8("升级前 A 离线新增"))
+    );
+    expect(await sha256(filesA.get("附件/大图.bin") ?? utf8(""))).toBe(
+      await sha256(big)
+    );
+    expect(await sha256(filesB.get("附件/大图.bin") ?? utf8(""))).toBe(
+      await sha256(big)
+    );
+
+    const rekeyed = await changeVaultPasswordV2({
+      remote: remoteB,
+      state: stateB,
+      password: "pw-v1",
+      newPassword: "pw-v2-new",
+      signal,
+    });
+    expect(rekeyed.keyVersion).toBe(2);
+    await expect(
+      unlockVaultV2({
+        remote: remoteA,
+        state: stateA,
+        password: "pw-v1",
+        secretKeyText: draft.secretKeyEncoded,
+        signal,
+      })
+    ).rejects.toThrow();
+    const reUnlockA = await unlockVaultV2({
+      remote: remoteA,
+      state: stateA,
+      password: "pw-v2-new",
+      secretKeyText: draft.secretKeyEncoded,
+      signal,
+    });
+    expect(reUnlockA.session.keyVersion).toBe(2);
+  } finally {
+    stateA.close();
+    stateB.close();
+    await server.close();
+  }
+}, 45000);

@@ -457,6 +457,8 @@ export interface Actions {
   ) => Promise<{ ok: boolean; message: string }>;
   lock: () => Promise<void>;
   changePassword: () => void;
+  canUpgradeToV2?: () => boolean;
+  upgradeToV2?: () => void;
   recoverPasswordV2?: () => void;
   rotateRecoveryKeyV2?: () => void;
   openEpochCutover?: () => void;
@@ -1022,6 +1024,23 @@ export class SettingsTab extends PluginSettingTab {
                 void this.lockNow();
               })
             );
+        },
+      },
+      {
+        name: "升级老库到 v2（2SKD）",
+        desc: "当前仓库为经典单口令 v1。升级会生成 Secret Key 与恢复卡并在远端原子写入 vault-v2.json（保留全部笔记与附件，无需重传；原 vault.json 保留作指纹锚点，升级后旧版 v1 客户端将无法继续写入）。WebDAV 等不支持原子条件写的后端不支持原地升级。",
+        visible: () =>
+          Boolean(this.actions.canUpgradeToV2?.() && this.actions.upgradeToV2),
+        render: (setting) => {
+          const upgrade = this.actions.upgradeToV2;
+          if (upgrade) {
+            setting.addButton((b) =>
+              b
+                .setButtonText("升级到 2SKD（v2）")
+                .setCta()
+                .onClick(() => upgrade())
+            );
+          }
         },
       },
       {

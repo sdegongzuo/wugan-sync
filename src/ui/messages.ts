@@ -8,6 +8,7 @@ import {
   type SyncActivityDirection,
   trimActivityEntry,
 } from "../core/activity";
+import { isTransientNetworkMessage } from "../remote/store";
 
 export type {
   ActivityEntry,
@@ -216,6 +217,7 @@ export function classifyError(err: unknown): ClassifiedError {
     };
   if (
     (status !== undefined && [408, 429, 500, 502, 503, 504].includes(status)) ||
+    isTransientNetworkMessage(raw) ||
     /Failed to fetch|network|timeout|ERR_|Load failed|ECONN|ENOTFOUND/i.test(
       raw
     )
