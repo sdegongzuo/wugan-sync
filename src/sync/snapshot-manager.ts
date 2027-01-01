@@ -1,6 +1,7 @@
 import * as v from "valibot";
 import type { SyncActivityChange } from "../core/activity";
 import { normalizeSyncPath } from "../core/path";
+import { SpeedMeter, type SyncProgress } from "../core/progress";
 import {
   BlobRef,
   type ConflictEntry,
@@ -267,7 +268,8 @@ export async function catchup(
       lastLineSha256: string;
       bootstrapLineSha256: string;
     };
-  }
+  },
+  onProgress?: (progress: SyncProgress) => void
 ) {
   const candidates = await e.remote.list(snapshotsRootFor(e.session.epochId), {
     signal,
@@ -298,7 +300,7 @@ export async function catchup(
     Snapshot,
     "createdAtMs" | "deviceId" | "contentHash" | "seen" | "guard"
   >;
-  const valid: { choice: Choice; obj: RemoteObject }[] = [];
+  const valid: { choice: Choice; obj: RemoteObject; snapshot: Snapshot }[] = [];
   for (const obj of candidates) {
     checkAbort(signal);
     try {
@@ -323,6 +325,7 @@ export async function catchup(
           guard: snapshot.guard,
         },
         obj,
+        snapshot,
       });
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -341,7 +344,7 @@ export async function catchup(
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return [];
   }
-  const picked = await loadSnapshot(e, best.obj, signal);
+  const picked = best.snapshot;
   const target = new Map(picked.files.map((f) => [f.path, f]));
   if (e.bulkGuard) {
     const deletions: { kind: "delete"; path: string }[] = [];
@@ -366,7 +369,62 @@ export async function catchup(
     retries: number;
     createdAtMs: number;
   }[] = [];
-  for (const path of new Set([...target.keys(), ...e.state.files.keys()])) {
+  const allPaths = [...new Set([...target.keys(), ...e.state.files.keys()])];
+  const attachmentState = e.state.getAttachmentStateSync();
+  let pullProgress:
+    | {
+        doneFiles: number;
+        totalFiles: number;
+        doneBytes: number;
+        totalBytes: number;
+        meter: SpeedMeter;
+        emit: (progress: SyncProgress) => void;
+      }
+    | undefined;
+  if (onProgress) {
+    let totalFiles = 0;
+    let totalBytes = 0;
+    for (const p of allPaths) {
+      const current = e.state.files.get(p);
+      const next = target.get(p);
+      if (!next) continue;
+      if (
+        current &&
+        (picked.seen[current.lastCommit.deviceId] ?? 0) < current.lastCommit.seq
+      )
+        continue;
+      if (current?.blob.plainSha256 === next.blob.plainSha256) continue;
+      if (
+        e.disk.ignored?.(p) ||
+        e.disk.exceedsLimit?.(next.blob.plainSize, p) ||
+        attachmentState.entries[p]?.status === "evicted"
+      )
+        continue;
+      totalFiles++;
+      totalBytes += next.blob.plainSize;
+    }
+    const meter = new SpeedMeter();
+    meter.reset(0);
+    pullProgress = {
+      doneFiles: 0,
+      totalFiles,
+      doneBytes: 0,
+      totalBytes,
+      meter,
+      emit: onProgress,
+    };
+    if (totalFiles > 0) {
+      onProgress({
+        phase: "pull",
+        transferState: "transferring",
+        done: 0,
+        total: totalFiles,
+        bytesDone: 0,
+        bytesTotal: totalBytes,
+      });
+    }
+  }
+  for (const path of allPaths) {
     const current = e.state.files.get(path);
     const next = target.get(path);
     if (
@@ -399,7 +457,8 @@ export async function catchup(
             : { kind: "delete", path, baseBlob: current?.blob },
         ],
       },
-      signal
+      signal,
+      pullProgress
     );
     if (next && changes.files.length) files.push(next);
     activity.push(...changes.changes);
@@ -407,8 +466,13 @@ export async function catchup(
     pending.push(...changes.pending);
     conflicts.push(...changes.conflicts);
     removeConflicts.push(...changes.removeConflicts);
-    if (changes.scopeSkipped)
-      await e.state.commit({ scopeSkipped: changes.scopeSkipped });
+    if (changes.scopeSkipped || changes.attachmentState)
+      await e.state.commit({
+        ...(changes.scopeSkipped ? { scopeSkipped: changes.scopeSkipped } : {}),
+        ...(changes.attachmentState
+          ? { attachmentState: changes.attachmentState }
+          : {}),
+      });
   }
   const deviceId = retired ? randomUUID() : e.deviceId;
   checkAbort(signal);

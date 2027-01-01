@@ -2,6 +2,8 @@ import {
   compactActivityChanges,
   type SyncActivityChange,
 } from "../core/activity";
+import { cloneAttachmentState } from "../core/attachments";
+import type { SyncProgress } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import { type Bytes, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
@@ -21,11 +23,7 @@ export interface CycleSummary {
   durationMs: number;
 }
 
-export interface SyncProgress {
-  phase: "probe" | "pull" | "push" | "snapshot";
-  done?: number;
-  total?: number;
-}
+export type { SyncProgress };
 
 export type CycleDisk = {
   list(): { path: string; size: number; mtimeMs: number }[];
@@ -86,7 +84,8 @@ export class Cycle {
   private async flushPending(
     signal: AbortSignal,
     skipped: Set<string>,
-    held: Set<string>
+    held: Set<string>,
+    protectedLocal: Set<string>
   ) {
     const { e } = this;
     for (const row of await e.state.pending()) {
@@ -104,6 +103,7 @@ export class Cycle {
         if (
           !prior ||
           e.state.files.has(op.to) ||
+          protectedLocal.has(op.from) ||
           (await this.outOfScope(op.from)) ||
           (await this.outOfScope(op.to, prior.blob.plainSize))
         ) {
@@ -113,7 +113,11 @@ export class Cycle {
         await e.change({ kind: "rename", from: op.from, to: op.to }, signal);
       } else if (op.kind === "delete") {
         if (held.has(op.path) || skipped.has(op.path)) continue;
-        if (!e.state.files.has(op.path) || (await this.outOfScope(op.path))) {
+        if (
+          !e.state.files.has(op.path) ||
+          protectedLocal.has(op.path) ||
+          (await this.outOfScope(op.path))
+        ) {
           await e.state.commit({ removePending: [row.opId] });
           continue;
         }
@@ -199,7 +203,7 @@ export class Cycle {
       await resumePendingResolution(e, signal);
     }
     onProgress?.({ phase: "pull" });
-    const report = await e.pull(signal);
+    const report = await e.pull(signal, undefined, onProgress);
     for (const path of report.merged) this.carriedMerged.add(path);
     for (const id of report.resolvedConflicts) this.carriedConflicts.delete(id);
     for (const record of report.conflicts)
@@ -220,6 +224,19 @@ export class Cycle {
     if (Object.keys(await e.state.getScopeSkipped()).length)
       await e.reconcileScope(signal);
     const skipped = new Set(Object.keys(await e.state.getScopeSkipped()));
+    const attachmentState = cloneAttachmentState(
+      await e.state.getAttachmentState()
+    );
+    let attachmentDirty = false;
+    // 1. Prune stale evicted/cloud-only markers when a file is no longer tracked in the cloud index.
+    for (const key of Object.keys(attachmentState.entries)) {
+      if (!e.state.files.has(key)) {
+        delete attachmentState.entries[key];
+        attachmentDirty = true;
+      }
+    }
+    // 2. Evicted and cloud-only attachments must never be treated as intentional cloud deletions.
+    const protectedLocal = new Set(Object.keys(attachmentState.entries));
     const held = new Set<string>();
     const autoCleared: string[] = [];
     for (const rp of await getRetainedUnrecoveredPaths(e.state)) held.add(rp);
@@ -257,7 +274,7 @@ export class Cycle {
     this.dirty = new Set();
     this.renames = new Map();
     try {
-      await this.flushPending(signal, skipped, held);
+      await this.flushPending(signal, skipped, held, protectedLocal);
       const force = new Set(dirty);
       const coldStart = this.initial;
       if (this.initial) {
@@ -283,7 +300,12 @@ export class Cycle {
           dirty.add(path);
         }
         for (const [path, base] of e.state.files) {
-          if (listed.has(path) || disk.ignored?.(path)) continue;
+          if (
+            listed.has(path) ||
+            disk.ignored?.(path) ||
+            protectedLocal.has(path)
+          )
+            continue;
           if (disk.exceedsLimit?.(base.blob.plainSize, path)) continue;
           dirty.add(path);
         }
@@ -347,6 +369,8 @@ export class Cycle {
           overlay.set(to, { plainSha256: hash, mtimeMs: current.mtimeMs });
         }
       }
+      const maxBufferedBytes = 16 * 1024 * 1024;
+      let bufferedBytes = 0;
       for (const path of dirty) {
         checkAbort(signal);
         if (held.has(path) || skipped.has(path) || disk.ignored?.(path))
@@ -363,18 +387,38 @@ export class Cycle {
         const actual = await disk.read(path);
         if (!actual) {
           const base = e.state.files.get(path);
+          if (protectedLocal.has(path)) continue;
           if (base && disk.exceedsLimit?.(base.blob.plainSize, path)) continue;
           if (has) {
             changes.push({ kind: "delete", path });
             overlay.set(path, null);
           }
         } else if (disk.exceedsLimit?.(actual.data.length, path)) {
+          const base = e.state.files.get(path);
+          if (
+            base &&
+            protectedLocal.has(path) &&
+            (await sha256(actual.data)) === base.blob.plainSha256
+          ) {
+            delete attachmentState.entries[path];
+            protectedLocal.delete(path);
+            attachmentDirty = true;
+          }
         } else {
           const next = await sha256(actual.data);
+          if (protectedLocal.has(path)) {
+            delete attachmentState.entries[path];
+            protectedLocal.delete(path);
+            attachmentDirty = true;
+          }
           if (!has || next !== hash) {
             if (!has) createdPaths.add(path);
+            const bufferData =
+              bufferedBytes + actual.data.length <= maxBufferedBytes;
+            if (bufferData) bufferedBytes += actual.data.length;
             changes.push({
               path,
+              ...(bufferData ? { data: actual.data } : {}),
               expectedHash: next,
               size: actual.data.length,
               mtimeMs: actual.mtimeMs,
@@ -383,18 +427,19 @@ export class Cycle {
           }
         }
       }
+      if (attachmentDirty) await e.state.commit({ attachmentState });
       let uploaded = 0;
       onProgress?.({ phase: "push", done: 0, total: changes.length });
       if (!changes.length) await settleBulkRestore(e, signal);
       const published = changes.length
-        ? await e.applyBatch(changes, signal, () => {
-            uploaded = Math.min(changes.length, uploaded + 1);
-            onProgress?.({
-              phase: "push",
-              done: uploaded,
-              total: changes.length,
-            });
-          })
+        ? await e.applyBatch(
+            changes,
+            signal,
+            () => {
+              uploaded = Math.min(changes.length, uploaded + 1);
+            },
+            onProgress
+          )
         : [];
       if (uploaded < changes.length || !changes.length)
         onProgress?.({

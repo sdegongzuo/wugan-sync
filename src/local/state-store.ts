@@ -5,6 +5,19 @@ import {
   parseActivityLog,
   trimActivityEntry,
 } from "../core/activity";
+import {
+  type AttachmentState,
+  cloneAttachmentState,
+  emptyAttachmentState,
+  isAttachmentStateEmpty,
+  normalizeAttachmentState,
+} from "../core/attachments";
+import {
+  DIAGNOSTIC_LOG_LIMIT,
+  type DiagnosticEvent,
+  parseDiagnosticLog,
+  sanitizeDiagnosticEvent,
+} from "../core/diagnostics";
 import { normalizeSyncPath } from "../core/path";
 import {
   BlobRef,
@@ -304,6 +317,7 @@ type Batch = {
   bulkRestore?: string[] | null;
   resolution?: PendingResolution | null;
   scopeSkipped?: ScopeSkipped;
+  attachmentState?: AttachmentState;
   metaPut?: Record<string, unknown>;
   metaDelete?: string[];
   admissionCursorPut?: AdmissionCursorPut;
@@ -472,8 +486,10 @@ export class V2PinConcurrentUpdateError extends Error {
 
 export class StateStore {
   private readonly rows = new Map<string, FileRow>();
+  private readonly rowsByFoldPath = new Map<string, Set<string>>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
   private retainedRows: RetainedUnrecoveredRecord[] = [];
+  private attachmentStateCache: AttachmentState = emptyAttachmentState();
   private volatileKeys?: Keys;
   private volatileV2SecretKey?: {
     vaultId: string;
@@ -492,6 +508,46 @@ export class StateStore {
   ) {}
   get files(): ReadonlyMap<string, FileRow> {
     return this.rows;
+  }
+  findByFoldPath(foldPath: string): FileRow | undefined {
+    const paths = this.rowsByFoldPath.get(foldPath.toLowerCase());
+    if (!paths) return undefined;
+    for (const path of paths) {
+      const row = this.rows.get(path);
+      if (row) return row;
+    }
+    return undefined;
+  }
+  private setRow(row: FileRow) {
+    const prev = this.rows.get(row.path);
+    if (prev && prev.foldPath !== row.foldPath) {
+      const oldSet = this.rowsByFoldPath.get(prev.foldPath);
+      if (oldSet) {
+        oldSet.delete(row.path);
+        if (!oldSet.size) this.rowsByFoldPath.delete(prev.foldPath);
+      }
+    }
+    this.rows.set(row.path, row);
+    let set = this.rowsByFoldPath.get(row.foldPath);
+    if (!set) {
+      set = new Set();
+      this.rowsByFoldPath.set(row.foldPath, set);
+    }
+    set.add(row.path);
+  }
+  private deleteRow(path: string) {
+    const prev = this.rows.get(path);
+    if (!prev) return;
+    this.rows.delete(path);
+    const set = this.rowsByFoldPath.get(prev.foldPath);
+    if (set) {
+      set.delete(path);
+      if (!set.size) this.rowsByFoldPath.delete(prev.foldPath);
+    }
+  }
+  private clearRows() {
+    this.rows.clear();
+    this.rowsByFoldPath.clear();
   }
   get conflicts(): ReadonlyMap<string, ConflictEntry> {
     return this.conflictRows;
@@ -527,7 +583,7 @@ export class StateStore {
       const files = await request<FileRow[]>(
         db.transaction("files").objectStore("files").getAll()
       );
-      for (const row of files) store.rows.set(row.path, row);
+      for (const row of files) store.setRow(row);
       const savedConflicts = await request<unknown>(
         db.transaction("meta").objectStore("meta").get("conflicts")
       );
@@ -543,6 +599,11 @@ export class StateStore {
         db.transaction("meta").objectStore("meta").get(RETAINED_META_KEY)
       );
       store.retainedRows = parseRetainedRows(savedRetained);
+      const savedAttachmentState = await request<unknown>(
+        db.transaction("meta").objectStore("meta").get("attachmentState")
+      );
+      store.attachmentStateCache =
+        normalizeAttachmentState(savedAttachmentState);
       return store;
     } catch (e) {
       db.close();
@@ -686,6 +747,25 @@ export class StateStore {
   async getScopeSkipped(): Promise<ScopeSkipped> {
     return (await this.meta<ScopeSkipped>("scopeSkipped")) ?? {};
   }
+  getAttachmentStateSync(): AttachmentState {
+    return cloneAttachmentState(this.attachmentStateCache);
+  }
+  async getAttachmentState(): Promise<AttachmentState> {
+    const raw = await this.meta<unknown>("attachmentState");
+    const normalized = normalizeAttachmentState(raw);
+    this.attachmentStateCache = normalized;
+    return cloneAttachmentState(normalized);
+  }
+  setAttachmentState(next: AttachmentState) {
+    const normalized = normalizeAttachmentState(next);
+    return write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      if (isAttachmentStateEmpty(normalized)) m.delete("attachmentState");
+      else m.put(normalized, "attachmentState");
+    }).then(() => {
+      this.attachmentStateCache = normalized;
+    });
+  }
   async getIsolations(): Promise<Record<string, string>> {
     return (await this.meta<Record<string, string>>("isolations")) ?? {};
   }
@@ -707,6 +787,20 @@ export class StateStore {
       const m = tx.objectStore("meta");
       if (trimmed.length) m.put(trimmed, "activityLog");
       else m.delete("activityLog");
+    });
+  }
+  async getDiagnosticLog(): Promise<DiagnosticEvent[]> {
+    return parseDiagnosticLog(await this.meta<unknown>("diagnosticLog"));
+  }
+  setDiagnosticLog(entries: DiagnosticEvent[]) {
+    const trimmed = entries
+      .slice(-DIAGNOSTIC_LOG_LIMIT)
+      .map((entry) => sanitizeDiagnosticEvent(entry))
+      .filter((item): item is DiagnosticEvent => item !== undefined);
+    return write(this.db, ["meta"], (tx) => {
+      const m = tx.objectStore("meta");
+      if (trimmed.length) m.put(trimmed, "diagnosticLog");
+      else m.delete("diagnosticLog");
     });
   }
   async getLastSync(): Promise<LastSyncRecord | undefined> {
@@ -876,7 +970,7 @@ export class StateStore {
       const tx = this.db.transaction(stores, "readwrite");
       let failure: Error | undefined;
       tx.oncomplete = () => {
-        this.rows.clear();
+        this.clearRows();
         this.conflictRows.clear();
         if (!keepMeta.has(RETAINED_META_KEY)) this.retainedRows = [];
         resolve();
@@ -1390,10 +1484,12 @@ export class StateStore {
         "isolations",
         "syncLease",
         "activityLog",
+        "diagnosticLog",
         "ossRiskAck",
         "ossUnknownVersioningAck",
         "protocolVersion",
         "v2VaultPin",
+        "attachmentState",
         "epochJoinSupersededBox",
         "retainedUnrecoveredConflicts",
         "admissionCursors",
@@ -1409,6 +1505,7 @@ export class StateStore {
     await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]), {
       requireEmptyOutbox: true,
     });
+    this.attachmentStateCache = emptyAttachmentState();
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
     this.volatileV2AuthKey = undefined;
@@ -1639,8 +1736,8 @@ export class StateStore {
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
     });
-    this.rows.clear();
-    for (const row of rows) this.rows.set(row.path, row);
+    this.clearRows();
+    for (const row of rows) this.setRow(row);
     this.conflictRows.clear();
     for (const entry of nextConflicts) this.conflictRows.set(entry.id, entry);
     if (args.retainedUnrecovered !== undefined)
@@ -1767,6 +1864,11 @@ export class StateStore {
           m.put(batch.scopeSkipped, "scopeSkipped");
         else m.delete("scopeSkipped");
       }
+      if (batch.attachmentState !== undefined) {
+        const normalized = normalizeAttachmentState(batch.attachmentState);
+        if (isAttachmentStateEmpty(normalized)) m.delete("attachmentState");
+        else m.put(normalized, "attachmentState");
+      }
       if (batch.clearTextBaseCache) tx.objectStore("textBaseCache").clear();
       for (const key of batch.metaDelete ?? []) m.delete(key);
       for (const [k, v] of Object.entries(batch.metaPut ?? {})) m.put(v, k);
@@ -1774,9 +1876,13 @@ export class StateStore {
       if (batch.admissionCursorPut)
         applyCursorMergeInTx(m, batch.admissionCursorPut);
     });
-    if (batch.replaceFiles) this.rows.clear();
-    for (const path of remove) this.rows.delete(path);
-    for (const row of rows) this.rows.set(row.path, row);
+    if (batch.replaceFiles) this.clearRows();
+    for (const path of remove) this.deleteRow(path);
+    for (const row of rows) this.setRow(row);
+    if (batch.attachmentState !== undefined)
+      this.attachmentStateCache = normalizeAttachmentState(
+        batch.attachmentState
+      );
     if (nextConflicts) {
       this.conflictRows.clear();
       for (const [id, entry] of nextConflicts) this.conflictRows.set(id, entry);

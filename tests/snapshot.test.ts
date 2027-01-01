@@ -175,7 +175,7 @@ test("catchup picks the global causally maximal snapshot among three candidates"
     )
     .map((call) => call.key);
   expect(new Set(gets)).toEqual(new Set([s1, s2, s3Key]));
-  expect(gets[gets.length - 1]).toBe(s2);
+  expect(gets).toHaveLength(3);
   expect(filesD.get("a.md")).toBe("a2");
   expect(filesD.get("c.md")).toBe("c1");
   stateA.close();
@@ -383,7 +383,7 @@ test("causal snapshot selection ignores newer timestamp on stale snapshot", asyn
     )
     .map((call) => call.key);
   expect(new Set(snapshotGets)).toEqual(new Set([stale, best]));
-  expect(snapshotGets[snapshotGets.length - 1]).toBe(best);
+  expect(snapshotGets).toHaveLength(2);
   expect(filesC.get("a.md")).toBe("one");
   expect(filesC.get("b.md")).toBe("two");
   stateA.close();

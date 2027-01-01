@@ -6,7 +6,18 @@ import {
   Platform,
   Setting,
 } from "obsidian";
+import {
+  formatBytes,
+  formatCount,
+  progressBytesText,
+  progressHeadline,
+  progressPercent,
+  progressSpeedEtaText,
+  type SyncProgress,
+  transferStateLabel,
+} from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
+import type { AttachmentOverview } from "../sync/attachments";
 import { remoteOverwritePlan } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
 import {
@@ -34,6 +45,8 @@ export type StatusTone =
 export interface StatusSnapshot {
   locked: boolean;
   syncing?: boolean;
+  paused?: boolean;
+  progress?: SyncProgress;
   tone?: StatusTone;
   stateText: string;
   stateTitle: string;
@@ -62,6 +75,16 @@ export interface StatusActions {
   prioritize: (path: string) => void;
   overwriteFile: (path: string) => Promise<void>;
   sync: () => void;
+  pauseSync?: () => void;
+  resumeSync?: () => void;
+  attachments?: () => Promise<AttachmentOverview>;
+  downloadAttachment?: (
+    path: string,
+    opts?: { openAfter?: boolean; pin?: boolean }
+  ) => Promise<void>;
+  evictAttachment?: (path: string) => Promise<void>;
+  pinAttachment?: (path: string, pinned: boolean) => Promise<void>;
+  pinFolder?: (folderPath: string, pinned: boolean) => Promise<void>;
   openSettings: () => void;
   lock: () => void;
   unlock: () => void;
@@ -365,15 +388,19 @@ export class StatusPanel {
   private conflictTimers: number[] = [];
   private diagTimers: number[] = [];
   private overviewEl: HTMLElement;
+  private progressEl: HTMLElement;
   private issueEl: HTMLElement;
   private conflictsEl: HTMLElement;
+  private attachmentsEl: HTMLElement;
   private diagnosticsEl: HTMLElement;
   private logEl: HTMLElement;
   private stateTextEl?: HTMLElement;
+  private overviewKey?: string;
   private conflictKey?: string;
   private logKey?: string;
   private logLimit = LOG_PAGE_SIZE;
   private diagSummaryEl?: HTMLElement;
+  private attachSummaryEl?: HTMLElement;
   private diagBadgeRev = 0;
   private prevSyncing = false;
   private snapshot: StatusSnapshot;
@@ -389,10 +416,16 @@ export class StatusPanel {
     this.overviewEl = root.createDiv({
       cls: options?.compact ? "wugan-pane-section" : undefined,
     });
+    this.progressEl = root.createDiv({
+      cls: options?.compact ? "wugan-pane-section" : undefined,
+    });
     this.issueEl = root.createDiv({
       cls: options?.compact ? "wugan-pane-section" : undefined,
     });
     this.conflictsEl = root.createDiv({
+      cls: options?.compact ? "wugan-pane-section" : undefined,
+    });
+    this.attachmentsEl = root.createDiv({
       cls: options?.compact ? "wugan-pane-section" : undefined,
     });
     this.diagnosticsEl = root.createDiv({
@@ -401,6 +434,7 @@ export class StatusPanel {
     this.logEl = root.createDiv({
       cls: options?.compact ? "wugan-pane-section" : undefined,
     });
+    this.mountAttachments();
     this.mountDiagnostics();
     this.prevSyncing = !!initial.syncing;
     this.update(initial);
@@ -449,7 +483,12 @@ export class StatusPanel {
     const finishedSync = this.prevSyncing && !next.syncing;
     this.prevSyncing = !!next.syncing;
     this.snapshot = next;
-    this.renderOverview(next);
+    const nextOverviewKey = `${next.locked}:${!!next.syncing}:${!!next.paused}:${next.tone ?? ""}:${next.stateText}:${next.provider}:${next.remote}:${next.lastSync?.atMs ?? 0}:${next.lastSync?.pushed ?? 0}:${next.lastSync?.pulled ?? 0}`;
+    if (nextOverviewKey !== this.overviewKey) {
+      this.overviewKey = nextOverviewKey;
+      this.renderOverview(next);
+    }
+    this.renderProgress(next);
     this.renderIssue(next);
     const nextConflictKey = `${conflictSignature(next)}#${retainedSignature(next)}`;
     if (nextConflictKey !== this.conflictKey) {
@@ -462,6 +501,257 @@ export class StatusPanel {
       this.renderLog(next);
     }
     if (finishedSync && !next.locked) void this.refreshDiagCount();
+  }
+
+  private renderProgress(s: StatusSnapshot) {
+    this.progressEl.empty();
+    const p = s.progress;
+    if (!p || s.locked) {
+      this.progressEl.addClass("is-hidden");
+      return;
+    }
+    this.progressEl.removeClass("is-hidden");
+    const transferState =
+      p.transferState ?? (s.paused ? "paused" : "transferring");
+    const card = this.progressEl.createDiv({
+      cls: `wugan-progress-card wugan-progress-${transferState}`,
+    });
+    const head = card.createDiv({ cls: "wugan-progress-head" });
+    head.createEl("span", {
+      text: progressHeadline({ ...p, transferState }),
+      cls: "wugan-progress-headline",
+    });
+    head.createEl("span", {
+      text: transferStateLabel(transferState),
+      cls: `wugan-progress-tag wugan-progress-tag-${transferState}`,
+    });
+
+    const showBar =
+      (p.bytesTotal !== undefined && p.bytesTotal > 0) ||
+      (p.total !== undefined && p.total > 0);
+    if (showBar) {
+      const pct = progressPercent(p);
+      const barRow = card.createDiv({ cls: "wugan-progress-bar-row" });
+      const bar = barRow.createDiv({ cls: "wugan-progress-bar" });
+      const fill = bar.createDiv({ cls: "wugan-progress-fill" });
+      if (fill.style) fill.style.width = `${pct}%`;
+      barRow.createEl("span", {
+        text: `${pct}%`,
+        cls: "wugan-progress-percent",
+      });
+    }
+
+    const bytesLine = progressBytesText(p);
+    if (bytesLine)
+      card.createDiv({ text: bytesLine, cls: "wugan-progress-meta" });
+
+    const speedEta = progressSpeedEtaText(p);
+    if (speedEta)
+      card.createDiv({ text: speedEta, cls: "wugan-progress-meta" });
+
+    if (p.resumedChunks && p.resumedChunks > 0) {
+      card.createDiv({
+        text: `已保留并跳过 ${formatCount(p.resumedChunks)} 个已上传分片，正在续传剩余分片`,
+        cls: "wugan-progress-meta",
+      });
+    }
+
+    if (p.currentFile) {
+      const fileBox = card.createDiv({ cls: "wugan-progress-file" });
+      fileBox.createDiv({ text: `当前文件：${p.currentFile}` });
+      if (p.chunkTotal !== undefined && p.chunkTotal > 1) {
+        fileBox.createDiv({
+          text: `分片进度：${formatCount(p.chunkDone ?? 0)} / ${formatCount(p.chunkTotal)}`,
+          cls: "wugan-progress-meta",
+        });
+      }
+    }
+
+    if (p.detail)
+      card.createDiv({ text: p.detail, cls: "wugan-progress-meta" });
+
+    const a = this.actions;
+    if (a.pauseSync || a.resumeSync) {
+      const actionsRow = card.createDiv({ cls: "wugan-progress-actions" });
+      if (transferState === "paused") {
+        if (a.resumeSync) {
+          const btn = actionsRow.createEl("button", {
+            text: "继续同步（断点续传）",
+            cls: "mod-cta",
+          });
+          btn.addEventListener("click", () => a.resumeSync?.());
+        }
+      } else if (a.pauseSync) {
+        const btn = actionsRow.createEl("button", {
+          text: transferState === "retrying" ? "暂停自动重试" : "暂停",
+        });
+        btn.addEventListener("click", () => a.pauseSync?.());
+      }
+    }
+  }
+
+  private mountAttachments() {
+    const a = this.actions;
+    if (!a.attachments) {
+      this.attachmentsEl.addClass("is-hidden");
+      return;
+    }
+    const details = this.attachmentsEl.createEl("details", {
+      cls: this.options?.compact ? "wugan-pane-details" : undefined,
+    });
+    this.attachSummaryEl = details.createEl("summary", {
+      text: "大附件与本地空间",
+    });
+    const panel = details.createDiv();
+    let revision = 0;
+    const refresh = async () => {
+      const current = ++revision;
+      panel.empty();
+      panel.setText("正在读取附件状态…");
+      try {
+        const overview = await a.attachments?.();
+        if (!overview || current !== revision || !details.isConnected) return;
+        const summaryParts: string[] = [];
+        if (overview.notDownloaded.length)
+          summaryParts.push(`尚未下载 ${overview.notDownloaded.length}`);
+        if (overview.evicted.length)
+          summaryParts.push(`已释放 ${overview.evicted.length}`);
+        if (overview.pinnedFiles.length || overview.pinnedFolders.length)
+          summaryParts.push(
+            `离线保留 ${overview.pinnedFiles.length + overview.pinnedFolders.length}`
+          );
+        this.attachSummaryEl?.setText(
+          summaryParts.length
+            ? `大附件与本地空间（${summaryParts.join(" · ")}）`
+            : "大附件与本地空间"
+        );
+        panel.empty();
+        panel.createEl("p", {
+          text: "状态说明：「尚未下载」指超出移动端上限暂未落盘；「已释放」指主动释放本地空间并保留云端副本（不会误删云端）；「主动删除」才会同步删除云端文件。",
+          cls: "wugan-attach-legend",
+        });
+        new Setting(panel)
+          .setName(
+            `尚未下载 ${overview.notDownloaded.length}（${formatBytes(overview.totalNotDownloadedBytes)}） · 已释放 ${overview.evicted.length}（${formatBytes(overview.totalEvictedBytes)}）`
+          )
+          .addButton((b) => b.setButtonText("刷新").onClick(refresh));
+
+        if (overview.pinnedFolders.length) {
+          panel.createEl("p", {
+            text: `离线保留目录（${overview.pinnedFolders.length}）`,
+            cls: "wugan-attach-group-title",
+          });
+          for (const folder of overview.pinnedFolders) {
+            const row = new Setting(panel)
+              .setName(folder)
+              .setDesc("已离线保留 · 此目录下附件不受移动端体积上限限制");
+            row.settingEl.addClass("wugan-conflict-item");
+            if (a.pinFolder)
+              row.addButton((b) =>
+                b.setButtonText("取消目录保留").onClick(async () => {
+                  b.setDisabled(true);
+                  await a.pinFolder?.(folder, false);
+                  await refresh();
+                })
+              );
+          }
+        }
+
+        const renderItems = (
+          title: string,
+          items: typeof overview.notDownloaded,
+          badgeText: string,
+          badgeCls: string
+        ) => {
+          if (!items.length) return;
+          panel.createEl("p", {
+            text: `${title}（${items.length}）`,
+            cls: "wugan-attach-group-title",
+          });
+          for (const item of items.slice(0, 50)) {
+            const row = new Setting(panel).setName(item.path);
+            row.settingEl.addClass("wugan-conflict-item");
+            row.descEl.createEl("span", {
+              text: badgeText,
+              cls: `wugan-attach-badge ${badgeCls}`,
+            });
+            row.descEl.createEl("span", {
+              text: formatBytes(item.size),
+            });
+            if (!item.localExists && a.downloadAttachment) {
+              row.addButton((b) =>
+                b
+                  .setButtonText("下载并打开")
+                  .setCta()
+                  .onClick(async () => {
+                    b.setDisabled(true);
+                    try {
+                      await a.downloadAttachment?.(item.path, {
+                        openAfter: true,
+                      });
+                      await refresh();
+                    } catch {
+                      b.setDisabled(false);
+                    }
+                  })
+              );
+            }
+            if (item.localExists && a.evictAttachment) {
+              row.addButton((b) =>
+                b.setButtonText("释放本地空间").onClick(async () => {
+                  b.setDisabled(true);
+                  try {
+                    await a.evictAttachment?.(item.path);
+                    await refresh();
+                  } catch {
+                    b.setDisabled(false);
+                  }
+                })
+              );
+            }
+            if (a.pinAttachment) {
+              row.addButton((b) =>
+                b
+                  .setButtonText(item.pinned ? "取消保留" : "离线保留")
+                  .onClick(async () => {
+                    b.setDisabled(true);
+                    try {
+                      await a.pinAttachment?.(item.path, !item.pinned);
+                      await refresh();
+                    } catch {
+                      b.setDisabled(false);
+                    }
+                  })
+              );
+            }
+          }
+        };
+
+        renderItems(
+          "尚未下载",
+          overview.notDownloaded,
+          "尚未下载",
+          "wugan-attach-badge-not-downloaded"
+        );
+        renderItems(
+          "已释放本地空间",
+          overview.evicted,
+          "已释放（云端已保留）",
+          "wugan-attach-badge-evicted"
+        );
+        renderItems(
+          "离线保留文件",
+          overview.pinnedFiles.filter((f) => f.localExists),
+          "已离线保留",
+          "wugan-attach-badge-pinned"
+        );
+      } catch {
+        if (current === revision) panel.setText("读取失败，请重新展开重试");
+      }
+    };
+    details.ontoggle = () => {
+      if (details.open) void refresh();
+    };
   }
 
   private updateDiagSummary(count: number) {
@@ -640,6 +930,23 @@ export class StatusPanel {
                   this.dismiss();
                   a.openFile(row.path);
                 })
+              );
+            if (row.download && a.downloadAttachment)
+              item.addButton((b) =>
+                b
+                  .setButtonText("下载并打开")
+                  .setCta()
+                  .onClick(async () => {
+                    b.setDisabled(true);
+                    try {
+                      await a.downloadAttachment?.(row.path, {
+                        openAfter: true,
+                      });
+                      await refresh();
+                    } catch {
+                      b.setDisabled(false);
+                    }
+                  })
               );
             if (row.allow)
               item.addButton((b) =>

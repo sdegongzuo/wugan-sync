@@ -1,6 +1,7 @@
 import { CHUNK_SIZE } from "../core/schema";
 import { decode, utf8 } from "../crypto/bytes";
 import { base64 } from "../crypto/keys";
+import { Lane } from "./lane";
 import type { Transport } from "./s3-store";
 import { type Config, validPath } from "./sign";
 import {
@@ -50,6 +51,8 @@ function objectKey(key: string) {
   return validPath(key);
 }
 export class WebDavStore implements RemoteStore {
+  private readonly small = new Lane(16);
+  private readonly chunks: Lane;
   private base: string;
   private root: string;
   private auth: string;
@@ -57,9 +60,10 @@ export class WebDavStore implements RemoteStore {
     config: Pick<
       Config,
       "endpoint" | "root" | "accessKeyId" | "secretAccessKey"
-    >,
+    > & { mobile?: boolean },
     private send: Transport
   ) {
+    this.chunks = new Lane(config.mobile ? 2 : 4);
     const url = new URL(config.endpoint);
     if (
       url.username ||
@@ -114,8 +118,12 @@ export class WebDavStore implements RemoteStore {
           r.status < 200 ||
           r.status >= 300 ||
           (r.status === 207 && method !== "PROPFIND")
-        )
-          throw new RemoteError(r.status);
+        ) {
+          const errorHeaders = Object.fromEntries(
+            new Headers(r.headers).entries()
+          );
+          throw new RemoteError(r.status, "", errorHeaders);
+        }
         return r;
       },
       signal,
@@ -139,14 +147,18 @@ export class WebDavStore implements RemoteStore {
       const dir = todo.pop() ?? "";
       const path = this.root + dir;
       const url = this.base + encode(path);
-      const response = await this.request(
-        "PROPFIND",
-        path,
-        signal,
-        { depth: "1", "content-type": "application/xml" },
-        utf8(
-          '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>'
-        ).buffer
+      const response = await this.small.run(
+        () =>
+          this.request(
+            "PROPFIND",
+            path,
+            signal,
+            { depth: "1", "content-type": "application/xml" },
+            utf8(
+              '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>'
+            ).buffer
+          ),
+        signal
       );
       if (!response) {
         if (dir === prefix.slice(0, prefix.lastIndexOf("/") + 1)) return [];
@@ -225,7 +237,7 @@ export class WebDavStore implements RemoteStore {
     }
     return out.sort((a, b) => (a.key < b.key ? -1 : 1));
   }
-  async head(key: string, signal?: AbortSignal) {
+  private async headRaw(key: string, signal?: AbortSignal) {
     const r = await this.request("HEAD", this.root + objectKey(key), signal);
     if (!r) return null;
     const h = new Headers(r.headers);
@@ -236,31 +248,36 @@ export class WebDavStore implements RemoteStore {
       h.get("last-modified")
     );
   }
+  async head(key: string, signal?: AbortSignal) {
+    return this.small.run(() => this.headRaw(key, signal), signal);
+  }
   async get(key: string, { signal, etag }: Options & { etag?: string } = {}) {
-    const r = await this.request(
-      "GET",
-      this.root + objectKey(key),
-      signal,
-      etag ? { "if-match": etag } : {}
-    );
-    if (!r) return null;
-    const h = new Headers(r.headers);
-    if (etag && etag !== quote(h.get("etag"))) throw new RemoteError(412);
-    return {
-      ...info(
-        key,
-        h.get("etag"),
-        String(r.arrayBuffer.byteLength),
-        h.get("last-modified")
-      ),
-      body: r.arrayBuffer,
-    };
+    return this.small.run(async () => {
+      const r = await this.request(
+        "GET",
+        this.root + objectKey(key),
+        signal,
+        etag ? { "if-match": etag } : {}
+      );
+      if (!r) return null;
+      const h = new Headers(r.headers);
+      if (etag && etag !== quote(h.get("etag"))) throw new RemoteError(412);
+      return {
+        ...info(
+          key,
+          h.get("etag"),
+          String(r.arrayBuffer.byteLength),
+          h.get("last-modified")
+        ),
+        body: r.arrayBuffer,
+      };
+    }, signal);
   }
   async put(
     key: string,
     body: ArrayBuffer,
     contentType: string,
-    { signal, createOnly, ifMatch }: PutOptions = {}
+    { signal, createOnly, ifMatch, chunk }: PutOptions = {}
   ) {
     if (body.byteLength > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
@@ -277,33 +294,39 @@ export class WebDavStore implements RemoteStore {
         },
         body
       );
-    let result: Awaited<ReturnType<typeof write>> = null;
-    try {
-      result = await write();
-    } catch (e) {
-      if (!(e instanceof RemoteError && e.status === 409)) throw e;
-    }
-    if (!result) {
-      let dir = "";
-      for (const part of path.split("/").slice(0, -1)) {
-        dir += `${part}/`;
-        if (!(await this.request("MKCOL", dir, signal)))
-          throw new RemoteError(404);
+    return (chunk ? this.chunks : this.small).run(async () => {
+      let result: Awaited<ReturnType<typeof write>> = null;
+      try {
+        result = await write();
+      } catch (e) {
+        if (!(e instanceof RemoteError && e.status === 409)) throw e;
       }
-      result = await write();
-    }
-    if (!result) throw new RemoteError(404);
-    const meta = await this.head(key, signal);
-    if (!meta || meta.size !== body.byteLength)
-      throw new Error("WebDAV write unconfirmed");
-    return meta;
+      if (!result) {
+        let dir = "";
+        for (const part of path.split("/").slice(0, -1)) {
+          dir += `${part}/`;
+          if (!(await this.request("MKCOL", dir, signal)))
+            throw new RemoteError(404);
+        }
+        result = await write();
+      }
+      if (!result) throw new RemoteError(404);
+      const meta = await this.headRaw(key, signal);
+      if (!meta || meta.size !== body.byteLength)
+        throw new Error("WebDAV write unconfirmed");
+      return meta;
+    }, signal);
   }
   async delete(key: string, signal?: AbortSignal, etag?: string) {
-    await this.request(
-      "DELETE",
-      this.root + objectKey(key),
-      signal,
-      etag ? { "if-match": etag } : {}
+    await this.small.run(
+      () =>
+        this.request(
+          "DELETE",
+          this.root + objectKey(key),
+          signal,
+          etag ? { "if-match": etag } : {}
+        ),
+      signal
     );
   }
 }

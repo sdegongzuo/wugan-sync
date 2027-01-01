@@ -6,6 +6,14 @@ import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { renameSteps } from "../sync/conflict-resolver";
 import type { Disk } from "../sync/engine";
 
+export function toArrayBuffer(bytes: Bytes): ArrayBuffer {
+  return bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+    ? bytes.buffer
+    : bytes.slice().buffer;
+}
+
 function statSize(file: TAbstractFile) {
   if (!("stat" in file)) return undefined;
   const size = (file as TFile).stat?.size;
@@ -78,6 +86,7 @@ export class VaultAdapter implements Disk {
   onIsolation?: (from: string, to: string) => void;
   onIsolationPaths?: (pairs: { from: string; to: string }[]) => void;
   private scope?: ReturnType<typeof createScopePolicy>;
+  private pinnedMatcher?: (path: string) => boolean;
   private isolations = new Map<string, string>();
   private persistChain: Promise<void> = Promise.resolve();
   private isolationPersistFailed = false;
@@ -180,6 +189,9 @@ export class VaultAdapter implements Disk {
     this.scope = scope;
     if (this.hasHiddenAdapter()) this.hiddenTrusted = false;
   }
+  setPinnedMatcher(matcher?: (path: string) => boolean) {
+    this.pinnedMatcher = matcher;
+  }
   private baseIgnored(path: string) {
     if (this.scope) return this.scope.ignored(path);
     const root = path.split("/")[0].toLowerCase();
@@ -194,7 +206,11 @@ export class VaultAdapter implements Disk {
     return resolved !== path && this.baseIgnored(resolved);
   }
   exceedsLimit(size: number, path = "") {
-    return this.scope ? this.scope.exceedsLimit(size, path) : false;
+    if (!this.scope) return false;
+    // 1. Pinned files/folders bypass the mobile inbound cap while keeping the desktop hard cap.
+    if (path && this.pinnedMatcher?.(path))
+      return this.scope.exceedsDesktopLimit(size);
+    return this.scope.exceedsLimit(size, path);
   }
   async size(path: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
@@ -748,6 +764,29 @@ export class VaultAdapter implements Disk {
       return (await this.hiddenStat(path))?.type === "file";
     return !!this.file(path);
   }
+  async evictLocal(path: string, expectedSha256: string) {
+    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+      throw new Error("Protected local path");
+    if (this.concealed(path)) {
+      const current = await this.read(path);
+      if (!current) return false;
+      if ((await sha256(current.data)) !== expectedSha256)
+        throw new Error("Local file changed");
+      await this.app.vault.adapter.remove(path);
+      await this.refreshHiddenSnapshotEntry(path);
+      return true;
+    }
+    const file = this.file(path);
+    if (!file) return false;
+    const current = await this.read(path);
+    if (!current) return false;
+    if ((await sha256(current.data)) !== expectedSha256)
+      throw new Error("Local file changed");
+    // 2. Permanent local delete for explicit eviction frees mobile storage immediately without leaving a copy in .trash.
+    await this.app.vault.delete(file, true);
+    await this.pruneEmptyParents(path);
+    return true;
+  }
   async apply(op: Op, content?: Bytes, expected?: string | null) {
     const { vault, workspace } = this.app;
     const path = op.kind === "rename" ? op.from : op.path;
@@ -808,7 +847,7 @@ export class VaultAdapter implements Disk {
     }
     if (!content) throw new Error("Missing content");
     const options = { mtime: op.mtimeMs };
-    if (!file) await vault.createBinary(path, content.slice().buffer, options);
+    if (!file) await vault.createBinary(path, toArrayBuffer(content), options);
     else if (path.toLowerCase().endsWith(".md") && current) {
       const before = decode(current.data);
       const next = decode(content);
@@ -821,6 +860,6 @@ export class VaultAdapter implements Disk {
         },
         options
       );
-    } else await vault.modifyBinary(file, content.slice().buffer, options);
+    } else await vault.modifyBinary(file, toArrayBuffer(content), options);
   }
 }

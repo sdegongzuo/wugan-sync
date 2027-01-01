@@ -1,6 +1,10 @@
 import { type App, Modal, Notice } from "obsidian";
 import type { ConflictEntry, ConflictVersion } from "../core/schema";
-import type { LoadedConflict, ResolveAction } from "../sync/conflicts";
+import {
+  canConcatConflict,
+  type LoadedConflict,
+  type ResolveAction,
+} from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
 import { diffPreview } from "./diff-preview";
 import { message } from "./messages";
@@ -113,11 +117,18 @@ export class ConflictModal extends Modal {
       }
     };
 
+    const allowConcat = canConcatConflict(loaded);
     if (
       loaded.isText &&
       loaded.currentText !== undefined &&
       loaded.otherText !== undefined
     ) {
+      if (!allowConcat) {
+        body.createEl("p", {
+          text: "该文件为结构化格式，不支持上下拼接两版，请保留单版、另存副本或手动编辑。",
+          cls: "wugan-conflict-hint",
+        });
+      }
       const currentText = loaded.currentText;
       const otherText = loaded.otherText;
       const tabs = body.createDiv({ cls: "wugan-conflict-tabs" });
@@ -181,8 +192,7 @@ export class ConflictModal extends Modal {
       const helperRow = editPanel.createDiv({ cls: "wugan-edit-helpers" });
       const fillCurrent = helperRow.createEl("button", { text: "填入当前版" });
       const fillOther = helperRow.createEl("button", { text: "填入另一版" });
-      const fillBoth = helperRow.createEl("button", { text: "填入两版拼接" });
-      buttons.push(fillCurrent, fillOther, fillBoth);
+      buttons.push(fillCurrent, fillOther);
       const textarea = editPanel.createEl("textarea", {
         cls: "wugan-conflict-editor",
       });
@@ -194,12 +204,16 @@ export class ConflictModal extends Modal {
       fillOther.onclick = () => {
         textarea.value = otherText;
       };
-      fillBoth.onclick = () => {
-        const first = currentText.replace(/\n+$/, "");
-        const second = otherText.replace(/^\n+/, "");
-        textarea.value =
-          first && second ? `${first}\n\n${second}` : first || second;
-      };
+      if (allowConcat) {
+        const fillBoth = helperRow.createEl("button", { text: "填入两版拼接" });
+        buttons.push(fillBoth);
+        fillBoth.onclick = () => {
+          const first = currentText.replace(/\n+$/, "");
+          const second = otherText.replace(/^\n+/, "");
+          textarea.value =
+            first && second ? `${first}\n\n${second}` : first || second;
+        };
+      }
 
       const switchTab = (next: "diff" | "edit") => {
         mode = next;
@@ -234,11 +248,12 @@ export class ConflictModal extends Modal {
     keepCurrent.onclick = () => void run({ kind: "keep-current" });
     takeOther.onclick = () => void run({ kind: "take-other" });
 
-    if (loaded.isText) {
+    if (allowConcat) {
       const concatBtn = actionsRow.createEl("button", { text: "上下拼接两版" });
       buttons.push(concatBtn);
       concatBtn.onclick = () => void run({ kind: "concat" });
-
+    }
+    if (loaded.isText) {
       saveEditBtn = actionsRow.createEl("button", {
         text: "保存手动合并",
         cls: "mod-cta is-hidden",

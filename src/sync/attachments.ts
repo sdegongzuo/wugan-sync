@@ -1,0 +1,482 @@
+import {
+  type AttachmentState,
+  cloneAttachmentState,
+  deriveAttachmentStatus,
+  isAttachmentFilePinned,
+  type LocalAttachmentStatus,
+  normalizeAttachmentFolder,
+  pathMatchesFolder,
+} from "../core/attachments";
+import { normalizeSyncPath } from "../core/path";
+import { SpeedMeter, type SyncProgress } from "../core/progress";
+import { unpackFile } from "../crypto/blob";
+import { sha256 } from "../crypto/bytes";
+import { checkAbort } from "../remote/store";
+import type { SyncEngine } from "./engine";
+import { blobKey, paths, required } from "./protocol";
+
+export interface AttachmentItemView {
+  path: string;
+  size: number;
+  status: LocalAttachmentStatus;
+  pinned: boolean;
+  localExists: boolean;
+  updatedAtMs?: number;
+}
+
+export interface AttachmentOverview {
+  notDownloaded: AttachmentItemView[];
+  evicted: AttachmentItemView[];
+  pinnedFiles: AttachmentItemView[];
+  pinnedFolders: string[];
+  totalNotDownloadedBytes: number;
+  totalEvictedBytes: number;
+}
+
+export interface DownloadResult {
+  path: string;
+  status: "downloaded" | "already-local";
+  size: number;
+}
+
+export interface EvictResult {
+  path: string;
+  freedBytes: number;
+}
+
+export interface FolderEvictResult {
+  evicted: string[];
+  skipped: { path: string; reason: string }[];
+  freedBytes: number;
+}
+
+export interface FolderDownloadResult {
+  downloaded: string[];
+  skipped: { path: string; reason: string }[];
+  bytes: number;
+}
+
+function assertNotIgnored(engine: SyncEngine, path: string) {
+  if (engine.disk.ignored?.(path))
+    throw new Error(`「${path}」在忽略或系统保护范围内，无法执行此操作`);
+}
+
+async function assertNoPendingOps(engine: SyncEngine, path: string) {
+  if ([...engine.state.conflicts.values()].some((c) => c.path === path))
+    throw new Error(`「${path}」存在未解决冲突，请先处理冲突后再释放本地空间`);
+  const pending = await engine.state.pending();
+  if (pending.some((row) => paths(row.op).includes(path)))
+    throw new Error(`「${path}」有待执行的本地结构变更，请先同步后再释放`);
+  const outbox = await engine.state.outbox();
+  for (const row of outbox) {
+    if (row.blobs.some((b) => b.path === path))
+      throw new Error(`「${path}」正在上传队列中，请等待同步完成后再释放`);
+    if (row.ops?.some((op) => paths(op).includes(path)))
+      throw new Error(`「${path}」有未确认的云端提交，请等待同步完成后再释放`);
+  }
+}
+
+async function clearSkippedAndEntry(
+  engine: SyncEngine,
+  path: string,
+  state: AttachmentState
+) {
+  const skipped = { ...(await engine.state.getScopeSkipped()) };
+  const hadSkipped = path in skipped;
+  if (hadSkipped) delete skipped[path];
+  delete state.entries[path];
+  await engine.state.commit({
+    attachmentState: state,
+    ...(hadSkipped ? { scopeSkipped: skipped } : {}),
+  });
+}
+
+export async function downloadAttachment(
+  engine: SyncEngine,
+  rawPath: string,
+  opts?: {
+    signal?: AbortSignal;
+    pin?: boolean;
+    onProgress?: (progress: SyncProgress) => void;
+    batchContext?: {
+      doneFiles: number;
+      totalFiles: number;
+      doneBytes: number;
+      totalBytes: number;
+      meter: SpeedMeter;
+    };
+  }
+): Promise<DownloadResult> {
+  const path = normalizeSyncPath(rawPath).path;
+  assertNotIgnored(engine, path);
+  const row = engine.state.files.get(path);
+  if (!row) throw new Error(`云端同步索引中未找到「${path}」`);
+  const { signal, onProgress } = opts ?? {};
+  const ctx = opts?.batchContext;
+  const meter = ctx?.meter ?? new SpeedMeter();
+  if (!ctx) meter.reset(0);
+
+  const local = await engine.disk.read?.(path);
+  const attState = cloneAttachmentState(
+    await engine.state.getAttachmentState()
+  );
+  if (opts?.pin) {
+    const fold = normalizeSyncPath(path).foldPath;
+    if (!attState.pinnedFiles.includes(fold)) {
+      attState.pinnedFiles.push(fold);
+      attState.pinnedFiles.sort();
+    }
+  }
+  if (local) {
+    const digest = await sha256(local.data);
+    if (digest !== row.blob.plainSha256)
+      throw new Error("本地已存在同名但内容不同的文件，为防止覆盖已取消下载");
+    await clearSkippedAndEntry(engine, path, attState);
+    return { path, status: "already-local", size: local.data.length };
+  }
+
+  const totalFiles = ctx?.totalFiles ?? 1;
+  const baseDoneFiles = ctx?.doneFiles ?? 0;
+  const totalBytes = ctx?.totalBytes ?? row.blob.plainSize;
+  const baseDoneBytes = ctx?.doneBytes ?? 0;
+  const chunkTotal = row.blob.kind === "chunked" ? row.blob.chunkCount : 1;
+  onProgress?.({
+    phase: "pull",
+    transferState: "transferring",
+    done: baseDoneFiles,
+    total: totalFiles,
+    bytesDone: baseDoneBytes,
+    bytesTotal: totalBytes,
+    currentFile: path,
+    chunkDone: 0,
+    chunkTotal,
+  });
+
+  const bytes = await unpackFile(
+    engine.session.keys,
+    engine.session.vaultId,
+    row.blob,
+    (hash) =>
+      required(engine.remote, blobKey(hash, engine.session.epochId), signal),
+    engine.chunkWidth,
+    engine.session.epochId,
+    (bp) => {
+      const liveBytes = baseDoneBytes + bp.bytesDone;
+      const sample = meter.sample(liveBytes, totalBytes);
+      onProgress?.({
+        phase: "pull",
+        transferState: "transferring",
+        done: baseDoneFiles,
+        total: totalFiles,
+        bytesDone: liveBytes,
+        bytesTotal: totalBytes,
+        currentFile: path,
+        chunkDone: bp.chunkDone,
+        chunkTotal: bp.chunkTotal,
+        ...sample,
+      });
+    }
+  );
+
+  checkAbort(signal);
+  const recheck = await engine.disk.read?.(path);
+  if (recheck) {
+    const digest = await sha256(recheck.data);
+    if (digest !== row.blob.plainSha256)
+      throw new Error("下载期间本地出现了同名不同内容的文件，已取消写入");
+    await clearSkippedAndEntry(engine, path, attState);
+    return { path, status: "already-local", size: recheck.data.length };
+  }
+
+  await engine.disk.apply(
+    { kind: "put", path, blob: row.blob, mtimeMs: row.mtimeMs },
+    bytes,
+    null
+  );
+  await clearSkippedAndEntry(engine, path, attState);
+  onProgress?.({
+    phase: "pull",
+    transferState: "transferring",
+    done: Math.min(totalFiles, baseDoneFiles + 1),
+    total: totalFiles,
+    bytesDone: Math.min(totalBytes, baseDoneBytes + row.blob.plainSize),
+    bytesTotal: totalBytes,
+    currentFile: path,
+    chunkDone: chunkTotal,
+    chunkTotal,
+    ...meter.sample(baseDoneBytes + row.blob.plainSize, totalBytes),
+  });
+  return { path, status: "downloaded", size: bytes.length };
+}
+
+export async function evictAttachment(
+  engine: SyncEngine,
+  rawPath: string,
+  opts?: { signal?: AbortSignal }
+): Promise<EvictResult> {
+  const path = normalizeSyncPath(rawPath).path;
+  const fold = normalizeSyncPath(rawPath).foldPath;
+  assertNotIgnored(engine, path);
+  const row = engine.state.files.get(path);
+  if (!row) throw new Error(`「${path}」尚未同步到云端，无法释放本地空间`);
+  await assertNoPendingOps(engine, path);
+  checkAbort(opts?.signal);
+
+  const local = await engine.disk.read?.(path);
+  if (!local) {
+    const attState = cloneAttachmentState(
+      await engine.state.getAttachmentState()
+    );
+    if (attState.entries[path]?.status === "evicted")
+      return { path, freedBytes: 0 };
+    throw new Error(`「${path}」本机不存在，无需释放`);
+  }
+  const digest = await sha256(local.data);
+  if (digest !== row.blob.plainSha256)
+    throw new Error(
+      `「${path}」存在未同步的本地修改，请先同步完成再释放本地空间`
+    );
+
+  // 1. Persist the evicted marker BEFORE removing the local copy so a crash never triggers cloud deletion.
+  const attState = cloneAttachmentState(
+    await engine.state.getAttachmentState()
+  );
+  attState.entries[path] = {
+    status: "evicted",
+    plainSha256: row.blob.plainSha256,
+    plainSize: row.blob.plainSize,
+    updatedAtMs: Date.now(),
+  };
+  attState.pinnedFiles = attState.pinnedFiles.filter((p) => p !== fold);
+  const skipped = { ...(await engine.state.getScopeSkipped()) };
+  skipped[path] = {
+    materializedSha256: row.blob.plainSha256,
+    kind: "put",
+  };
+  await engine.state.commit({
+    attachmentState: attState,
+    scopeSkipped: skipped,
+  });
+
+  checkAbort(opts?.signal);
+  if (engine.disk.evictLocal) {
+    await engine.disk.evictLocal(path, row.blob.plainSha256);
+  } else {
+    await engine.disk.apply(
+      { kind: "delete", path, baseBlob: row.blob },
+      undefined,
+      row.blob.plainSha256
+    );
+  }
+  return { path, freedBytes: row.blob.plainSize };
+}
+
+export async function evictFolder(
+  engine: SyncEngine,
+  folderPath: string,
+  opts?: { signal?: AbortSignal }
+): Promise<FolderEvictResult> {
+  const folderFold = normalizeAttachmentFolder(folderPath);
+  if (!folderFold) throw new Error("请选择有效的子目录");
+  const candidates = [...engine.state.files.keys()]
+    .filter((p) => {
+      try {
+        return pathMatchesFolder(normalizeSyncPath(p).foldPath, folderFold);
+      } catch {
+        return false;
+      }
+    })
+    .sort();
+  const evicted: string[] = [];
+  const skipped: { path: string; reason: string }[] = [];
+  let freedBytes = 0;
+  for (const path of candidates) {
+    checkAbort(opts?.signal);
+    try {
+      const result = await evictAttachment(engine, path, opts);
+      evicted.push(result.path);
+      freedBytes += result.freedBytes;
+    } catch (err) {
+      skipped.push({
+        path,
+        reason: err instanceof Error ? err.message : "跳过",
+      });
+    }
+  }
+  return { evicted, skipped, freedBytes };
+}
+
+export async function pinAttachment(
+  engine: SyncEngine,
+  rawPath: string,
+  pinned: boolean,
+  opts?: {
+    signal?: AbortSignal;
+    onProgress?: (progress: SyncProgress) => void;
+  }
+): Promise<DownloadResult | { path: string; pinned: boolean }> {
+  const path = normalizeSyncPath(rawPath).path;
+  const fold = normalizeSyncPath(rawPath).foldPath;
+  assertNotIgnored(engine, path);
+  const attState = cloneAttachmentState(
+    await engine.state.getAttachmentState()
+  );
+  if (!pinned) {
+    attState.pinnedFiles = attState.pinnedFiles.filter((p) => p !== fold);
+    await engine.state.setAttachmentState(attState);
+    return { path, pinned: false };
+  }
+  if (!attState.pinnedFiles.includes(fold)) {
+    attState.pinnedFiles.push(fold);
+    attState.pinnedFiles.sort();
+  }
+  await engine.state.setAttachmentState(attState);
+  if (!engine.state.files.has(path)) return { path, pinned: true };
+  return downloadAttachment(engine, path, {
+    signal: opts?.signal,
+    pin: true,
+    onProgress: opts?.onProgress,
+  });
+}
+
+export async function pinFolder(
+  engine: SyncEngine,
+  folderPath: string,
+  pinned: boolean,
+  opts?: {
+    signal?: AbortSignal;
+    onProgress?: (progress: SyncProgress) => void;
+  }
+): Promise<FolderDownloadResult | { folder: string; pinned: boolean }> {
+  const folderFold = normalizeAttachmentFolder(folderPath);
+  if (!folderFold) throw new Error("请选择有效的子目录");
+  const attState = cloneAttachmentState(
+    await engine.state.getAttachmentState()
+  );
+  if (!pinned) {
+    attState.pinnedFolders = attState.pinnedFolders.filter(
+      (dir) => dir !== folderFold
+    );
+    await engine.state.setAttachmentState(attState);
+    return { folder: folderFold, pinned: false };
+  }
+  if (!attState.pinnedFolders.includes(folderFold)) {
+    attState.pinnedFolders.push(folderFold);
+    attState.pinnedFolders.sort();
+  }
+  for (const key of Object.keys(attState.entries)) {
+    try {
+      if (pathMatchesFolder(normalizeSyncPath(key).foldPath, folderFold))
+        delete attState.entries[key];
+    } catch {}
+  }
+  await engine.state.setAttachmentState(attState);
+
+  const missing: { path: string; size: number }[] = [];
+  for (const [path, row] of engine.state.files) {
+    try {
+      if (!pathMatchesFolder(normalizeSyncPath(path).foldPath, folderFold))
+        continue;
+    } catch {
+      continue;
+    }
+    if (engine.disk.ignored?.(path)) continue;
+    const local = await engine.disk.size?.(path);
+    if (local === null || local === undefined)
+      missing.push({ path, size: row.blob.plainSize });
+  }
+  missing.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const ctx = {
+    doneFiles: 0,
+    totalFiles: missing.length,
+    doneBytes: 0,
+    totalBytes: missing.reduce((sum, item) => sum + item.size, 0),
+    meter: new SpeedMeter(),
+  };
+  ctx.meter.reset(0);
+  const downloaded: string[] = [];
+  const skipped: { path: string; reason: string }[] = [];
+  let bytes = 0;
+  for (const item of missing) {
+    checkAbort(opts?.signal);
+    try {
+      const res = await downloadAttachment(engine, item.path, {
+        signal: opts?.signal,
+        onProgress: opts?.onProgress,
+        batchContext: ctx,
+      });
+      if (res.status === "downloaded") {
+        downloaded.push(res.path);
+        bytes += res.size;
+      }
+      ctx.doneFiles++;
+      ctx.doneBytes += item.size;
+    } catch (err) {
+      if (opts?.signal?.aborted) throw err;
+      skipped.push({
+        path: item.path,
+        reason: err instanceof Error ? err.message : "下载失败",
+      });
+    }
+  }
+  return { downloaded, skipped, bytes };
+}
+
+export async function buildAttachmentOverview(
+  engine: SyncEngine,
+  localPaths: ReadonlySet<string>
+): Promise<AttachmentOverview> {
+  const attState = await engine.state.getAttachmentState();
+  const scopeSkipped = await engine.state.getScopeSkipped();
+  const notDownloaded: AttachmentItemView[] = [];
+  const evicted: AttachmentItemView[] = [];
+  const pinnedFiles: AttachmentItemView[] = [];
+  let totalNotDownloadedBytes = 0;
+  let totalEvictedBytes = 0;
+
+  for (const [path, row] of engine.state.files) {
+    const localExists = localPaths.has(path);
+    const exceeds =
+      engine.disk.exceedsLimit?.(row.blob.plainSize, path) === true;
+    const status = deriveAttachmentStatus({
+      path,
+      localExists,
+      tracked: true,
+      state: attState,
+      scopeSkipped: path in scopeSkipped,
+      exceedsLimit: exceeds,
+    });
+    const pinned = isAttachmentFilePinned(attState, path);
+    const entry = attState.entries[path];
+    const view: AttachmentItemView = {
+      path,
+      size: row.blob.plainSize,
+      status,
+      pinned,
+      localExists,
+      ...(entry?.updatedAtMs ? { updatedAtMs: entry.updatedAtMs } : {}),
+    };
+    if (status === "not-downloaded") {
+      notDownloaded.push(view);
+      totalNotDownloadedBytes += row.blob.plainSize;
+    } else if (status === "evicted") {
+      evicted.push(view);
+      totalEvictedBytes += row.blob.plainSize;
+    }
+    if (pinned) pinnedFiles.push(view);
+  }
+  const bySizeDesc = (a: AttachmentItemView, b: AttachmentItemView) =>
+    b.size - a.size || (a.path < b.path ? -1 : 1);
+  notDownloaded.sort(bySizeDesc);
+  evicted.sort(bySizeDesc);
+  pinnedFiles.sort((a, b) => (a.path < b.path ? -1 : 1));
+  return {
+    notDownloaded,
+    evicted,
+    pinnedFiles,
+    pinnedFolders: [...attState.pinnedFolders].sort(),
+    totalNotDownloadedBytes,
+    totalEvictedBytes,
+  };
+}

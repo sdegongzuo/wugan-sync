@@ -4,6 +4,7 @@ export type DiagnosticRow = {
   allow: boolean;
   local: boolean;
   overwrite: boolean;
+  download?: boolean;
 };
 
 export type DiagnosticInput = {
@@ -13,6 +14,7 @@ export type DiagnosticInput = {
   waitCommit: string[];
   waitLocal: string[];
   skippedPaths: string[];
+  attachmentStates?: ReadonlyMap<string, "not-downloaded" | "evicted">;
   isolations: Record<string, string>;
   ignoredByDisk: (path: string) => boolean;
   policy: {
@@ -36,13 +38,19 @@ export function composeDiagnostics(input: DiagnosticInput): DiagnosticRow[] {
     if (policy.rule(path) || input.ignoredByDisk(path)) return false;
     return !policy.exceedsLimit(remote, path);
   };
-  const add = (path: string, reason: string, allow = false) => {
+  const add = (
+    path: string,
+    reason: string,
+    allow = false,
+    download = false
+  ) => {
     rows.set(path, {
       path,
       reason,
       allow,
       local: input.files.has(path),
-      overwrite: canOverwrite(path, reason),
+      overwrite: download ? false : canOverwrite(path, reason),
+      ...(download ? { download: true } : {}),
     });
   };
   for (const path of input.pendingPush) add(path, "本地待推送");
@@ -50,15 +58,40 @@ export function composeDiagnostics(input: DiagnosticInput): DiagnosticRow[] {
   for (const path of input.waitCommit) add(path, "等待提交确认");
   for (const path of input.waitLocal) add(path, "等待写入本地");
   for (const path of input.skippedPaths) add(path, "云端变更待重新检查");
-  const candidates = new Set([...input.files.keys(), ...input.skippedPaths]);
+  const candidates = new Set([
+    ...input.files.keys(),
+    ...input.skippedPaths,
+    ...(input.attachmentStates ? input.attachmentStates.keys() : []),
+  ]);
   for (const path of candidates) {
     const size = input.files.get(path);
     const remote = input.trackedSize(path);
+    const attState = input.attachmentStates?.get(path);
     const reason = policy.rule(path);
+    if (attState === "evicted" && size === undefined) {
+      add(path, "已释放本地空间（保留云端，不会误删）", false, true);
+      continue;
+    }
+    if (attState === "not-downloaded" && size === undefined) {
+      add(
+        path,
+        `尚未下载（超过移动端上限 · ${policy.effectiveLimit(path) / 1024} KiB，点击可按需下载）`,
+        false,
+        true
+      );
+      continue;
+    }
     if (reason) add(path, reason, !policy.protectedPath(path));
     else if (input.ignoredByDisk(path)) add(path, "隔离保护");
     else if (policy.exceedsLimit(Math.max(size ?? 0, remote ?? 0), path))
-      add(path, `超过大小上限 · ${policy.effectiveLimit(path) / 1024} KiB`);
+      add(
+        path,
+        size === undefined && remote !== undefined
+          ? `尚未下载（超过大小上限 · ${policy.effectiveLimit(path) / 1024} KiB，点击可按需下载）`
+          : `超过大小上限 · ${policy.effectiveLimit(path) / 1024} KiB`,
+        false,
+        size === undefined && remote !== undefined
+      );
     else if (size !== undefined && remote === undefined && !rows.has(path))
       add(path, "尚未建立同步记录");
   }

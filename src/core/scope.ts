@@ -229,6 +229,9 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
   function exceedsLimit(size: number, path = "") {
     return size > effectiveLimit(path);
   }
+  function exceedsDesktopLimit(size: number) {
+    return size > maxFileSizeMb * 1024 * 1024;
+  }
   function rule(path: string) {
     if (ignored(path, true)) return "系统保护或未开放的配置文件";
     const key = fold(path);
@@ -250,5 +253,6 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
     rule,
     effectiveLimit,
     exceedsLimit,
+    exceedsDesktopLimit,
   };
 }

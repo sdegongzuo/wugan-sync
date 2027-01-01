@@ -1,0 +1,95 @@
+# 无感同步（wugan-sync）待办清单
+
+> 整理日期：2026-12-31  
+> 对应分支：`fix/audit-findings`（基于 `2a8f1a2`）  
+> 相关文档：[功能规划总表](feature-backlog.md) · [设计文档](design.md) · [E2E 验收](e2e.md)
+
+本文记录 `fix/audit-findings` 分支完成源码审计修复与跨端加密二维码配对后，仍待完成、合入或验收的全部事项。
+
+---
+
+## 一、本分支已完成（备查）
+
+- **审计修复**：纪元命名空间历史列表（`src/sync/history.ts`）、结构化文本禁止拼接冲突（`src/sync/conflicts.ts`、`src/ui/conflict-modal.ts`）、离线导出工具增强与原子落盘（`tools/export.ts`、`tools/export-cli.mjs`）、`Scheduler.now()` 重放等待、`snapshot-manager` 缓存复用、`StateStore` `rowsByFoldPath` 索引、`apply.ts` 消除线性扫描、出站首传哈希复用、`vault-adapter.ts` `toArrayBuffer` 零拷贝、WebDAV 并发车道拆分（桌面 4 / 移动 2，小文件 16）。
+- **可支持性与诊断**：零遥测有界匿名诊断日志（`src/core/diagnostics.ts`，复用 `meta` 表保持 5 张 IDB 表；含 `summary` 健康聚合、纯文本脱敏摘要与导出前泄漏自检）、可视化「匿名诊断与只读预检」弹窗（`src/ui/diagnostic-report-modal.ts`，支持复制 JSON/文字摘要、桌面下载/移动分享、重新只读预检与二次确认清空）以及非抛出深度只读预检 `diagnoseTarget()`（保留部分能力结果、错误响应 `Date` 时钟偏差、OSS `probeBucketVersioning` 403 区分与修复建议，严格零远端写入/删除）。
+- **跨端加密二维码配对**：桌面端与手机端均支持「生成配对二维码」与「扫码导入配对」（`src/ui/qr-pairing.ts`、`src/ui/qr-pairing-modal.ts`、`src/ui/settings.ts`），复用 `config-transfer.ts` 的 PBKDF2-SHA256（600k）+ AES-GCM 加密，支持摄像头实时扫码、选择图片/系统拍照、粘贴配对文本三种方式，关闭弹窗时自动释放摄像头轨；不含同步口令、2SKD Secret Key、`deviceId` 与本地子密钥。
+- **回归测试补强**：`tests/audit-fixes.test.ts`、`tests/supportability.test.ts`、`tests/fault-injection.test.ts`（覆盖分片中断/清单 PUT 失败/本地变更恢复、`apply` 写盘/删除/重命名/部分批次中断、WebDAV 408/429/401/403/412/502/503/畸形 XML/缺 `href`）、`tests/diagnostic-report-modal.test.ts`、`tests/conflict-modal.test.ts`、`tests/audit-gaps.test.ts`、`tests/qr-pairing.test.ts`。
+
+---
+
+## 二、高优先级：合入与代码收尾
+
+### 1. Rebase 到主分支最新提交并合入
+
+- 主工作树当前已前进至 `3715171`（`fix(epoch): close dot round-8 materialization, recovery, and root-format gaps`）。
+- 已知重叠文件：
+  - `src/ui/controller.ts`（`3715171` 改动 +5 行）
+  - `src/ui/settings.ts`（`3715171` 改动 +14 行；本分支改动集中在「配置迁移」按钮与 `exportDiagnostics`）
+- 合入前执行步骤：
+  1. 在 `fix/audit-findings` 上 rebase 到 `3715171` 并解决上述两处 UI 合并。
+  2. 重新跑通 `pnpm typecheck && pnpm check && pnpm build && pnpm build:export && pnpm test`。
+  3. 确认主工作树测试与真实桌面验收无回归后合入。
+
+### 2. 核查 GC 模块硬编码路径前缀
+
+当前以下位置仍硬编码 `wugan/commits/`、`wugan/heads/`、`wugan/blobs/` 前缀（本分支未改动，避免与纪元清理状态机耦合）：
+
+- `src/sync/gc-manager.ts:29`：`const commitsRoot = "wugan/commits/";`
+- `src/sync/gc-manager.ts:253,276,284,302`：`wugan/blobs/`
+- `src/sync/gc-sweep.ts:20,114`：`wugan/blobs/`
+- `src/sync/gc-sweep.ts:192`：`["wugan/commits/", "wugan/blobs/"]`
+- `src/sync/gc-sweep.ts:206`：`["wugan/heads/", "wugan/commits/", "wugan/blobs/"]`
+
+> 注意：正式版云端清理仍只开放存储分析与只读预览，任何前缀调整都必须严格遵循 `AGENTS.md` 与 `docs/design.md` 的纪元安全边界，不得开放未激活候选前缀或常规自动删除。
+
+### 3. 用户文档与 README 同步
+
+- 更新 `README.md` 与使用说明：
+  - 跨端加密二维码配对流程（桌面↔手机、手机↔手机、桌面↔桌面，以及 2SKD 仓库仍需输入同步口令与 Secret Key 的说明）。
+  - 匿名诊断与只读预检弹窗及脱敏报告导出说明。
+  - `dist/export.mjs` 新增参数（`--verify-only`、`--include-config`、`--config-dir`）与原子导出说明。
+  - 补齐 `docs/feature-backlog.md` 中 `#04` 与 `#24` 的实现状态。
+
+---
+
+## 三、待实机验收与性能基准
+
+### 1. iOS / Android 实机验收（对应审计报告 §5.2.5）
+
+- [ ] 应用被系统杀掉/切后台后恢复，无挂死、无数据丢失、无重复推送。
+- [ ] Wi-Fi ↔ 蜂窝网络切换与断网重连下的自动恢复与幂等性。
+- [ ] 大附件上传/下载内存峰值与 OOM 表现（移动端分片并发 2）。
+- [ ] IndexedDB 持久化与多 Vault 隔离，`data.json` 不含 `deviceId` / S3 密钥 / 子密钥。
+- [ ] 移动端「生成配对二维码」在深色/浅色主题下的清晰度与另一台设备实扫成功率。
+- [ ] 移动端「扫码导入配对」在系统相机权限拒绝时的降级体验（相册选图 / 系统拍照 / 粘贴文本）。
+- [ ] 移动端 `obs://` / 分享导出配置兼容性与切前台对齐耗时（目标 < 1 秒）。
+- [ ] 使用真实桶完成一次离线 `dist/export.mjs` 完整恢复演练（含 `--verify-only` 与 `--include-config`）。
+
+### 2. 性能与资源基准（对应审计报告 §3.6、§3.7）
+
+- [ ] **万级文件库基准**：测量 10,000+ 文件 Vault 下冷启动扫描、增量 `apply` 与 `rowsByFoldPath` 索引内存/耗时。
+- [ ] **内联二进制冲突体积**：评估并发冲突时将二进制副本以 base64 内联存储引发的膨胀风险，必要时改为独立 blob 引用。
+- [ ] **WebDAV 往返开销**：测量 WebDAV `put` 后置 `HEAD` 与串行 `PROPFIND` 的请求数与延迟，评估按服务商能力裁剪的可行性。
+- [ ] **`assertPublishingBeforeNewWrite` WebDAV GET 开销**：由纪元安全线跟进评估与优化，不在本分支单方面修改。
+
+---
+
+## 四、延后项与后续路线图（独立立项）
+
+以下事项涉及较大协议/架构扩展或独立 UX 迭代，建议单独开分支推进（编号对应 `docs/feature-backlog.md`）：
+
+| 类别       | 事项                                                                                 | 说明                                                                                                                                                                 |
+| ---------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 配对体验   | `obsidian://` URI 自动拉起配对（`#27`）                                              | `extractPairingText()` 已预留解析 `obsidian://wugan-sync?pair=...`；后续在 `controller.ts` 注册 `registerObsidianProtocolHandler` 即可实现系统相机直扫拉起导入弹窗。 |
+| 冲突与合并 | `.canvas` / `.obsidian/*.json` 语义合并（`#11`）                                     | 在现有 YAML Frontmatter 合并基础上放开受控大小的非 `.md` 合并通道，失败自动降级冲突收件箱。                                                                          |
+| 冲突与合并 | 冲突块级（Hunk-by-Hunk）勾选合并（`#12`）                                            | 交互式逐块选择左右版本。                                                                                                                                             |
+| 同步核心   | 任意因果前沿重放（Arbitrary Causal Frontier Replay）                                 | 审计报告中的 L 级独立课题，用于更精细的历史/分叉恢复。                                                                                                               |
+| 同步核心   | 断点续传跳过已上传分片重加密                                                         | 降低大文件中断恢复时的 CPU 与电量开销。                                                                                                                              |
+| 同步核心   | 离线重命名折叠（`#33`）                                                              | 减少离线改名产生的删除+新增抖动。                                                                                                                                    |
+| 移动端     | 大附件按需下载与本地空间释放（`#05`）                                                | 需在 `StateStore` 增加显式 `evicted`/`cloudOnly` 标记防止误判为删除。                                                                                                |
+| 移动端     | 网络感知与省流策略（`#06`）                                                          | 蜂窝网络延后大附件 / 仅 Wi-Fi 自动同步（兼容 iOS 无 `navigator.connection`）。                                                                                       |
+| 安全与恢复 | 可选 `WUGAN_RECOVERY_CARD` / 紧急恢复码（`#19`）                                     | 与现行 2SKD 恢复卡体系对齐评估。                                                                                                                                     |
+| 安全与恢复 | 空闲自动锁定与高安全启动模式（`#20`）                                                | 长时间无操作后自动清理内存子密钥。                                                                                                                                   |
+| 生态与运维 | 零解密跨云迁移 / 多云密文热备（`#10`）                                               | 跨桶原样复制密文对象。                                                                                                                                               |
+| 生态与运维 | 国际化 i18n（`#35`）                                                                 | 先收敛 `settings.ts` 文案再引入语言包。                                                                                                                              |
+| 生态与运维 | 只读镜像设备模式（`#13`）、同步暂停/勿扰（`#17`）、云端体检与图形化离线导出（`#09`） | 按用户需求排期。                                                                                                                                                     |

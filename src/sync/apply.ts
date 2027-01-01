@@ -1,5 +1,10 @@
 import type { SyncActivityChange } from "../core/activity";
+import {
+  type AttachmentEntryStatus,
+  cloneAttachmentState,
+} from "../core/attachments";
 import { runBatch } from "../core/concurrency";
+import type { SpeedMeter, SyncProgress } from "../core/progress";
 import type {
   BlobRef,
   Commit,
@@ -29,6 +34,14 @@ export interface PullReport {
   conflicts: ConflictEntry[];
   resolvedConflicts: string[];
 }
+export interface PullProgressTracker {
+  doneFiles: number;
+  totalFiles: number;
+  doneBytes: number;
+  totalBytes: number;
+  meter: SpeedMeter;
+  emit: (progress: SyncProgress) => void;
+}
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 function numbered(path: string, n: number | string) {
   const dot = path.lastIndexOf(".");
@@ -49,7 +62,8 @@ async function cacheMd(
 export async function applyCommit(
   engine: SyncEngine,
   c: Commit,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  progress?: PullProgressTracker
 ) {
   const { state, remote, session } = engine;
   const disk = await journalDisk(state, session, engine.disk, c);
@@ -64,6 +78,37 @@ export async function applyCommit(
   };
   const skipped = new Map(Object.entries(await state.getScopeSkipped()));
   let skippedDirty = false;
+  const attachmentState = cloneAttachmentState(
+    await state.getAttachmentState()
+  );
+  let attachmentDirty = false;
+  const setAttachmentEntry = (
+    path: string,
+    status: AttachmentEntryStatus,
+    blob: { plainSha256: string; plainSize: number }
+  ) => {
+    const prev = attachmentState.entries[path];
+    if (
+      prev &&
+      prev.status === status &&
+      prev.plainSha256 === blob.plainSha256 &&
+      prev.plainSize === blob.plainSize
+    )
+      return;
+    attachmentState.entries[path] = {
+      status,
+      plainSha256: blob.plainSha256,
+      plainSize: blob.plainSize,
+      updatedAtMs: Date.now(),
+    };
+    attachmentDirty = true;
+  };
+  const clearAttachmentEntry = (path: string) => {
+    if (path in attachmentState.entries) {
+      delete attachmentState.entries[path];
+      attachmentDirty = true;
+    }
+  };
   const recordSkip = (
     path: string,
     materializedSha256: string | null,
@@ -91,15 +136,80 @@ export async function applyCommit(
   const mergedPaths = new Set<string>();
   const conflicts = new Map<string, ConflictEntry>();
   const removeConflicts = new Set<string>();
-  const load = (blob: BlobRef) =>
-    unpackFile(
+  const load = (blob: BlobRef, path?: string) => {
+    const chunkTotal = blob.kind === "chunked" ? blob.chunkCount : 1;
+    if (progress && path) {
+      const sample = progress.meter.sample(
+        progress.doneBytes,
+        progress.totalBytes
+      );
+      progress.emit({
+        phase: "pull",
+        transferState: "transferring",
+        done: progress.doneFiles,
+        total: progress.totalFiles,
+        bytesDone: progress.doneBytes,
+        bytesTotal: progress.totalBytes,
+        currentFile: path,
+        chunkDone: 0,
+        chunkTotal,
+        ...sample,
+      });
+    }
+    return unpackFile(
       session.keys,
       session.vaultId,
       blob,
       (hash) => required(remote, blobKey(hash, session.epochId), signal),
       engine.chunkWidth,
-      session.epochId
+      session.epochId,
+      progress && path
+        ? (bp) => {
+            const bytesDone = progress.doneBytes + bp.bytesDone;
+            const sample = progress.meter.sample(
+              bytesDone,
+              progress.totalBytes
+            );
+            progress.emit({
+              phase: "pull",
+              transferState: "transferring",
+              done: progress.doneFiles,
+              total: progress.totalFiles,
+              bytesDone,
+              bytesTotal: progress.totalBytes,
+              currentFile: path,
+              chunkDone: bp.chunkDone,
+              chunkTotal: bp.chunkTotal,
+              ...sample,
+            });
+          }
+        : undefined
     );
+  };
+  const finishDownloadProgress = (blob: BlobRef, path: string) => {
+    if (!progress) return;
+    progress.doneFiles = Math.min(progress.totalFiles, progress.doneFiles + 1);
+    progress.doneBytes = Math.min(
+      progress.totalBytes,
+      progress.doneBytes + blob.plainSize
+    );
+    const sample = progress.meter.sample(
+      progress.doneBytes,
+      progress.totalBytes
+    );
+    progress.emit({
+      phase: "pull",
+      transferState: "transferring",
+      done: progress.doneFiles,
+      total: progress.totalFiles,
+      bytesDone: progress.doneBytes,
+      bytesTotal: progress.totalBytes,
+      currentFile: path,
+      chunkDone: blob.kind === "chunked" ? blob.chunkCount : 1,
+      chunkTotal: blob.kind === "chunked" ? blob.chunkCount : 1,
+      ...sample,
+    });
+  };
   function recordConflict(entry: ConflictEntry) {
     removeConflicts.delete(entry.id);
     conflicts.set(entry.id, entry);
@@ -117,7 +227,7 @@ export async function applyCommit(
       const fold = name.toLowerCase();
       if (
         !state.files.has(name) &&
-        ![...state.files.values()].some((row) => row.foldPath === fold) &&
+        !state.findByFoldPath(fold) &&
         !(await disk.read?.(name))
       )
         return name;
@@ -148,6 +258,7 @@ export async function applyCommit(
           candidate.path.startsWith(".") ||
           retainedPaths.has(candidate.path) ||
           scopeIgnored(candidate.path) ||
+          attachmentState.entries[candidate.path]?.status === "evicted" ||
           scopeExceeds(candidate.blob.plainSize, candidate.path) ||
           (await disk.size(candidate.path)) !== null
         )
@@ -158,7 +269,7 @@ export async function applyCommit(
       checkAbort(signal);
       await runBatch(
         batch.map(async (item) => {
-          prefetched.set(item, await load(item.blob));
+          prefetched.set(item, await load(item.blob, item.path));
         })
       );
     }
@@ -171,7 +282,32 @@ export async function applyCommit(
     const path = touched[0];
     const prior = state.files.get(path);
     if (op.kind === "put") {
-      if (scopeIgnored(path) || scopeExceeds(op.blob.plainSize, path)) {
+      if (scopeIgnored(path)) {
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "put"
+        );
+        accepted.push(op);
+        continue;
+      }
+      // 2. Explicitly evicted files stay cloud-only on incoming updates until user downloads or pins them.
+      if (attachmentState.entries[path]?.status === "evicted") {
+        setAttachmentEntry(path, "evicted", op.blob);
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "put"
+        );
+        accepted.push(op);
+        continue;
+      }
+      if (scopeExceeds(op.blob.plainSize, path)) {
+        setAttachmentEntry(path, "cloud-only", op.blob);
         recordSkip(
           path,
           skipped.get(path)?.materializedSha256 ??
@@ -183,6 +319,7 @@ export async function applyCommit(
         continue;
       }
     } else if (op.kind === "delete") {
+      clearAttachmentEntry(path);
       if (scopeIgnored(path)) {
         recordSkip(
           path,
@@ -197,9 +334,18 @@ export async function applyCommit(
     } else {
       const base = op.baseBlob;
       const fromIgnored = scopeIgnored(op.from);
+      const fromEntry = attachmentState.entries[op.from];
       const targetSkipped =
         scopeIgnored(op.to) || (!!base && scopeExceeds(base.plainSize, op.to));
       if (targetSkipped) {
+        if (!scopeIgnored(op.to) && base) {
+          setAttachmentEntry(
+            op.to,
+            fromEntry?.status === "evicted" ? "evicted" : "cloud-only",
+            base
+          );
+        }
+        clearAttachmentEntry(op.from);
         if (!fromIgnored) {
           const size = await disk.size?.(op.from);
           const oversized =
@@ -494,6 +640,8 @@ export async function applyCommit(
       }
       if (actual) {
         await disk.apply(op, undefined, digest);
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(op.to);
         materializedRename();
         changes.push({
           direction: "pull",
@@ -536,13 +684,37 @@ export async function applyCommit(
         continue;
       }
       if (base) {
-        const bytes = await load(base);
+        if (attachmentState.entries[op.from]?.status === "evicted") {
+          setAttachmentEntry(op.to, "evicted", base);
+          clearAttachmentEntry(op.from);
+          recordSkip(
+            op.to,
+            skipped.get(op.to)?.materializedSha256 ??
+              prior?.blob.plainSha256 ??
+              null,
+            "put"
+          );
+          clearSkipped(op.from);
+          if (prior)
+            accepted.push({ kind: "delete", path, baseBlob: prior.blob });
+          accepted.push({
+            kind: "put",
+            path: op.to,
+            blob: base,
+            mtimeMs: c.createdAtMs,
+          });
+          continue;
+        }
+        const bytes = await load(base, op.to);
+        finishDownloadProgress(base, op.to);
         checkAbort(signal);
         await disk.apply(
           { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
           bytes,
           null
         );
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(op.to);
         materializedRename();
         changes.push(
           prior
@@ -568,17 +740,15 @@ export async function applyCommit(
     } else {
       if (actual && digest === op.blob.plainSha256) {
         await cacheMd(engine, path, op.blob, actual.data);
+        clearAttachmentEntry(path);
         clearSuperseded(path, digest);
         acceptApplied(op);
         continue;
       }
-      const incoming = prefetched.get(op) ?? (await load(op.blob));
+      const incoming = prefetched.get(op) ?? (await load(op.blob, path));
+      finishDownloadProgress(op.blob, path);
       checkAbort(signal);
-      const collision =
-        !prior &&
-        [...state.files.values()].find(
-          (row) => row.foldPath === path.toLowerCase()
-        );
+      const collision = !prior && state.findByFoldPath(path);
       if (collision) {
         const decision = caseCollision(
           {
@@ -699,6 +869,7 @@ export async function applyCommit(
         throw new Error("Conflict requires local read");
       checkAbort(signal);
       await disk.apply(op, output, digest);
+      clearAttachmentEntry(path);
       changes.push({
         direction: "pull",
         action: !prior && !actual ? "create" : "update",
@@ -717,5 +888,6 @@ export async function applyCommit(
     conflicts: [...conflicts.values()],
     removeConflicts: [...removeConflicts],
     ...(skippedDirty ? { scopeSkipped: Object.fromEntries(skipped) } : {}),
+    ...(attachmentDirty ? { attachmentState } : {}),
   };
 }

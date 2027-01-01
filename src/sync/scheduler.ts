@@ -65,11 +65,18 @@ export class Scheduler {
   private last = -Infinity;
   private backoff = 0;
   private retryDelay = 0;
+  private retryAttempt = 0;
+  private retryTimer?: ReturnType<typeof setInterval>;
+  private pausedByUser = false;
   private cleanup: (() => void)[] = [];
   private running?: Promise<void>;
   private taskQueue: Promise<void> = Promise.resolve();
   private replay = false;
   private replayHooks?: RunHooks;
+  private replayWaiters: Array<() => void> = [];
+  onRetryState?: (
+    info: { retryInSeconds: number; retryAttempt: number } | undefined
+  ) => void;
   constructor(
     private appId: string,
     private state: StateStore,
@@ -170,7 +177,48 @@ export class Scheduler {
   }
   private clear() {
     window.clearTimeout(this.timer);
+    if (this.retryTimer !== undefined) {
+      window.clearInterval(this.retryTimer);
+      this.retryTimer = undefined;
+    }
     this.due = Infinity;
+  }
+  private startRetryCountdown(delayMs: number) {
+    if (this.retryTimer !== undefined) {
+      window.clearInterval(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    const deadline = Date.now() + delayMs;
+    const emit = () => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      this.onRetryState?.(
+        remaining > 0
+          ? { retryInSeconds: remaining, retryAttempt: this.retryAttempt }
+          : undefined
+      );
+      if (remaining <= 0 && this.retryTimer !== undefined) {
+        window.clearInterval(this.retryTimer);
+        this.retryTimer = undefined;
+      }
+    };
+    emit();
+    this.retryTimer = window.setInterval(emit, 1000);
+  }
+  pauseByUser() {
+    this.pausedByUser = true;
+    this.clear();
+    this.onRetryState?.(undefined);
+    this.controller?.abort();
+  }
+  resumeByUser(hooks?: RunHooks) {
+    this.pausedByUser = false;
+    this.retryAttempt = 0;
+    this.retryDelay = 0;
+    this.onRetryState?.(undefined);
+    return this.now(hooks);
+  }
+  get isPausedByUser() {
+    return this.pausedByUser;
   }
   edit(structural: boolean) {
     if (this.stopped) return;
@@ -194,7 +242,12 @@ export class Scheduler {
     );
   }
   private schedule(ms: number) {
-    if (this.stopped || (this.hidden && (this.mobile || !this.pending))) return;
+    if (
+      this.stopped ||
+      this.pausedByUser ||
+      (this.hidden && (this.mobile || !this.pending))
+    )
+      return;
     const deadline = Date.now() + ms;
     if (this.due <= deadline) return;
     this.clear();
@@ -260,27 +313,57 @@ export class Scheduler {
       () => undefined
     );
     return queued.finally(() => {
-      if (this.stopped) return;
+      if (this.stopped) {
+        this.replay = false;
+        this.replayHooks = undefined;
+        this.finishReplayWaiters();
+        return;
+      }
       if (this.pending && !this.hidden) this.schedule(400);
       else this.idle();
-      if (this.replay) {
-        this.replay = false;
-        const next = this.replayHooks;
-        this.replayHooks = undefined;
-        void this.now(next);
-      }
+      if (this.replay) void this.dispatchReplay();
+    });
+  }
+  private finishReplayWaiters() {
+    const waiters = this.replayWaiters;
+    this.replayWaiters = [];
+    for (const done of waiters) done();
+  }
+  private dispatchReplay(): Promise<void> {
+    if (this.stopped) {
+      this.replay = false;
+      this.replayHooks = undefined;
+      this.finishReplayWaiters();
+      return Promise.resolve();
+    }
+    if (!this.replay) {
+      this.finishReplayWaiters();
+      return Promise.resolve();
+    }
+    this.replay = false;
+    const next = this.replayHooks;
+    this.replayHooks = undefined;
+    const waiters = this.replayWaiters;
+    this.replayWaiters = [];
+    return this.now(next).finally(() => {
+      for (const done of waiters) done();
     });
   }
   now(hooks?: RunHooks): Promise<void> {
     if (this.stopped) return Promise.resolve();
+    if (this.pausedByUser && !hooks?.manual) return Promise.resolve();
+    if (hooks?.manual) this.pausedByUser = false;
     if (this.hidden && (this.mobile || (!this.pending && !hooks?.manual)))
       return Promise.resolve();
     if (this.running) {
       this.replay = true;
       if (hooks) this.replayHooks = hooks;
-      return this.running;
+      return new Promise<void>((resolve) => {
+        this.replayWaiters.push(resolve);
+      });
     }
     this.clear();
+    this.onRetryState?.(undefined);
     const hadEdits = this.pending;
     const previousDelay = this.retryDelay;
     this.retryDelay = 0;
@@ -290,40 +373,54 @@ export class Scheduler {
     this.last = Date.now();
     const controller = new AbortController();
     this.controller = controller;
-    this.running = withLock(this.appId, this.state, controller, (signal) =>
+    const run = withLock(this.appId, this.state, controller, (signal) =>
       this.run(signal, (progress) => hooks?.onProgress?.(progress))
     )
-      .then((result) => hooks?.onSuccess?.(result))
+      .then((result) => {
+        this.retryAttempt = 0;
+        this.onRetryState?.(undefined);
+        hooks?.onSuccess?.(result);
+      })
       .catch((error) => {
         if (!controller.signal.aborted) {
           hooks?.onFailure?.(error);
           const retry = this.failure(error, hooks);
-          if (retry && hadEdits && this.hidden && !this.mobile) {
-            this.pending = true;
-            this.retryDelay = Math.min(600000, previousDelay * 2 || 60000);
-            this.clear();
-            this.schedule(this.retryDelay);
+          if (retry && !this.pausedByUser) {
+            this.retryAttempt++;
+            if (hadEdits && this.hidden && !this.mobile) {
+              this.retryDelay = Math.min(600000, previousDelay * 2 || 60000);
+              this.pending = true;
+              this.clear();
+              this.schedule(this.retryDelay);
+              this.startRetryCountdown(this.retryDelay);
+            } else if (!this.hidden) {
+              this.retryDelay = Math.min(600000, previousDelay * 2 || 15000);
+              this.clear();
+              this.schedule(this.retryDelay);
+              this.startRetryCountdown(this.retryDelay);
+            }
           }
         }
       })
       .finally(() => {
-        this.running = undefined;
-        this.controller = undefined;
-        if (this.replay) {
-          this.replay = false;
-          const next = this.replayHooks;
-          this.replayHooks = undefined;
-          return this.now(next);
+        if (this.running === run) {
+          this.running = undefined;
+          this.controller = undefined;
         }
+        if (this.replay) return this.dispatchReplay();
         if (!this.pending) {
           this.idle();
           if (!this.focused) this.backoff = Math.min(2, this.backoff + 1);
         }
       });
-    return this.running;
+    this.running = run;
+    return run;
   }
   stop() {
     this.stopped = true;
+    this.replay = false;
+    this.replayHooks = undefined;
+    this.finishReplayWaiters();
     this.clear();
     this.controller?.abort();
     for (const remove of this.cleanup) remove();
