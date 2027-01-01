@@ -92,7 +92,12 @@ vi.mock("obsidian", () => {
     addText(cb: (t: unknown) => void) {
       let onC: (v: string) => void = () => {};
       const t = {
-        inputEl: { type: "text", value: "", style: {} },
+        inputEl: {
+          type: "text",
+          value: "",
+          style: {},
+          classList: { add: () => {} },
+        },
         onChange(c: (v: string) => void) {
           onC = c;
           return t;

@@ -686,7 +686,7 @@ export class EpochCutoverWizardModal extends Modal {
       .setName("回填 16 位指纹核对")
       .setDesc("请手动输入上方 16 位十六进制指纹")
       .addText((t) => {
-        t.inputEl.style.fontFamily = "monospace";
+        t.inputEl.classList.add("wugan-monospace-input");
         t.onChange((v) => {
           this.fpInput = v.trim().toLowerCase();
         });

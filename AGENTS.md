@@ -45,3 +45,4 @@
 8. 任何手动清扫实现都必须扫描全部现存 commit 并逐一验证属于当前纪元，在生成计划、恢复执行、每一批 DELETE（每批 ≤50 key）前及最终完成前通过 `PreSweepRecheck` 复核（桶版本控制严格为 `disabled`、`认证根根快照 ∪ T_now ∪ R 并发冲突 ∪ 本地冲突` 新纪元 `BlobRef` 全部分片真实下载核验、根初始 commit 与 admission bootstrap 双承诺一致且密文哈希匹配）。唯一允许的远端 DELETE 是已激活且已被后续认证纪元取代的旧纪元固定前缀；绝不删除未激活候选前缀，`EpochSweepTx` 以普通 JSON 持久化固定候选清单、游标与删除哈希链，新增残留须由用户重新确认新 `planSha256`（文案不得宣称外部迟到写入已清除）。
 9. 仅在必要时写注释，并为注释编号。
 10. 使用 Node.js 22+ 和 pnpm，插件兼容 Obsidian 1.7.2 及以上版本。交付前须通过 `pnpm typecheck && pnpm check && pnpm test && pnpm build`。
+11. UI 严禁直接赋值 `el.style.*`（社区审核 `obsidianmd/no-static-styles-assignment` 报 Error），统一改用 CSS 类、`setCssProps` 或 `setCssStyles`。若 `pnpm check` 退出码非 0 却被输出过滤隐藏详情，用 `rtk bypass pnpm exec biome check --diagnostic-level=error .` 定位。改动默认建库或核心弹窗流程时，发版前需跑 `pnpm test:e2e:obsidian`（WebDAV 默认不声明 `supportsPutIfMatch`，新建测试库需显式选 `password-only`）。

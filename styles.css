@@ -692,3 +692,6 @@ button.wugan-log-change-path:hover {
 .wugan-attach-badge-pinned {
   color: var(--text-success);
 }
+.wugan-monospace-input {
+  font-family: var(--font-monospace);
+}
