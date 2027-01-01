@@ -1,4 +1,9 @@
-import type { Commit, Op } from "../core/schema";
+import type {
+  Commit,
+  ConflictEntry,
+  ConflictVersion,
+  Op,
+} from "../core/schema";
 import { type Seen, versionCovered } from "../core/vector";
 import type { AdmissionState } from "./admission";
 import { applyCommit } from "./apply";
@@ -7,6 +12,8 @@ import type { SyncEngine } from "./engine";
 import { type EpochTreeFile, loadEpochTreeAtFrontier } from "./epoch-root";
 import { sameLogicalRow } from "./logical-reduce";
 import { paths } from "./protocol";
+
+type VersionGroup = { path: string; versions: EpochTreeFile[] };
 
 // 21-1 增量中删除者未覆盖已消费前沿时，单行 lastCommit 无法证明没有其他存活写入。
 export async function planSurvivors(
@@ -20,6 +27,11 @@ export async function planSurvivors(
   const candidates = new Map<string, Commit>();
   const touched = new Map<string, Commit>();
   const cursor = { ...seen };
+  const tracked = new Set(
+    [...engine.state.conflicts.values()]
+      .filter((x) => x.mode === "converged")
+      .map((x) => x.path)
+  );
   for (const c of ordered) {
     const concurrent = Object.entries(cursor).some(
       ([id, n]) => n > 0 && !versionCovered(c, id, n)
@@ -27,14 +39,15 @@ export async function planSurvivors(
     cursor[c.deviceId] = c.seq;
     for (const op of c.ops)
       for (const path of paths(op))
-        if (concurrent || touched.has(path)) touched.set(path, c);
+        if (concurrent || touched.has(path) || tracked.has(path))
+          touched.set(path, c);
     if (!concurrent) continue;
     for (const op of c.ops)
       if (op.kind !== "put")
         candidates.set(op.kind === "rename" ? op.from : op.path, c);
   }
   const restorations = new Map<Commit, EpochTreeFile[]>();
-  const conflicts = new Map<Commit, EpochTreeFile[][]>();
+  const conflicts = new Map<Commit, VersionGroup[]>();
   if (!touched.size) return { restorations, conflicts };
   const { remote, state, session } = engine;
   const tree = await loadEpochTreeAtFrontier({
@@ -46,10 +59,11 @@ export async function planSurvivors(
     allowFrozen: true,
   });
   for (const [path, c] of touched) {
-    const versions = tree.livePuts.get(path);
-    if (!versions || versions.length < 2) continue;
+    const versions = tree.livePuts.get(path) ?? [];
+    if (!versions.length && tree.unresolvedConcurrentPaths.includes(path))
+      continue;
     const groups = conflicts.get(c) ?? [];
-    groups.push(versions);
+    groups.push({ path, versions });
     conflicts.set(c, groups);
   }
   const protectedSources = new Set<string>();
@@ -89,7 +103,6 @@ export async function planSurvivors(
 // 21-2 存活行沿用原作者和版本；物化结果、缺盘凭据、已覆盖的冲突与触发提交的 seen 一次落账。
 export async function applySurvivors(
   engine: SyncEngine,
-  trigger: Commit,
   rows: EpochTreeFile[],
   applied: Awaited<ReturnType<typeof applyCommit>>,
   held: Set<string>,
@@ -141,24 +154,13 @@ export async function applySurvivors(
         applied.merged.push(...part.merged);
       }
     }
-    for (const conflict of state.conflicts.values()) {
-      if (conflict.path !== path || conflict.mode !== "converged") continue;
-      const versions = [conflict.current, conflict.other];
-      if (
-        versions.some(
-          (v) => v.deviceId === lastCommit.deviceId && v.seq === lastCommit.seq
-        ) &&
-        versions.some((v) => versionCovered(trigger, v.deviceId, v.seq))
-      )
-        applied.removeConflicts.push(conflict.id);
-    }
   }
 }
 
 // 21-3 同内容快路径和按需缺盘也要保留可操作的并发版本，不能只依赖磁盘冲突检测。
-export function preserveLiveVersions(
+export async function reconcileLiveVersions(
   engine: SyncEngine,
-  groups: EpochTreeFile[][],
+  groups: VersionGroup[],
   applied: Awaited<ReturnType<typeof applyCommit>>,
   held: Set<string>
 ) {
@@ -169,13 +171,39 @@ export function preserveLiveVersions(
     plainSize: row.blob.plainSize,
     plainSha256: row.blob.plainSha256,
   });
-  for (const group of groups) {
-    const path = group[0].path;
+  const pending = await engine.state.getResolution();
+  for (const { path, versions: group } of groups) {
     if (
+      pending?.path === path ||
       held.has(path) ||
       applied.conflicts.some((x) => x.path === path && x.mode === "local-held")
     )
       continue;
+    // 22-1 仅对有明确因果身份的普通版本冲突作集合对账，保留本地保全和人工授权。
+    const live = (v: ConflictVersion) =>
+      group.some(
+        (row) =>
+          row.lastCommit.deviceId === v.deviceId &&
+          row.lastCommit.seq === v.seq &&
+          row.blob.plainSha256 === v.plainSha256
+      );
+    const obsolete = (x: ConflictEntry) =>
+      x.path === path &&
+      x.mode === "converged" &&
+      x.kind === "edit" &&
+      x.current.seq !== undefined &&
+      x.other.seq !== undefined &&
+      (group.length < 2 || !live(x.current) || !live(x.other));
+    applied.conflicts = applied.conflicts.filter((x) => !obsolete(x));
+    for (const x of engine.state.conflicts.values()) {
+      if (
+        obsolete(x) &&
+        !applied.conflicts.some((n) => n.id === x.id) &&
+        !applied.removeConflicts.includes(x.id)
+      )
+        applied.removeConflicts.push(x.id);
+    }
+    if (group.length < 2) continue;
     const current =
       applied.files.find((f) => f.path === path) ??
       engine.state.files.get(path);

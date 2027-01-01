@@ -801,6 +801,125 @@ describe("第16轮认证裁决", () => {
     expect(await b.st.getResolution()).toBeUndefined();
     expect(await b.st.outbox()).toEqual([]);
   }, 240000);
+  it("第22轮 所有并发写入都已被各自删除，无存活冲突", async () => {
+    const v = await setupE1Vault();
+    await pushAt(v, BIN, "V1", 10);
+    const cut = await activateCutover(v, "all22");
+    const open = () => openFreshE2Device(v.remote, cut.finalCardJson, "all22");
+    const a = await open(),
+      b = await open(),
+      z = await open();
+    const { evictAttachment } = await import("../src/sync/attachments");
+    await evictAttachment(z.engine, BIN);
+    for (const writer of [a, b]) {
+      await writer.engine.pushResolution(BIN, utf8("V1"), 20);
+      await z.engine.pull();
+    }
+    expect(z.st.conflicts.size).toBe(1);
+    for (const writer of [a, b]) {
+      writer.disk.files.delete(BIN);
+      await writer.engine.change({ kind: "delete", path: BIN });
+    }
+    const before = await count(z.engine);
+    await z.engine.pull();
+    expect(z.st.files.has(BIN)).toBe(false);
+    expect(z.st.conflicts.size).toBe(0);
+    expect((await z.st.getScopeSkipped())[BIN]).toBeUndefined();
+    expect((await z.st.getAttachmentState()).entries[BIN]).toBeUndefined();
+    const { createSnapshot } = await import("../src/sync/snapshot-manager");
+    await createSnapshot(z.engine);
+    expect(await count(z.engine)).toBe(before);
+  }, 120000);
+  it.each([false, true])(
+    "第22轮 三写两删，同批/分批/断电 reverse=%s",
+    async (reverse) => {
+      const { Cycle } = await import("../src/sync/cycle");
+      const { evictAttachment, downloadAttachment } = await import(
+        "../src/sync/attachments"
+      );
+      const v = await setupE1Vault();
+      await pushAt(v, BIN, "V1", 10);
+      const cut = await activateCutover(v, "p22");
+      const open = () => openFreshE2Device(v.remote, cut.finalCardJson, "p22");
+      const a = await open(),
+        b = await open(),
+        c = await open(),
+        z = await open(),
+        split = await open(),
+        normal = await open();
+      const writers = reverse ? [a, c, b] : [a, b, c];
+      for (const [i, device] of writers.entries()) {
+        const deviceId = "00000000-0000-4000-8000-00000000000" + (i + 1);
+        await device.st.commit({ metaPut: { deviceId } });
+        device.engine.deviceId = deviceId;
+      }
+      await evictAttachment(z.engine, BIN);
+      await evictAttachment(split.engine, BIN);
+      for (const writer of [a, b, c]) {
+        const data = utf8(reverse ? writer.engine.deviceId : "V1");
+        writer.disk.files.set(BIN, { data, mtimeMs: 20 });
+        await writer.engine.pushResolution(BIN, data, 20);
+        for (const observer of [z, split, normal]) await observer.engine.pull();
+      }
+      expect(z.st.conflicts.size).toBe(2);
+      for (const writer of writers.slice(1)) {
+        writer.disk.files.delete(BIN);
+        await writer.engine.change({ kind: "delete", path: BIN });
+        await split.engine.pull();
+      }
+      const before = await count(z.engine);
+      const commit = z.st.commit.bind(z.st);
+      z.st.commit = async (batch) => {
+        const final =
+          batch.seen?.[b.engine.deviceId] === 2 &&
+          batch.seen?.[c.engine.deviceId] === 2;
+        if (final && !reverse) throw Error("power");
+        await commit(batch);
+        if (final && reverse) throw Error("power");
+      };
+      await expect(z.engine.pull()).rejects.toThrow("power");
+      z.st.commit = commit;
+      z.engine = await SyncEngine.open(
+        v.remote,
+        z.st,
+        z.session,
+        z.disk as unknown as Disk,
+        false
+      );
+      for (const device of [z, split, normal, a, b, c]) {
+        await device.engine.pull();
+        expect(device.st.conflicts.size).toBe(0);
+        expect(device.st.files.get(BIN)?.lastCommit.deviceId).toBe(
+          a.engine.deviceId
+        );
+        const absent = device === z || device === split;
+        expect(device.disk.files.has(BIN)).toBe(!absent);
+        expect(
+          (await device.st.getAttachmentState()).entries[BIN]?.status
+        ).toBe(absent ? "evicted" : undefined);
+        await new Cycle(device.engine, device.disk).run(
+          new AbortController().signal
+        );
+      }
+      expect(await count(z.engine)).toBe(before);
+      await downloadAttachment(z.engine, BIN);
+      const { createSnapshot } = await import("../src/sync/snapshot-manager");
+      await createSnapshot(z.engine);
+      const next = await activateCutover(
+        { ...z, remote: v.remote, password: "p22" },
+        "next22"
+      );
+      const fresh = await openFreshE2Device(
+        v.remote,
+        next.finalCardJson,
+        "next22"
+      );
+      expect(decode(fresh.disk.files.get(BIN)!.data)).toBe(
+        reverse ? a.engine.deviceId : "V1"
+      );
+    },
+    180000
+  );
   it.each(["A-B", "B-A", "different-A-B", "different-B-A"])(
     "第21轮 并发两次写入仅删除 B %s",
     async (order) => {

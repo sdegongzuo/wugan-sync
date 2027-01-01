@@ -32,7 +32,7 @@ import {
 import {
   applySurvivors,
   planSurvivors,
-  preserveLiveVersions,
+  reconcileLiveVersions,
 } from "./admission-effects";
 import {
   AdmissionBootstrapInProgressError,
@@ -1214,16 +1214,9 @@ export class SyncEngine {
         pullProgress
       );
       if (rows)
-        await applySurvivors(
-          this,
-          c,
-          rows,
-          applied,
-          currentHeldPaths(),
-          signal
-        );
+        await applySurvivors(this, rows, applied, currentHeldPaths(), signal);
       if (groups)
-        preserveLiveVersions(this, groups, applied, currentHeldPaths());
+        await reconcileLiveVersions(this, groups, applied, currentHeldPaths());
       pulledChanges.push(...applied.changes);
       for (const p of applied.merged) merged.add(p);
       for (const id of applied.removeConflicts) {
