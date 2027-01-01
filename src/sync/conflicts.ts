@@ -9,7 +9,7 @@ import type {
 import { versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
-import type { PendingResolution } from "../local/state-store";
+import { type PendingResolution, PULL_PLAN } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import type { AdmissionState } from "./admission";
 import { admitHashKey } from "./admission";
@@ -1569,6 +1569,8 @@ export async function resolveRetainedHeld(
   engine.assertWritable();
   await engine.guardWrite?.(signal);
   const path = normalizeSyncPath(input).path;
+  if (await engine.state.getMeta(PULL_PLAN))
+    throw Error("请先恢复未完成的拉取物化");
   const pending = await engine.state.getResolution();
   if (pending) {
     if (pendingResolutionKind(pending) !== "retained" || pending.path !== path)

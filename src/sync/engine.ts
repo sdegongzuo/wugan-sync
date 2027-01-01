@@ -18,6 +18,7 @@ import {
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
 import type { ScopeSkipped, StateStore } from "../local/state-store";
+import { PULL_PLAN } from "../local/state-store";
 import {
   checkAbort,
   isAppendPositionConflict,
@@ -89,8 +90,8 @@ import {
   readCommit,
   required,
 } from "./protocol";
+import { PullWrites, recoverPull } from "./pull-writes";
 import { catchup, createSnapshot } from "./snapshot-manager";
-import { SurvivorWrites } from "./survivor-writes";
 import { readEffectiveVaultMeta, type VaultSession } from "./vault";
 import { hasV2Genesis, verifyV2WithCachedKeys } from "./vault-v2";
 // 13-3 held 规范化待完成标记：与本次 seen 同事务持久化，规范化写入后原子清除
@@ -1044,6 +1045,12 @@ export class SyncEngine {
   ): Promise<PullReport> {
     const { remote, state, session } = this;
     const ctx = { remote, state, session };
+    if (await state.getMeta(PULL_PLAN))
+      await recoverPull(
+        this,
+        (await readAdmission(ctx, { signal })).state,
+        signal
+      );
     if (!readOnly && !permit?.readOnlyRootLoad) {
       try {
         await resume(
@@ -1208,25 +1215,34 @@ export class SyncEngine {
         seen[c.deviceId] = c.seq;
         continue;
       }
+      const writes = permit?.allowFreshInitMarker
+        ? undefined
+        : new PullWrites(this, consumedAdmission.admittedSeq, c);
       const applied = await applyCommit(
         this,
         { ...c, ops },
         signal,
-        pullProgress
+        pullProgress,
+        undefined,
+        writes?.disk
       );
-      const writes = new SurvivorWrites(this, consumedAdmission.admittedSeq);
       if (rows)
         await applySurvivors(
           this,
           rows,
-          writes,
-          retainedPaths,
+          writes?.disk,
           applied,
           currentHeldPaths(),
           signal
         );
       if (groups)
-        await reconcileLiveVersions(this, groups, applied, currentHeldPaths());
+        await reconcileLiveVersions(
+          this,
+          groups,
+          applied,
+          currentHeldPaths(),
+          writes?.disk
+        );
       pulledChanges.push(...applied.changes);
       for (const p of applied.merged) merged.add(p);
       for (const id of applied.removeConflicts) {
@@ -1242,7 +1258,7 @@ export class SyncEngine {
       seen[c.deviceId] = c.seq;
       const heldNow = currentHeldPaths();
       checkAbort(signal);
-      await state.commit({
+      const commitBatch: Parameters<StateStore["commit"]>[0] = {
         files: applied.files,
         removeFiles: applied.removeFiles,
         pending: applied.pending,
@@ -1256,12 +1272,15 @@ export class SyncEngine {
         admissionCursorPut: cursorPut,
         metaPut: {
           admissionEnabled: true,
-          ...writes.finalMeta(),
           ...(heldNow.size
             ? { [HELD_CANONICAL_PENDING_META_KEY]: pendingMarker(heldNow) }
             : {}),
         },
-      });
+      };
+      if (writes) await writes.commit(commitBatch, signal);
+      else await state.commit(commitBatch);
+      for (const p of await getRetainedUnrecoveredPaths(state))
+        retainedPaths.add(p);
     }
     const heldPaths = new Set<string>();
     for (const c of state.conflicts.values())

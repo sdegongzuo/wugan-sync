@@ -10,11 +10,10 @@ import { sha256 } from "../crypto/bytes";
 import type { AdmissionState } from "./admission";
 import { applyCommit } from "./apply";
 import { conflictId } from "./conflicts";
-import type { SyncEngine } from "./engine";
+import type { Disk, SyncEngine } from "./engine";
 import { type EpochTreeFile, loadEpochTreeAtFrontier } from "./epoch-root";
 import { sameLogicalRow } from "./logical-reduce";
 import { paths } from "./protocol";
-import type { SurvivorWrites } from "./survivor-writes";
 
 type VersionGroup = { path: string; versions: EpochTreeFile[] };
 
@@ -115,8 +114,7 @@ export async function planSurvivors(
 export async function applySurvivors(
   engine: SyncEngine,
   rows: EpochTreeFile[],
-  writes: SurvivorWrites,
-  retained: Set<string>,
+  staged: Disk | undefined,
   applied: Awaited<ReturnType<typeof applyCommit>>,
   held: Set<string>,
   signal?: AbortSignal
@@ -130,8 +128,7 @@ export async function applySurvivors(
   for (const row of rows) {
     const { path, blob, mtimeMs, lastCommit } = row;
     const prior = state.files.get(path);
-    const binding = await writes.bind(row, held.has(path));
-    if (!binding) {
+    if (held.has(path)) {
       if (!sameLogicalRow(prior, row)) applied.files.push(row);
       continue;
     }
@@ -156,38 +153,9 @@ export async function applySurvivors(
       },
       signal,
       undefined,
-      { ...scope, ...binding }
+      scope,
+      staged
     );
-    const result = await binding.finish();
-    if (result) {
-      retained.add(path);
-      if (
-        typeof result === "object" &&
-        !part.conflicts.some((x) => x.path === path && x.mode === "local-held")
-      ) {
-        const { digest, current } = result;
-        part.conflicts.push({
-          id: conflictId(path, lastCommit.deviceId, "edit"),
-          path,
-          kind: "edit",
-          mode: "local-held",
-          current: {
-            deviceId: engine.deviceId,
-            createdAtMs: current.mtimeMs,
-            plainSha256: digest,
-            plainSize: current.data.length,
-          },
-          other: {
-            ...lastCommit,
-            createdAtMs: lastCommit.createdAtMs ?? mtimeMs,
-            blob,
-            plainSha256: blob.plainSha256,
-            plainSize: blob.plainSize,
-          },
-          detectedAtMs: Date.now(),
-        });
-      }
-    } else if (binding.replay) retained.delete(path);
     if (part.scopeSkipped)
       applied.scopeSkipped = scope.skipped = part.scopeSkipped;
     if (part.attachmentState)
@@ -208,7 +176,8 @@ export async function reconcileLiveVersions(
   engine: SyncEngine,
   groups: VersionGroup[],
   applied: Awaited<ReturnType<typeof applyCommit>>,
-  held: Set<string>
+  held: Set<string>,
+  staged?: Disk
 ) {
   const version = (row: EpochTreeFile) => ({
     ...row.lastCommit,
@@ -239,7 +208,7 @@ export async function reconcileLiveVersions(
         applied.removeFiles.includes(path)
       )
         throw Error("认证存活版本未安装，拒绝推进同步进度");
-      const disk = engine.disk;
+      const disk = staged ?? engine.disk;
       const reason = absenceReason(
         winner.blob,
         skipped[path],

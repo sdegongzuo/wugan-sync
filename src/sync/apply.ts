@@ -22,12 +22,11 @@ import {
   encodeBytesBase64,
   supersededConflicts,
 } from "./conflicts";
-import type { SyncEngine } from "./engine";
+import type { Disk, SyncEngine } from "./engine";
 import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
 import { deleteApplies } from "./logical-reduce";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
-import { SURVIVOR_WRITE_KIND } from "./survivor-writes";
 
 export interface PullReport {
   commits: number;
@@ -68,17 +67,13 @@ export async function applyCommit(
   progress?: PullProgressTracker,
   scope?: {
     exact?: boolean;
-    replay?: string;
-    write?: (
-      before: string | null,
-      apply: () => Promise<void>
-    ) => Promise<void>;
     skipped: Awaited<ReturnType<SyncEngine["state"]["getScopeSkipped"]>>;
     attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
-  }
+  },
+  staged?: Disk
 ) {
   const { state, remote, session } = engine;
-  const disk = await journalDisk(state, session, engine.disk, c);
+  const disk = staged ?? (await journalDisk(state, session, engine.disk, c));
   const scopeIgnored = (path: string) => disk.ignored?.(path) === true;
   const scopeExceeds = (size: number, path: string) =>
     disk.exceedsLimit?.(size, path) === true;
@@ -259,14 +254,6 @@ export async function applyCommit(
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   const prefetched = new Map<Op, Bytes>();
   const retainedPaths = await getRetainedUnrecoveredPaths(state);
-  if (scope?.replay) {
-    const record = state
-      .getRetainedUnrecovered()
-      .find(
-        (r) => r.txId === scope.replay && r.sourceKind === SURVIVOR_WRITE_KIND
-      );
-    if (record) retainedPaths.delete(record.path);
-  }
   for (const [index, op] of c.ops.entries()) {
     if (index % 16 === 0 && disk.size) {
       prefetched.clear();
@@ -530,7 +517,7 @@ export async function applyCommit(
             detectedAtMs: Date.now(),
           };
           recordConflict(entry);
-          await state.commit({ conflicts: [entry] });
+          if (!staged) await state.commit({ conflicts: [entry] });
         }
       }
       const bytes = await load(base);
@@ -654,7 +641,7 @@ export async function applyCommit(
           };
           recordConflict(entry);
           checkAbort(signal);
-          await state.commit({ conflicts: [entry] });
+          if (!staged) await state.commit({ conflicts: [entry] });
         }
         await disk.apply(
           { kind: "delete", path: op.to, baseBlob: targetRow?.blob },
@@ -893,9 +880,7 @@ export async function applyCommit(
       } else if (changed && !disk.read)
         throw new Error("Conflict requires local read");
       checkAbort(signal);
-      if (scope?.write)
-        await scope.write(digest ?? null, () => disk.apply(op, output, digest));
-      else await disk.apply(op, output, digest);
+      await disk.apply(op, output, digest);
       clearAttachmentEntry(path);
       changes.push({
         direction: "pull",

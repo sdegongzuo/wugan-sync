@@ -21,6 +21,8 @@ import {
   EPOCH_LOCAL_SOURCE_META_KEY,
   isEpochLocalSource,
   type PendingResolution,
+  PULL_CURSOR,
+  PULL_PLAN,
   type StateStore,
 } from "../local/state-store";
 import { checkAbort, type RemoteStore } from "../remote/store";
@@ -3258,6 +3260,8 @@ async function runEpochJoin(
           : {}),
       },
       extraMetaDelete: [
+        PULL_PLAN,
+        PULL_CURSOR,
         EPOCH_FRESH_INIT_MARKER_META_KEY,
         FRESH_MATERIALIZATION_KEY,
       ],

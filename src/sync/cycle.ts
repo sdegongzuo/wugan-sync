@@ -6,6 +6,7 @@ import { cloneAttachmentState } from "../core/attachments";
 import type { SyncProgress } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import { type Bytes, sha256 } from "../crypto/bytes";
+import { PULL_PLAN } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { settleBulkRestore } from "./bulk-guard";
 import { resumePendingResolution } from "./conflicts";
@@ -199,6 +200,8 @@ export class Cycle {
     disk.assertOutboundAllowed?.();
     onProgress?.({ phase: "probe" });
     if (!e.writeBlockedReason) {
+      if (await e.state.getMeta(PULL_PLAN))
+        await e.pull(signal, undefined, onProgress);
       if (await e.state.getResolution()) await e.precheckHeadRollbacks(signal);
       await resumePendingResolution(e, signal);
     }

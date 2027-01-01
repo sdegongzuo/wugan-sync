@@ -299,6 +299,8 @@ export type PendingResolution = {
     targetSha256: string | null;
   };
 };
+export const PULL_PLAN = "admissionPullPlanV1";
+export const PULL_CURSOR = "admissionPullCursorV1";
 type Batch = {
   deviceId?: string;
   snapshot?: { seen: Seen; createdAtMs: number };
@@ -1475,6 +1477,8 @@ export class StateStore {
     }
   }
   async resetSyncIndex() {
+    if (await this.getMeta(PULL_PLAN))
+      throw Error("请先恢复未完成的拉取物化，再重置索引");
     await this.clearLocalState(
       new Set([
         "schemaVersion",

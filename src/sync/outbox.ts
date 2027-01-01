@@ -15,7 +15,7 @@ import type { Seen } from "../core/vector";
 import { createFileDraft, packFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
-import type { AdmissionCursorMeta } from "../local/state-store";
+import { type AdmissionCursorMeta, PULL_PLAN } from "../local/state-store";
 import {
   checkAbort,
   delay,
@@ -287,6 +287,8 @@ async function publishChunk(
   progress?: PushProgressTracker
 ) {
   engine.assertWritable();
+  if (await engine.state.getMeta(PULL_PLAN))
+    throw Error("请先恢复未完成的拉取物化");
   await assertJoinPermitMatches(engine, joinPermit);
   await assertEpochReadyForSession(engine.state, engine.session, {
     ...(joinPermit ? { allowJoinMarker: true } : {}),
@@ -698,6 +700,8 @@ export async function resume(
   onProgress?: (progress: SyncProgress) => void
 ): Promise<void> {
   engine.assertWritable();
+  if (await engine.state.getMeta(PULL_PLAN))
+    throw Error("请先恢复未完成的拉取物化");
   await assertJoinPermitMatches(engine, joinPermit);
   await assertEpochReadyForSession(engine.state, engine.session, {
     ...(joinPermit ? { allowJoinMarker: true } : {}),
