@@ -544,15 +544,27 @@ describe("cross-platform QR pairing UI", () => {
       const defs = (
         tab as unknown as {
           getSettingDefinitions: () => Array<{
-            name: string;
-            render: (s: unknown) => void;
+            type?: string;
+            id?: string;
+            name?: string;
+            items?: Array<{
+              id?: string;
+              name?: string;
+              render?: (s: unknown) => void;
+            }>;
+            render?: (s: unknown) => void;
           }>;
         }
       ).getSettingDefinitions();
-      const transfer = defs.find((d) => d.name === "配置迁移");
+      const flat = defs.flatMap((d) =>
+        d.type === "group" ? (d.items ?? []) : [d]
+      );
+      const transfer = flat.find(
+        (d) => d.id === "config-transfer" || d.name === "配置迁移"
+      );
       expect(transfer).toBeDefined();
       recordedButtons.length = 0;
-      transfer?.render(new mockEnv.MockSetting());
+      transfer?.render?.(new mockEnv.MockSetting());
       const defLabels = recordedButtons.map((b) => b.text);
       expect(defLabels).toContain("导出配置");
       expect(defLabels).toContain("导入配置");

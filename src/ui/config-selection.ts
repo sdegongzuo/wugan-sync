@@ -1,4 +1,4 @@
-import { type App, Modal, Setting } from "obsidian";
+import { type App, Modal, Notice, Setting } from "obsidian";
 import {
   type ConfigGroup,
   configGroups,
@@ -31,12 +31,14 @@ export class ConfigSelectionModal extends Modal {
   private target: Target;
   private installed = new Map<string, string>();
   private status = "正在读取插件列表…";
+  private saving = false;
 
   constructor(
     app: App,
     settings: ScopeSettings,
     private current: Target,
-    private submit: (selection: Selection) => void
+    private submit: (selection: Selection) => void | Promise<void>,
+    private syncEnabled = true
   ) {
     super(app);
     this.target = current;
@@ -138,15 +140,29 @@ export class ConfigSelectionModal extends Modal {
     search.oninput = show;
     show();
     new Setting(el)
-      .setDesc("返回后请开启配置同步并保存范围设置。")
+      .setDesc(
+        this.syncEnabled
+          ? "点击保存后立即生效。"
+          : "点击保存后立即落盘；开启 .obsidian 配置与插件同步后才会执行同步。"
+      )
       .addButton((b) => b.setButtonText("取消").onClick(() => this.close()))
       .addButton((b) =>
         b
-          .setButtonText("应用选择")
+          .setButtonText("保存选择")
           .setCta()
           .onClick(() => {
-            this.submit(this.scopeDraft);
-            this.close();
+            if (this.saving) return;
+            this.saving = true;
+            b.setDisabled(true).setButtonText("保存中…");
+            void Promise.resolve(this.submit(this.scopeDraft))
+              .then(() => {
+                this.close();
+              })
+              .catch((err: unknown) => {
+                this.saving = false;
+                b.setDisabled(false).setButtonText("保存选择");
+                new Notice(err instanceof Error ? err.message : String(err));
+              });
           })
       );
   }

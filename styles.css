@@ -5,6 +5,24 @@
 .wugan-status-summary {
   font-weight: 600;
 }
+.wugan-dirty-desc {
+  color: var(--text-warning);
+}
+.wugan-wrap-controls .setting-item-control {
+  flex-wrap: wrap;
+}
+.wugan-scope-rules-card.is-open .setting-items,
+.wugan-scope-rules-card.is-open:not(:has(> .setting-items)) {
+  border-left: 3px solid var(--interactive-accent);
+  overflow: hidden;
+}
+.wugan-scope-rules-card.is-open .wugan-scope-rules-header {
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.wugan-scope-rules-card.is-open .setting-item:not(.wugan-scope-rules-header) {
+  background-color: var(--background-secondary);
+  padding-left: 24px;
+}
 .wugan-history-list {
   max-height: 40vh;
   overflow-y: auto;
