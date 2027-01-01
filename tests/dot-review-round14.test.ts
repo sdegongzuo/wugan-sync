@@ -714,6 +714,19 @@ describe("第16轮认证裁决", () => {
       raw.buffer,
       "application/octet-stream"
     );
+    const empty = await cutoverDevice(v, "r17-empty");
+    expect(await empty.disk.read(BIN)).toBeNull();
+    expect(empty.st.files.has(BIN)).toBe(false);
+    const pin = await v.st.getV2VaultPin();
+    const secretKeyText = await v.st.getV2SecretKey({
+      vaultId: v.session.vaultId,
+      genesisSha256: pin!.genesisSha256,
+    });
+    const { restoreFiles } = await import("../tools/export");
+    const exported = await restoreFiles(v.remote, v.password, {
+      secretKeyText: secretKeyText!,
+    });
+    expect(exported.has(BIN)).toBe(false);
     const cut = await activateCutover(R, "r16-next");
     const fresh = await openFreshE2Device(
       v.remote,
@@ -736,8 +749,147 @@ describe("第16轮认证裁决", () => {
     b.disk.files.set(BIN, { data: utf8("C"), mtimeMs: 20 });
     await pushAt(z, BIN, "E", 30);
     await pushAt(a, BIN, "D", 40);
-    return { a, b };
+    return { a, b, base, v, cut, pw };
   }
+  it("第17轮 已发送未准入时冻结保留授权，重新开放仅落账原候选一次", async () => {
+    const { b, base, v, pw } = await concurrent();
+    await b.engine.pull();
+    const c = [...b.st.conflicts.values()].find((e) => e.path === BIN)!;
+    const commit = b.st.commit.bind(b.st);
+    b.st.commit = async (batch) => {
+      await commit(batch);
+      if (batch.outbox?.[0]?.state === "CommitUploaded")
+        throw new Error("cut-power");
+    };
+    const before = await count(b.engine);
+    await expect(resolveConflictWithRemote(b.engine, c.id)).rejects.toThrow(
+      "cut-power"
+    );
+    b.st.commit = commit;
+    const pending = await b.st.getResolution();
+    const original = (await b.st.outbox())[0];
+    const args = {
+      remote: v.remote,
+      state: base.st,
+      session: base.engine.session,
+      newPassword: pw(3),
+      stage1SecretsConfirmed: true,
+    };
+    const prep = await prepareEpochCutover(args);
+    const freeze = {
+      remote: v.remote,
+      state: base.st,
+      sourceSession: base.engine.session,
+      password: pw(3),
+      secretKeyEncoded: prep.secretKeyEncoded,
+    };
+    await freezeEpochCutover(freeze);
+    await expect(resumePendingResolution(b.engine)).rejects.toThrow();
+    expect(await b.st.getResolution()).toEqual(pending);
+    expect((await b.st.outbox())[0].commitBytesSha256).toBe(
+      original.commitBytesSha256
+    );
+    await expect(
+      resolveConflict(b.engine, c.id, { kind: "keep-current" })
+    ).rejects.toThrow();
+    const { abandonEpochCutover } = await import("../src/sync/epoch-cutover");
+    await abandonEpochCutover(freeze);
+    await expect(b.engine.pull()).rejects.toThrow();
+    expect(await count(b.engine)).toBe(before);
+    await resumePendingResolution(b.engine);
+    expect(await count(b.engine)).toBe(before + 1);
+    expect(await b.st.getResolution()).toBeUndefined();
+    expect(await b.st.outbox()).toEqual([]);
+  }, 240000);
+  it("第17轮 E2 手机根与增量超限，根落账断电恢复后按需下载", async () => {
+    const v = await setupE1Vault();
+    const data = new Uint8Array(6 * 1024 * 1024);
+    data[125] = 1;
+    v.disk.files.set(BIN, { data, mtimeMs: 10 });
+    await v.engine.push(BIN, data, 10);
+    const cut = await activateCutover(v, "mobile17");
+    const x = await openFreshE2Device(v.remote, cut.finalCardJson, "mobile17");
+    x.disk.files.set("delta.bin", { data, mtimeMs: 11 });
+    await x.engine.push("delta.bin", data, 11);
+    const st = await StateStore.open("mobile17-" + crypto.randomUUID());
+    const u = await unlockVaultV2({
+      remote: v.remote,
+      state: st,
+      password: "mobile17",
+      recoveryCard: cut.finalCardJson,
+    });
+    const disk = memDisk();
+    disk.exceedsLimit = (size) => size > 5 * 1024 * 1024;
+    const engine = await SyncEngine.open(
+      v.remote,
+      st,
+      u.session,
+      disk as unknown as Disk,
+      false
+    );
+    const { initFreshEpochDevice } = await import(
+      "../src/sync/epoch-fresh-init"
+    );
+    const init = () =>
+      initFreshEpochDevice({
+        engine,
+        verifyLocalDiskEmpty: async () => disk.files.size === 0,
+      });
+    const commit = st.commit.bind(st);
+    st.commit = async (batch) => {
+      await commit(batch);
+      if (batch.metaPut?.appliedRootSha256) throw new Error("root-power");
+    };
+    const before = await count(engine);
+    await expect(init()).rejects.toThrow("root-power");
+    st.commit = commit;
+    await init();
+    await engine.pull();
+    expect(await count(engine)).toBe(before);
+    x.disk.files.set("new.bin", { data, mtimeMs: 13 });
+    await x.engine.push("new.bin", data, 13);
+    const next = await activateCutover(
+      { ...x, remote: v.remote, password: "mobile17" },
+      "mobile18"
+    );
+    const unlocked = await unlockVaultV2({
+      remote: v.remote,
+      state: st,
+      password: "mobile18",
+      recoveryCard: next.finalCardJson,
+    });
+    const joined = await SyncEngine.open(
+      v.remote,
+      st,
+      unlocked.session,
+      disk as unknown as Disk,
+      false
+    );
+    const { joinEpoch } = await import("../src/sync/engine-join");
+    const countBefore = await count(joined);
+    expect(
+      (
+        await joinEpoch({
+          engine: joined,
+          password: "mobile18",
+          secretKeyEncoded: next.skE,
+          priorSession: u.session,
+          confirmDeletes: true,
+        })
+      ).status
+    ).toBe("completed");
+    const { downloadAttachment } = await import("../src/sync/attachments");
+    for (const p of [BIN, "delta.bin", "new.bin"]) {
+      expect(disk.files.has(p)).toBe(false);
+      expect((await st.getAttachmentState()).entries[p]?.status).toBe(
+        "cloud-only"
+      );
+      await downloadAttachment(joined, p, { pin: true });
+      expect(await sha256(disk.files.get(p)!.data)).toBe(await sha256(data));
+    }
+    await joined.pull();
+    expect(await count(joined)).toBe(countBefore);
+  }, 240000);
   it("converged 胜者与认证树顺序相反仍可选择最新", async () => {
     const { a } = await concurrent();
     await a.engine.pull();

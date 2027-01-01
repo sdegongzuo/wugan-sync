@@ -1077,11 +1077,9 @@ export class SyncEngine {
     const floorGap = frontierHeads.some(
       (h) => (seen[h.deviceId] ?? 0) < h.minRetainedSeq - 1
     );
-    const fresh =
-      Object.keys(seen).length === 0 &&
-      frontierHeads.some((h) => h.latestSeq > 0);
     const catchupChanges: SyncActivityChange[] = [];
-    if (fresh || floorGap) {
+    // 17-2 完整 admitted 历史与已安装的认证根直接重放，不从任意较新的快照跳过提交。
+    if (floorGap) {
       catchupChanges.push(
         ...(await catchup(
           this,

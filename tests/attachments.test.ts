@@ -451,3 +451,47 @@ describe("on-demand download, eviction, and offline pinning", () => {
     mobile.state.close();
   });
 });
+test.each(["single", "manifest", "chunk", "corrupt"])(
+  "第17轮 云端 %s 不可恢复时不得释放本地附件",
+  async (mode) => {
+    const { keys, meta } = await createVault("pw");
+    const remote = new FakeRemoteStore();
+    const dev = await makeDevice("release-" + mode, remote, {
+      keys,
+      vaultId: meta.vaultId,
+    });
+    const path = "docs/a.pdf";
+    const data = makeLargeBytes(
+      mode === "single" ? 1024 : CHUNK_SIZE + 512,
+      123
+    );
+    dev.files.set(path, { data, mtimeMs: 10 });
+    await dev.run();
+    const ref = dev.state.files.get(path)!.blob;
+    const { blobKey } = await import("../src/sync/protocol");
+    const root = blobKey(
+      ref.kind === "single" ? ref.blobId : ref.manifestBlobId
+    );
+    const get = remote.get.bind(remote);
+    let fault = false;
+    remote.get = async (key, opts) => {
+      const obj = await get(key, opts);
+      if (
+        !obj ||
+        (!(mode === "chunk" || mode === "corrupt")
+          ? key !== root
+          : key === root || !key.includes("/blobs/"))
+      )
+        return obj;
+      fault = true;
+      if (mode === "corrupt") return { ...obj, body: new ArrayBuffer(15) };
+      return null;
+    };
+    const before = await dev.state.getAttachmentState();
+    await expect(evictAttachment(dev.engine, path)).rejects.toThrow();
+    expect(fault).toBe(true);
+    expect(dev.files.has(path)).toBe(true);
+    expect(await dev.state.getAttachmentState()).toEqual(before);
+    expect(await dev.state.getScopeSkipped()).toEqual({});
+  }
+);

@@ -25,6 +25,7 @@ export class QrPairExportModal extends Modal {
   private password = "";
   private currentPayload = "";
   private busy = false;
+  private generation = 0;
   constructor(
     app: App,
     private plainText: string
@@ -32,6 +33,7 @@ export class QrPairExportModal extends Modal {
     super(app);
   }
   onOpen() {
+    const generation = ++this.generation;
     this.setTitle("生成配对二维码");
     this.contentEl.createEl("p", {
       text: "桌面端与手机端均可生成配对二维码。在另一台设备的「扫码导入配对」中扫描二维码（或选择二维码截图/粘贴配对文本）即可导入连接与范围配置。",
@@ -90,6 +92,7 @@ export class QrPairExportModal extends Modal {
             resetQr();
             void encodePairingPayload(this.plainText, password)
               .then((payload) => {
+                if (generation !== this.generation) return;
                 const matrix = encodeQrMatrix(payload);
                 this.currentPayload = payload;
                 renderQrSvg(qrWrap, matrix);
@@ -102,9 +105,11 @@ export class QrPairExportModal extends Modal {
                 new Notice("配对二维码已生成");
               })
               .catch((err: unknown) => {
+                if (generation !== this.generation) return;
                 new Notice(message(err));
               })
               .finally(() => {
+                if (generation !== this.generation) return;
                 this.busy = false;
                 b.setDisabled(false);
                 b.setButtonText("生成二维码");
@@ -120,6 +125,7 @@ export class QrPairExportModal extends Modal {
           .onClick(() => {
             if (!this.currentPayload) return;
             void copyToClipboard(this.currentPayload).then((ok) => {
+              if (generation !== this.generation) return;
               new Notice(
                 ok ? "已复制加密配对文本到剪贴板" : "复制失败，请重试"
               );
@@ -135,6 +141,8 @@ export class QrPairExportModal extends Modal {
     passwordInput?.focus();
   }
   onClose() {
+    this.generation++;
+    this.busy = false;
     this.password = "";
     this.currentPayload = "";
     this.contentEl.empty();
@@ -200,6 +208,7 @@ export class QrPairImportModal extends Modal {
   private scannedPayload = "";
   private busy = false;
   private closed = false;
+  private generation = 0;
   private stream: MediaStream | null = null;
   private scanTimer: number | null = null;
   private videoEl: HTMLVideoElement | null = null;
@@ -249,6 +258,8 @@ export class QrPairImportModal extends Modal {
     new Notice("已识别二维码，请输入配对口令解密");
   }
   private async startCamera() {
+    const generation = this.generation;
+    if (this.closed) return;
     if (this.stream) {
       this.stopCamera();
       this.setStatus("已停止摄像头预览。");
@@ -267,7 +278,7 @@ export class QrPairImportModal extends Modal {
         video: { facingMode: "environment" },
         audio: false,
       });
-      if (this.closed) {
+      if (this.closed || generation !== this.generation) {
         for (const track of stream.getTracks()) {
           try {
             track.stop();
@@ -284,6 +295,7 @@ export class QrPairImportModal extends Modal {
       video.srcObject = stream;
       video.classList.remove("is-hidden");
       await video.play();
+      if (generation !== this.generation || this.stream !== stream) return;
       this.cameraButton?.setButtonText("停止扫码");
       this.setStatus("请将配对二维码对准取景框…");
       const canvas = document.createElement("canvas");
@@ -294,7 +306,13 @@ export class QrPairImportModal extends Modal {
         return;
       }
       this.scanTimer = window.setInterval(() => {
-        if (this.closed || !this.stream || !this.videoEl) return;
+        if (
+          generation !== this.generation ||
+          this.closed ||
+          !this.stream ||
+          !this.videoEl
+        )
+          return;
         const vw = this.videoEl.videoWidth;
         const vh = this.videoEl.videoHeight;
         if (!vw || !vh) return;
@@ -307,6 +325,7 @@ export class QrPairImportModal extends Modal {
         if (decoded) this.handleDetected(decoded);
       }, CAMERA_SCAN_INTERVAL_MS);
     } catch {
+      if (generation !== this.generation) return;
       this.stopCamera();
       this.setStatus(
         "未能开启摄像头（可能未授权或无可用摄像头），请改用「选择二维码图片 / 拍照」或「粘贴配对文本」。"
@@ -314,9 +333,12 @@ export class QrPairImportModal extends Modal {
     }
   }
   private async handleImageFile(file: File) {
+    const generation = this.generation;
+    if (this.closed) return;
     this.setStatus("正在解析二维码图片…");
     try {
       const decoded = await decodeImageFile(file);
+      if (generation !== this.generation) return;
       if (!decoded) {
         this.setStatus("未在图片中识别到二维码，请确保二维码清晰完整后重试。");
         new Notice("未在图片中识别到二维码");
@@ -324,12 +346,15 @@ export class QrPairImportModal extends Modal {
       }
       this.handleDetected(decoded);
     } catch (err) {
+      if (generation !== this.generation) return;
       const text = message(err);
       this.setStatus(text);
       new Notice(text);
     }
   }
   private async attemptImport() {
+    const generation = this.generation;
+    if (this.closed) return;
     if (this.busy) return;
     const raw = this.pasteArea?.value.trim() || this.scannedPayload;
     if (!raw) {
@@ -341,18 +366,23 @@ export class QrPairImportModal extends Modal {
     this.importButton?.setButtonText("解密中…");
     try {
       const bundle = await decodePairingPayload(raw, this.password);
+      if (generation !== this.generation) return;
       this.stopCamera();
       this.submit(bundle);
       this.close();
     } catch (err) {
+      if (generation !== this.generation) return;
       new Notice(message(err));
     } finally {
-      this.busy = false;
-      this.importButton?.setDisabled(false);
-      this.importButton?.setButtonText("解密并导入");
+      if (generation === this.generation) {
+        this.busy = false;
+        this.importButton?.setDisabled(false);
+        this.importButton?.setButtonText("解密并导入");
+      }
     }
   }
   onOpen() {
+    this.generation++;
     this.closed = false;
     this.setTitle("扫码导入配对");
     this.contentEl.createEl("p", {
@@ -431,6 +461,8 @@ export class QrPairImportModal extends Modal {
       );
   }
   onClose() {
+    this.generation++;
+    this.busy = false;
     this.closed = true;
     this.stopCamera();
     this.password = "";

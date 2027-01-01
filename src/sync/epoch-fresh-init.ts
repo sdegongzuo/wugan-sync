@@ -140,8 +140,21 @@ export async function initFreshEpochDevice(args: {
       throw new EpochFreshInitRefusedError("fresh 物化后有新编辑，须执行 join");
   }
   const reconcileDiskToStateFiles = async () => {
+    const skipped = await state.getScopeSkipped();
+    const attachments = await state.getAttachmentState();
     for (const [p, row] of state.files) {
       const d = await engine.disk.read?.(p);
+      const entry = attachments.entries[p];
+      if (
+        !d &&
+        skipped[p]?.kind === "put" &&
+        (engine.disk.ignored?.(p) ||
+          (engine.disk.exceedsLimit?.(row.blob.plainSize, p) &&
+            entry?.status === "cloud-only" &&
+            entry.plainSha256 === row.blob.plainSha256 &&
+            entry.plainSize === row.blob.plainSize))
+      )
+        continue;
       if (!d || (await sha256(d.data)) !== row.blob.plainSha256)
         throw new Error(`fresh 初始化磁盘落盘对账失败: ${p}`);
     }

@@ -445,6 +445,28 @@ describe("qr-pairing encoding and decoding", () => {
 });
 
 describe("cross-platform QR pairing UI", () => {
+  test("关闭后重新打开窗口不接收上次解密结果", async () => {
+    const payload = await encodePairingPayload(
+      exportConfig(baseSettings, baseCredentials),
+      "temp-password"
+    );
+    const submit = vi.fn();
+    const modal = new QrPairImportModal({} as App, submit);
+    modal.onOpen();
+    const control = modal as unknown as {
+      scannedPayload: string;
+      password: string;
+      attemptImport: () => Promise<void>;
+    };
+    control.password = "temp-password";
+    control.scannedPayload = payload;
+    const done = control.attemptImport();
+    modal.onClose();
+    modal.onOpen();
+    await done;
+    expect(submit).not.toHaveBeenCalled();
+    modal.onClose();
+  });
   test("stops all camera tracks when QrPairImportModal closes mid-scan", async () => {
     const stop = vi.fn();
     const fakeStream = {

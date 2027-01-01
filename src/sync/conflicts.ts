@@ -529,7 +529,8 @@ async function failResolution(
   engine: SyncEngine,
   message: string
 ): Promise<never> {
-  await engine.state.commit({ resolution: null });
+  if (!(await engine.state.outbox()).length)
+    await engine.state.commit({ resolution: null });
   throw new Error(message);
 }
 async function ensurePlannedDelete(
@@ -683,7 +684,11 @@ async function resumeResolution(
       throw heldResolutionError(initial.path);
   };
   await verifyAuthority();
-  if ((await state.outbox()).length) await engine.recover(signal, true);
+  if ((await state.outbox()).length) {
+    await engine.recover(signal, true);
+    if ((await state.outbox()).length)
+      throw new Error("裁决提交仍在等待准入，已保留授权和待发记录，请稍后重试");
+  }
   let res = initial;
   if (res.retainedPath && !opts?.baselineVerified) {
     const ctx = {

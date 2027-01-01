@@ -19,7 +19,7 @@ import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import { isRetainedHeldRecord } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY } from "./epoch-ns";
-import { loadEpochTreeAtFrontier } from "./epoch-root";
+import { epochOneBase, loadEpochTreeAtFrontier } from "./epoch-root";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import { type HeadRef, readHeads } from "./head-store";
 import { sameLogicalRow } from "./logical-reduce";
@@ -56,6 +56,16 @@ function key(
   s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash" | "epochId">
 ) {
   return `${snapshotsRootFor(s.epochId)}${s.createdAtMs}-${s.deviceId}-${s.contentHash}.json.gz.enc`;
+}
+export function isFloorSnapshot(s: Snapshot, floor: Seen) {
+  return (
+    s.guard === "strict-v1" &&
+    s.epochId === undefined &&
+    Object.keys({ ...floor, ...s.seen }).every(
+      (d) => (s.seen[d] ?? 0) === (floor[d] ?? 0)
+    ) &&
+    s.files.every((f) => f.blob.epochId === undefined)
+  );
 }
 export async function snapshotBlockReason(e: SyncEngine, pending = 0) {
   if ((await e.state.outbox()).length) return "存在待发布的本地变更";
@@ -292,9 +302,13 @@ export async function catchup(
   },
   onProgress?: (progress: SyncProgress) => void
 ) {
-  const candidates = await e.remote.list(snapshotsRootFor(e.session.epochId), {
-    signal,
-  });
+  if (!admission && (await isAdmissionActive(e, signal)))
+    throw new Error("已准入仓库不能采用普通历史快照");
+  const candidates = admission
+    ? []
+    : await e.remote.list(snapshotsRootFor(e.session.epochId), {
+        signal,
+      });
   const floor = admission
     ? Object.fromEntries(
         admission.heads.map((h) => [h.deviceId, h.minRetainedSeq - 1])
@@ -353,10 +367,20 @@ export async function catchup(
     }
   }
   const bestChoice = selectSnapshot(valid.map((item) => item.choice));
-  const best = bestChoice
-    ? valid.find((item) => item.choice === bestChoice)
-    : undefined;
-  if (!best) {
+  const picked = admission
+    ? e.session.epochId
+      ? null
+      : await epochOneBase(
+          e.remote,
+          e.session,
+          floor,
+          Object.fromEntries(heads.map((h) => [h.deviceId, h.latestSeq])),
+          signal
+        )
+    : bestChoice
+      ? valid.find((item) => item.choice === bestChoice)?.snapshot
+      : undefined;
+  if (!picked) {
     if (
       requiredSnapshot ||
       !coversArchive(seen, floor) ||
@@ -365,7 +389,6 @@ export async function catchup(
       throw new Error("需要一台已有完整数据的设备在线生成快照");
     return [];
   }
-  const picked = best.snapshot;
   const target = new Map(picked.files.map((f) => [f.path, f]));
   if (e.bulkGuard) {
     const deletions: { kind: "delete"; path: string }[] = [];

@@ -1672,6 +1672,7 @@ export class StateStore {
     snapshotCreatedAtMs: number;
     rootRecordSha256: string;
     scopeSkipped: ScopeSkipped;
+    attachmentState?: AttachmentState;
     admissionCursor?: unknown;
     admissionCursorPut?: AdmissionCursorPut;
     planIndex?: unknown;
@@ -1712,6 +1713,7 @@ export class StateStore {
       m.put({}, "headEtags");
       m.put({}, "headLogCache");
       m.put(true, "ossHeadLogMigrated");
+      if (args.attachmentState) m.put(args.attachmentState, "attachmentState");
       if (Object.keys(args.scopeSkipped).length)
         m.put(args.scopeSkipped, "scopeSkipped");
       else m.delete("scopeSkipped");
@@ -1740,6 +1742,10 @@ export class StateStore {
     });
     this.clearRows();
     for (const row of rows) this.setRow(row);
+    if (args.attachmentState)
+      this.attachmentStateCache = normalizeAttachmentState(
+        args.attachmentState
+      );
     this.conflictRows.clear();
     for (const entry of nextConflicts) this.conflictRows.set(entry.id, entry);
     if (args.retainedUnrecovered !== undefined)

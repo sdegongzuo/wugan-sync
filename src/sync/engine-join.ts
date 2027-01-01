@@ -3134,6 +3134,35 @@ async function runEpochJoin(
       attachCapacityBytes(p);
     }
 
+    // 17-3 只将明确跳过或无需保护本地编辑的空缺转为按需附件，保留删除与冲突计划。
+    const attachmentState = await state.getAttachmentState();
+    for (const [path, plan] of Object.entries(tx.paths)) {
+      const row = rRows[path];
+      const priorEntry = attachmentState.entries[path];
+      if (!row) {
+        delete attachmentState.entries[path];
+        continue;
+      }
+      if (
+        plan.intent !== "skip" &&
+        !(plan.intent === "clean-align" && plan.expectedLocalSha256 === null)
+      )
+        continue;
+      if (disk.ignored?.(path) || !disk.read || (await disk.read(path)))
+        continue;
+      const evicted = priorEntry?.status === "evicted";
+      if (!evicted && !disk.exceedsLimit?.(row.blob.plainSize, path)) continue;
+      plan.intent = "skip";
+      plan.stage = "done";
+      plan.planDiskSha256 = null;
+      tx.oldScopeSkipped[path] = { kind: "put", materializedSha256: null };
+      attachmentState.entries[path] = {
+        status: evicted ? "evicted" : "cloud-only",
+        plainSha256: row.blob.plainSha256,
+        plainSize: row.blob.plainSize,
+        updatedAtMs: Date.now(),
+      };
+    }
     const allConflicts = [
       ...preservation.preserved,
       ...deps.extraConflicts.values(),
@@ -3172,6 +3201,7 @@ async function runEpochJoin(
       deviceId: tx.newDeviceId,
       snapshotCreatedAtMs: tx.rootSnapshotCreatedAtMs,
       rootRecordSha256: tx.rootRecordSha256,
+      attachmentState,
       scopeSkipped:
         tx.oldScopeSkipped as import("../local/state-store").ScopeSkipped,
       admissionCursorPut: {

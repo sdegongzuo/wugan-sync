@@ -14,7 +14,10 @@ import { sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
 import { isAdmissionActive } from "./admission-io";
 import type { SyncEngine } from "./engine";
-import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
+import {
+  assertEpochReadyForSession,
+  getRetainedUnrecoveredPaths,
+} from "./epoch-join-guard";
 import { loadEpochTreeAtFrontier } from "./epoch-root";
 import { sameLogicalRow } from "./logical-reduce";
 import { blobKey, paths, required } from "./protocol";
@@ -71,6 +74,7 @@ async function checkedAttachment(
   signal?: AbortSignal
 ) {
   const { state, remote, session } = engine;
+  await assertEpochReadyForSession(state, session, { remote, signal });
   if (
     (await getRetainedUnrecoveredPaths(state)).has(path) ||
     (await state.getResolution())?.path === path
@@ -268,6 +272,35 @@ export async function evictAttachment(
     throw new Error(
       `「${path}」存在未同步的本地修改，请先同步完成再释放本地空间`
     );
+
+  // 17-1 仅在所有远端对象可重建同一明文且本地前像仍匹配时允许释放。
+  const session = engine.session;
+  const restored = await unpackFile(
+    session.keys,
+    session.vaultId,
+    row.blob,
+    (hash) =>
+      required(engine.remote, blobKey(hash, session.epochId), opts?.signal),
+    engine.chunkWidth,
+    session.epochId
+  );
+  if (
+    restored.byteLength !== row.blob.plainSize ||
+    (await sha256(restored)) !== digest
+  )
+    throw new Error("云端附件无法完整恢复，已保留本地文件");
+  const current = await checkedAttachment(engine, path, opts?.signal);
+  await assertNoPendingOps(engine, path);
+  const latest = await engine.disk.read?.(path);
+  if (
+    !current ||
+    !sameLogicalRow(row, current) ||
+    !latest ||
+    (await sha256(latest.data)) !== digest ||
+    session !== engine.session
+  )
+    throw new Error("核验期间附件或会话发生变化，已取消释放");
+  checkAbort(opts?.signal);
 
   // 1. Persist the evicted marker BEFORE removing the local copy so a crash never triggers cloud deletion.
   const attState = cloneAttachmentState(

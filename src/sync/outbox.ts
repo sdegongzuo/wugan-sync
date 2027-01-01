@@ -708,6 +708,21 @@ export async function resume(
   await engine.ensureOssMigrated(signal);
   const { state, session, disk, remote } = engine;
   const pendingItems = await state.outbox();
+  if (pendingItems.length) {
+    const decision = await state.getResolution();
+    const rc = decision?.remoteResolutionCommit;
+    if (rc) {
+      const row = pendingItems[0];
+      if (
+        !resolutionRecovery ||
+        pendingItems.length !== 1 ||
+        rc.seq !== row.seq ||
+        rc.done ||
+        (row.commitBytesSha256 ?? null) !== (rc.commitSha256 ?? null)
+      )
+        throw new Error("未完成的裁决提交只能通过原裁决授权恢复");
+    }
+  }
   const resumeTracker: PushProgressTracker | undefined =
     onProgress && pendingItems.length
       ? await (async () => {

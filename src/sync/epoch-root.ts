@@ -22,6 +22,7 @@ import { type FoldFile, foldCommits, orderCommits } from "./fold";
 import { applyCommitMeta, applyLogicalOps } from "./logical-reduce";
 import { blobKey, readCommit, required } from "./protocol";
 import {
+  isFloorSnapshot,
   loadSnapshot,
   type Snapshot,
   SnapshotSchema,
@@ -438,6 +439,10 @@ export async function ensureEpochRootApplied(
     signal,
   });
   const picked = vr.snapshot;
+  const scope = {
+    skipped: await state.getScopeSkipped(),
+    attachments: await state.getAttachmentState(),
+  };
   const target = new Map(picked.files.map((f) => [f.path, f]));
   const files: EpochTreeFile[] = [];
   const removeFiles: string[] = [];
@@ -478,8 +483,13 @@ export async function ensureEpochRootApplied(
               },
         ],
       },
-      signal
+      signal,
+      undefined,
+      scope
     );
+    if (appliedRes.scopeSkipped) scope.skipped = appliedRes.scopeSkipped;
+    if (appliedRes.attachmentState)
+      scope.attachments = appliedRes.attachmentState;
     if (next && appliedRes.files.length) files.push(next);
     removeFiles.push(...appliedRes.removeFiles);
     if (appliedRes.conflicts.length)
@@ -492,6 +502,8 @@ export async function ensureEpochRootApplied(
     files,
     removeFiles,
     replaceFiles: true,
+    scopeSkipped: scope.skipped,
+    attachmentState: scope.attachments,
     seen: { ...picked.seen },
     headEtags: {},
     metaPut: {
@@ -522,16 +534,12 @@ export async function epochOneBase(
         obj,
         signal
       );
-      if (s.guard !== "strict-v1" || s.epochId !== undefined) continue;
-      if (!Object.entries(floors).every(([d, n]) => (s.seen[d] ?? 0) >= n))
-        continue;
+      if (!isFloorSnapshot(s, floors)) continue;
       if (
         !Object.entries(s.seen).every(
           ([d, n]) => (s.seen[d] ?? 0) <= (frontier[d] ?? 0)
         )
       )
-        continue;
-      if (s.files.some((f) => (f.blob.epochId ?? undefined) !== undefined))
         continue;
       if (!best || s.createdAtMs > best.createdAtMs) best = s;
     } catch (err) {

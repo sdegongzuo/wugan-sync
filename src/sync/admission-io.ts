@@ -37,7 +37,11 @@ import {
 import { orderCommits } from "./fold";
 import { listHeadRefs, readHeads, supportsHeadLog } from "./head-store";
 import { commitKey, readCommit } from "./protocol";
-import { loadSnapshot, snapshotsRootFor } from "./snapshot-manager";
+import {
+  isFloorSnapshot,
+  loadSnapshot,
+  snapshotsRootFor,
+} from "./snapshot-manager";
 import type { VaultSession } from "./vault";
 import {
   assertWrapLogAppendCapacity,
@@ -500,11 +504,7 @@ async function scanInitialHeadAdmits(
         );
       } catch {}
     }
-    const ok = candidates.some(
-      (snap) =>
-        snap.guard === "strict-v1" &&
-        Object.entries(baseFloors).every(([d, f]) => (snap.seen[d] ?? 0) >= f)
-    );
+    const ok = candidates.some((snap) => isFloorSnapshot(snap, baseFloors));
     if (!ok)
       throw new Error(
         "存在已归档旧 commit，但缺少覆盖 floor 的快照，拒绝 bootstrap"

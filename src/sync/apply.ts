@@ -63,7 +63,11 @@ export async function applyCommit(
   engine: SyncEngine,
   c: Commit,
   signal?: AbortSignal,
-  progress?: PullProgressTracker
+  progress?: PullProgressTracker,
+  scope?: {
+    skipped: Awaited<ReturnType<SyncEngine["state"]["getScopeSkipped"]>>;
+    attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
+  }
 ) {
   const { state, remote, session } = engine;
   const disk = await journalDisk(state, session, engine.disk, c);
@@ -76,10 +80,12 @@ export async function applyCommit(
     const size = await disk.size?.(path);
     return size !== null && size !== undefined && scopeExceeds(size, path);
   };
-  const skipped = new Map(Object.entries(await state.getScopeSkipped()));
+  const skipped = new Map(
+    Object.entries(scope?.skipped ?? (await state.getScopeSkipped()))
+  );
   let skippedDirty = false;
   const attachmentState = cloneAttachmentState(
-    await state.getAttachmentState()
+    scope?.attachments ?? (await state.getAttachmentState())
   );
   let attachmentDirty = false;
   const setAttachmentEntry = (
