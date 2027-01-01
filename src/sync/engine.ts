@@ -90,6 +90,7 @@ import {
   required,
 } from "./protocol";
 import { catchup, createSnapshot } from "./snapshot-manager";
+import { SurvivorWrites } from "./survivor-writes";
 import { readEffectiveVaultMeta, type VaultSession } from "./vault";
 import { hasV2Genesis, verifyV2WithCachedKeys } from "./vault-v2";
 // 13-3 held 规范化待完成标记：与本次 seen 同事务持久化，规范化写入后原子清除
@@ -1213,8 +1214,17 @@ export class SyncEngine {
         signal,
         pullProgress
       );
+      const writes = new SurvivorWrites(this, consumedAdmission.admittedSeq);
       if (rows)
-        await applySurvivors(this, rows, applied, currentHeldPaths(), signal);
+        await applySurvivors(
+          this,
+          rows,
+          writes,
+          retainedPaths,
+          applied,
+          currentHeldPaths(),
+          signal
+        );
       if (groups)
         await reconcileLiveVersions(this, groups, applied, currentHeldPaths());
       pulledChanges.push(...applied.changes);
@@ -1246,6 +1256,7 @@ export class SyncEngine {
         admissionCursorPut: cursorPut,
         metaPut: {
           admissionEnabled: true,
+          ...writes.finalMeta(),
           ...(heldNow.size
             ? { [HELD_CANONICAL_PENDING_META_KEY]: pendingMarker(heldNow) }
             : {}),

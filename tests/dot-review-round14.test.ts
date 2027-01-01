@@ -801,6 +801,107 @@ describe("第16轮认证裁决", () => {
     expect(await b.st.getResolution()).toBeUndefined();
     expect(await b.st.outbox()).toEqual([]);
   }, 240000);
+  it.each([
+    "after",
+    "before-power",
+    "after-power",
+    "after-done",
+    "original",
+    "target",
+    "edit",
+  ])(
+    "第24轮 存活行写盘前后恢复 %s",
+    async (mode) => {
+      const { Cycle } = await import("../src/sync/cycle");
+      const { retainedConfirmationFor } = await import(
+        "../src/sync/epoch-join-guard"
+      );
+      const { resolveRetainedHeld } = await import("../src/sync/conflicts");
+      const v = await setupE1Vault();
+      await pushAt(v, BIN, "base", 10);
+      const cut = await activateCutover(v, "p24");
+      const open = () => openFreshE2Device(v.remote, cut.finalCardJson, "p24");
+      const a = await open(),
+        b = await open(),
+        z = await open();
+      await pushAt(b, BIN, "B", 30);
+      await z.engine.pull();
+      await pushAt(a, BIN, "A", 20);
+      b.disk.files.delete(BIN);
+      await b.engine.change({ kind: "delete", path: BIN });
+      const before = await count(z.engine);
+      const apply = z.disk.apply.bind(z.disk);
+      const commit = z.st.commit.bind(z.st);
+      z.disk.apply = async (...args) => {
+        if (mode === "before-power" || mode === "original")
+          throw Error("power");
+        await apply(...args);
+        if (mode === "after-power" || mode === "target" || mode === "edit")
+          throw Error("power");
+        if (mode === "after") z.disk.files.delete(BIN);
+      };
+      z.st.commit = async (batch) => {
+        if (
+          mode === "after-done" &&
+          batch.seen?.[b.engine.deviceId] === 2 &&
+          batch.seen?.[a.engine.deviceId] === 1
+        )
+          throw Error("power");
+        await commit(batch);
+      };
+      if (mode === "after") await z.engine.pull();
+      else await expect(z.engine.pull()).rejects.toThrow("power");
+      z.disk.apply = apply;
+      z.st.commit = commit;
+      const unchanged = mode === "original" || mode === "target";
+      if (mode === "edit")
+        z.disk.files.set(BIN, { data: utf8("user"), mtimeMs: 42 });
+      else if (!unchanged) z.disk.files.delete(BIN);
+      const appId = z.st.vaultAppId;
+      z.st.close();
+      z.st = await StateStore.open(appId);
+      z.engine = await SyncEngine.open(
+        v.remote,
+        z.st,
+        z.session,
+        z.disk as unknown as Disk,
+        false
+      );
+      for (let i = 0; i < 2; i++) {
+        await z.engine.pull();
+        await new Cycle(z.engine, z.disk).run(new AbortController().signal);
+        if (unchanged || mode === "edit")
+          expect(decode(z.disk.files.get(BIN)!.data)).toBe(
+            unchanged ? "A" : "user"
+          );
+        else expect(z.disk.files.has(BIN)).toBe(false);
+        expect(z.st.files.get(BIN)?.lastCommit.deviceId).toBe(
+          a.engine.deviceId
+        );
+        expect(await count(z.engine)).toBe(before);
+      }
+      const rows = z.st.getRetainedUnrecovered().filter((x) => x.path === BIN);
+      if (unchanged) {
+        expect(rows).toHaveLength(0);
+        return;
+      }
+      expect(rows).toHaveLength(1);
+      expect(rows[0].deleted).toBe(mode !== "edit");
+      const keep = mode === "after-done";
+      await resolveRetainedHeld(
+        z.engine,
+        BIN,
+        keep ? "keep-local" : "take-remote",
+        undefined,
+        { confirmRecords: rows.map(retainedConfirmationFor) }
+      );
+      expect(z.st.getRetainedUnrecovered()).toHaveLength(0);
+      if (keep) expect(z.disk.files.has(BIN)).toBe(false);
+      else expect(decode(z.disk.files.get(BIN)!.data)).toBe("A");
+      expect(await count(z.engine)).toBe(before + (keep ? 1 : 0));
+    },
+    180000
+  );
   it.each([true, false])(
     "第23轮 混合前缀只见 B，迟到 A 与 B 删除同批，aFirst=%s",
     async (aFirst) => {

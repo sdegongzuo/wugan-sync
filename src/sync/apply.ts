@@ -27,6 +27,7 @@ import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
 import { deleteApplies } from "./logical-reduce";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
+import { SURVIVOR_WRITE_KIND } from "./survivor-writes";
 
 export interface PullReport {
   commits: number;
@@ -67,6 +68,11 @@ export async function applyCommit(
   progress?: PullProgressTracker,
   scope?: {
     exact?: boolean;
+    replay?: string;
+    write?: (
+      before: string | null,
+      apply: () => Promise<void>
+    ) => Promise<void>;
     skipped: Awaited<ReturnType<SyncEngine["state"]["getScopeSkipped"]>>;
     attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
   }
@@ -253,6 +259,14 @@ export async function applyCommit(
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   const prefetched = new Map<Op, Bytes>();
   const retainedPaths = await getRetainedUnrecoveredPaths(state);
+  if (scope?.replay) {
+    const record = state
+      .getRetainedUnrecovered()
+      .find(
+        (r) => r.txId === scope.replay && r.sourceKind === SURVIVOR_WRITE_KIND
+      );
+    if (record) retainedPaths.delete(record.path);
+  }
   for (const [index, op] of c.ops.entries()) {
     if (index % 16 === 0 && disk.size) {
       prefetched.clear();
@@ -879,7 +893,9 @@ export async function applyCommit(
       } else if (changed && !disk.read)
         throw new Error("Conflict requires local read");
       checkAbort(signal);
-      await disk.apply(op, output, digest);
+      if (scope?.write)
+        await scope.write(digest ?? null, () => disk.apply(op, output, digest));
+      else await disk.apply(op, output, digest);
       clearAttachmentEntry(path);
       changes.push({
         direction: "pull",
