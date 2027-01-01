@@ -434,10 +434,18 @@ function conflictSignature(entry: ConflictEntry, path: string): string {
     path,
     entry.kind,
     entry.mode,
+    entry.current.deviceId,
+    entry.current.seq ?? null,
     entry.current.plainSha256,
     entry.current.inlineBase64 ?? "",
+    entry.other.deviceId,
+    entry.other.seq ?? null,
     entry.other.plainSha256,
     entry.other.inlineBase64 ?? "",
+    entry.baseBlob?.epochId ?? null,
+    entry.baseBlob?.plainSha256 ?? null,
+    entry.baseVersion?.deviceId ?? "",
+    entry.baseVersion?.seq ?? null,
     entry.baseVersion?.plainSha256 ?? "",
     entry.baseVersion?.inlineBase64 ?? "",
   ]);
@@ -616,6 +624,7 @@ export async function takeoverPullPlanForJoin(args: {
 
   const existingById = new Map<string, ConflictEntry>();
   for (const c of existingConflicts) existingById.set(c.id, c);
+  const reusedConflicts: ConflictEntry[] = [];
 
   // 26-2 接管 plan.batch.conflicts 中所有冲突及其内联字节（如 rename-target 唯一未上传 L）。
   // 27-4 仅 local-held 冲突或含内联字节落盘 retained 的冲突才进入 heldPaths；普通无内联 converged 交由终态分类（受守卫对齐或持久保全）。
@@ -692,8 +701,11 @@ export async function takeoverPullPlanForJoin(args: {
       prev &&
       conflictSignature(prev, normalizeSyncPath(prev.path).path) ===
         conflictSignature(entry, path)
-    )
+    ) {
+      // 29-1 复用已有同身份同摘要冲突时保留其所有权证明，禁止仅凭增量数组误拒合法跨纪元恢复。
+      reusedConflicts.push(prev);
       continue;
+    }
     let resolvedId = entry.id;
     let suffix = 0;
     while (existingById.has(resolvedId)) {
@@ -863,11 +875,11 @@ export async function takeoverPullPlanForJoin(args: {
     });
   }
 
-  // 26-11 终态不变量：所有接管后的 held 路径必须有至少一条持久记录支撑。
+  // 26-11 终态不变量：所有接管后的 held 路径必须由合并后生效冲突、持久保全或待办操作支撑。
   assertDurableHeldPaths({
     heldPaths,
     retained,
-    conflicts,
+    conflicts: [...reusedConflicts, ...conflicts],
     extraDurablePaths: pending.flatMap((item) => paths(item.op)),
     context: "拉取物化接管违反终态不变量",
   });

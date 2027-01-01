@@ -129,16 +129,21 @@ async function assertTerminalInvariants(args: {
       conflicts: st.getConflicts(),
       context: `${args.label}: durable ownership`,
     });
-    for (const ap of args.affectedPaths ?? []) {
-      if (durableHeldPaths.has(ap)) continue;
-      // Not durably held => MUST be aligned with state.files (no phantom converged mismatch).
-      const live = args.disk.files.get(ap);
-      const diskSha = live ? await shaOf(live.data) : null;
-      const fileSha = st.files.get(ap)?.blob.plainSha256 ?? null;
-      expect(
-        diskSha,
-        `${args.label}: unheld affected path ${ap} must match state.files baseline`
-      ).toBe(fileSha);
+    const expectsPendingLocalUpload =
+      args.expectNoLocalPush === false ||
+      args.maxAllowedInitialPush !== undefined;
+    if (!expectsPendingLocalUpload) {
+      for (const ap of args.affectedPaths ?? []) {
+        if (durableHeldPaths.has(ap)) continue;
+        // Not durably held and no pending local upload => MUST already match state.files.
+        const live = args.disk.files.get(ap);
+        const diskSha = live ? await shaOf(live.data) : null;
+        const fileSha = st.files.get(ap)?.blob.plainSha256 ?? null;
+        expect(
+          diskSha,
+          `${args.label}: unheld affected path ${ap} must match state.files baseline`
+        ).toBe(fileSha);
+      }
     }
 
     // 3. Byte-for-byte + SHA-256 material conservation & no silent resurrection.
@@ -223,6 +228,22 @@ async function assertTerminalInvariants(args: {
         args.disk.files.has(p),
         `${args.label}: post-pull resurrected (${p})`
       ).toBe(false);
+    }
+    // Post-Cycle + post-pull: every unheld affected path MUST strictly match state.files.
+    const postHeld = new Set<string>();
+    for (const r of st.getRetainedUnrecovered())
+      if (isRetainedHeldRecord(r)) postHeld.add(r.path);
+    for (const c of st.getConflicts())
+      if (isDurableHeldConflict(c)) postHeld.add(c.path);
+    for (const ap of args.affectedPaths ?? []) {
+      if (postHeld.has(ap)) continue;
+      const live = args.disk.files.get(ap);
+      const diskSha = live ? await shaOf(live.data) : null;
+      const fileSha = st.files.get(ap)?.blob.plainSha256 ?? null;
+      expect(
+        diskSha,
+        `${args.label}: post-cycle unheld path ${ap} must match state.files`
+      ).toBe(fileSha);
     }
   } finally {
     st.close();
@@ -379,6 +400,13 @@ async function runTrajectory(args: {
     mustNotResurrect.push(primaryPath);
   }
 
+  const affectedPaths =
+    args.scenario === "rename-target" || args.scenario === "rename-both"
+      ? ["p.dat", "q.dat"]
+      : args.scenario === "case-collision-pending"
+        ? ["Note.md", "note.md"]
+        : ["m.md"];
+
   // For merge scenarios, verify M == R vs M != R remote advancement when crossing epochs.
   if (args.route === "same-epoch") {
     const st = await StateStore.open(yId);
@@ -408,6 +436,7 @@ async function runTrajectory(args: {
       password: PW2,
       cardJson: cut2.finalCardJson,
       disk: yDisk,
+      affectedPaths,
       mustSurvive,
       mustNotResurrect,
       ...(isSameEpochCaseCollision
@@ -478,6 +507,7 @@ async function runTrajectory(args: {
     password: PW3,
     cardJson: cut3.finalCardJson,
     disk: yDisk,
+    affectedPaths,
     mustSurvive,
     mustNotResurrect,
   });
@@ -548,6 +578,7 @@ async function runTrajectory(args: {
       password: PW4,
       cardJson: cut4.finalCardJson,
       disk: yDisk,
+      affectedPaths,
       mustSurvive,
       mustNotResurrect,
     });
@@ -940,6 +971,205 @@ describe("终端不变量与固定种子状态机验收", () => {
         st4.close();
       }
       verifierSt.close();
+    },
+    240000
+  );
+
+  // Round 29 Dot P1 regression: deduplicated existing local-held conflict on p.dat
+  // + sibling file q.dat write crash -> cross E3 -> E4.
+  it.each(["same-identity", "newer-seq"] as const)(
+    "去重 local-held + 同批 q.dat 写前断电跨 E3/E4: %s",
+    async (variant) => {
+      const { v, x, yId, ySt, yUnlock, yDisk, yEngine } =
+        await setupE2Pair("dedup");
+      const P = utf8("base-p-bin");
+      const L = utf8("local-uncommitted-L-bin");
+      const A = utf8("remote-A-bin-longer");
+      const C = utf8("remote-C-intermediate-bin");
+      const Q = utf8("sibling-q-data");
+
+      x.disk.files.set("p.dat", { data: P, mtimeMs: 1 });
+      await x.engine.push("p.dat", P, 1);
+      await yEngine.pull();
+
+      // Y makes un-uploaded local edit L; X pushes A. Y pulls -> persists local-held conflict on p.dat.
+      yDisk.files.set("p.dat", { data: L, mtimeMs: 2 });
+      x.disk.files.set("p.dat", { data: A, mtimeMs: 3 });
+      await x.engine.push("p.dat", A, 3);
+      await yEngine.pull();
+      const origConflicts = ySt
+        .getConflicts()
+        .filter((c) => c.path === "p.dat" && c.mode === "local-held");
+      expect(origConflicts).toHaveLength(1);
+      const origId = origConflicts[0].id;
+
+      // For newer-seq, X advances p.dat A -> C -> A alongside q.dat.
+      // For same-identity, X only adds q.dat and we mirror the identical existing conflict into PULL_PLAN.batch.conflicts.
+      if (variant === "newer-seq") {
+        x.disk.files.set("p.dat", { data: C, mtimeMs: 4 });
+        await x.engine.push("p.dat", C, 4);
+        x.disk.files.set("p.dat", { data: A, mtimeMs: 5 });
+        x.disk.files.set("q.dat", { data: Q, mtimeMs: 5 });
+        await new Cycle(
+          x.engine,
+          x.disk as unknown as ConstructorParameters<typeof Cycle>[1]
+        ).run(new AbortController().signal);
+      } else {
+        x.disk.files.set("q.dat", { data: Q, mtimeMs: 5 });
+        await x.engine.push("q.dat", Q, 5);
+      }
+
+      const origCommit = ySt.commit.bind(ySt);
+      ySt.commit = async (batch) => {
+        if (batch.metaPut && PULL_CURSOR in batch.metaPut) {
+          if (variant === "same-identity" && PULL_PLAN in batch.metaPut) {
+            const pObj = batch.metaPut[PULL_PLAN] as {
+              batch: { conflicts?: unknown[] };
+            };
+            pObj.batch.conflicts = [
+              ...(pObj.batch.conflicts ?? []),
+              structuredClone(origConflicts[0]),
+            ];
+          }
+          await origCommit(batch);
+          throw Error("power");
+        }
+        await origCommit(batch);
+      };
+      await expect(yEngine.pull()).rejects.toThrow("power");
+      ySt.commit = origCommit;
+      expect(await ySt.getMeta(PULL_PLAN)).toBeDefined();
+      ySt.close();
+
+      // Cutover E2 -> E3 on X (clean, no conflicts on X).
+      const cut3 = await activateCutover(
+        { ...x, remote: v.remote, password: PW2 },
+        PW3
+      );
+      const st3 = await StateStore.open(yId);
+      const u3 = await unlockVaultV2({
+        remote: v.remote,
+        state: st3,
+        password: PW3,
+        recoveryCard: cut3.finalCardJson,
+      });
+      const y3 = await SyncEngine.open(
+        v.remote,
+        st3,
+        u3.session,
+        yDisk as unknown as Disk,
+        false
+      );
+      expect(
+        (
+          await joinEpoch({
+            engine: y3,
+            password: PW3,
+            secretKeyEncoded: cut3.skE,
+            priorSession: yUnlock.session,
+            confirmDeletes: true,
+          })
+        ).status
+      ).toBe("completed");
+      const conflictsE3 = st3
+        .getConflicts()
+        .filter((c) => c.path === "p.dat" && c.mode === "local-held");
+      expect(conflictsE3.some((c) => c.id === origId)).toBe(true);
+      if (variant === "same-identity") {
+        expect(conflictsE3).toHaveLength(1);
+      } else {
+        expect(conflictsE3.length).toBeGreaterThanOrEqual(2);
+      }
+      st3.close();
+
+      await assertTerminalInvariants({
+        label: `dedup-${variant}:E3`,
+        vaultId: yId,
+        remote: v.remote,
+        password: PW3,
+        cardJson: cut3.finalCardJson,
+        disk: yDisk,
+        affectedPaths: ["p.dat", "q.dat"],
+        mustSurvive: [{ path: "p.dat", bytes: L, label: "local-L" }],
+        mustNotResurrect: [],
+      });
+      expect(
+        await shaOf(yDisk.files.get("q.dat")?.data ?? new Uint8Array())
+      ).toBe(await shaOf(Q));
+
+      // Cutover E3 -> E4 and verify durability again.
+      const x3St = await StateStore.open(`dedup-x3-${crypto.randomUUID()}`);
+      const x3U = await unlockVaultV2({
+        remote: v.remote,
+        state: x3St,
+        password: PW3,
+        recoveryCard: cut3.finalCardJson,
+      });
+      const x3Disk = memDisk();
+      const x3Eng = await SyncEngine.open(
+        v.remote,
+        x3St,
+        x3U.session,
+        x3Disk as unknown as Disk,
+        false
+      );
+      await initFreshEpochDevice({
+        engine: x3Eng,
+        verifyLocalDiskEmpty: async () => x3Disk.files.size === 0,
+      });
+      const cut4 = await activateCutover(
+        {
+          st: x3St,
+          session: x3U.session,
+          disk: x3Disk,
+          engine: x3Eng,
+          remote: v.remote,
+          password: PW3,
+        },
+        PW4
+      );
+      const st4 = await StateStore.open(yId);
+      const u4 = await unlockVaultV2({
+        remote: v.remote,
+        state: st4,
+        password: PW4,
+        recoveryCard: cut4.finalCardJson,
+      });
+      const y4 = await SyncEngine.open(
+        v.remote,
+        st4,
+        u4.session,
+        yDisk as unknown as Disk,
+        false
+      );
+      expect(
+        (
+          await joinEpoch({
+            engine: y4,
+            password: PW4,
+            secretKeyEncoded: cut4.skE,
+            priorSession: u3.session,
+            confirmDeletes: true,
+          })
+        ).status
+      ).toBe("completed");
+      st4.close();
+      x3St.close();
+
+      await assertTerminalInvariants({
+        label: `dedup-${variant}:E4`,
+        vaultId: yId,
+        remote: v.remote,
+        password: PW4,
+        cardJson: cut4.finalCardJson,
+        disk: yDisk,
+        affectedPaths: ["p.dat", "q.dat"],
+        mustSurvive: [{ path: "p.dat", bytes: L, label: "local-L" }],
+        mustNotResurrect: [],
+      });
+      expect(
+        await shaOf(yDisk.files.get("q.dat")?.data ?? new Uint8Array())
+      ).toBe(await shaOf(Q));
     },
     240000
   );
