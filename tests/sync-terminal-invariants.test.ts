@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
 import { PULL_CURSOR, PULL_PLAN, StateStore } from "../src/local/state-store";
-import { decodeBytesBase64, resolveRetainedHeld } from "../src/sync/conflicts";
+import {
+  decodeBytesBase64,
+  resolveConflictWithRemote,
+  resolveRetainedHeld,
+} from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import type { Disk } from "../src/sync/engine";
 import { SyncEngine } from "../src/sync/engine";
@@ -9,6 +13,7 @@ import { joinEpoch } from "../src/sync/engine-join";
 import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
 import {
   assertDurableHeldPaths,
+  isDurableHeldConflict,
   isRetainedHeldRecord,
   type RetainedUnrecoveredRecord,
   retainedConfirmationFor,
@@ -85,6 +90,7 @@ async function assertTerminalInvariants(args: {
   disk: ReturnType<typeof memDisk>;
   mustSurvive: MustSurvive[];
   mustNotResurrect: string[];
+  affectedPaths?: string[];
   expectNoLocalPush?: boolean;
   expectedMergedRemote?: {
     xDisk: ReturnType<typeof memDisk>;
@@ -111,18 +117,29 @@ async function assertTerminalInvariants(args: {
       `${args.label}: pull-write-v1 placeholder`
     ).toBe(false);
 
-    // 2. Per-path durable ownership closure.
-    const heldPaths = new Set<string>();
+    // 2. Per-path durable ownership closure (checked from original affectedPaths, not inferred from records).
+    const durableHeldPaths = new Set<string>();
     for (const r of retained)
-      if (isRetainedHeldRecord(r)) heldPaths.add(r.path);
+      if (isRetainedHeldRecord(r)) durableHeldPaths.add(r.path);
     for (const c of st.getConflicts())
-      if (c.mode === "local-held") heldPaths.add(c.path);
+      if (isDurableHeldConflict(c)) durableHeldPaths.add(c.path);
     assertDurableHeldPaths({
-      heldPaths,
+      heldPaths: durableHeldPaths,
       retained,
       conflicts: st.getConflicts(),
       context: `${args.label}: durable ownership`,
     });
+    for (const ap of args.affectedPaths ?? []) {
+      if (durableHeldPaths.has(ap)) continue;
+      // Not durably held => MUST be aligned with state.files (no phantom converged mismatch).
+      const live = args.disk.files.get(ap);
+      const diskSha = live ? await shaOf(live.data) : null;
+      const fileSha = st.files.get(ap)?.blob.plainSha256 ?? null;
+      expect(
+        diskSha,
+        `${args.label}: unheld affected path ${ap} must match state.files baseline`
+      ).toBe(fileSha);
+    }
 
     // 3. Byte-for-byte + SHA-256 material conservation & no silent resurrection.
     for (const item of args.mustSurvive) {
@@ -598,6 +615,14 @@ describe("终端不变量与固定种子状态机验收", () => {
 
     expect(() =>
       assertDurableHeldPaths({
+        heldPaths: ["ghost.md"],
+        retained: [],
+        conflicts: [{ path: "ghost.md", mode: "converged" }],
+      })
+    ).toThrow("ghost.md");
+
+    expect(() =>
+      assertDurableHeldPaths({
         heldPaths: ["a.md", "b.md"],
         retained: [
           {
@@ -609,7 +634,7 @@ describe("终端不变量与固定种子状态机验收", () => {
             rawEntries: [],
           },
         ],
-        conflicts: [{ path: "b.md" }],
+        conflicts: [{ path: "b.md", mode: "local-held" }],
       })
     ).not.toThrow();
   });
@@ -683,6 +708,238 @@ describe("终端不变量与固定种子状态机验收", () => {
     "不变量 1~4: $label",
     async (spec) => {
       await runTrajectory(spec);
+    },
+    240000
+  );
+
+  // Round 28 Dot P0 matrix: concurrent binary put -> mode:"converged" (BlobRef only, no inline)
+  // -> crash before/started/after write -> other device resolves to A/B/C -> cutover E3
+  // -> join with valid E2 priorSession -> cold-start Cycle must NOT revert remote with stale B.
+  it.each([
+    { crash: "before-write", resolved: "A", secondCutover: false },
+    { crash: "before-write", resolved: "B", secondCutover: false },
+    { crash: "before-write", resolved: "C", secondCutover: false },
+    { crash: "started-before-disk", resolved: "A", secondCutover: true },
+    { crash: "after-disk", resolved: "A", secondCutover: false },
+    { crash: "after-disk", resolved: "B", secondCutover: false },
+  ] as const)(
+    "converged 并发冲突接管矩阵: $crash / 远端裁决=$resolved / E4=$secondCutover",
+    async ({ crash, resolved, secondCutover }) => {
+      const { v, x, yId, ySt, yUnlock, yDisk, yEngine } =
+        await setupE2Pair("conv");
+      const PATH = "bin.dat";
+      const P = utf8("base-p");
+      const B = utf8("version-b-short");
+      const A = utf8("version-a-significantly-longer");
+      const C = utf8("version-c-resolved-elsewhere");
+
+      x.disk.files.set(PATH, { data: P, mtimeMs: 1 });
+      await x.engine.push(PATH, P, 1);
+      await yEngine.pull();
+
+      // Y publishes B first, then X publishes A based on P so A wins compareStamp.
+      yDisk.files.set(PATH, { data: B, mtimeMs: 10 });
+      await yEngine.push(PATH, B, 10);
+      await new Promise((r) => setTimeout(r, 10));
+      x.disk.files.set(PATH, { data: A, mtimeMs: 20 });
+      await x.engine.push(PATH, A, 20);
+
+      const origCommit = ySt.commit.bind(ySt);
+      const origApply = yDisk.apply.bind(yDisk);
+      ySt.commit = async (batch) => {
+        if (
+          crash === "before-write" &&
+          batch.metaPut &&
+          PULL_CURSOR in batch.metaPut
+        ) {
+          await origCommit(batch);
+          throw Error("power");
+        }
+        if (
+          crash === "started-before-disk" &&
+          batch.metaPut &&
+          PULL_CURSOR in batch.metaPut
+        ) {
+          const cur = batch.metaPut[PULL_CURSOR] as { started?: boolean };
+          if (cur?.started) {
+            await origCommit(batch);
+            throw Error("power");
+          }
+        }
+        if (crash === "after-disk" && batch.seen) {
+          throw Error("power");
+        }
+        await origCommit(batch);
+      };
+      if (crash === "started-before-disk") {
+        yDisk.apply = async () => {
+          throw Error("power");
+        };
+      }
+      await expect(yEngine.pull()).rejects.toThrow("power");
+      ySt.commit = origCommit;
+      yDisk.apply = origApply;
+
+      // Confirm we actually reproduced a BlobRef-only mode:"converged" conflict in PULL_PLAN.
+      const savedPlan = await ySt.getMeta<{
+        batch: {
+          conflicts?: Array<{
+            mode: string;
+            current: { inlineBase64?: string };
+            other: { inlineBase64?: string };
+          }>;
+        };
+      }>(PULL_PLAN);
+      const conv = savedPlan?.batch.conflicts?.find(
+        (c) => c.mode === "converged"
+      );
+      expect(conv).toBeDefined();
+      expect(conv?.current.inlineBase64).toBeUndefined();
+      expect(conv?.other.inlineBase64).toBeUndefined();
+      ySt.close();
+
+      // Another device (X) pulls both versions, resolves its conflict (satisfying C7),
+      // and explicitly publishes A / B / C before E3 cutover.
+      await x.engine.pull();
+      for (const c of x.st.getConflicts()) {
+        await resolveConflictWithRemote(x.engine, c.id);
+      }
+      const targetBytes = resolved === "A" ? A : resolved === "B" ? B : C;
+      const curX = x.disk.files.get(PATH);
+      if (!curX || (await shaOf(curX.data)) !== (await shaOf(targetBytes))) {
+        x.disk.files.set(PATH, { data: targetBytes, mtimeMs: 30 });
+        await x.engine.push(PATH, targetBytes, 30);
+      }
+
+      const cut3 = await activateCutover(
+        { ...x, remote: v.remote, password: PW2 },
+        PW3
+      );
+      const st3 = await StateStore.open(yId);
+      const u3 = await unlockVaultV2({
+        remote: v.remote,
+        state: st3,
+        password: PW3,
+        recoveryCard: cut3.finalCardJson,
+      });
+      const y3 = await SyncEngine.open(
+        v.remote,
+        st3,
+        u3.session,
+        yDisk as unknown as Disk,
+        false
+      );
+      expect(
+        (
+          await joinEpoch({
+            engine: y3,
+            password: PW3,
+            secretKeyEncoded: cut3.skE,
+            priorSession: yUnlock.session,
+            confirmDeletes: true,
+          })
+        ).status
+      ).toBe("completed");
+      st3.close();
+
+      // Strict check from original affectedPaths: never infer held from records.
+      await assertTerminalInvariants({
+        label: `conv-${crash}-${resolved}:E3`,
+        vaultId: yId,
+        remote: v.remote,
+        password: PW3,
+        cardJson: cut3.finalCardJson,
+        disk: yDisk,
+        affectedPaths: [PATH],
+        mustSurvive:
+          crash === "started-before-disk"
+            ? [{ path: PATH, bytes: B, label: "started-disk-B" }]
+            : [],
+        mustNotResurrect: [],
+      });
+
+      // Verify remote still holds the resolved target (never reverted to stale B!).
+      const verifierSt = await StateStore.open(
+        `conv-ver-${crypto.randomUUID()}`
+      );
+      const verifierU = await unlockVaultV2({
+        remote: v.remote,
+        state: verifierSt,
+        password: PW3,
+        recoveryCard: cut3.finalCardJson,
+      });
+      const verifierDisk = memDisk();
+      const verifierEng = await SyncEngine.open(
+        v.remote,
+        verifierSt,
+        verifierU.session,
+        verifierDisk as unknown as Disk,
+        false
+      );
+      await initFreshEpochDevice({
+        engine: verifierEng,
+        verifyLocalDiskEmpty: async () => verifierDisk.files.size === 0,
+      });
+      await verifierEng.pull();
+      expect(
+        await shaOf(verifierDisk.files.get(PATH)?.data ?? new Uint8Array())
+      ).toBe(await shaOf(targetBytes));
+
+      if (crash === "started-before-disk" && secondCutover) {
+        const cut4 = await activateCutover(
+          {
+            st: verifierSt,
+            session: verifierU.session,
+            disk: verifierDisk,
+            engine: verifierEng,
+            remote: v.remote,
+            password: PW3,
+          },
+          PW4
+        );
+        const st4 = await StateStore.open(yId);
+        const u4 = await unlockVaultV2({
+          remote: v.remote,
+          state: st4,
+          password: PW4,
+          recoveryCard: cut4.finalCardJson,
+        });
+        const y4 = await SyncEngine.open(
+          v.remote,
+          st4,
+          u4.session,
+          yDisk as unknown as Disk,
+          false
+        );
+        expect(
+          (
+            await joinEpoch({
+              engine: y4,
+              password: PW4,
+              secretKeyEncoded: cut4.skE,
+              priorSession: u3.session,
+              confirmDeletes: true,
+            })
+          ).status
+        ).toBe("completed");
+        const held4 = st4
+          .getRetainedUnrecovered()
+          .filter((r) => r.path === PATH && isRetainedHeldRecord(r));
+        expect(held4.length).toBeGreaterThan(0);
+        await resolveRetainedHeld(y4, PATH, "take-remote", undefined, {
+          confirmRecords: held4.map(retainedConfirmationFor),
+        });
+        expect(
+          await shaOf(yDisk.files.get(PATH)?.data ?? new Uint8Array())
+        ).toBe(await shaOf(targetBytes));
+        expect(
+          st4
+            .getRetainedUnrecovered()
+            .filter((r) => r.path === PATH && isRetainedHeldRecord(r))
+        ).toHaveLength(0);
+        st4.close();
+      }
+      verifierSt.close();
     },
     240000
   );

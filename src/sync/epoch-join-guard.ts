@@ -381,12 +381,17 @@ export async function getRetainedUnrecoveredPaths(
   );
 }
 
+// 27-3 与 Cycle/Outbox 共享同一生效 held 判定：普通 converged 冲突仅记录历史分歧，不算生效 held 保护。
+export function isDurableHeldConflict(c: { mode?: string }): boolean {
+  return c.mode === "local-held";
+}
+
 // 27-1 统一逐路径终态不变量：任何清除 PULL_PLAN/PULL_CURSOR 或提交/完成 join 的边界，
-// 所有 held 路径必须至少有一条持久记录（非归档 retained、ConflictEntry、unrecovered 或 unresolvedRaw）支撑。
+// 所有 held 路径必须至少有一条会被下次 Cycle/Outbox 实际识别的持久记录支撑（非归档 retained 或 local-held 冲突）。
 export function assertDurableHeldPaths(args: {
   heldPaths: Iterable<string>;
   retained: readonly RetainedUnrecoveredRecord[];
-  conflicts: readonly { path: string }[];
+  conflicts: readonly { path: string; mode?: string }[];
   unrecoveredPaths?: readonly string[];
   unresolvedRaw?: readonly string[];
   extraDurablePaths?: Iterable<string>;
@@ -395,7 +400,8 @@ export function assertDurableHeldPaths(args: {
   const durable = new Set<string>();
   for (const r of args.retained)
     if (isRetainedHeldRecord(r)) durable.add(normalizeSyncPath(r.path).path);
-  for (const c of args.conflicts) durable.add(normalizeSyncPath(c.path).path);
+  for (const c of args.conflicts)
+    if (isDurableHeldConflict(c)) durable.add(normalizeSyncPath(c.path).path);
   for (const p of args.unrecoveredPaths ?? [])
     durable.add(normalizeSyncPath(p).path);
   for (const raw of args.unresolvedRaw ?? []) {
@@ -411,7 +417,7 @@ export function assertDurableHeldPaths(args: {
     const norm = normalizeSyncPath(hp).path;
     if (!durable.has(norm))
       throw new Error(
-        `${args.context ?? "终态不变量校验"}，held 路径缺少持久保全或冲突记录: ${norm}`
+        `${args.context ?? "终态不变量校验"}，held 路径缺少生效的持久保全或 local-held 冲突记录: ${norm}`
       );
   }
 }

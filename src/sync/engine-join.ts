@@ -66,6 +66,7 @@ import {
   type EpochJoinReceiptsMap,
   getEpochFreshInitMarker,
   getRetainedUnrecoveredPaths,
+  isDurableHeldConflict,
   isRetainedHeldRecord,
   parseEpochJoinMarker,
   RETAINED_UNRECOVERED_META_KEY,
@@ -702,7 +703,8 @@ async function preserveOldConflicts(args: {
   };
 
   for (const entry of oldConflicts) {
-    heldPaths.add(entry.path);
+    // 27-5 仅 local-held 冲突或无法恢复的冲突进入 heldPaths；可完整内联保存的 converged 仅保留历史分歧。
+    if (isDurableHeldConflict(entry)) heldPaths.add(entry.path);
     const curB = await readVersion(
       entry.current,
       entry.path,
@@ -745,6 +747,7 @@ async function preserveOldConflicts(args: {
       } catch {}
     }
     if (!curB || !othB) {
+      heldPaths.add(entry.path);
       unresolvedRaw.push(JSON.stringify(entry));
       unrecoveredPaths.add(entry.path);
       continue;
@@ -3570,13 +3573,13 @@ async function runEpochJoin(
   newRetained.push(...(tx.retainedExtra ?? []));
   // 10-4 完成事务按当前 txId 替换并去重，避免与中途原子落账重复
   const retainedAll = mergeRetainedForTx(prevRetained, tx.txId, newRetained);
-  // 26-13 完成 join 删除事务盒前再次校验终态不变量，禁止临时 held 消失后被旧盘面静默覆盖。
+  // 26-13 完成 join 删除事务盒前再次校验终态不变量（此时 unresolvedRaw 必须已迁移至 retainedAll，禁止再以事务盒字段充数）。
   assertDurableHeldPaths(
     tx.heldConflictPaths,
     retainedAll,
     state.getConflicts(),
-    tx.unrecoveredConflictPaths,
-    tx.unresolvedConflictsRaw
+    [],
+    []
   );
   const unrecoveredByteCount = retainedAll.filter((r) => r.unrecovered).length;
   const targetAdm = await readAdmission(

@@ -15,6 +15,7 @@ import { conflictId, decodeBytesBase64, encodeBytesBase64 } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
 import {
   assertDurableHeldPaths,
+  isDurableHeldConflict,
   RETAINED_UNRECOVERED_META_KEY as RETAINED,
   type RetainedUnrecoveredRecord,
 } from "./epoch-join-guard";
@@ -617,11 +618,12 @@ export async function takeoverPullPlanForJoin(args: {
   for (const c of existingConflicts) existingById.set(c.id, c);
 
   // 26-2 接管 plan.batch.conflicts 中所有冲突及其内联字节（如 rename-target 唯一未上传 L）。
+  // 27-4 仅 local-held 冲突或含内联字节落盘 retained 的冲突才进入 heldPaths；普通无内联 converged 交由终态分类（受守卫对齐或持久保全）。
   for (const [idx, entry] of (plan.batch.conflicts ?? []).entries()) {
     if (!isPlainObject(entry) || typeof entry.path !== "string")
       throw Error("拉取物化计划包含损坏的冲突记录，已保留现场");
     const path = normalizeSyncPath(entry.path).path;
-    heldPaths.add(path);
+    let emittedRetained = false;
     const versions: [string, ConflictVersion | undefined][] = [
       ["current", entry.current],
       ["other", entry.other],
@@ -637,6 +639,7 @@ export async function takeoverPullPlanForJoin(args: {
       }
       if ((await sha256(bytes)) !== ver.plainSha256)
         throw Error("拉取物化计划冲突内联字节哈希不符，已保留现场");
+      emittedRetained = true;
       retained.push({
         path,
         txId: plan.id,
@@ -661,6 +664,28 @@ export async function takeoverPullPlanForJoin(args: {
           }),
         ],
       });
+    }
+    if (isDurableHeldConflict(entry) || emittedRetained) {
+      heldPaths.add(path);
+    } else {
+      const info = summary.get(path);
+      const obs = pathObs.get(path);
+      const rSha = rRows[path]?.blob.plainSha256 ?? null;
+      if (
+        info &&
+        obs &&
+        !obs.isProtected &&
+        !obs.ignored &&
+        obs.origin === "before" &&
+        !obs.applied &&
+        info.finalTarget !== null &&
+        info.finalTarget === rSha
+      ) {
+        cleanAlignToTarget.set(path, {
+          expectedLocalSha256: obs.curSha,
+          targetSha256: info.finalTarget,
+        });
+      }
     }
     const prev = existingById.get(entry.id);
     if (

@@ -11,7 +11,10 @@ import { checkAbort } from "../remote/store";
 import { settleBulkRestore } from "./bulk-guard";
 import { resumePendingResolution } from "./conflicts";
 import type { SyncEngine } from "./engine";
-import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
+import {
+  getRetainedUnrecoveredPaths,
+  isDurableHeldConflict,
+} from "./epoch-join-guard";
 import type { Change } from "./outbox";
 import { snapshotIfDue } from "./snapshot-manager";
 
@@ -244,7 +247,7 @@ export class Cycle {
     const autoCleared: string[] = [];
     for (const rp of await getRetainedUnrecoveredPaths(e.state)) held.add(rp);
     for (const entry of e.state.conflicts.values()) {
-      if (entry.mode !== "local-held") continue;
+      if (!isDurableHeldConflict(entry)) continue;
       if (
         (await this.outOfScope(entry.path, entry.other.plainSize)) ||
         disk.exceedsLimit?.(entry.current.plainSize, entry.path)
