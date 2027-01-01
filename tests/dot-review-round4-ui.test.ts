@@ -742,8 +742,9 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(await v.st.outbox()).toHaveLength(1);
   }, 180_000);
 
-  it("P1-2 重启后导入新卡并在 join 模态输入旧凭据完整恢复（含旧 commit 已清扫分支）", async () => {
-    for (const mode of ["present", "swept", "skip"]) {
+  it.each(["present", "swept", "skip"])(
+    "P1-2 重启后导入新卡并在 join 模态输入旧凭据完整恢复（%s）",
+    async (mode) => {
       const swept = mode !== "present";
       const skip = mode === "skip";
       const label = mode;
@@ -881,7 +882,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
       if (skip) {
         expect(st.files.has("doc.md")).toBe(false);
         expect(v.disk.files.has("doc.md")).toBe(false);
-        continue;
+        return;
       }
       expect(st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(dB));
       expect(decode(v.disk.files.get("doc.md")!.data)).toBe(
@@ -896,6 +897,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
           genesisSha256: pin!.genesisSha256,
         })
       ).toBe(act.skE);
-    }
-  }, 300_000);
+    },
+    300_000
+  );
 });
