@@ -219,7 +219,33 @@ export async function reconcileLiveVersions(
       if (reason !== "ignored") {
         if (!disk.read) throw Error("无法核对存活版本的本地内容");
         const actual = await disk.read(path);
-        if (!actual && !reason) throw Error("存活版本缺少物化证明");
+        if (!actual && !reason) {
+          // 26-9 大小写碰撞会把落败路径暂存至目标副本并写入 pending rename，按目标副本摘要核验物化证明。
+          const pendingRenames = [
+            ...applied.pending,
+            ...(await engine.state.pending()),
+          ].filter(
+            (p) =>
+              p.op.kind === "rename" &&
+              p.op.from === path &&
+              (!p.op.baseBlob ||
+                p.op.baseBlob.plainSha256 === winner.blob.plainSha256)
+          );
+          let proved = false;
+          for (const pr of pendingRenames) {
+            if (pr.op.kind !== "rename") continue;
+            const moved = await disk.read(pr.op.to);
+            if (
+              moved &&
+              (await sha256(moved.data)) === winner.blob.plainSha256
+            ) {
+              proved = true;
+              break;
+            }
+          }
+          if (!proved) throw Error("存活版本缺少物化证明");
+          continue;
+        }
         if (actual) {
           const digest = await sha256(actual.data);
           if (digest !== winner.blob.plainSha256) {

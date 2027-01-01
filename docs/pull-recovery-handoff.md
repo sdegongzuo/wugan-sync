@@ -4,7 +4,7 @@
 
 ## 接手先查
 
-1. 用下方命令定位最新主干。首次统一拉取事务的代码提交为 3b35a2f，CI 53073717832 因本文档的表格格式失败，后续复核以修正提交为准。核对远端 SHA、CI 和同一 Dot 会话的结论。验收针对精确提交，不能沿用上一版结果。
+1. 用下方命令定位最新主干。首次统一拉取事务的代码提交为 3b35a2f，CI 53073717832 因本文档表格格式失败；修正提交 3474742 的 CI [53074000793](https://github.com/sdegongzuo/wugan-sync/actions/runs/53074000793) 成功。第 25 轮 Dot（review25.txt）报跨纪元接管 `PullWrites` P0（`rename-target` 唯一未上传 L 在旧 `PULL_PLAN` 中随安装新纪元被删除）。第 26 轮已统一跨纪元 `PullWrites` 接管契约并补齐 23 组跨纪元恢复矩阵，验收以最新推送精确提交、CI 与原 Dot 会话结论为准。
 2. 上次明确未通过的是 223bafc。第 24 轮关闭了并发存活行的删除恢复问题，唯一遗留 P1 是普通因果写入在写盘后、seen 落账前断电。用户随后删除文件，旧版重拉会静默重建。此前各轮未通过的共同原因是局部测试只核验了当次输出，未证明分批、恢复和完整历史一致。
 3. 本次已把普通 admission 拉取和存活行恢复移到同一写盘边界。交接时不要重置索引或手动删除保全记录来消除错误。真实设备和独立非生产 OSS 冒烟另行验收，未发布版本、未替换用户正在运行的插件。
 
@@ -22,13 +22,13 @@ gh run list --commit $review --json databaseId,headSha,status,conclusion,url
 
 ## 从哪里读代码
 
-| 入口                                                                   | 应核验的行为                                                                                                                             |
-| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| src/sync/engine.ts 的 pullFromAdmission                                | 恢复未完成计划后再处理新前沿。收集每个提交的最终落账批次，普通拉取和存活版本共用同一临时盘面。                                           |
-| src/sync/fold.ts、logical-reduce.ts、epoch-root.ts                     | 删除必须覆盖版本且匹配基线。即使摘要相同，新写入也是独立因果版本。                                                                       |
-| src/sync/admission-effects.ts                                          | 按固定认证前沿确定存活集，避免失效删除和出现顺序改变结果。保留 local-held、retained、未完成授权。                                        |
-| src/sync/pull-writes.ts                                                | 收集写入、删除、改名双端和冲突副本；记录实际合并输出。落盘前保存原计划、游标和保全记录。恢复核对原前像、目标和进度，未知盘面转人工裁决。 |
-| src/local/state-store.ts、src/sync/cycle.ts、outbox.ts、engine-join.ts | 检查重置、先恢复再发布、跨纪元继承保全及旧计划停用。无新增 IDB 表。                                                                      |
+| 入口                                                                   | 应核验的行为                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| src/sync/engine.ts 的 pullFromAdmission                                | 恢复未完成计划后再处理新前沿。收集每个提交的最终落账批次，普通拉取和存活版本共用同一临时盘面。                                                                                                                                                                                |
+| src/sync/fold.ts、logical-reduce.ts、epoch-root.ts                     | 删除必须覆盖版本且匹配基线。即使摘要相同，新写入也是独立因果版本。                                                                                                                                                                                                            |
+| src/sync/pull-writes.ts                                                | 收集写入、删除、改名双端和冲突副本；记录实际合并输出。落盘前保存原计划、游标和保全记录。恢复核对原前像、目标和进度，未知盘面转人工裁决（同时保全 `step.merged` 与被过滤 `pending`）。`takeoverPullPlanForJoin` 在跨纪元清除旧计划前校验配对/来源/摘要并完整接管全部唯一材料。 |
+| src/sync/admission-effects.ts                                          | 按固定认证前沿确定存活集，避免失效删除和出现顺序改变结果。保留 local-held、retained、未完成授权；存活核验支持以摘要匹配的待办大小写碰撞 `pending rename` 目标副本证明已物化。                                                                                                 |
+| src/local/state-store.ts、src/sync/cycle.ts、outbox.ts、engine-join.ts | 检查重置与解绑均阻断未完成 `PULL_PLAN`/`PULL_CURSOR`、先恢复再发布、跨纪元原子接管并替换空壳 `pull-write-v1`、`completeEpochJoin` 按原始条目不丢弃 `unresolvedConflictsRaw`。无新增 IDB 表。                                                                                  |
 
 ## 可重复验证
 
@@ -36,11 +36,14 @@ gh run list --commit $review --json databaseId,headSha,status,conclusion,url
 
 ```powershell
 pnpm exec vitest run tests/admission-partitions.test.ts
+pnpm exec vitest run tests/pull-plan-cross-epoch.test.ts
 pnpm exec vitest run tests/dot-review-round14.test.ts -t 第24轮
 pnpm typecheck && pnpm check && pnpm test && pnpm build
 pnpm build:export
 pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 ```
+
+- 跨纪元接管矩阵（`tests/pull-plan-cross-epoch.test.ts`，共 23 例）覆盖：`rename-target` 唯一未上传 L 在 4 个断电窗口 × `none`/`third`/`remove` × 有无 `priorSession`（含 `commitEpochJoin` 后断电 `resumeEpochJoin`）、held 源重命名目标碰撞、重命名双端未上传（源 A + 目标 L）、文本合并输出 M（5 组合）、写盘后删除不复活、大小写碰撞待办 `pending rename`、干净 `put`/`delete`/`rename` 无空壳 `pull-write-v1` 残留、同纪元合并后编辑保留 M、损坏内联字节/缺游标 fail-closed。全部断言实际可恢复字节（sha256 + 逐字节相等），不只断言路径或 held 标记。
 
 - 分批矩阵包含 4 组五事件历史，每组全部 16 种分批边界，分别在普通和已释放设备运行，共 128 条路径。每个消费点对照预期存活身份与认证树，检查冲突、实际内容、附件状态、seen。
 - 普通恢复矩阵包含写入、删除、重命名和 Markdown 合并，每类覆盖写前、写后、IDB 落账前后四个时点，分别保留盘面、写入第三内容、删除文件，共 48 个组合。重新打开数据库后重复拉取，核验保全与误推。

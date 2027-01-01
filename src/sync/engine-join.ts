@@ -84,6 +84,7 @@ import {
   publishManyWithPermit,
 } from "./outbox";
 import { blobKey, paths as opPaths, readCommit } from "./protocol";
+import { takeoverPullPlanForJoin } from "./pull-writes";
 import type { VaultSession } from "./vault";
 import { verifiedSourceAdmission } from "./vault-v2";
 
@@ -2473,6 +2474,55 @@ async function runEpochJoin(
       };
     }
 
+    // 26-7 跨纪元接管未完成的 PullWrites（冲突内联字节、合并输出、待办重命名、游标与盘面核验）
+    const pullTakeover = await takeoverPullPlanForJoin({
+      state,
+      disk,
+      vaultId: session.vaultId,
+      ...(sourceKnown
+        ? {
+            source: {
+              vaultId: source.vaultId,
+              epochId: source.epochId,
+              rootRecordSha256: source.rootRecordSha256,
+            },
+          }
+        : {}),
+      rRows,
+      existingConflicts: oldConflicts,
+    });
+    const baseRetainedEffective = pullTakeover
+      ? baseRetained.filter(
+          (r) =>
+            !(
+              r.txId === pullTakeover.planId && r.sourceKind === "pull-write-v1"
+            )
+        )
+      : baseRetained;
+    const effectivePrevRetainedPaths = new Set<string>();
+    for (const r of baseRetainedEffective)
+      if (isRetainedHeldRecord(r))
+        effectivePrevRetainedPaths.add(normalizeSyncPath(r.path).path);
+    for (const p of carriedHeldPaths) effectivePrevRetainedPaths.add(p);
+    if (pullTakeover) {
+      for (const p of pullTakeover.heldPaths) {
+        carriedHeldPaths.add(p);
+        effectivePrevRetainedPaths.add(p);
+      }
+      for (const [p, nextRow] of pullTakeover.advancePrior) {
+        if (effectivePrevRetainedPaths.has(p) || uncertainPaths.has(p))
+          continue;
+        if (nextRow) priorFiles[p] = nextRow;
+        else delete priorFiles[p];
+      }
+    }
+    const effectiveOldConflicts = pullTakeover?.conflicts.length
+      ? [...oldConflicts, ...pullTakeover.conflicts]
+      : oldConflicts;
+    const effectiveOldPending = pullTakeover?.pending.length
+      ? [...oldPending, ...pullTakeover.pending]
+      : oldPending;
+
     let staleCapacity: CapacityPreservedEdit[] = [];
     const changedCapacity = new Map<
       CapacityPreservedEdit,
@@ -2506,12 +2556,12 @@ async function runEpochJoin(
         );
       if (!bindingMatch)
         staleCapacity = capRaw.entries.filter(
-          (e) => !prevRetainedPaths.has(normalizeSyncPath(e.path).path)
+          (e) => !effectivePrevRetainedPaths.has(normalizeSyncPath(e.path).path)
         );
       if (bindingMatch) {
         for (const e of capRaw.entries) {
           const p = normalizeSyncPath(e.path).path;
-          if (prevRetainedPaths.has(p)) continue;
+          if (effectivePrevRetainedPaths.has(p)) continue;
           const rd = await disk.read?.(p);
           const curSha = rd ? await sha256(rd.data) : null;
           if (curSha !== (e.deleted ? null : e.localPlainSha256)) {
@@ -2552,7 +2602,7 @@ async function runEpochJoin(
     }
 
     const preservation = await preserveOldConflicts({
-      oldConflicts,
+      oldConflicts: effectiveOldConflicts,
       disk,
       remote,
       ...(args.priorSession ? { priorSession: args.priorSession } : {}),
@@ -2599,8 +2649,8 @@ async function runEpochJoin(
       createdAtMs: Date.now(),
       priorFiles,
       oldOutbox: oldOutbox as unknown[],
-      oldPending: oldPending as unknown[],
-      oldConflicts,
+      oldPending: effectiveOldPending as unknown[],
+      oldConflicts: effectiveOldConflicts,
       oldResolution,
       oldScopeSkipped: JSON.parse(
         JSON.stringify(oldScopeSkipped)
@@ -2611,7 +2661,7 @@ async function runEpochJoin(
       rootSnapshotCreatedAtMs: rRes.rootSnapshotCreatedAtMs,
       preservedConflictIds: preservation.preserved.map((c) => c.id),
       heldConflictPaths: [
-        ...new Set([...preservation.heldPaths, ...prevRetainedPaths]),
+        ...new Set([...preservation.heldPaths, ...effectivePrevRetainedPaths]),
       ],
       unrecoveredConflictPaths: preservation.unrecoveredPaths,
       unresolvedConflictsRaw: preservation.unresolvedRaw,
@@ -2630,7 +2680,10 @@ async function runEpochJoin(
       session,
       ...(args.priorSession ? { priorSession: args.priorSession } : {}),
       chunkWidth: engine.chunkWidth,
-      heldPathSet: new Set([...preservation.heldPaths, ...prevRetainedPaths]),
+      heldPathSet: new Set([
+        ...preservation.heldPaths,
+        ...effectivePrevRetainedPaths,
+      ]),
       extraConflicts: new Map(),
       allConflictsExistingIds: new Set(preservation.preserved.map((c) => c.id)),
       signal,
@@ -2640,7 +2693,10 @@ async function runEpochJoin(
       advancePriorToPlanTarget(deps, p, plan);
     // P1-6：R 并发幸存版本、未完成远端 pending/冲突 rename、resolution 生成自包含 held 冲突与真实字节保留记录
     const extraSourceConflicts: ConflictEntry[] = [];
-    const retainedExtra: RetainedUnrecoveredRecord[] = [...carriedRetained];
+    const retainedExtra: RetainedUnrecoveredRecord[] = [
+      ...carriedRetained,
+      ...(pullTakeover?.retained.map((r) => ({ ...r, txId })) ?? []),
+    ];
     for (const entry of staleCapacity) {
       retainedExtra.push({
         path: entry.path,
@@ -2840,7 +2896,7 @@ async function runEpochJoin(
         return null;
       }
     };
-    for (const rawP of oldPending) {
+    for (const rawP of effectiveOldPending) {
       if (!isRecord(rawP) || !isRecord(rawP.op)) continue;
       const op = rawP.op as Op;
       const opPathsList = opPaths(op).map((p) => normalizeSyncPath(p).path);
@@ -3053,7 +3109,7 @@ async function runEpochJoin(
         ...Object.keys(oldScopeSkipped),
         ...unpublishedOutboxPaths,
         ...capacityEntries.keys(),
-        ...prevRetainedPaths,
+        ...effectivePrevRetainedPaths,
         ...uncertainPaths,
         ...crossBaselineTargets.map((e) => e.p),
       ]),
@@ -3061,7 +3117,7 @@ async function runEpochJoin(
     const crossCleanExpected = freshClean;
     if (crossEpochPlanIdx) {
       for (const [p, pi] of Object.entries(crossEpochPlanIdx.paths)) {
-        if (prevRetainedPaths.has(p)) continue;
+        if (effectivePrevRetainedPaths.has(p)) continue;
         if (pi.intent !== "clean-align") continue;
         if (pi.expectedLocalSha256 === pi.planDiskSha256) continue;
         const rd = await disk.read?.(p);
@@ -3236,7 +3292,7 @@ async function runEpochJoin(
       },
       planIndex: planIndexRecordFor(tx, dataHash, Date.now()),
       retainedUnrecovered: mergeRetainedForTx(
-        state.getRetainedUnrecovered(),
+        baseRetainedEffective,
         tx.txId,
         tx.retainedExtra ?? []
       ),
@@ -3260,8 +3316,7 @@ async function runEpochJoin(
           : {}),
       },
       extraMetaDelete: [
-        PULL_PLAN,
-        PULL_CURSOR,
+        ...(pullTakeover ? [PULL_PLAN, PULL_CURSOR] : []),
         EPOCH_FRESH_INIT_MARKER_META_KEY,
         FRESH_MATERIALIZATION_KEY,
       ],
@@ -3409,10 +3464,19 @@ async function runEpochJoin(
       }
     } catch {}
   }
-  const extraPaths = new Set((tx.retainedExtra ?? []).map((r) => r.path));
+  // 26-8 按原始条目覆盖判定，禁止仅因同路径已有其他 retained 记录而丢弃未恢复冲突条目
+  const extraRawByPath = new Map<string, Set<string>>();
+  for (const r of tx.retainedExtra ?? []) {
+    const set = extraRawByPath.get(r.path) ?? new Set<string>();
+    for (const entry of r.rawEntries ?? []) set.add(entry);
+    extraRawByPath.set(r.path, set);
+  }
   const newRetained: RetainedUnrecoveredRecord[] = [];
   for (const path of tx.unrecoveredConflictPaths) {
-    if (extraPaths.has(path)) continue;
+    const raws = rawByPath.get(path) ?? [];
+    const covered = extraRawByPath.get(path);
+    const missingRaws = covered ? raws.filter((x) => !covered.has(x)) : raws;
+    if (covered && !missingRaws.length) continue;
     let inline: string | undefined;
     try {
       const d = await disk.read?.(path);
@@ -3422,7 +3486,7 @@ async function runEpochJoin(
       path,
       txId: tx.txId,
       recordedAtMs: Date.now(),
-      rawEntries: rawByPath.get(path) ?? [],
+      rawEntries: missingRaws,
       ...(inline ? { inlineBytesBase64: inline } : {}),
       unrecovered: !inline,
     });

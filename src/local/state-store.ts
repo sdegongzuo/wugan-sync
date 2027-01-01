@@ -417,6 +417,8 @@ function isAesKey(value: unknown): value is CryptoKey {
   );
 }
 function clearBlockReason(key: string, value: unknown): string | undefined {
+  if ((key === PULL_PLAN || key === PULL_CURSOR) && value != null)
+    return "存在未完成的拉取物化计划，请先恢复未完成的拉取物化后再重置或解绑";
   if (key === "epochJoinMarker" && value != null)
     return "存在未完成的纪元加入事务，必须先完成迁移或按其恢复流程处理后再重置或解绑";
   if (key === "epochFreshInitMarker" && value != null)
@@ -1031,6 +1033,8 @@ export class StateStore {
       ["epochJoinMarker", await this.getMeta("epochJoinMarker")],
       ["epochFreshInitMarker", await this.getMeta("epochFreshInitMarker")],
       ["epochCutoverGuard", await this.getMeta("epochCutoverGuard")],
+      [PULL_PLAN, await this.getMeta(PULL_PLAN)],
+      [PULL_CURSOR, await this.getMeta(PULL_CURSOR)],
     ];
     for (const [key, value] of entries) {
       const reason = clearBlockReason(key, value);

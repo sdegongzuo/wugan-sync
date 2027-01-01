@@ -1,11 +1,17 @@
-import type { Commit, Op } from "../core/schema";
+import { normalizeSyncPath } from "../core/path";
+import type {
+  Commit,
+  ConflictEntry,
+  ConflictVersion,
+  Op,
+} from "../core/schema";
 import type { Seen } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, randomUUID, sha256 } from "../crypto/bytes";
 import { PULL_CURSOR, PULL_PLAN, type StateStore } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import type { AdmissionState } from "./admission";
-import { conflictId, encodeBytesBase64 } from "./conflicts";
+import { conflictId, decodeBytesBase64, encodeBytesBase64 } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
 import {
   RETAINED_UNRECOVERED_META_KEY as RETAINED,
@@ -15,6 +21,7 @@ import { materializationOrigin } from "./epoch-materialization";
 import { blobKey, paths, required } from "./protocol";
 
 type Batch = Parameters<StateStore["commit"]>[0];
+type PendingItem = NonNullable<Batch["pending"]>[number];
 type Local = { data: Bytes; mtimeMs: number };
 type Edge = { path: string; before: string | null; target: string | null };
 type Step = { op: Op; edges: Edge[]; merged?: Bytes };
@@ -35,6 +42,22 @@ type Cursor = {
   next: number;
   started: boolean;
   protected: string[];
+};
+type FileRowInput = NonNullable<Batch["files"]>[number];
+export type PullPlanAdvancePrior = {
+  path: string;
+  plainSha256: string;
+  blob: FileRowInput["blob"];
+  mtimeMs: number;
+  lastCommit: FileRowInput["lastCommit"];
+};
+export type PullPlanTakeover = {
+  planId: string;
+  conflicts: ConflictEntry[];
+  pending: PendingItem[];
+  heldPaths: Set<string>;
+  retained: RetainedUnrecoveredRecord[];
+  advancePrior: Map<string, PullPlanAdvancePrior | null>;
 };
 const digest = async (f?: Local | null) => (f ? sha256(f.data) : null);
 const covers = (a: Seen, b: Seen) =>
@@ -273,6 +296,36 @@ async function execute(
       deleted: !ignored && !local,
       ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
     });
+    const seenMerged = new Set<string>();
+    for (const [stepIndex, step] of plan.steps.entries()) {
+      if (!step.merged || !step.edges.some((e) => e.path === path)) continue;
+      const bytes = toBytes(step.merged);
+      if (!bytes) throw Error("拉取物化合并字节损坏");
+      const mSha = await sha256(bytes);
+      const remoteSha =
+        step.op.kind === "put" ? step.op.blob.plainSha256 : null;
+      if (mSha === hash || mSha === remoteSha || seenMerged.has(mSha)) continue;
+      seenMerged.add(mSha);
+      records.push({
+        path,
+        txId: plan.id,
+        recordedAtMs: Date.now(),
+        sourceKind: "pull-write-merged",
+        inlineBytesBase64: encodeBytesBase64(bytes),
+        unrecovered: false,
+        rawEntries: [
+          JSON.stringify({
+            planId: plan.id,
+            epoch: plan.epochId ?? null,
+            deviceId: plan.deviceId,
+            seq: plan.seq,
+            stepIndex,
+            plainSha256: mSha,
+            plainSize: bytes.byteLength,
+          }),
+        ],
+      });
+    }
     const row = batch.files?.find((f) => f.path === path);
     if (
       row &&
@@ -304,14 +357,412 @@ async function execute(
       });
     }
   }
-  if (held.size)
-    batch.pending = batch.pending?.filter(
-      (p) => !paths(p.op).some((x) => held.has(x))
-    );
+  if (held.size && batch.pending?.length) {
+    const kept: PendingItem[] = [];
+    for (const p of batch.pending) {
+      const touched = paths(p.op);
+      if (touched.some((x) => held.has(x))) {
+        records.push({
+          path: touched[0],
+          txId: plan.id,
+          recordedAtMs: Date.now(),
+          sourceKind: "pull-write-pending",
+          unrecovered: false,
+          rawEntries: [JSON.stringify(p)],
+        });
+      } else kept.push(p);
+    }
+    batch.pending = kept;
+  }
   checkAbort(signal);
   await state.commit({
     ...batch,
     metaPut: { ...batch.metaPut, [RETAINED]: records },
     metaDelete: [PULL_PLAN, PULL_CURSOR],
   });
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function toBytes(v: unknown): Bytes | null {
+  if (v instanceof Uint8Array) return v as Bytes;
+  if (ArrayBuffer.isView(v))
+    return new Uint8Array(v.buffer, v.byteOffset, v.byteLength) as Bytes;
+  return null;
+}
+
+function isValidHashOrNull(v: unknown): v is string | null {
+  return v === null || (typeof v === "string" && /^[0-9a-f]{64}$/.test(v));
+}
+
+function conflictSignature(entry: ConflictEntry, path: string): string {
+  return JSON.stringify([
+    path,
+    entry.kind,
+    entry.mode,
+    entry.current.plainSha256,
+    entry.current.inlineBase64 ?? "",
+    entry.other.plainSha256,
+    entry.other.inlineBase64 ?? "",
+    entry.baseVersion?.plainSha256 ?? "",
+    entry.baseVersion?.inlineBase64 ?? "",
+  ]);
+}
+
+function validatePullPlanAndCursor(
+  rawPlan: unknown,
+  rawCursor: unknown,
+  vaultId: string,
+  source?: {
+    vaultId: string;
+    epochId: string | null;
+    rootRecordSha256: string | null;
+  }
+): { plan: Plan; cursor: Cursor } {
+  if (!isPlainObject(rawPlan) || !isPlainObject(rawCursor))
+    throw Error("未完成的拉取物化计划或游标损坏，已保留现场");
+  const plan = rawPlan as unknown as Plan;
+  const cursor = rawCursor as unknown as Cursor;
+  if (
+    typeof plan.id !== "string" ||
+    !plan.id ||
+    plan.vaultId !== vaultId ||
+    !isPlainObject(plan.batch) ||
+    !isPlainObject(plan.before) ||
+    !isPlainObject(plan.frontier) ||
+    !Array.isArray(plan.steps)
+  )
+    throw Error("未完成的拉取物化计划结构或仓库标识无效，已保留现场");
+  if (
+    cursor.id !== plan.id ||
+    typeof cursor.next !== "number" ||
+    !Number.isSafeInteger(cursor.next) ||
+    cursor.next < 0 ||
+    cursor.next > plan.steps.length ||
+    typeof cursor.started !== "boolean" ||
+    !Array.isArray(cursor.protected) ||
+    cursor.protected.some((p) => typeof p !== "string")
+  )
+    throw Error("未完成的拉取物化游标与计划不匹配，已保留现场");
+  if (source) {
+    if (
+      plan.vaultId !== source.vaultId ||
+      (plan.epochId ?? null) !== source.epochId ||
+      (plan.root !== undefined &&
+        source.rootRecordSha256 !== null &&
+        plan.root !== source.rootRecordSha256)
+    )
+      throw Error("未完成的拉取物化计划与本机来源纪元不匹配，已保留现场");
+  }
+  if (
+    plan.batch.conflicts !== undefined &&
+    !Array.isArray(plan.batch.conflicts)
+  )
+    throw Error("拉取物化计划冲突清单损坏，已保留现场");
+  if (plan.batch.pending !== undefined && !Array.isArray(plan.batch.pending))
+    throw Error("拉取物化计划待办清单损坏，已保留现场");
+  for (const step of plan.steps) {
+    if (
+      !isPlainObject(step) ||
+      !isPlainObject(step.op) ||
+      !Array.isArray(step.edges)
+    )
+      throw Error("拉取物化计划步骤损坏，已保留现场");
+    for (const edge of step.edges) {
+      if (
+        !isPlainObject(edge) ||
+        typeof edge.path !== "string" ||
+        !edge.path ||
+        !isValidHashOrNull(edge.before) ||
+        !isValidHashOrNull(edge.target)
+      )
+        throw Error("拉取物化计划路径边损坏，已保留现场");
+    }
+  }
+  return { plan, cursor };
+}
+
+// 26-1 跨纪元接管未完成的拉取物化计划：清除旧计划前必须验证并完整接管全部唯一材料。
+export async function takeoverPullPlanForJoin(args: {
+  state: StateStore;
+  disk: Pick<Disk, "read" | "ignored">;
+  vaultId: string;
+  source?: {
+    vaultId: string;
+    epochId: string | null;
+    rootRecordSha256: string | null;
+  };
+  rRows: Record<string, { blob: { plainSha256: string } }>;
+  existingConflicts: ConflictEntry[];
+  nowMs?: number;
+}): Promise<PullPlanTakeover | null> {
+  const { state, disk, vaultId, source, rRows, existingConflicts } = args;
+  const rawPlan = await state.getMeta<unknown>(PULL_PLAN);
+  const rawCursor = await state.getMeta<unknown>(PULL_CURSOR);
+  if (rawPlan == null && rawCursor == null) return null;
+  if (rawPlan == null || rawCursor == null)
+    throw Error("未完成的拉取物化计划与游标缺一，已保留现场");
+  const { plan, cursor } = validatePullPlanAndCursor(
+    rawPlan,
+    rawCursor,
+    vaultId,
+    source
+  );
+  const nowMs = args.nowMs ?? Date.now();
+  const heldPaths = new Set<string>();
+  const retained: RetainedUnrecoveredRecord[] = [];
+  const conflicts: ConflictEntry[] = [];
+  const pending: PendingItem[] = [];
+  const advancePrior = new Map<string, PullPlanAdvancePrior | null>();
+
+  const existingById = new Map<string, ConflictEntry>();
+  for (const c of existingConflicts) existingById.set(c.id, c);
+
+  // 26-2 接管 plan.batch.conflicts 中所有冲突及其内联字节（如 rename-target 唯一未上传 L）。
+  for (const [idx, entry] of (plan.batch.conflicts ?? []).entries()) {
+    if (!isPlainObject(entry) || typeof entry.path !== "string")
+      throw Error("拉取物化计划包含损坏的冲突记录，已保留现场");
+    const path = normalizeSyncPath(entry.path).path;
+    heldPaths.add(path);
+    const versions: [string, ConflictVersion | undefined][] = [
+      ["current", entry.current],
+      ["other", entry.other],
+      ["base", entry.baseVersion],
+    ];
+    for (const [role, ver] of versions) {
+      if (!ver || ver.inlineBase64 === undefined) continue;
+      let bytes: Bytes;
+      try {
+        bytes = decodeBytesBase64(ver.inlineBase64);
+      } catch {
+        throw Error("拉取物化计划冲突内联字节损坏，已保留现场");
+      }
+      if ((await sha256(bytes)) !== ver.plainSha256)
+        throw Error("拉取物化计划冲突内联字节哈希不符，已保留现场");
+      retained.push({
+        path,
+        txId: plan.id,
+        recordedAtMs: nowMs,
+        sourceKind: "pull-write-conflict",
+        inlineBytesBase64: ver.inlineBase64,
+        unrecovered: false,
+        rawEntries: [
+          JSON.stringify({
+            planId: plan.id,
+            epoch: plan.epochId ?? null,
+            deviceId: plan.deviceId,
+            seq: plan.seq,
+            conflictId: entry.id,
+            kind: entry.kind,
+            mode: entry.mode,
+            role,
+            plainSha256: ver.plainSha256,
+            plainSize: ver.plainSize,
+            versionDeviceId: ver.deviceId,
+            ...(ver.seq !== undefined ? { versionSeq: ver.seq } : {}),
+          }),
+        ],
+      });
+    }
+    const prev = existingById.get(entry.id);
+    if (
+      prev &&
+      conflictSignature(prev, normalizeSyncPath(prev.path).path) ===
+        conflictSignature(entry, path)
+    )
+      continue;
+    let resolvedId = entry.id;
+    let suffix = 0;
+    while (existingById.has(resolvedId)) {
+      suffix++;
+      resolvedId = `${entry.id}-pw-${plan.id.slice(0, 8)}-${idx}${suffix > 1 ? `-${suffix}` : ""}`;
+    }
+    const normalizedEntry: ConflictEntry = { ...entry, path, id: resolvedId };
+    existingById.set(resolvedId, normalizedEntry);
+    conflicts.push(normalizedEntry);
+  }
+
+  // 26-3 接管 step.merged（尚未上传的完整文本合并输出），核验摘要并与新纪元 R 比对。
+  for (const [stepIndex, step] of plan.steps.entries()) {
+    if (step.merged === undefined) continue;
+    const bytes = toBytes(step.merged);
+    if (!bytes) throw Error("拉取物化计划合并字节损坏，已保留现场");
+    const firstEdge = step.edges[0];
+    if (!firstEdge) throw Error("拉取物化计划合并步骤缺少路径边，已保留现场");
+    const mSha = await sha256(bytes);
+    if (mSha !== firstEdge.target)
+      throw Error("拉取物化计划合并字节哈希不符，已保留现场");
+    const path = normalizeSyncPath(firstEdge.path).path;
+    heldPaths.add(path);
+    if (mSha !== (rRows[path]?.blob.plainSha256 ?? null)) {
+      retained.push({
+        path,
+        txId: plan.id,
+        recordedAtMs: nowMs,
+        sourceKind: "pull-write-merged",
+        inlineBytesBase64: encodeBytesBase64(bytes),
+        unrecovered: false,
+        rawEntries: [
+          JSON.stringify({
+            planId: plan.id,
+            epoch: plan.epochId ?? null,
+            deviceId: plan.deviceId,
+            seq: plan.seq,
+            stepIndex,
+            plainSha256: mSha,
+            plainSize: bytes.byteLength,
+            baseBlob:
+              step.op.kind === "put" ? (step.op.baseBlob ?? null) : null,
+            remoteBlob: step.op.kind === "put" ? step.op.blob : null,
+          }),
+        ],
+      });
+    }
+  }
+
+  // 26-4 接管 plan.batch.pending（例如大小写碰撞生成的待办重命名）。
+  for (const item of plan.batch.pending ?? []) {
+    if (!isPlainObject(item) || !isPlainObject(item.op))
+      throw Error("拉取物化计划待办操作损坏，已保留现场");
+    for (const p of paths(item.op)) heldPaths.add(normalizeSyncPath(p).path);
+    pending.push(item);
+  }
+
+  // 26-5 按每条路径的起止边、游标进度与当前盘面统一分类。
+  type PathSummary = {
+    firstBefore: string | null;
+    finalTarget: string | null;
+    lastStepIndex: number;
+    edges: Edge[];
+  };
+  const summary = new Map<string, PathSummary>();
+  for (const [i, step] of plan.steps.entries()) {
+    for (const edge of step.edges) {
+      const path = normalizeSyncPath(edge.path).path;
+      const cur = summary.get(path);
+      if (cur) {
+        cur.finalTarget = edge.target;
+        cur.lastStepIndex = i;
+        cur.edges.push(edge);
+      } else {
+        summary.set(path, {
+          firstBefore: edge.before,
+          finalTarget: edge.target,
+          lastStepIndex: i,
+          edges: [edge],
+        });
+      }
+    }
+  }
+  const protectedPaths = new Set(
+    cursor.protected.map((p) => normalizeSyncPath(p).path)
+  );
+  const batchFilesByPath = new Map<string, FileRowInput>();
+  for (const row of plan.batch.files ?? [])
+    batchFilesByPath.set(normalizeSyncPath(row.path).path, row);
+
+  for (const [path, info] of summary) {
+    const applied =
+      info.lastStepIndex < cursor.next ||
+      (info.lastStepIndex === cursor.next && cursor.started);
+    const ignored = disk.ignored?.(path) === true;
+    const local = ignored ? null : ((await disk.read?.(path)) ?? null);
+    const curSha = local ? await sha256(local.data) : null;
+    const origin = ignored
+      ? "unknown"
+      : materializationOrigin(
+          info.firstBefore,
+          info.finalTarget,
+          curSha,
+          applied
+        );
+    const isProtected = protectedPaths.has(path);
+    const alreadyHeld = heldPaths.has(path);
+    const batchRow = batchFilesByPath.get(path);
+    const rowMatchesTarget =
+      info.finalTarget !== null &&
+      !!batchRow &&
+      batchRow.blob.plainSha256 === info.finalTarget;
+    const uncertainEntry = (): RetainedUnrecoveredRecord => ({
+      path,
+      txId: plan.id,
+      recordedAtMs: nowMs,
+      sourceKind: "uncertain-materialization",
+      deleted: !ignored && !local,
+      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      unrecovered: false,
+      rawEntries: [
+        JSON.stringify({
+          planId: plan.id,
+          epoch: plan.epochId ?? null,
+          deviceId: plan.deviceId,
+          seq: plan.seq,
+          origin,
+          protected: isProtected,
+          local: curSha,
+          target: info.finalTarget,
+          edges: info.edges,
+        }),
+      ],
+    });
+    if (origin === "target" && !isProtected && !ignored) {
+      if (rowMatchesTarget && !alreadyHeld && batchRow) {
+        advancePrior.set(path, {
+          path,
+          plainSha256: info.finalTarget as string,
+          blob: batchRow.blob,
+          mtimeMs: batchRow.mtimeMs,
+          lastCommit: { ...batchRow.lastCommit },
+        });
+      } else if (info.finalTarget === null && !alreadyHeld) {
+        advancePrior.set(path, null);
+      } else if (info.finalTarget !== null && !rowMatchesTarget && local) {
+        // 26-6 目标盘面与认证行不一致（如本地修改后的重命名源被移至目标），必须保全当前真实字节。
+        heldPaths.add(path);
+        retained.push(uncertainEntry());
+      }
+      continue;
+    }
+    if (origin === "before" && !isProtected && !ignored) {
+      continue;
+    }
+    heldPaths.add(path);
+    retained.push(uncertainEntry());
+  }
+
+  for (const path of protectedPaths) {
+    if (summary.has(path)) continue;
+    heldPaths.add(path);
+    const ignored = disk.ignored?.(path) === true;
+    const local = ignored ? null : ((await disk.read?.(path)) ?? null);
+    retained.push({
+      path,
+      txId: plan.id,
+      recordedAtMs: nowMs,
+      sourceKind: "uncertain-materialization",
+      deleted: !ignored && !local,
+      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      unrecovered: false,
+      rawEntries: [
+        JSON.stringify({
+          planId: plan.id,
+          epoch: plan.epochId ?? null,
+          deviceId: plan.deviceId,
+          seq: plan.seq,
+          origin: "protected",
+        }),
+      ],
+    });
+  }
+
+  return {
+    planId: plan.id,
+    conflicts,
+    pending,
+    heldPaths,
+    retained,
+    advancePrior,
+  };
 }
