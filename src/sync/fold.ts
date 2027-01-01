@@ -1,6 +1,7 @@
 import type { BlobRef, Commit, Op } from "../core/schema";
 import { versionCovered } from "../core/vector";
 
+import { deleteApplies } from "./logical-reduce";
 export interface FoldFile {
   blob: BlobRef;
   mtimeMs: number;
@@ -196,8 +197,13 @@ export function foldCommits(
       : effect.emitBase;
   }
   function deleteFor(effect: Effect): Op | undefined {
-    if (!survived(effect) || !files.has(effect.path)) return undefined;
+    if (
+      !survived(effect) ||
+      survivingEffectsOn(effect.path).some((other) => other.kind === "put")
+    )
+      return undefined;
     const baseBlob = effectiveBase(effect);
+    if (!deleteApplies(files.get(effect.path), baseBlob)) return undefined;
     return {
       kind: "delete",
       path: effect.path,

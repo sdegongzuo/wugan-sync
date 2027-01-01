@@ -11,7 +11,10 @@ export type LogicalCommitMeta = {
   seq: number;
   createdAtMs?: number;
 };
-function sameBase(row: { blob: BlobRef } | undefined, base?: BlobRef) {
+export function deleteApplies(
+  row: { blob: BlobRef } | undefined,
+  base?: BlobRef
+) {
   return !!row && !!base && row.blob.plainSha256 === base.plainSha256;
 }
 // 11-1 统一的纯远端逻辑归约：普通 apply、held 逻辑基线、认证树与裁决核验共用同一契约（Modify > Delete、纯 rename、并发存活版本）
@@ -50,7 +53,7 @@ export function applyLogicalOps<R extends LogicalFileRow>(
     if (op.kind === "delete") {
       const cur = files.get(op.path);
       // 11-2 删除只在当前逻辑行仍是删除者所见 base 时生效，Modify > Delete 与认证树归约一致
-      if (sameBase(cur, op.baseBlob)) files.delete(op.path);
+      if (deleteApplies(cur, op.baseBlob)) files.delete(op.path);
       continue;
     }
     const prev = files.get(op.from);

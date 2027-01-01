@@ -1,4 +1,5 @@
 import { absenceReason } from "../core/attachments";
+import { unpackFile } from "../crypto/blob";
 import { randomUUID, sha256 } from "../crypto/bytes";
 import type { SyncEngine } from "./engine";
 import {
@@ -12,9 +13,11 @@ import {
 import {
   FRESH_MATERIALIZATION_KEY,
   freshJournal,
+  journalDisk,
   newJournal,
 } from "./epoch-materialization";
 import { ensureEpochRootApplied, verifyAndDecodeEpochRoot } from "./epoch-root";
+import { blobKey, required } from "./protocol";
 import { readAdmissionBoundEffectiveV2 } from "./vault-v2";
 
 export class EpochFreshInitRefusedError extends Error {
@@ -135,6 +138,10 @@ export async function initFreshEpochDevice(args: {
   }
   const journal = await freshJournal(state);
   for (const write of journal?.writes ?? []) {
+    if (engine.disk.ignored?.(write.path))
+      throw new EpochFreshInitRefusedError(
+        "fresh 已写入路径被忽略，须执行 join"
+      );
     const current = await engine.disk.read(write.path);
     const actual = current ? await sha256(current.data) : null;
     if (actual !== write.target && (write.done || actual !== write.before))
@@ -143,6 +150,7 @@ export async function initFreshEpochDevice(args: {
   const reconcileDiskToStateFiles = async () => {
     const skipped = await state.getScopeSkipped();
     const attachments = await state.getAttachmentState();
+    let changed = false;
     for (const [p, row] of state.files) {
       const reason = absenceReason(
         row.blob,
@@ -154,9 +162,46 @@ export async function initFreshEpochDevice(args: {
       if (reason === "ignored") continue;
       const d = await engine.disk.read?.(p);
       if (!d && reason) continue;
-      if (!d || (await sha256(d.data)) !== row.blob.plainSha256)
-        throw new Error(`fresh 初始化磁盘落盘对账失败: ${p}`);
+      const liveSkip =
+        skipped[p]?.kind === "put" || skipped[p]?.kind === "rename-target";
+      if (
+        !d &&
+        liveSkip &&
+        !engine.disk.exceedsLimit?.(row.blob.plainSize, p)
+      ) {
+        const bytes = await unpackFile(
+          session.keys,
+          session.vaultId,
+          row.blob,
+          (hash) =>
+            required(engine.remote, blobKey(hash, session.epochId), signal),
+          engine.chunkWidth,
+          session.epochId
+        );
+        const disk = await journalDisk(state, session, engine.disk, {
+          ...row.lastCommit,
+          createdAtMs: row.lastCommit.createdAtMs ?? row.mtimeMs,
+        });
+        await disk.apply(
+          { kind: "put", path: p, blob: row.blob, mtimeMs: row.mtimeMs },
+          bytes,
+          null
+        );
+      } else if (!d || (await sha256(d.data)) !== row.blob.plainSha256)
+        throw new EpochFreshInitRefusedError(
+          `fresh 初始化磁盘落盘对账失败: ${p}，须执行 join`
+        );
+      if (liveSkip) {
+        delete skipped[p];
+        delete attachments.entries[p];
+        changed = true;
+      }
     }
+    if (changed)
+      await state.commit({
+        scopeSkipped: skipped,
+        attachmentState: attachments,
+      });
   };
 
   // 1) 按认证根真实 rootSeen 装载根并完成磁盘落盘核对

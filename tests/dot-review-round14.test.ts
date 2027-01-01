@@ -801,6 +801,113 @@ describe("第16轮认证裁决", () => {
     expect(await b.st.getResolution()).toBeUndefined();
     expect(await b.st.outbox()).toEqual([]);
   }, 240000);
+  it.each(["split", "put-first", "delete-first"])(
+    "第19轮 释放后并发修改胜过删除 %s",
+    async (order) => {
+      const { Cycle } = await import("../src/sync/cycle");
+      const { evictAttachment, downloadAttachment } = await import(
+        "../src/sync/attachments"
+      );
+      const v = await setupE1Vault();
+      await pushAt(v, BIN, "V1", 10);
+      const cut = await activateCutover(v, "p19");
+      const open = () => openFreshE2Device(v.remote, cut.finalCardJson, "p19");
+      const a = await open(),
+        b = await open(),
+        c = await open();
+      const devices = order === "delete-first" ? [b, a] : [a, b];
+      for (const [i, device] of devices.entries()) {
+        const deviceId =
+          i === 0
+            ? "00000000-0000-4000-8000-000000000001"
+            : "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        await device.st.commit({ metaPut: { deviceId } });
+        device.engine.deviceId = deviceId;
+      }
+      await evictAttachment(c.engine, BIN);
+      const del = async () => {
+        b.disk.files.delete(BIN);
+        await b.engine.change({ kind: "delete", path: BIN });
+      };
+      if (order === "delete-first") await del();
+      await pushAt(a, BIN, "V2", 20);
+      if (order === "split") await c.engine.pull();
+      if (order !== "delete-first") await del();
+      const before = await count(c.engine);
+      const report = await c.engine.pull();
+      expect(c.st.files.get(BIN)?.blob.plainSha256).toBe(
+        await sha256(utf8("V2"))
+      );
+      await new Cycle(c.engine, c.disk).run(new AbortController().signal);
+      expect(await count(c.engine)).toBe(before);
+      expect(
+        report.changes.some((x) => x.path === BIN && x.action === "delete")
+      ).toBe(false);
+      expect(c.disk.files.has(BIN)).toBe(false);
+      expect((await c.st.getAttachmentState()).entries[BIN]?.status).toBe(
+        "evicted"
+      );
+      await downloadAttachment(c.engine, BIN);
+      expect(decode(c.disk.files.get(BIN)!.data)).toBe("V2");
+    },
+    120000
+  );
+  it("第19轮 fresh 落账后放宽上限并取消忽略，物化再断电", async () => {
+    const v = await setupE1Vault();
+    const data = new Uint8Array(6 * 1024 * 1024);
+    v.disk.files.set(BIN, { data, mtimeMs: 10 });
+    await v.engine.push(BIN, data, 10);
+    await pushAt(v, "hidden.bin", "unignored", 11);
+    const cut = await activateCutover(v, "p19");
+    const st = await StateStore.open("fresh19-" + crypto.randomUUID());
+    const u = await unlockVaultV2({
+      remote: v.remote,
+      state: st,
+      password: "p19",
+      recoveryCard: cut.finalCardJson,
+    });
+    const disk = memDisk();
+    disk.ignored = (p) => p === "hidden.bin";
+    disk.exceedsLimit = (size) => size > 5 * 1024 * 1024;
+    const engine = await SyncEngine.open(
+      v.remote,
+      st,
+      u.session,
+      disk as unknown as Disk,
+      false
+    );
+    const { initFreshEpochDevice } = await import(
+      "../src/sync/epoch-fresh-init"
+    );
+    const init = () =>
+      initFreshEpochDevice({
+        engine,
+        verifyLocalDiskEmpty: async () => disk.files.size === 0,
+      });
+    const before = await count(engine);
+    const commit = st.commit.bind(st);
+    st.commit = async (batch) => {
+      await commit(batch);
+      if (batch.metaPut?.appliedRootSha256) throw Error("power");
+    };
+    await expect(init()).rejects.toThrow("power");
+    st.commit = commit;
+    disk.ignored = () => false;
+    disk.exceedsLimit = (size) => size > 10 * 1024 * 1024;
+    const apply = disk.apply.bind(disk);
+    disk.apply = async (...args) => {
+      await apply(...args);
+      throw Error("disk-power");
+    };
+    await expect(init()).rejects.toThrow("disk-power");
+    disk.apply = apply;
+    await init();
+    expect(await sha256(disk.files.get(BIN)!.data)).toBe(await sha256(data));
+    expect(decode(disk.files.get("hidden.bin")!.data)).toBe("unignored");
+    expect(await st.getScopeSkipped()).toEqual({});
+    expect((await st.getAttachmentState()).entries).toEqual({});
+    expect(await count(engine)).toBe(before);
+  }, 120000);
   it("第18轮 fresh 超限及忽略目标 rename 落账断电恢复", async () => {
     const v = await setupE1Vault();
     const data = new Uint8Array(6 * 1024 * 1024);

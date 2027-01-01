@@ -102,7 +102,7 @@ export async function journalDisk(
   state: StateStore,
   session: VaultSession,
   disk: Disk,
-  commit: Commit
+  commit: Pick<Commit, "deviceId" | "seq" | "createdAtMs">
 ): Promise<Disk> {
   const journal = await freshJournal(state);
   if (!journal) return disk;

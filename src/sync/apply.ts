@@ -25,6 +25,7 @@ import {
 import type { SyncEngine } from "./engine";
 import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
+import { deleteApplies } from "./logical-reduce";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
 
 export interface PullReport {
@@ -287,6 +288,7 @@ export async function applyCommit(
       throw new Error("Protected local path");
     const path = touched[0];
     const prior = state.files.get(path);
+    if (op.kind === "delete" && !deleteApplies(prior, op.baseBlob)) continue;
     if (op.kind === "put") {
       if (scopeIgnored(path)) {
         recordSkip(

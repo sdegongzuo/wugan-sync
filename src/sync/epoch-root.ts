@@ -342,7 +342,27 @@ export function unresolvedConcurrentPathsOf(
     const tips = cs.filter(
       (c) => !cs.some((o) => o !== c && versionCovered(o, c.deviceId, c.seq))
     );
-    if (tips.length > 1) out.push(p);
+    if (tips.length <= 1) continue;
+    // 19-1 唯一修改与基于其他内容的纯删除已有确定胜者。重命名、复合操作及多写入仍须裁决。
+    const effects = tips.flatMap((c) =>
+      c.ops.filter((op) =>
+        op.kind === "rename" ? op.from === p || op.to === p : op.path === p
+      )
+    );
+    const puts = effects.filter((op) => op.kind === "put");
+    if (
+      effects.length === tips.length &&
+      puts.length === 1 &&
+      effects.every(
+        (op) =>
+          op.kind === "put" ||
+          (op.kind === "delete" &&
+            op.baseBlob &&
+            op.baseBlob.plainSha256 !== puts[0].blob.plainSha256)
+      )
+    )
+      continue;
+    out.push(p);
   }
   return out.sort(compareCodePoint);
 }

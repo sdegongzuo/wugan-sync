@@ -30,3 +30,4 @@
 - 第 16 轮审查目标 5eedc79（生产代码 afa2d2d）。本地 736/736，CI 53064675157 在调度测试失败，已改为明确等待 replay 进入。Dot 未签字，报告见 D:\Temp\wugan-resolve-16\review16b.txt。
 - 第 17 轮已复现并修复旧快照导入、释放前云端副本损坏、冻结后授权丢失、移动端超限附件和扫码关闭回调。验收包含空库拉取与 restoreFiles、E1→E2→E3、四种附件故障、CommitUploaded 断电后冻结与重新开放、扫码解密中关闭再打开。未提交的复审结果请在同一 Dot 会话按 git rev-parse HEAD 匹配，CI 用 gh run list --branch main 核对。
 - 第 17 轮 61aa910 本地 743/743。Dot 关闭两项 P0，尚有两个附件 P1，见 D:\Temp\wugan-resolve-16\review17.txt。第 18 轮统一缺盘判定并区分释放意图和结果。新增六例专项覆盖超限和忽略目标真实 rename、落账断电、按需下载、释放后重建跨纪元 join，以及正常周期内重建、删除前后中断与守卫拒绝。旧版五例失败，修复后六例通过。全量结果见 gate6.log，按当前 main 的 SHA 查 CI 和 Dot 结论。
+- 第 18 轮 e10f4f1 本地 749/749，Dot 确认原反例关闭，另报并发删除 P0 和策略变化 P1（review18.txt）。第 19 轮三台 E2 设备复现冷启动多一次 admit。统一删除生效条件和认证树唯一修改判断，放宽范围后复用 fresh 日志物化。两种设备排序、分批拉取及双断电专项从 0/4 到 4/4，检查 gate7.log 和本次 SHA 的 CI、Dot 结论。
