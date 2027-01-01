@@ -1,3 +1,4 @@
+import { absenceReason } from "../core/attachments";
 import { randomUUID, sha256 } from "../crypto/bytes";
 import type { SyncEngine } from "./engine";
 import {
@@ -143,18 +144,16 @@ export async function initFreshEpochDevice(args: {
     const skipped = await state.getScopeSkipped();
     const attachments = await state.getAttachmentState();
     for (const [p, row] of state.files) {
+      const reason = absenceReason(
+        row.blob,
+        skipped[p],
+        attachments.entries[p],
+        !!engine.disk.ignored?.(p),
+        !!engine.disk.exceedsLimit?.(row.blob.plainSize, p)
+      );
+      if (reason === "ignored") continue;
       const d = await engine.disk.read?.(p);
-      const entry = attachments.entries[p];
-      if (
-        !d &&
-        skipped[p]?.kind === "put" &&
-        (engine.disk.ignored?.(p) ||
-          (engine.disk.exceedsLimit?.(row.blob.plainSize, p) &&
-            entry?.status === "cloud-only" &&
-            entry.plainSha256 === row.blob.plainSha256 &&
-            entry.plainSize === row.blob.plainSize))
-      )
-        continue;
+      if (!d && reason) continue;
       if (!d || (await sha256(d.data)) !== row.blob.plainSha256)
         throw new Error(`fresh 初始化磁盘落盘对账失败: ${p}`);
     }

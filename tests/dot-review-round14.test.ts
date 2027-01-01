@@ -801,6 +801,118 @@ describe("第16轮认证裁决", () => {
     expect(await b.st.getResolution()).toBeUndefined();
     expect(await b.st.outbox()).toEqual([]);
   }, 240000);
+  it("第18轮 fresh 超限及忽略目标 rename 落账断电恢复", async () => {
+    const v = await setupE1Vault();
+    const data = new Uint8Array(6 * 1024 * 1024);
+    data[125] = 1;
+    v.disk.files.set(BIN, { data, mtimeMs: 10 });
+    await v.engine.push(BIN, data, 10);
+    v.disk.files.set("delta.bin", { data, mtimeMs: 11 });
+    await v.engine.push("delta.bin", data, 11);
+    const cut = await activateCutover(v, "mobile17");
+    const x = await openFreshE2Device(v.remote, cut.finalCardJson, "mobile17");
+    for (const [from, to] of [
+      [BIN, "b.pdf"],
+      ["delta.bin", "hidden.bin"],
+    ]) {
+      x.disk.files.set(to, x.disk.files.get(from)!);
+      x.disk.files.delete(from);
+      await x.engine.change({ kind: "rename", from, to });
+    }
+    const st = await StateStore.open("mobile17-" + crypto.randomUUID());
+    const u = await unlockVaultV2({
+      remote: v.remote,
+      state: st,
+      password: "mobile17",
+      recoveryCard: cut.finalCardJson,
+    });
+    const disk = memDisk();
+    disk.ignored = (p) => p === "hidden.bin";
+    const read = disk.read.bind(disk);
+    disk.read = async (p) => {
+      if (disk.ignored(p)) throw new Error("Protected local path");
+      return read(p);
+    };
+    disk.exceedsLimit = (size) => size > 5 * 1024 * 1024;
+    const engine = await SyncEngine.open(
+      v.remote,
+      st,
+      u.session,
+      disk as unknown as Disk,
+      false
+    );
+    const { initFreshEpochDevice } = await import(
+      "../src/sync/epoch-fresh-init"
+    );
+    const init = () =>
+      initFreshEpochDevice({
+        engine,
+        verifyLocalDiskEmpty: async () => disk.files.size === 0,
+      });
+    const commit = st.commit.bind(st);
+    st.commit = async (batch) => {
+      await commit(batch);
+      if (batch.scopeSkipped?.["b.pdf"]?.kind === "rename-target")
+        throw new Error("root-power");
+    };
+    const before = await count(engine);
+    await expect(init()).rejects.toThrow("root-power");
+    st.commit = commit;
+    await init();
+    await engine.pull();
+    expect(await count(engine)).toBe(before);
+
+    const skipped = await st.getScopeSkipped();
+    for (const old of [BIN, "delta.bin"]) {
+      expect(st.files.has(old)).toBe(false);
+      expect(skipped[old]).toBeUndefined();
+      expect((await st.getAttachmentState()).entries[old]).toBeUndefined();
+    }
+    expect(skipped["hidden.bin"]?.kind).toBe("rename-target");
+    const { downloadAttachment } = await import("../src/sync/attachments");
+    await downloadAttachment(engine, "b.pdf", { pin: true });
+    expect(await sha256(disk.files.get("b.pdf")!.data)).toBe(
+      await sha256(data)
+    );
+    expect(await count(engine)).toBe(before);
+    const { evictAttachment } = await import("../src/sync/attachments");
+    await evictAttachment(engine, "b.pdf");
+    const local = utf8("recreated");
+    disk.files.set("b.pdf", { data: local, mtimeMs: 101 });
+    const next = await activateCutover(
+      { ...x, remote: v.remote, password: "mobile17" },
+      "mobile18"
+    );
+    const unlocked = await unlockVaultV2({
+      remote: v.remote,
+      state: st,
+      password: "mobile18",
+      recoveryCard: next.finalCardJson,
+    });
+    const joined = await SyncEngine.open(
+      v.remote,
+      st,
+      unlocked.session,
+      disk as unknown as Disk,
+      false
+    );
+    const { joinEpoch } = await import("../src/sync/engine-join");
+    expect(
+      (
+        await joinEpoch({
+          engine: joined,
+          password: "mobile18",
+          secretKeyEncoded: next.skE,
+          priorSession: u.session,
+          confirmDeletes: true,
+        })
+      ).status
+    ).toBe("completed");
+    expect((await st.getScopeSkipped())["b.pdf"]).toBeUndefined();
+    expect((await st.getAttachmentState()).entries["b.pdf"]).toBeUndefined();
+    expect(st.files.get("b.pdf")?.blob.plainSha256).toBe(await sha256(local));
+    expect(disk.files.get("b.pdf")?.data).toEqual(local);
+  }, 240000);
   it("第17轮 E2 手机根与增量超限，根落账断电恢复后按需下载", async () => {
     const v = await setupE1Vault();
     const data = new Uint8Array(6 * 1024 * 1024);

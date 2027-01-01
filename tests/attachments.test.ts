@@ -95,6 +95,7 @@ function makeDevice(
       state,
       engine,
       cycle,
+      disk,
       files,
       setPolicy(next: ReturnType<typeof createScopePolicy>) {
         policy = next;
@@ -493,5 +494,62 @@ test.each(["single", "manifest", "chunk", "corrupt"])(
     expect(dev.files.has(path)).toBe(true);
     expect(await dev.state.getAttachmentState()).toEqual(before);
     expect(await dev.state.getScopeSkipped()).toEqual({});
+  }
+);
+test.each(["recreate", "power", "guard", "unchanged", "after-delete"])(
+  "第18轮 eviction %s",
+  async (mode) => {
+    const { keys, meta } = await createVault("pw");
+    const remote = new FakeRemoteStore();
+    const d = await makeDevice("evict-" + crypto.randomUUID(), remote, {
+      keys,
+      vaultId: meta.vaultId,
+    });
+    const p = "a.pdf",
+      original = utf8("before"),
+      changed = utf8("edited");
+    d.files.set(p, { data: original, mtimeMs: 10 });
+    await d.run();
+    const modify = () => d.files.set(p, { data: changed, mtimeMs: 11 });
+    if (mode === "recreate") {
+      await evictAttachment(d.engine, p);
+      modify();
+    } else {
+      d.engine.disk.evictLocal = async () => {
+        if (mode === "guard") modify();
+        if (mode === "after-delete") d.files.delete(p);
+        throw new Error("interrupted");
+      };
+      await expect(evictAttachment(d.engine, p)).rejects.toThrow("interrupted");
+      if (mode === "power") modify();
+    }
+    if (d.files.has(p))
+      expect(
+        deriveAttachmentStatus({
+          path: p,
+          localExists: true,
+          tracked: true,
+          state: await d.state.getAttachmentState(),
+        })
+      ).not.toBe("synced");
+    const cycle = new Cycle(d.engine, d.disk);
+    cycle.notify(p);
+    await cycle.run(new AbortController().signal);
+    expect(d.state.files.get(p)?.blob.plainSha256).toBe(await sha256(original));
+    if (mode === "after-delete") {
+      expect(d.files.has(p)).toBe(false);
+      expect((await d.state.getAttachmentState()).entries[p]?.status).toBe(
+        "evicted"
+      );
+      return;
+    }
+    expect((await d.state.getScopeSkipped())[p]).toBeUndefined();
+    expect((await d.state.getAttachmentState()).entries[p]).toBeUndefined();
+    if (mode !== "unchanged") {
+      expect(d.files.get(p)?.data).toEqual(changed);
+      expect([...d.state.conflicts.values()]).toContainEqual(
+        expect.objectContaining({ path: p, mode: "local-held" })
+      );
+    }
   }
 );

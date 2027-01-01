@@ -358,6 +358,7 @@ export async function applyCommit(
             size !== null && size !== undefined && scopeExceeds(size, op.from);
           if (!oversized) {
             const source = await disk.read?.(op.from);
+            clearSkipped(op.from);
             if (source) {
               const digest = await sha256(source.data);
               if (!prior || digest === prior.blob.plainSha256)

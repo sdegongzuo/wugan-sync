@@ -308,6 +308,7 @@ export async function evictAttachment(
   );
   attState.entries[path] = {
     status: "evicted",
+    removalPending: true,
     plainSha256: row.blob.plainSha256,
     plainSize: row.blob.plainSize,
     updatedAtMs: Date.now(),
@@ -332,6 +333,14 @@ export async function evictAttachment(
       undefined,
       row.blob.plainSha256
     );
+  }
+  if (await engine.disk.read?.(path))
+    throw new Error("释放时本地附件发生变化，等待重新对账");
+  const finished = await engine.state.getAttachmentState();
+  const entry = finished.entries[path];
+  if (entry?.removalPending && entry.plainSha256 === digest) {
+    delete entry.removalPending;
+    await engine.state.setAttachmentState(finished);
   }
   return { path, freedBytes: row.blob.plainSize };
 }

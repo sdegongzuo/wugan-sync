@@ -3,10 +3,11 @@ import { normalizeSyncPath } from "./path";
 export type AttachmentEntryStatus = "evicted" | "cloud-only";
 
 export type LocalAttachmentStatus =
-  "synced" | "not-downloaded" | "evicted" | "pinned" | "deleted";
+  "pending" | "synced" | "not-downloaded" | "evicted" | "pinned" | "deleted";
 
 export interface AttachmentEntry {
   status: AttachmentEntryStatus;
+  removalPending?: true;
   plainSha256: string;
   plainSize: number;
   updatedAtMs: number;
@@ -67,6 +68,9 @@ export function normalizeAttachmentState(raw: unknown): AttachmentState {
         const path = normalizeSyncPath(rawPath).path;
         entries[path] = {
           status: rec.status,
+          ...(rec.status === "evicted" && rec.removalPending === true
+            ? { removalPending: true as const }
+            : {}),
           plainSha256: rec.plainSha256,
           plainSize: rec.plainSize,
           updatedAtMs,
@@ -172,6 +176,25 @@ export function isAttachmentExactFilePinned(
   }
 }
 
+export function absenceReason(
+  blob: { plainSha256: string; plainSize: number },
+  skip: { kind?: string } | undefined,
+  entry: AttachmentEntry | undefined,
+  ignored: boolean,
+  oversized: boolean
+) {
+  if (skip?.kind !== "put" && skip?.kind !== "rename-target") return null;
+  if (ignored) return "ignored";
+  if (
+    !entry ||
+    entry.plainSha256 !== blob.plainSha256 ||
+    entry.plainSize !== blob.plainSize
+  )
+    return null;
+  if (entry.status === "evicted") return "evicted";
+  return oversized ? "cloud-only" : null;
+}
+
 export function deriveAttachmentStatus(input: {
   path: string;
   localExists: boolean;
@@ -182,6 +205,7 @@ export function deriveAttachmentStatus(input: {
 }): LocalAttachmentStatus {
   const entry = input.state.entries[input.path];
   if (input.localExists) {
+    if (entry || input.scopeSkipped) return "pending";
     return isAttachmentFilePinned(input.state, input.path)
       ? "pinned"
       : "synced";
@@ -195,6 +219,7 @@ export function deriveAttachmentStatus(input: {
 }
 
 export const ATTACHMENT_STATUS_LABEL: Record<LocalAttachmentStatus, string> = {
+  pending: "待核对本地内容",
   synced: "已同步",
   "not-downloaded": "尚未下载",
   evicted: "已释放本地空间",

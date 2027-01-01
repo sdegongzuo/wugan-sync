@@ -1,3 +1,4 @@
+import { absenceReason } from "../core/attachments";
 import { normalizeSyncPath } from "../core/path";
 import type {
   BlobRef,
@@ -867,7 +868,7 @@ type RawPathDecision = {
 async function decideJoinPath(
   deps: DecisionDeps,
   p: string,
-  forceFreshDeleteCheck = false
+  observed?: { data: Bytes; mtimeMs: number }
 ): Promise<RawPathDecision> {
   const { tx, disk } = deps;
   const baseR: JoinBaseR | null = tx.rRows[p] ? { ...tx.rRows[p] } : null;
@@ -888,7 +889,7 @@ async function decideJoinPath(
   let lBytes: Bytes | null = null;
   let lMtimeOf = Date.now();
   try {
-    const read = await disk.read?.(p);
+    const read = observed ?? (await disk.read?.(p));
     lBytes = read ? read.data : null;
     if (read) lMtimeOf = read.mtimeMs;
   } catch {
@@ -912,7 +913,6 @@ async function decideJoinPath(
     const second = await disk.read?.(p);
     deletedIntent = second === null;
   }
-  void forceFreshDeleteCheck;
 
   const clean = (
     targetSha: string | null,
@@ -3087,8 +3087,33 @@ async function runEpochJoin(
       )
         pl.plannedBytesInlineBase64 = capE.localBytesBase64;
     };
+    const attachmentState = await state.getAttachmentState();
     for (const p of allPaths) {
       checkAbort(signal);
+      const prior = priorFiles[p];
+      const entry = attachmentState.entries[p];
+      let observed: { data: Bytes; mtimeMs: number } | undefined;
+      if (entry && tx.oldScopeSkipped[p] && !disk.ignored?.(p) && disk.read) {
+        const actual = await disk.read(p);
+        if (actual) {
+          observed = actual;
+          delete tx.oldScopeSkipped[p];
+          delete attachmentState.entries[p];
+        } else if (
+          prior &&
+          !absenceReason(
+            prior.blob,
+            tx.oldScopeSkipped[p],
+            entry,
+            false,
+            !!disk.exceedsLimit?.(prior.blob.plainSize, p)
+          )
+        ) {
+          delete tx.oldScopeSkipped[p];
+          delete attachmentState.entries[p];
+          delete priorFiles[p];
+        }
+      }
       // 9-12 held 路径优先于 clean-align/crossCleanExpected/容量 overlay/重放
       if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p)) {
         tx.paths[p] = await buildHeldPlan(deps, p);
@@ -3129,13 +3154,12 @@ async function runEpochJoin(
         attachCapacityBytes(p);
         continue;
       }
-      const d = await decideJoinPath(deps, p);
+      const d = await decideJoinPath(deps, p, observed);
       tx.paths[p] = d.plan;
       attachCapacityBytes(p);
     }
 
     // 17-3 只将明确跳过或无需保护本地编辑的空缺转为按需附件，保留删除与冲突计划。
-    const attachmentState = await state.getAttachmentState();
     for (const [path, plan] of Object.entries(tx.paths)) {
       const row = rRows[path];
       const priorEntry = attachmentState.entries[path];

@@ -3,7 +3,7 @@ import {
   compactActivityChanges,
   type SyncActivityChange,
 } from "../core/activity";
-import { cloneAttachmentState } from "../core/attachments";
+import { absenceReason, cloneAttachmentState } from "../core/attachments";
 import { runBatch } from "../core/concurrency";
 import { normalizeSyncPath } from "../core/path";
 import { SpeedMeter, type SyncProgress } from "../core/progress";
@@ -505,8 +505,18 @@ export class SyncEngine {
       };
       for (const [path, entry] of Object.entries(skipped)) {
         checkAbort(signal);
-        // 1. Explicitly evicted attachments stay evicted even when mobile size caps change.
-        if (attachmentState.entries[path]?.status === "evicted") continue;
+        const row = state.files.get(path);
+        const attachment = attachmentState.entries[path];
+        const reason =
+          row &&
+          absenceReason(
+            row.blob,
+            entry,
+            attachment,
+            !!disk.ignored?.(path),
+            !!disk.exceedsLimit?.(row.blob.plainSize, path)
+          );
+        if (reason === "ignored") continue;
         if (entry.kind === "rename-source") {
           const target = entry.target;
           if (!target || held.has(target) || disk.ignored?.(target)) continue;
@@ -533,13 +543,22 @@ export class SyncEngine {
           }
           continue;
         }
-        const row = state.files.get(path);
-        const checked = await readSafe(path, row?.blob.plainSize);
+        const checked = await readSafe(
+          path,
+          attachment ? undefined : row?.blob.plainSize
+        );
         if (checked.skip) continue;
         const actual = checked.actual;
         const digest = actual ? await sha256(actual.data) : null;
         if (row) {
           if (!actual) {
+            if (reason) {
+              if (attachment?.removalPending) {
+                delete attachment.removalPending;
+                attachmentDirty = true;
+              }
+              continue;
+            }
             if (await materialize(row, null)) clearSkip(path);
             continue;
           }
@@ -548,6 +567,7 @@ export class SyncEngine {
             continue;
           }
           if (
+            attachment?.status !== "evicted" &&
             entry.materializedSha256 !== null &&
             digest === entry.materializedSha256
           ) {
