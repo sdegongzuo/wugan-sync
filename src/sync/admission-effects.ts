@@ -123,6 +123,7 @@ export async function applySurvivors(
   const scope = {
     exact: true,
     skipped: applied.scopeSkipped ?? (await state.getScopeSkipped()),
+    caseAliases: applied.caseAliases ?? (await state.getCaseAliases()),
     attachments: applied.attachmentState ?? (await state.getAttachmentState()),
   };
   for (const row of rows) {
@@ -158,6 +159,8 @@ export async function applySurvivors(
     );
     if (part.scopeSkipped)
       applied.scopeSkipped = scope.skipped = part.scopeSkipped;
+    if (part.caseAliases)
+      applied.caseAliases = scope.caseAliases = part.caseAliases;
     if (part.attachmentState)
       applied.attachmentState = scope.attachments = part.attachmentState;
     if (part.conflicts.some((x) => x.path === path && x.mode === "local-held"))
@@ -198,6 +201,8 @@ export async function reconcileLiveVersions(
   const pending = await engine.state.getResolution();
   const skipped =
     applied.scopeSkipped ?? (await engine.state.getScopeSkipped());
+  const caseAliases =
+    applied.caseAliases ?? (await engine.state.getCaseAliases());
   const attachments =
     applied.attachmentState ?? (await engine.state.getAttachmentState());
   for (const { path, versions: group } of groups) {
@@ -218,6 +223,38 @@ export async function reconcileLiveVersions(
       )
         throw Error("认证存活版本未安装，拒绝推进同步进度");
       const disk = staged ?? engine.disk;
+      const alias = caseAliases[path];
+      if (alias) {
+        if (
+          held.has(alias.localPath) ||
+          applied.conflicts.some(
+            (x) => x.path === alias.localPath && x.mode === "local-held"
+          ) ||
+          disk.ignored?.(alias.localPath)
+        )
+          continue;
+        if (!disk.read) throw Error("无法核对存活版本的本地内容");
+        const copyActual = await disk.read(alias.localPath);
+        if (!copyActual) continue;
+        const copyDigest = await sha256(copyActual.data);
+        if (copyDigest !== winner.blob.plainSha256) {
+          applied.conflicts.push({
+            id: conflictId(alias.localPath, winner.lastCommit.deviceId, "edit"),
+            path: alias.localPath,
+            kind: "edit",
+            mode: "local-held",
+            current: {
+              deviceId: engine.deviceId,
+              createdAtMs: copyActual.mtimeMs,
+              plainSha256: copyDigest,
+              plainSize: copyActual.data.length,
+            },
+            other: version(winner),
+            detectedAtMs: Date.now(),
+          });
+        }
+        continue;
+      }
       const reason = absenceReason(
         winner.blob,
         skipped[path],

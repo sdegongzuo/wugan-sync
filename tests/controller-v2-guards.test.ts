@@ -2262,14 +2262,35 @@ describe("R2 P1-1 自定义配置目录升级受控恢复出口", () => {
         internal.engine!.push("notes/unauth.md", utf8("blocked"), 200)
       ).rejects.toThrow("配置路径迁移被未完成事务阻断");
 
-      // 4. 通过真实调度入口触发同步：受控恢复 PULL_PLAN -> 自动规范迁移 -> 解除阻断 -> 正常同步
+      // 4. 在受控恢复窗口内部（recoverPull 已结束、migrateConfigPaths 尚未落账前）注入外部直写与常规拉取，
+      //    验证 scoped recoveryPermit 绝不会放开普通写入口或常规 pull
+      const origMigrate = st.migrateConfigPaths.bind(st);
+      let midWindowChecked = false;
+      const migrateSpy = vi
+        .spyOn(st, "migrateConfigPaths")
+        .mockImplementation(async (cfgDir, platform) => {
+          const writesBefore = countWrites(remote, 0);
+          await expect(
+            internal.engine!.push("notes/mid-window.md", utf8("forbidden"), 300)
+          ).rejects.toThrow("配置路径迁移被未完成事务阻断");
+          await expect(internal.engine!.pull()).rejects.toThrow(
+            "配置路径迁移被未完成事务阻断"
+          );
+          expect(countWrites(remote, 0)).toBe(writesBefore);
+          midWindowChecked = true;
+          return origMigrate(cfgDir, platform);
+        });
+
+      // 通过真实调度入口触发同步：受控恢复 PULL_PLAN -> 自动规范迁移 -> 解除阻断 -> 正常同步
       let syncErr: unknown;
       await internal.scheduler!.now({
         onFailure: (err) => {
           syncErr = err;
         },
       });
+      migrateSpy.mockRestore();
       expect(syncErr).toBeUndefined();
+      expect(midWindowChecked).toBe(true);
 
       expect(await st.getMeta(PULL_PLAN)).toBeUndefined();
       expect(await st.getMeta(PULL_CURSOR)).toBeUndefined();
@@ -2291,6 +2312,243 @@ describe("R2 P1-1 自定义配置目录升级受控恢复出口", () => {
       });
       expect(syncErr).toBeUndefined();
       expect(st.files.has("notes/after-recovery.md")).toBe(true);
+
+      await stopScheduler(internal as unknown as ControllerInternals);
+    } finally {
+      if (prevDocument === undefined)
+        delete (globalThis as { document?: unknown }).document;
+      if (prevWindow === undefined)
+        delete (globalThis as { window?: unknown }).window;
+      st.close();
+    }
+  }, 30_000);
+
+  test("R3 P1-1: bulkRestore 受控恢复仅按已持久化基线恢复目标文件，不调用常规 engine.pull() 拉入新提交", async () => {
+    const remote = makeOssRemote();
+    const appId = `ctrl-bulk-restore-scoped-${crypto.randomUUID()}`;
+    const st = await StateStore.open(appId);
+    const { draft } = await createOssV2(remote, st, "pw1");
+    const unlocked = await unlockVaultV2({
+      remote,
+      state: st,
+      password: "pw1",
+      secretKeyText: draft.secretKeyEncoded,
+    });
+    await st.setCredentials(creds);
+    await st.setKeys(unlocked.session.keys);
+    await st.setV2AuthKey(unlocked.session.authKey ?? null);
+    await st.commit({ vaultId: unlocked.session.vaultId });
+    await st.setProtocolVersion(2);
+    const session = unlocked.session;
+
+    // 1. 设备 B 先推入 .obsidian/app.json 与 notes/restored.md，本机拉齐
+    const stB = await StateStore.open(`ctrl-bulk-b-${crypto.randomUUID()}`);
+    const filesB = new Map<string, { data: Bytes; mtimeMs: number }>([
+      [".obsidian/app.json", { data: utf8('{"a":1}'), mtimeMs: 100 }],
+      ["notes/restored.md", { data: utf8("baseline-v1"), mtimeMs: 100 }],
+    ]);
+    const engineB = await SyncEngine.open(remote, stB, session, {
+      ignored: () => false,
+      read: async (p) => filesB.get(p) ?? null,
+      apply: async () => {},
+    });
+    await engineB.push(".obsidian/app.json", utf8('{"a":1}'), 100);
+    await engineB.push("notes/restored.md", utf8("baseline-v1"), 100);
+
+    const localFiles = new Map<string, { data: Bytes; mtimeMs: number }>();
+    const seedEngine = await SyncEngine.open(remote, st, session, {
+      ignored: () => false,
+      read: async (p) => localFiles.get(p) ?? null,
+      apply: async (op, data) => {
+        if (op.kind === "put" && data)
+          localFiles.set(op.path, { data, mtimeMs: op.mtimeMs });
+        else if (op.kind === "delete") localFiles.delete(op.path);
+      },
+    });
+    await seedEngine.pull();
+
+    // 2. 模拟旧自定义目录存在未完成 bulkRestore（含旧配置路径 .custom/app.json 与 notes/restored.md，磁盘均待恢复）
+    localFiles.delete("notes/restored.md");
+    localFiles.delete(".custom/app.json");
+    const appRow = must(st.files.get(".obsidian/app.json"));
+    await st.commit({
+      files: [{ ...appRow, path: ".custom/app.json" }],
+      bulkRestore: [".custom/app.json", "notes/restored.md"],
+    });
+
+    // 3. 远端 B 在本机恢复前又推了一条全新提交 notes/fresh-remote.md
+    await engineB.push("notes/fresh-remote.md", utf8("remote-new"), 250);
+    stB.close();
+
+    const settings: Settings = settingsFor("oss");
+    const makeTFile = (p: string) => ({
+      path: p,
+      stat: {
+        mtime: localFiles.get(p)?.mtimeMs ?? 1,
+        size: localFiles.get(p)?.data.length ?? 0,
+      },
+    });
+    const adapter = {
+      exists: async (p: string) => localFiles.has(p),
+      stat: async (p: string) => {
+        const entry = localFiles.get(p);
+        return entry
+          ? { type: "file", mtime: entry.mtimeMs, size: entry.data.length }
+          : null;
+      },
+      list: async (dir: string) => {
+        const prefix = dir ? `${dir.replace(/\/+$/, "")}/` : "";
+        const files: string[] = [];
+        const folders = new Set<string>();
+        for (const k of localFiles.keys()) {
+          if (!k.startsWith(prefix)) continue;
+          const rest = k.slice(prefix.length);
+          const slash = rest.indexOf("/");
+          if (slash === -1) files.push(k);
+          else folders.add(`${prefix}${rest.slice(0, slash)}`);
+        }
+        return { files, folders: [...folders] };
+      },
+      readBinary: async (p: string) => {
+        const entry = localFiles.get(p);
+        if (!entry) throw new Error(`ENOENT ${p}`);
+        return entry.data.slice().buffer;
+      },
+      writeBinary: async (
+        p: string,
+        buf: ArrayBuffer,
+        opts?: { mtime?: number }
+      ) => {
+        localFiles.set(p, {
+          data: new Uint8Array(buf.slice(0)),
+          mtimeMs: opts?.mtime ?? Date.now(),
+        });
+      },
+      remove: async (p: string) => {
+        localFiles.delete(p);
+      },
+      mkdir: async () => {},
+      rename: async (from: string, to: string) => {
+        const entry = localFiles.get(from);
+        if (entry) {
+          localFiles.delete(from);
+          localFiles.set(to, entry);
+        }
+      },
+    };
+    const app = {
+      appId,
+      vault: {
+        configDir: ".custom",
+        adapter,
+        getFiles: () =>
+          [...localFiles.keys()]
+            .filter((p) => !p.startsWith("."))
+            .map(makeTFile),
+        getAbstractFileByPath: (p: string) =>
+          localFiles.has(p) && !p.startsWith(".") ? makeTFile(p) : null,
+        readBinary: async (f: { path: string }) => adapter.readBinary(f.path),
+        createBinary: async (
+          p: string,
+          buf: ArrayBuffer,
+          opts?: { mtime?: number }
+        ) => {
+          await adapter.writeBinary(p, buf, opts);
+          return makeTFile(p);
+        },
+        modifyBinary: async (
+          f: { path: string },
+          buf: ArrayBuffer,
+          opts?: { mtime?: number }
+        ) => {
+          await adapter.writeBinary(f.path, buf, opts);
+        },
+        delete: async (f: { path: string }) => {
+          localFiles.delete(f.path);
+        },
+        createFolder: async () => {},
+        on: () => ({}),
+      },
+      workspace: {
+        on: () => ({}),
+        onLayoutReady: () => {},
+        getActiveFile: () => null,
+        getActiveViewOfType: () => null,
+      },
+    };
+    const plugin = {
+      app,
+      loadData: vi.fn(async () => settings),
+      saveData: vi.fn(async () => {}),
+      registerDomEvent: vi.fn(),
+      registerEvent: vi.fn(),
+    } as unknown as Plugin;
+
+    const controller = new Controller(plugin, appId, st);
+    const internal = controller as unknown as {
+      store: (...args: unknown[]) => RemoteStore;
+      engine?: SyncEngine;
+      scheduler?: {
+        now: (hooks?: {
+          onFailure?: (err: unknown) => void;
+        }) => Promise<unknown>;
+        stop: () => Promise<void>;
+      };
+      configMigrationBlockedReason?: string;
+      restore: () => Promise<void>;
+    };
+    internal.store = () => remote;
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    if (prevDocument === undefined)
+      (globalThis as { document?: unknown }).document = {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+    if (prevWindow === undefined)
+      (globalThis as { window?: unknown }).window = {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+    try {
+      await controller.init();
+      expect(internal.configMigrationBlockedReason).toContain("批量恢复");
+      await internal.restore();
+
+      const origMigrate = st.migrateConfigPaths.bind(st);
+      let checkedBeforeMigrate = false;
+      const migrateSpy = vi
+        .spyOn(st, "migrateConfigPaths")
+        .mockImplementation(async (cfgDir, platform) => {
+          // 在 migrateConfigPaths 执行瞬间核验：
+          // 1) bulkRestore 目标已恢复且清空；
+          // 2) 绝未在迁移恢复窗口内调用常规 pull 拉入 notes/fresh-remote.md！
+          expect(await st.getBulkRestore()).toBeUndefined();
+          expect(localFiles.get("notes/restored.md")?.data).toEqual(
+            utf8("baseline-v1")
+          );
+          expect(st.files.has("notes/fresh-remote.md")).toBe(false);
+          expect(localFiles.has("notes/fresh-remote.md")).toBe(false);
+          checkedBeforeMigrate = true;
+          return origMigrate(cfgDir, platform);
+        });
+
+      let syncErr: unknown;
+      await internal.scheduler!.now({
+        onFailure: (err) => {
+          syncErr = err;
+        },
+      });
+      migrateSpy.mockRestore();
+      expect(syncErr).toBeUndefined();
+      expect(checkedBeforeMigrate).toBe(true);
+      expect(internal.configMigrationBlockedReason).toBeUndefined();
+      // 迁移解除阻断后，后续正常 Cycle 才拉入 notes/fresh-remote.md
+      expect(st.files.has("notes/fresh-remote.md")).toBe(true);
+      expect(localFiles.get("notes/fresh-remote.md")?.data).toEqual(
+        utf8("remote-new")
+      );
 
       await stopScheduler(internal as unknown as ControllerInternals);
     } finally {

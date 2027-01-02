@@ -938,3 +938,53 @@ test("R2 P1-1: migrateConfigPaths rejects legacy pending rename/delete whose bas
   expect(dirty).toContain(".obsidian/hotkeys.json");
   state.close();
 });
+
+test("R3 P1-1: migrateConfigPaths strictly requires op.baseBlob and refuses legacyRow fallback even when legacyRow matches canonical hash", async () => {
+  const appId = `config-pending-strict-base-${crypto.randomUUID()}`;
+  const state = await StateStore.open(appId);
+  const hashA = "a".repeat(64);
+  const blobA = {
+    kind: "single" as const,
+    blobId: hashA,
+    plainSha256: hashA,
+    plainSize: 10,
+    cipherSize: 44,
+  };
+  await state.commit({
+    files: [
+      { ...file, path: ".custom/app.json", blob: blobA },
+      { ...file, path: ".obsidian/app.json", blob: blobA },
+    ],
+    pending: [
+      {
+        opId: "rename-missing-base",
+        op: {
+          kind: "rename",
+          from: ".custom/app.json",
+          to: ".custom/app-renamed.json",
+        },
+        retries: 0,
+        createdAtMs: 1,
+      },
+      {
+        opId: "delete-missing-base",
+        op: {
+          kind: "delete",
+          path: ".custom/app.json",
+        },
+        retries: 0,
+        createdAtMs: 2,
+      },
+    ],
+  });
+
+  await state.migrateConfigPaths(".custom", "desktop");
+  // 即使 legacyRow 与 canonicalRow 同为 hashA，无 op.baseBlob 的旧 pending 也绝不得借 legacyRow 自动续命
+  expect(await state.pending()).toEqual([]);
+  const retained = state
+    .getRetainedUnrecovered()
+    .filter((r) => r.sourceKind === "legacy-config-pending-mismatch");
+  expect(retained).toHaveLength(2);
+  expect(retained.every((r) => r.path === ".obsidian/app.json")).toBe(true);
+  state.close();
+});

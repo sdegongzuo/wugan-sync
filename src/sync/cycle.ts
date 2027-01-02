@@ -4,18 +4,25 @@ import {
 } from "../core/activity";
 import { cloneAttachmentState } from "../core/attachments";
 import type { SyncProgress } from "../core/progress";
-import type { ConflictEntry } from "../core/schema";
+import type { BlobRef, ConflictEntry } from "../core/schema";
 import { type Bytes, sha256 } from "../crypto/bytes";
-import { PULL_PLAN, type ScopeSkipped } from "../local/state-store";
+import {
+  type CaseAliases,
+  PULL_PLAN,
+  type ScopeSkipped,
+} from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { settleBulkRestore } from "./bulk-guard";
 import { resumePendingResolution } from "./conflicts";
-import type { SyncEngine } from "./engine";
+import { PendingBaseMismatchError, type SyncEngine } from "./engine";
 import {
   getRetainedUnrecoveredPaths,
   isDurableHeldConflict,
+  RETAINED_UNRECOVERED_META_KEY,
+  type RetainedUnrecoveredRecord,
 } from "./epoch-join-guard";
 import type { Change } from "./outbox";
+import { blobId } from "./protocol";
 import { snapshotIfDue } from "./snapshot-manager";
 
 export interface CycleSummary {
@@ -94,32 +101,77 @@ export class Cycle {
     signal: AbortSignal,
     skipped: Set<string>,
     skippedMap: ScopeSkipped,
+    caseAliases: CaseAliases,
     held: Set<string>,
     protectedLocal: Set<string>,
     dirty: Set<string>
   ) {
     const { e } = this;
-    const clearCaseAlias = async (from: string, removePendingId: string) => {
-      const current = await e.state.getScopeSkipped();
-      const had = current[from]?.kind === "case-collision";
-      const nextSkipped = had ? { ...current } : undefined;
-      if (nextSkipped) delete nextSkipped[from];
+    // 16-5 仅在远端已确认删除/改名（!e.state.files.has(from)）或本机 rename 提交真实成功后才注销大小写别名；
+    // 若因范围/目标碰撞/基线失配撤销待办，必须保留别名防止冷启动扫盘误伤胜方。
+    const retireCaseAlias = async (from: string, removePendingId: string) => {
+      const current = await e.state.getCaseAliases();
+      const had = from in current;
+      const nextAliases = had ? { ...current } : undefined;
+      if (nextAliases) delete nextAliases[from];
       await e.state.commit({
         removePending: [removePendingId],
-        ...(nextSkipped ? { scopeSkipped: nextSkipped } : {}),
+        ...(nextAliases ? { caseAliases: nextAliases } : {}),
       });
-      if (had || skippedMap[from]?.kind === "case-collision") {
-        delete skippedMap[from];
-        skipped.delete(from);
+      if (had || from in caseAliases) {
+        delete caseAliases[from];
+        if (!(from in skippedMap)) skipped.delete(from);
       }
+    };
+    const matchesExpectedBase = (
+      prior: { blob: BlobRef },
+      expected?: BlobRef
+    ) =>
+      !expected ||
+      (prior.blob.plainSha256 === expected.plainSha256 &&
+        blobId(prior.blob) === blobId(expected));
+    const revokeMismatchedPending = async (
+      row: Awaited<ReturnType<SyncEngine["state"]["pending"]>>[number],
+      sourcePath: string,
+      currentRow: { blob: BlobRef }
+    ) => {
+      const nextRetained: RetainedUnrecoveredRecord[] = [
+        ...e.state.getRetainedUnrecovered(),
+        {
+          path: sourcePath,
+          txId: `pending-base-mismatch:${row.opId}`,
+          recordedAtMs: Date.now(),
+          sourceKind: "stale-pending-base-mismatch",
+          rawEntries: [
+            JSON.stringify({
+              opId: row.opId,
+              op: row.op,
+              expectedBaseSha: row.op.baseBlob?.plainSha256 ?? null,
+              expectedBaseBlobId: blobId(row.op.baseBlob) ?? null,
+              currentPlainSha256: currentRow.blob.plainSha256,
+              currentBlobId: blobId(currentRow.blob) ?? null,
+            }),
+          ],
+          unrecovered: false,
+        },
+      ];
+      await e.state.commit({
+        removePending: [row.opId],
+        metaPut: { [RETAINED_UNRECOVERED_META_KEY]: nextRetained },
+      });
+      held.add(sourcePath);
     };
     for (const row of await e.state.pending()) {
       checkAbort(signal);
       const op = row.op;
       if (op.kind === "rename") {
-        const isCaseAlias =
-          skippedMap[op.from]?.kind === "case-collision" &&
-          skippedMap[op.from]?.target === op.to;
+        const alias = caseAliases[op.from];
+        const isCaseAlias = !!alias && alias.localPath === op.to;
+        const prior = e.state.files.get(op.from);
+        if (!prior) {
+          await retireCaseAlias(op.from, row.opId);
+          continue;
+        }
         if (
           held.has(op.from) ||
           held.has(op.to) ||
@@ -127,32 +179,67 @@ export class Cycle {
           skipped.has(op.to)
         )
           continue;
-        const prior = e.state.files.get(op.from);
+        if (!matchesExpectedBase(prior, op.baseBlob)) {
+          await revokeMismatchedPending(row, op.from, prior);
+          continue;
+        }
         if (
-          !prior ||
           e.state.files.has(op.to) ||
           protectedLocal.has(op.from) ||
           (await this.outOfScope(op.from)) ||
           (await this.outOfScope(op.to, prior.blob.plainSize))
         ) {
-          await clearCaseAlias(op.from, row.opId);
+          await e.state.commit({ removePending: [row.opId] });
           continue;
         }
-        await e.change({ kind: "rename", from: op.from, to: op.to }, signal);
-        await clearCaseAlias(op.from, row.opId);
+        try {
+          await e.change(
+            { kind: "rename", from: op.from, to: op.to },
+            signal,
+            op.baseBlob
+          );
+        } catch (err) {
+          if (err instanceof PendingBaseMismatchError) {
+            const cur = e.state.files.get(op.from);
+            if (cur) await revokeMismatchedPending(row, op.from, cur);
+            else await retireCaseAlias(op.from, row.opId);
+            continue;
+          }
+          throw err;
+        }
+        await retireCaseAlias(op.from, row.opId);
         if (isCaseAlias) dirty.add(op.to);
         continue;
       } else if (op.kind === "delete") {
         if (held.has(op.path) || skipped.has(op.path)) continue;
+        const prior = e.state.files.get(op.path);
         if (
-          !e.state.files.has(op.path) ||
+          !prior ||
           protectedLocal.has(op.path) ||
           (await this.outOfScope(op.path))
         ) {
           await e.state.commit({ removePending: [row.opId] });
           continue;
         }
-        await e.change({ kind: "delete", path: op.path }, signal);
+        if (!matchesExpectedBase(prior, op.baseBlob)) {
+          await revokeMismatchedPending(row, op.path, prior);
+          continue;
+        }
+        try {
+          await e.change(
+            { kind: "delete", path: op.path },
+            signal,
+            op.baseBlob
+          );
+        } catch (err) {
+          if (err instanceof PendingBaseMismatchError) {
+            const cur = e.state.files.get(op.path);
+            if (cur) await revokeMismatchedPending(row, op.path, cur);
+            else await e.state.commit({ removePending: [row.opId] });
+            continue;
+          }
+          throw err;
+        }
       } else {
         if (held.has(op.path) || skipped.has(op.path)) continue;
         await e.state.commit({ removePending: [row.opId] });
@@ -273,7 +360,11 @@ export class Cycle {
     if (Object.keys(await e.state.getScopeSkipped()).length)
       await e.reconcileScope(signal);
     const skippedMap = { ...(await e.state.getScopeSkipped()) };
-    const skipped = new Set(Object.keys(skippedMap));
+    const caseAliases: CaseAliases = { ...(await e.state.getCaseAliases()) };
+    const skipped = new Set([
+      ...Object.keys(skippedMap),
+      ...Object.keys(caseAliases),
+    ]);
     const attachmentState = cloneAttachmentState(
       await e.state.getAttachmentState()
     );
@@ -332,13 +423,14 @@ export class Cycle {
         signal,
         skipped,
         skippedMap,
+        caseAliases,
         held,
         protectedLocal,
         dirty
       );
-      for (const entry of Object.values(skippedMap)) {
-        if (entry.kind === "case-collision" && entry.target)
-          held.add(entry.target);
+      for (const [logicalPath, entry] of Object.entries(caseAliases)) {
+        skipped.add(logicalPath);
+        held.add(entry.localPath);
       }
       const force = new Set(dirty);
       if (this.initial) {

@@ -63,6 +63,7 @@ import {
   pinAttachment as pinCloudAttachment,
   pinFolder as pinCloudFolder,
 } from "../sync/attachments";
+import { recoverPendingBulkRestore } from "../sync/bulk-guard";
 import {
   clearRetainedArchiveRecords,
   encodeBytesBase64,
@@ -376,7 +377,7 @@ export class Controller implements Actions {
   private settingsCommitChain: Promise<void> = Promise.resolve();
   private settingsPersistenceUnknown = false;
   private configMigrationBlockedReason?: string;
-  private configMigrationRecovering = false;
+  private activeConfigRecoveryPermit?: symbol;
   private enabling = false;
   private epochSweepListeners = new Set<
     (status: EpochSweepStatusInfo) => void
@@ -928,12 +929,17 @@ export class Controller implements Actions {
     );
     engine.writeBlockedReason = writeBlockReason;
     this.sessionIntegrityError = undefined;
-    engine.guardWrite = (signal) =>
+    engine.guardWrite = (signal, recoveryPermit) =>
       this.verifySessionIntegrity(
         signal,
         { remote: engine.remote, session: engine.session },
-        engine
+        engine,
+        false,
+        recoveryPermit
       );
+    engine.guardPull = async (_signal, recoveryPermit) => {
+      this.assertRuntimeSyncAllowed(recoveryPermit);
+    };
     checkAbort(signal);
     ownerGuard?.();
     if (this.disposed) return;
@@ -1185,12 +1191,15 @@ export class Controller implements Actions {
         `配置路径迁移被未完成纪元事务阻断，请先完成纪元加入或空库初始化恢复：${this.configMigrationBlockedReason ?? ""}`
       );
     }
-    this.configMigrationRecovering = true;
+    const recoveryPermit = Symbol("configMigrationRecovery");
+    this.activeConfigRecoveryPermit = recoveryPermit;
     try {
       await this.verifySessionIntegrity(
         signal,
         { remote: engine.remote, session: engine.session },
-        engine
+        engine,
+        false,
+        recoveryPermit
       );
       const baseScope = this.scopePolicy();
       const legacyPaths =
@@ -1216,17 +1225,17 @@ export class Controller implements Actions {
       if ((await this.state.getResolution()) != null) {
         if (!engine.writeBlockedReason)
           await engine.precheckHeadRollbacks(signal);
-        await resumePendingResolution(engine, signal);
+        await resumePendingResolution(engine, signal, recoveryPermit);
       }
       if (
         !engine.writeBlockedReason &&
         ((await this.state.outbox()).length > 0 ||
           (await this.state.getSalvage()) != null)
       ) {
-        await engine.recover(signal);
+        await engine.recover(signal, false, recoveryPermit);
       }
       if ((await this.state.getBulkRestore())?.length) {
-        await engine.pull(signal);
+        await recoverPendingBulkRestore(engine, signal);
       }
       this.applyDiskScope();
       await this.state.migrateConfigPaths(
@@ -1242,17 +1251,20 @@ export class Controller implements Actions {
       });
       this.renderStatus();
     } finally {
-      this.configMigrationRecovering = false;
+      this.activeConfigRecoveryPermit = undefined;
       this.applyDiskScope();
     }
   }
-  private assertRuntimeSyncAllowed() {
+  private assertRuntimeSyncAllowed(recoveryPermit?: symbol) {
     if (this.settingsPersistenceUnknown)
       throw new SettingsCommitError(
         "无法确认上次设置是否已保存，已暂停后续写入与数据同步；请重新加载插件核对 data.json",
         false
       );
-    if (this.configMigrationBlockedReason && !this.configMigrationRecovering)
+    if (
+      this.configMigrationBlockedReason &&
+      (!recoveryPermit || recoveryPermit !== this.activeConfigRecoveryPermit)
+    )
       throw new Error(
         `配置路径迁移被未完成事务阻断，已暂停普通同步：${this.configMigrationBlockedReason}`
       );
@@ -1267,9 +1279,10 @@ export class Controller implements Actions {
     signal: AbortSignal | undefined,
     target: { remote: RemoteStore; session: VaultSession },
     writeTarget?: SyncEngine,
-    retriedPinRace = false
+    retriedPinRace = false,
+    recoveryPermit?: symbol
   ): Promise<void> {
-    this.assertRuntimeSyncAllowed();
+    this.assertRuntimeSyncAllowed(recoveryPermit);
     if (this.sessionIntegrityError) throw new Error(this.sessionIntegrityError);
     const { remote, session } = target;
     let st: Awaited<ReturnType<typeof readEffectiveV2>> = null;

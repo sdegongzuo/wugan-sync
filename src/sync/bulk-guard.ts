@@ -84,6 +84,38 @@ export async function settleBulkRestore(
     await engine.state.commit({ bulkRestore: next });
 }
 
+// 29 受控迁移恢复专用：只按已持久化基线把原 bulkRestore 路径写回磁盘并核销，绝不调用常规 engine.pull() 拉取新提交。
+export async function recoverPendingBulkRestore(
+  engine: SyncEngine,
+  signal?: AbortSignal
+) {
+  const pending = (await engine.state.getBulkRestore()) ?? [];
+  if (!pending.length) return;
+  const { state, disk } = engine;
+  const remaining = await remainingRestore(engine, pending, new Set(), signal);
+  for (const path of remaining) {
+    checkAbort(signal);
+    const row = state.files.get(path);
+    if (
+      !row ||
+      disk.ignored?.(path) ||
+      disk.exceedsLimit?.(row.blob.plainSize, path)
+    )
+      continue;
+    const actual = await disk.read?.(path);
+    const expected = actual ? await sha256(actual.data) : null;
+    if (expected === row.blob.plainSha256) continue;
+    const bytes = await readVersion(engine, row.blob, signal);
+    checkAbort(signal);
+    await disk.apply(
+      { kind: "put", path, blob: row.blob, mtimeMs: row.mtimeMs },
+      bytes,
+      expected
+    );
+  }
+  await settleBulkRestore(engine, signal);
+}
+
 export async function reviewBatch(
   engine: SyncEngine,
   changes: Change[],

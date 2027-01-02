@@ -462,6 +462,7 @@ export async function ensureEpochRootApplied(
   const picked = vr.snapshot;
   const scope = {
     skipped: await state.getScopeSkipped(),
+    caseAliases: await state.getCaseAliases(),
     attachments: await state.getAttachmentState(),
   };
   const target = new Map(picked.files.map((f) => [f.path, f]));
@@ -511,6 +512,7 @@ export async function ensureEpochRootApplied(
       scope
     );
     if (appliedRes.scopeSkipped) scope.skipped = appliedRes.scopeSkipped;
+    if (appliedRes.caseAliases) scope.caseAliases = appliedRes.caseAliases;
     if (appliedRes.attachmentState)
       scope.attachments = appliedRes.attachmentState;
     for (const p of appliedRes.dirtyPaths) dirtyPaths.add(p);
@@ -528,6 +530,7 @@ export async function ensureEpochRootApplied(
     removeFiles,
     replaceFiles: true,
     scopeSkipped: scope.skipped,
+    caseAliases: scope.caseAliases,
     attachmentState: scope.attachments,
     seen: { ...picked.seen },
     headEtags: {},

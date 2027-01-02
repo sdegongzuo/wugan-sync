@@ -15,7 +15,7 @@ import type {
 import { compareStamp, versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
-import type { ConflictInlineBytes } from "../local/state-store";
+import type { CaseAliasEntry, ConflictInlineBytes } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { caseCollision, mergeText } from "./conflict-resolver";
 import { conflictId, supersededConflicts } from "./conflicts";
@@ -65,6 +65,7 @@ export async function applyCommit(
   scope?: {
     exact?: boolean;
     skipped: Awaited<ReturnType<SyncEngine["state"]["getScopeSkipped"]>>;
+    caseAliases?: Awaited<ReturnType<SyncEngine["state"]["getCaseAliases"]>>;
     attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
   },
   staged?: Disk
@@ -84,6 +85,10 @@ export async function applyCommit(
     Object.entries(scope?.skipped ?? (await state.getScopeSkipped()))
   );
   let skippedDirty = false;
+  const caseAliases = new Map<string, CaseAliasEntry>(
+    Object.entries(scope?.caseAliases ?? (await state.getCaseAliases()))
+  );
+  let caseAliasesDirty = false;
   const attachmentState = cloneAttachmentState(
     scope?.attachments ?? (await state.getAttachmentState())
   );
@@ -134,23 +139,14 @@ export async function applyCommit(
     localPath: string,
     materializedSha256: string | null
   ) => {
-    skipped.set(loserPath, {
-      materializedSha256,
-      kind: "case-collision",
-      target: localPath,
-    });
-    skippedDirty = true;
+    caseAliases.set(loserPath, { localPath, materializedSha256 });
+    caseAliasesDirty = true;
   };
-  const getCaseAlias = (
-    p: string
-  ): { localPath: string; materializedSha256: string | null } | null => {
-    const entry = skipped.get(p);
-    if (entry?.kind !== "case-collision" || !entry.target) return null;
-    return {
-      localPath: entry.target,
-      materializedSha256: entry.materializedSha256,
-    };
+  const clearCaseAlias = (p: string) => {
+    if (caseAliases.delete(p)) caseAliasesDirty = true;
   };
+  const getCaseAlias = (p: string): CaseAliasEntry | null =>
+    caseAliases.get(p) ?? null;
   const clearSkipped = (path: string) => {
     if (skipped.delete(path)) skippedDirty = true;
   };
@@ -273,10 +269,8 @@ export async function applyCommit(
         !accepted.some((op) =>
           paths(op).some((p) => p.toLowerCase() === fold)
         ) &&
-        ![...skipped.values()].some(
-          (entry) =>
-            entry.kind === "case-collision" &&
-            entry.target?.toLowerCase() === fold
+        ![...caseAliases.values()].some(
+          (entry) => entry.localPath.toLowerCase() === fold
         ) &&
         !(await disk.read?.(name))
       )
@@ -356,6 +350,7 @@ export async function applyCommit(
           candidate.blob.kind !== "single" ||
           candidate.blob.plainSize > remaining ||
           candidate.path.startsWith(".") ||
+          caseAliases.has(candidate.path) ||
           retainedPaths.has(candidate.path) ||
           scopeIgnored(candidate.path) ||
           attachmentState.entries[candidate.path]?.status === "evicted" ||
@@ -382,6 +377,547 @@ export async function applyCommit(
     const path = touched[0];
     const prior = state.files.get(path);
     if (op.kind === "delete" && !deleteApplies(prior, op.baseBlob, c)) continue;
+    // 16-4 大小写碰撞落败侧的物理路径所有权先于所有范围/超限/跳过分支解析，
+    // 严禁按逻辑路径读/删磁盘而误伤同 fold 胜方；且仅在远端真实 delete/rename 后才注销别名。
+    const alias = getCaseAlias(path);
+    if (alias) {
+      const expectedMatSha =
+        alias.materializedSha256 ?? prior?.blob.plainSha256 ?? null;
+      if (op.kind === "put") {
+        if (scopeIgnored(path)) {
+          recordSkip(
+            path,
+            skipped.get(path)?.materializedSha256 ??
+              prior?.blob.plainSha256 ??
+              null,
+            "put"
+          );
+          accepted.push(op);
+          continue;
+        }
+        if (attachmentState.entries[path]?.status === "evicted") {
+          setAttachmentEntry(path, "evicted", op.blob);
+          recordSkip(
+            path,
+            skipped.get(path)?.materializedSha256 ??
+              prior?.blob.plainSha256 ??
+              null,
+            "put"
+          );
+          accepted.push(op);
+          continue;
+        }
+        if (scopeExceeds(op.blob.plainSize, path)) {
+          setAttachmentEntry(path, "cloud-only", op.blob);
+          recordSkip(
+            path,
+            skipped.get(path)?.materializedSha256 ??
+              prior?.blob.plainSha256 ??
+              null,
+            "put"
+          );
+          accepted.push(op);
+          continue;
+        }
+        if (retainedPaths.has(path) || retainedPaths.has(alias.localPath)) {
+          acceptApplied(op);
+          continue;
+        }
+        if (
+          scopeIgnored(alias.localPath) ||
+          (await oversizedLocal(alias.localPath))
+        ) {
+          recordSkip(
+            path,
+            skipped.get(path)?.materializedSha256 ??
+              alias.materializedSha256 ??
+              prior?.blob.plainSha256 ??
+              null,
+            "put"
+          );
+          accepted.push(op);
+          continue;
+        }
+        const copyActual = await readDisk(alias.localPath);
+        const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+        if (copyActual && copyDigest === op.blob.plainSha256) {
+          await cacheMd(engine, alias.localPath, op.blob, copyActual.data);
+          setCaseAlias(path, alias.localPath, op.blob.plainSha256);
+          clearSuperseded(alias.localPath, copyDigest);
+          clearSkipped(path);
+          accepted.push(op);
+          continue;
+        }
+        if (
+          !copyActual &&
+          expectedMatSha !== null &&
+          op.blob.plainSha256 === expectedMatSha
+        ) {
+          dirtyPaths.add(alias.localPath);
+          accepted.push(op);
+          continue;
+        }
+        const incoming = prefetched.get(op) ?? (await load(op.blob, path));
+        finishDownloadProgress(op.blob, path);
+        checkAbort(signal);
+        const localModified =
+          copyActual != null &&
+          (expectedMatSha === null || copyDigest !== expectedMatSha);
+        if (localModified && copyActual) {
+          await cacheMd(engine, alias.localPath, op.blob, incoming);
+          await recordLocalHeldCaseCopy(
+            alias.localPath,
+            "edit",
+            copyActual,
+            copyDigest!,
+            {
+              blob: op.blob,
+              deviceId: c.deviceId,
+              ...commitSeq,
+              createdAtMs: c.createdAtMs,
+              plainSha256: op.blob.plainSha256,
+              plainSize: op.blob.plainSize,
+            },
+            op.baseBlob ?? prior?.blob
+          );
+          accepted.push(op);
+          continue;
+        }
+        await disk.apply(
+          { ...op, path: alias.localPath },
+          incoming,
+          copyActual ? expectedMatSha : null
+        );
+        await cacheMd(engine, alias.localPath, op.blob, incoming);
+        changes.push({
+          direction: "pull",
+          action: copyActual ? "update" : "create",
+          path: alias.localPath,
+        });
+        setCaseAlias(path, alias.localPath, op.blob.plainSha256);
+        clearSkipped(path);
+        clearSuperseded(alias.localPath, op.blob.plainSha256);
+        accepted.push(op);
+        continue;
+      }
+      if (op.kind === "delete") {
+        clearAttachmentEntry(path);
+        clearAttachmentEntry(alias.localPath);
+        if (
+          !retainedPaths.has(path) &&
+          !retainedPaths.has(alias.localPath) &&
+          !scopeIgnored(alias.localPath) &&
+          !(await oversizedLocal(alias.localPath))
+        ) {
+          const copyActual = await readDisk(alias.localPath);
+          const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+          const localModified =
+            copyActual != null &&
+            (expectedMatSha === null || copyDigest !== expectedMatSha);
+          if (localModified && copyActual) {
+            await recordLocalHeldCaseCopy(
+              alias.localPath,
+              "edit",
+              copyActual,
+              copyDigest!,
+              {
+                ...(prior ? { blob: prior.blob } : {}),
+                deviceId: c.deviceId,
+                ...commitSeq,
+                createdAtMs: c.createdAtMs,
+                plainSha256:
+                  prior?.blob.plainSha256 ??
+                  op.baseBlob?.plainSha256 ??
+                  expectedMatSha ??
+                  "",
+                plainSize: prior?.blob.plainSize ?? op.baseBlob?.plainSize ?? 0,
+              },
+              op.baseBlob ?? prior?.blob
+            );
+          } else if (copyActual) {
+            await disk.apply(
+              { kind: "delete", path: alias.localPath, baseBlob: prior?.blob },
+              undefined,
+              expectedMatSha
+            );
+            changes.push({
+              direction: "pull",
+              action: "delete",
+              path: alias.localPath,
+            });
+            clearSuperseded(alias.localPath, null);
+          }
+        }
+        clearCaseAlias(path);
+        clearSuperseded(path, null);
+        acceptApplied(op);
+        continue;
+      }
+      // op.kind === "rename"
+      const base = op.baseBlob ?? prior?.blob;
+      const fromEntry = attachmentState.entries[op.from];
+      const remoteVer: ConflictVersion = {
+        ...(base ? { blob: base } : {}),
+        deviceId: c.deviceId,
+        ...commitSeq,
+        createdAtMs: c.createdAtMs,
+        plainSha256: base?.plainSha256 ?? prior?.blob.plainSha256 ?? "",
+        plainSize: base?.plainSize ?? prior?.blob.plainSize ?? 0,
+      };
+      const targetSkipped =
+        scopeIgnored(op.to) ||
+        (!!base && scopeExceeds(base.plainSize, op.to)) ||
+        (!scopeIgnored(op.to) && (await oversizedLocal(op.to)));
+      if (targetSkipped) {
+        if (!scopeIgnored(op.to) && base) {
+          setAttachmentEntry(
+            op.to,
+            fromEntry?.status === "evicted" ? "evicted" : "cloud-only",
+            base
+          );
+        }
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(alias.localPath);
+        if (
+          !retainedPaths.has(op.from) &&
+          !retainedPaths.has(alias.localPath) &&
+          !scopeIgnored(alias.localPath) &&
+          !(await oversizedLocal(alias.localPath))
+        ) {
+          const copyActual = await readDisk(alias.localPath);
+          const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+          const localModified =
+            copyActual != null &&
+            (expectedMatSha === null || copyDigest !== expectedMatSha);
+          if (localModified && copyActual) {
+            await recordLocalHeldCaseCopy(
+              alias.localPath,
+              "rename-source",
+              copyActual,
+              copyDigest!,
+              remoteVer,
+              base ?? prior?.blob
+            );
+          } else if (copyActual) {
+            await disk.apply(
+              { kind: "delete", path: alias.localPath, baseBlob: prior?.blob },
+              undefined,
+              expectedMatSha
+            );
+            changes.push({
+              direction: "pull",
+              action: "delete",
+              path: alias.localPath,
+            });
+            clearSuperseded(alias.localPath, null);
+          }
+        }
+        clearSkipped(op.from);
+        recordSkip(
+          op.to,
+          skipped.get(op.to)?.materializedSha256 ??
+            base?.plainSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "rename-target"
+        );
+        clearCaseAlias(op.from);
+        accepted.push(op);
+        continue;
+      }
+      if (
+        retainedPaths.has(op.from) ||
+        retainedPaths.has(op.to) ||
+        retainedPaths.has(alias.localPath)
+      ) {
+        if (
+          retainedPaths.has(op.to) &&
+          !retainedPaths.has(op.from) &&
+          !retainedPaths.has(alias.localPath) &&
+          !scopeIgnored(alias.localPath) &&
+          !(await oversizedLocal(alias.localPath))
+        ) {
+          const copyActual = await readDisk(alias.localPath);
+          const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+          if (
+            copyActual &&
+            copyDigest !== null &&
+            (expectedMatSha === null || copyDigest === expectedMatSha)
+          ) {
+            await disk.apply(
+              { kind: "delete", path: alias.localPath, baseBlob: prior?.blob },
+              undefined,
+              copyDigest
+            );
+            changes.push({
+              direction: "pull",
+              action: "delete",
+              path: alias.localPath,
+            });
+          }
+        }
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(alias.localPath);
+        clearCaseAlias(op.from);
+        acceptApplied(op);
+        continue;
+      }
+      const copyActual =
+        scopeIgnored(alias.localPath) || (await oversizedLocal(alias.localPath))
+          ? null
+          : await readDisk(alias.localPath);
+      const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+      const localModified =
+        copyActual != null &&
+        (expectedMatSha === null || copyDigest !== expectedMatSha);
+      if (localModified && copyActual) {
+        if (base && copyDigest === base.plainSha256) {
+          if (alias.localPath !== op.to) {
+            const targetActual = await readDisk(op.to);
+            if (!targetActual) {
+              await disk.apply(
+                {
+                  kind: "rename",
+                  from: alias.localPath,
+                  to: op.to,
+                  baseBlob: base,
+                },
+                undefined,
+                copyDigest
+              );
+              changes.push({
+                direction: "pull",
+                action: "rename",
+                from: alias.localPath,
+                path: op.to,
+              });
+            } else {
+              const targetSha = await sha256(targetActual.data);
+              if (targetSha !== base.plainSha256) {
+                await recordLocalHeldCaseCopy(
+                  op.to,
+                  "rename-target",
+                  targetActual,
+                  targetSha,
+                  remoteVer,
+                  base
+                );
+              }
+              await disk.apply(
+                {
+                  kind: "delete",
+                  path: alias.localPath,
+                  baseBlob: prior?.blob,
+                },
+                undefined,
+                copyDigest
+              );
+              changes.push({
+                direction: "pull",
+                action: "delete",
+                path: alias.localPath,
+              });
+            }
+          }
+        } else {
+          await recordLocalHeldCaseCopy(
+            alias.localPath,
+            alias.localPath === op.to ? "rename-target" : "rename-source",
+            copyActual,
+            copyDigest!,
+            remoteVer,
+            base ?? prior?.blob
+          );
+          if (alias.localPath !== op.to && base) {
+            const targetActual = await readDisk(op.to);
+            if (!targetActual) {
+              const bytes = await load(base, op.to);
+              finishDownloadProgress(base, op.to);
+              checkAbort(signal);
+              await disk.apply(
+                {
+                  kind: "put",
+                  path: op.to,
+                  blob: base,
+                  mtimeMs: c.createdAtMs,
+                },
+                bytes,
+                null
+              );
+              await cacheMd(engine, op.to, base, bytes);
+              changes.push({
+                direction: "pull",
+                action: "create",
+                path: op.to,
+              });
+            } else {
+              const targetSha = await sha256(targetActual.data);
+              if (targetSha !== base.plainSha256) {
+                await recordLocalHeldCaseCopy(
+                  op.to,
+                  "rename-target",
+                  targetActual,
+                  targetSha,
+                  remoteVer,
+                  base
+                );
+              }
+            }
+          }
+        }
+      } else if (copyActual) {
+        if (alias.localPath === op.to) {
+          if (base && base.plainSha256 !== expectedMatSha) {
+            const bytes = await load(base, op.to);
+            finishDownloadProgress(base, op.to);
+            checkAbort(signal);
+            await disk.apply(
+              {
+                kind: "put",
+                path: op.to,
+                blob: base,
+                mtimeMs: c.createdAtMs,
+              },
+              bytes,
+              expectedMatSha
+            );
+            await cacheMd(engine, op.to, base, bytes);
+            changes.push({
+              direction: "pull",
+              action: "update",
+              path: op.to,
+            });
+          }
+        } else {
+          const targetActual = await readDisk(op.to);
+          if (targetActual) {
+            const targetSha = await sha256(targetActual.data);
+            if (targetSha !== (base?.plainSha256 ?? expectedMatSha)) {
+              await recordLocalHeldCaseCopy(
+                op.to,
+                "rename-target",
+                targetActual,
+                targetSha,
+                remoteVer,
+                base ?? prior?.blob
+              );
+            }
+            await disk.apply(
+              { kind: "delete", path: alias.localPath, baseBlob: prior?.blob },
+              undefined,
+              expectedMatSha
+            );
+            changes.push({
+              direction: "pull",
+              action: "delete",
+              path: alias.localPath,
+            });
+          } else if (base && base.plainSha256 !== expectedMatSha) {
+            const bytes = await load(base, op.to);
+            finishDownloadProgress(base, op.to);
+            checkAbort(signal);
+            await disk.apply(
+              {
+                kind: "put",
+                path: op.to,
+                blob: base,
+                mtimeMs: c.createdAtMs,
+              },
+              bytes,
+              null
+            );
+            await disk.apply(
+              { kind: "delete", path: alias.localPath, baseBlob: prior?.blob },
+              undefined,
+              expectedMatSha
+            );
+            await cacheMd(engine, op.to, base, bytes);
+            changes.push({
+              direction: "pull",
+              action: "rename",
+              from: alias.localPath,
+              path: op.to,
+            });
+          } else {
+            await disk.apply(
+              {
+                kind: "rename",
+                from: alias.localPath,
+                to: op.to,
+                baseBlob: base,
+              },
+              undefined,
+              expectedMatSha
+            );
+            changes.push({
+              direction: "pull",
+              action: "rename",
+              from: alias.localPath,
+              path: op.to,
+            });
+          }
+        }
+      } else if (alias.localPath === op.to) {
+        if (
+          base &&
+          expectedMatSha !== null &&
+          base.plainSha256 === expectedMatSha
+        ) {
+          dirtyPaths.add(op.to);
+        } else if (base) {
+          const bytes = await load(base, op.to);
+          finishDownloadProgress(base, op.to);
+          checkAbort(signal);
+          await disk.apply(
+            { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+            bytes,
+            null
+          );
+          await cacheMd(engine, op.to, base, bytes);
+          changes.push({
+            direction: "pull",
+            action: "create",
+            path: op.to,
+          });
+        }
+      } else {
+        const targetActual = await readDisk(op.to);
+        if (targetActual) {
+          const targetSha = await sha256(targetActual.data);
+          if (base && targetSha !== base.plainSha256) {
+            await recordLocalHeldCaseCopy(
+              op.to,
+              "rename-target",
+              targetActual,
+              targetSha,
+              remoteVer,
+              base
+            );
+          }
+        } else if (base) {
+          const bytes = await load(base, op.to);
+          finishDownloadProgress(base, op.to);
+          checkAbort(signal);
+          await disk.apply(
+            { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+            bytes,
+            null
+          );
+          await cacheMd(engine, op.to, base, bytes);
+          changes.push({
+            direction: "pull",
+            action: "create",
+            path: op.to,
+          });
+        }
+      }
+      clearAttachmentEntry(op.from);
+      clearAttachmentEntry(alias.localPath);
+      clearAttachmentEntry(op.to);
+      clearCaseAlias(op.from);
+      acceptApplied(op);
+      continue;
+    }
     if (op.kind === "put") {
       if (scopeIgnored(path)) {
         recordSkip(
@@ -660,52 +1196,6 @@ export async function applyCommit(
         : blobId(prior?.blob) !== blobId(op.baseBlob);
     checkAbort(signal);
     if (op.kind === "delete") {
-      const alias = getCaseAlias(path);
-      if (alias && prior) {
-        const expectedMatSha =
-          alias.materializedSha256 ?? prior.blob.plainSha256;
-        const copyActual = await readDisk(alias.localPath);
-        const copyDigest = copyActual ? await sha256(copyActual.data) : null;
-        const localModified =
-          copyActual != null &&
-          (expectedMatSha === null || copyDigest !== expectedMatSha);
-        if (localModified && copyActual) {
-          // 16-1 大小写副本已被本机修改时遵循 Modify > Delete：保留磁盘副本并持久保全，严禁静默删除。
-          await recordLocalHeldCaseCopy(
-            alias.localPath,
-            "edit",
-            copyActual,
-            copyDigest!,
-            {
-              blob: prior.blob,
-              deviceId: c.deviceId,
-              ...commitSeq,
-              createdAtMs: c.createdAtMs,
-              plainSha256: prior.blob.plainSha256,
-              plainSize: prior.blob.plainSize,
-            },
-            op.baseBlob ?? prior.blob
-          );
-        } else if (copyActual) {
-          await disk.apply(
-            { kind: "delete", path: alias.localPath, baseBlob: prior.blob },
-            undefined,
-            expectedMatSha
-          );
-          changes.push({
-            direction: "pull",
-            action: "delete",
-            path: alias.localPath,
-          });
-          clearSuperseded(alias.localPath, null);
-        }
-        clearAttachmentEntry(path);
-        clearAttachmentEntry(alias.localPath);
-        clearSkipped(path);
-        clearSuperseded(path, null);
-        acceptApplied(op);
-        continue;
-      }
       if (changed && digest !== null && digest !== undefined) {
         dirtyPaths.add(path);
         continue;
@@ -718,273 +1208,6 @@ export async function applyCommit(
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
       let targetRow = state.files.get(op.to);
-      // 16-2 仅对正式 case-collision 别名执行三方映射收敛，保护副本新编辑且绝不触碰同 fold 胜方文件。
-      const alias = getCaseAlias(op.from);
-      if (alias && prior) {
-        const expectedMatSha =
-          alias.materializedSha256 ?? prior.blob.plainSha256;
-        const copyActual = await readDisk(alias.localPath);
-        const copyDigest = copyActual ? await sha256(copyActual.data) : null;
-        const localModified =
-          copyActual != null &&
-          (expectedMatSha === null || copyDigest !== expectedMatSha);
-        const remoteVer: ConflictVersion = {
-          ...(base ? { blob: base } : {}),
-          deviceId: c.deviceId,
-          ...commitSeq,
-          createdAtMs: c.createdAtMs,
-          plainSha256: base?.plainSha256 ?? prior.blob.plainSha256,
-          plainSize: base?.plainSize ?? prior.blob.plainSize,
-        };
-        if (localModified && copyActual) {
-          if (base && copyDigest === base.plainSha256) {
-            if (alias.localPath !== op.to) {
-              const targetActual = await readDisk(op.to);
-              if (!targetActual) {
-                await disk.apply(
-                  {
-                    kind: "rename",
-                    from: alias.localPath,
-                    to: op.to,
-                    baseBlob: base,
-                  },
-                  undefined,
-                  copyDigest
-                );
-                changes.push({
-                  direction: "pull",
-                  action: "rename",
-                  from: alias.localPath,
-                  path: op.to,
-                });
-              } else {
-                const targetSha = await sha256(targetActual.data);
-                if (targetSha !== base.plainSha256) {
-                  await recordLocalHeldCaseCopy(
-                    op.to,
-                    "rename-target",
-                    targetActual,
-                    targetSha,
-                    remoteVer,
-                    base
-                  );
-                }
-                await disk.apply(
-                  {
-                    kind: "delete",
-                    path: alias.localPath,
-                    baseBlob: prior.blob,
-                  },
-                  undefined,
-                  copyDigest
-                );
-                changes.push({
-                  direction: "pull",
-                  action: "delete",
-                  path: alias.localPath,
-                });
-              }
-            }
-          } else {
-            await recordLocalHeldCaseCopy(
-              alias.localPath,
-              alias.localPath === op.to ? "rename-target" : "rename-source",
-              copyActual,
-              copyDigest!,
-              remoteVer,
-              base ?? prior.blob
-            );
-            if (alias.localPath !== op.to && base) {
-              const targetActual = await readDisk(op.to);
-              if (!targetActual) {
-                const bytes = await load(base, op.to);
-                finishDownloadProgress(base, op.to);
-                checkAbort(signal);
-                await disk.apply(
-                  {
-                    kind: "put",
-                    path: op.to,
-                    blob: base,
-                    mtimeMs: c.createdAtMs,
-                  },
-                  bytes,
-                  null
-                );
-                await cacheMd(engine, op.to, base, bytes);
-                changes.push({
-                  direction: "pull",
-                  action: "create",
-                  path: op.to,
-                });
-              } else {
-                const targetSha = await sha256(targetActual.data);
-                if (targetSha !== base.plainSha256) {
-                  await recordLocalHeldCaseCopy(
-                    op.to,
-                    "rename-target",
-                    targetActual,
-                    targetSha,
-                    remoteVer,
-                    base
-                  );
-                }
-              }
-            }
-          }
-        } else if (copyActual) {
-          if (alias.localPath === op.to) {
-            if (base && base.plainSha256 !== expectedMatSha) {
-              const bytes = await load(base, op.to);
-              finishDownloadProgress(base, op.to);
-              checkAbort(signal);
-              await disk.apply(
-                {
-                  kind: "put",
-                  path: op.to,
-                  blob: base,
-                  mtimeMs: c.createdAtMs,
-                },
-                bytes,
-                expectedMatSha
-              );
-              await cacheMd(engine, op.to, base, bytes);
-              changes.push({
-                direction: "pull",
-                action: "update",
-                path: op.to,
-              });
-            }
-          } else {
-            const targetActual = await readDisk(op.to);
-            if (targetActual) {
-              const targetSha = await sha256(targetActual.data);
-              if (targetSha !== (base?.plainSha256 ?? expectedMatSha)) {
-                await recordLocalHeldCaseCopy(
-                  op.to,
-                  "rename-target",
-                  targetActual,
-                  targetSha,
-                  remoteVer,
-                  base ?? prior.blob
-                );
-              }
-              await disk.apply(
-                { kind: "delete", path: alias.localPath, baseBlob: prior.blob },
-                undefined,
-                expectedMatSha
-              );
-              changes.push({
-                direction: "pull",
-                action: "delete",
-                path: alias.localPath,
-              });
-            } else if (base && base.plainSha256 !== expectedMatSha) {
-              const bytes = await load(base, op.to);
-              finishDownloadProgress(base, op.to);
-              checkAbort(signal);
-              await disk.apply(
-                {
-                  kind: "put",
-                  path: op.to,
-                  blob: base,
-                  mtimeMs: c.createdAtMs,
-                },
-                bytes,
-                null
-              );
-              await disk.apply(
-                { kind: "delete", path: alias.localPath, baseBlob: prior.blob },
-                undefined,
-                expectedMatSha
-              );
-              await cacheMd(engine, op.to, base, bytes);
-              changes.push({
-                direction: "pull",
-                action: "rename",
-                from: alias.localPath,
-                path: op.to,
-              });
-            } else {
-              await disk.apply(
-                {
-                  kind: "rename",
-                  from: alias.localPath,
-                  to: op.to,
-                  baseBlob: base,
-                },
-                undefined,
-                expectedMatSha
-              );
-              changes.push({
-                direction: "pull",
-                action: "rename",
-                from: alias.localPath,
-                path: op.to,
-              });
-            }
-          }
-        } else if (alias.localPath === op.to) {
-          if (
-            base &&
-            expectedMatSha !== null &&
-            base.plainSha256 === expectedMatSha
-          ) {
-            dirtyPaths.add(op.to);
-          } else if (base) {
-            const bytes = await load(base, op.to);
-            finishDownloadProgress(base, op.to);
-            checkAbort(signal);
-            await disk.apply(
-              { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
-              bytes,
-              null
-            );
-            await cacheMd(engine, op.to, base, bytes);
-            changes.push({
-              direction: "pull",
-              action: "create",
-              path: op.to,
-            });
-          }
-        } else {
-          const targetActual = await readDisk(op.to);
-          if (targetActual) {
-            const targetSha = await sha256(targetActual.data);
-            if (base && targetSha !== base.plainSha256) {
-              await recordLocalHeldCaseCopy(
-                op.to,
-                "rename-target",
-                targetActual,
-                targetSha,
-                remoteVer,
-                base
-              );
-            }
-          } else if (base) {
-            const bytes = await load(base, op.to);
-            finishDownloadProgress(base, op.to);
-            checkAbort(signal);
-            await disk.apply(
-              { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
-              bytes,
-              null
-            );
-            await cacheMd(engine, op.to, base, bytes);
-            changes.push({
-              direction: "pull",
-              action: "create",
-              path: op.to,
-            });
-          }
-        }
-        clearAttachmentEntry(op.from);
-        clearAttachmentEntry(alias.localPath);
-        clearAttachmentEntry(op.to);
-        clearSkipped(op.from);
-        clearSkipped(op.to);
-        acceptApplied(op);
-        continue;
-      }
       if (await oversizedLocal(op.to)) {
         recordSkip(
           op.from,
@@ -1360,72 +1583,8 @@ export async function applyCommit(
       }
       continue;
     } else {
-      const alias = getCaseAlias(path);
-      if (alias && prior) {
-        const expectedMatSha =
-          alias.materializedSha256 ?? prior.blob.plainSha256;
-        const copyActual = await readDisk(alias.localPath);
-        const copyDigest = copyActual ? await sha256(copyActual.data) : null;
-        if (copyActual && copyDigest === op.blob.plainSha256) {
-          await cacheMd(engine, alias.localPath, op.blob, copyActual.data);
-          setCaseAlias(path, alias.localPath, op.blob.plainSha256);
-          clearSuperseded(alias.localPath, copyDigest);
-          accepted.push(op);
-          continue;
-        }
-        if (
-          !copyActual &&
-          expectedMatSha !== null &&
-          op.blob.plainSha256 === expectedMatSha
-        ) {
-          dirtyPaths.add(alias.localPath);
-          accepted.push(op);
-          continue;
-        }
-        const incoming = prefetched.get(op) ?? (await load(op.blob, path));
-        finishDownloadProgress(op.blob, path);
-        checkAbort(signal);
-        const localModified =
-          copyActual != null &&
-          (expectedMatSha === null || copyDigest !== expectedMatSha);
-        if (localModified && copyActual) {
-          // 16-3 大小写副本存在未同步本地编辑：绝不覆盖磁盘副本，先持久保全并保持原已物化摘要。
-          await cacheMd(engine, alias.localPath, op.blob, incoming);
-          await recordLocalHeldCaseCopy(
-            alias.localPath,
-            "edit",
-            copyActual,
-            copyDigest!,
-            {
-              blob: op.blob,
-              deviceId: c.deviceId,
-              ...commitSeq,
-              createdAtMs: c.createdAtMs,
-              plainSha256: op.blob.plainSha256,
-              plainSize: op.blob.plainSize,
-            },
-            op.baseBlob ?? prior.blob
-          );
-          accepted.push(op);
-          continue;
-        }
-        await disk.apply(
-          { ...op, path: alias.localPath },
-          incoming,
-          copyActual ? expectedMatSha : null
-        );
-        await cacheMd(engine, alias.localPath, op.blob, incoming);
-        changes.push({
-          direction: "pull",
-          action: copyActual ? "update" : "create",
-          path: alias.localPath,
-        });
-        setCaseAlias(path, alias.localPath, op.blob.plainSha256);
-        clearSuperseded(alias.localPath, op.blob.plainSha256);
-        accepted.push(op);
-        continue;
-      }
-      if (actual && digest === op.blob.plainSha256) {
+      const collision = !prior && state.findOtherByFoldPath(path);
+      if (!collision && actual && digest === op.blob.plainSha256) {
         await cacheMd(engine, path, op.blob, actual.data);
         clearAttachmentEntry(path);
         clearSuperseded(path, digest);
@@ -1435,7 +1594,6 @@ export async function applyCommit(
       const incoming = prefetched.get(op) ?? (await load(op.blob, path));
       finishDownloadProgress(op.blob, path);
       checkAbort(signal);
-      const collision = !prior && state.findOtherByFoldPath(path);
       if (collision) {
         const decision = caseCollision(
           {
@@ -1598,6 +1756,9 @@ export async function applyCommit(
     removeConflicts: [...removeConflicts],
     dirtyPaths: [...dirtyPaths],
     ...(skippedDirty ? { scopeSkipped: Object.fromEntries(skipped) } : {}),
+    ...(caseAliasesDirty
+      ? { caseAliases: Object.fromEntries(caseAliases) }
+      : {}),
     ...(attachmentDirty ? { attachmentState } : {}),
   };
 }

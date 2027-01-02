@@ -502,9 +502,10 @@ async function loadAuthenticatedTree(
 async function pullAndVerifyBaseline(
   engine: SyncEngine,
   signal?: AbortSignal,
-  verifyPaths?: string[]
+  verifyPaths?: string[],
+  recoveryPermit?: symbol
 ) {
-  await engine.pull(signal);
+  await engine.pull(signal, recoveryPermit ? { recoveryPermit } : undefined);
   const ctx = {
     remote: engine.remote,
     state: engine.state,
@@ -636,7 +637,8 @@ async function ensurePublished(
   path: string,
   bytes: Bytes,
   sha: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  recoveryPermit?: symbol
 ) {
   if (res.mainDeleted) {
     if (!engine.state.files.has(path)) return;
@@ -647,7 +649,7 @@ async function ensurePublished(
         engine,
         "冲突解决提交序号已被其他变更占用，已保留冲突，请重新确认解决方式"
       );
-    await engine.pushDeleteResolution(path, signal);
+    await engine.pushDeleteResolution(path, signal, recoveryPermit);
     if (!(await commitMatches(engine, seq, path, sha, signal, "delete")))
       await failResolution(
         engine,
@@ -662,7 +664,7 @@ async function ensurePublished(
       engine,
       "冲突解决提交序号已被其他变更占用，已保留冲突，请重新确认解决方式"
     );
-  await engine.pushResolution(path, bytes, res.now, signal);
+  await engine.pushResolution(path, bytes, res.now, signal, recoveryPermit);
   if (!(await commitMatches(engine, seq, path, sha, signal)))
     await failResolution(
       engine,
@@ -673,10 +675,10 @@ async function resumeResolution(
   engine: SyncEngine,
   initial: PendingResolution,
   signal?: AbortSignal,
-  opts?: { baselineVerified?: boolean }
+  opts?: { baselineVerified?: boolean; recoveryPermit?: symbol }
 ): Promise<{ path: string; copyPath?: string }> {
   engine.assertWritable();
-  await engine.guardWrite?.(signal);
+  await engine.guardWrite?.(signal, opts?.recoveryPermit);
   await engine.precheckHeadRollbacks(signal);
   const { state } = engine;
   // 14-3 恢复前先校验持久化授权类型互斥，拒绝字段自相矛盾的记录
@@ -699,7 +701,7 @@ async function resumeResolution(
   };
   await verifyAuthority();
   if ((await state.outbox()).length) {
-    await engine.recover(signal, true);
+    await engine.recover(signal, true, opts?.recoveryPermit);
     if ((await state.outbox()).length)
       throw new Error("裁决提交仍在等待准入，已保留授权和待发记录，请稍后重试");
   }
@@ -711,7 +713,12 @@ async function resumeResolution(
       session: engine.session,
     };
     if (await isAdmissionActive(ctx, signal))
-      await pullAndVerifyBaseline(engine, signal, [initial.path]);
+      await pullAndVerifyBaseline(
+        engine,
+        signal,
+        [initial.path],
+        opts?.recoveryPermit
+      );
   }
   const entry = state.conflicts.get(initial.entryId);
   if (
@@ -882,7 +889,8 @@ async function resumeResolution(
             path,
             res.nextBytes,
             res.mainSha256,
-            signal
+            signal,
+            opts?.recoveryPermit
           );
           const got = await readOwnCommit(res.mainSeq as number);
           if (!got || !planMatches(got.commit))
@@ -907,7 +915,8 @@ async function resumeResolution(
     await pullAndVerifyBaseline(
       engine,
       signal,
-      res.retainedPath ? [path] : undefined
+      res.retainedPath ? [path] : undefined,
+      opts?.recoveryPermit
     );
     const diskSha = async () => {
       const live = (await engine.disk.read?.(path)) ?? null;
@@ -1029,7 +1038,13 @@ async function resumeResolution(
             engine,
             "并发冲突裁决内容校验失败，已保留冲突，请稍后重试"
           );
-        await engine.pushResolution(path, bytes, canonical.mtimeMs, signal);
+        await engine.pushResolution(
+          path,
+          bytes,
+          canonical.mtimeMs,
+          signal,
+          opts?.recoveryPermit
+        );
         const got = await readOwnCommit(rc.seq as number);
         if (!got || !planMatches(got.commit))
           return await failResolution(
@@ -1044,7 +1059,8 @@ async function resumeResolution(
       await pullAndVerifyBaseline(
         engine,
         signal,
-        res.retainedPath ? [path] : undefined
+        res.retainedPath ? [path] : undefined,
+        opts?.recoveryPermit
       );
       const after = await loadAuthenticatedTree(engine, signal);
       if (after) {
@@ -1297,7 +1313,8 @@ async function resumeResolution(
         res.copyPath,
         res.copyBytes,
         copySha,
-        signal
+        signal,
+        opts?.recoveryPermit
       );
       await persist({ phase: "copy-pushed" });
     } else if (
@@ -1368,7 +1385,8 @@ async function resumeResolution(
     res.path,
     res.nextBytes,
     res.mainSha256,
-    signal
+    signal,
+    opts?.recoveryPermit
   );
   // 9-15 显式人工裁决成功后才原子移除对应冲突记录；不清理未确认的归档/held 记录
   const removeIds = entry
@@ -1473,12 +1491,18 @@ async function resolveLatestRemote(
 }
 export async function resumePendingResolution(
   engine: SyncEngine,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  recoveryPermit?: symbol
 ) {
   engine.assertWritable();
   const pending = await engine.state.getResolution();
   if (!pending) return;
-  await resumeResolution(engine, pending, signal);
+  await resumeResolution(
+    engine,
+    pending,
+    signal,
+    recoveryPermit ? { recoveryPermit } : undefined
+  );
 }
 export async function resolveConflict(
   engine: SyncEngine,

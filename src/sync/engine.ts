@@ -86,6 +86,7 @@ import { sameLogicalRow } from "./logical-reduce";
 import { ensureOssHeadLogMigrated } from "./oss-migration";
 import { type Change, publish, publishMany, resume } from "./outbox";
 import {
+  blobId,
   blobKey,
   commitKey,
   commits,
@@ -126,10 +127,17 @@ export class RemoteHeadRollback extends Error {
     this.name = "RemoteHeadRollback";
   }
 }
+export class PendingBaseMismatchError extends Error {
+  constructor(path: string) {
+    super(`待发结构变更目标基线已变化，已撤销自动提交并转入保全确认：${path}`);
+    this.name = "PendingBaseMismatchError";
+  }
+}
 export class SyncEngine {
   bulkGuard?: BulkGuard;
   writeBlockedReason?: string;
-  guardWrite?: (signal?: AbortSignal) => Promise<void>;
+  guardWrite?: (signal?: AbortSignal, recoveryPermit?: symbol) => Promise<void>;
+  guardPull?: (signal?: AbortSignal, recoveryPermit?: symbol) => Promise<void>;
   private busy = false;
   private checkedEmptyHeads = false;
   private lastHeadKeys?: Set<string>;
@@ -227,7 +235,8 @@ export class SyncEngine {
     path: string,
     data: Bytes,
     mtimeMs: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    recoveryPermit?: symbol
   ) {
     return this.exclusive(async () => {
       this.assertWritable();
@@ -235,7 +244,7 @@ export class SyncEngine {
         remote: this.remote,
         ...(signal ? { signal } : {}),
       });
-      await this.guardWrite?.(signal);
+      await this.guardWrite?.(signal, recoveryPermit);
       return publish(
         this,
         { path: normalizeSyncPath(path).path, data, mtimeMs },
@@ -245,14 +254,18 @@ export class SyncEngine {
     });
   }
   // 9-17 仅显式人工裁决的删除意图可解除 held 并向远端提交删除
-  pushDeleteResolution(path: string, signal?: AbortSignal) {
+  pushDeleteResolution(
+    path: string,
+    signal?: AbortSignal,
+    recoveryPermit?: symbol
+  ) {
     return this.exclusive(async () => {
       this.assertWritable();
       await assertEpochReadyForSession(this.state, this.session, {
         remote: this.remote,
         ...(signal ? { signal } : {}),
       });
-      await this.guardWrite?.(signal);
+      await this.guardWrite?.(signal, recoveryPermit);
       return publish(
         this,
         { kind: "delete", path: normalizeSyncPath(path).path },
@@ -261,7 +274,11 @@ export class SyncEngine {
       );
     });
   }
-  change(op: Exclude<Op, { kind: "put" }>, signal?: AbortSignal) {
+  change(
+    op: Exclude<Op, { kind: "put" }>,
+    signal?: AbortSignal,
+    expectedBaseBlob?: BlobRef
+  ) {
     return this.exclusive(async () => {
       this.assertWritable();
       await assertEpochReadyForSession(this.state, this.session, {
@@ -270,6 +287,17 @@ export class SyncEngine {
       });
       await this.guardWrite?.(signal);
       await this.requireNoResolution();
+      if (expectedBaseBlob) {
+        const targetPath = op.kind === "rename" ? op.from : op.path;
+        const cur = this.state.files.get(targetPath);
+        if (
+          !cur ||
+          cur.blob.plainSha256 !== expectedBaseBlob.plainSha256 ||
+          blobId(cur.blob) !== blobId(expectedBaseBlob)
+        ) {
+          throw new PendingBaseMismatchError(targetPath);
+        }
+      }
       return publish(this, op, signal);
     });
   }
@@ -291,14 +319,18 @@ export class SyncEngine {
       return publishMany(this, approved, signal, false, onFileDone, onProgress);
     });
   }
-  recover(signal?: AbortSignal, resolutionRecovery = false) {
+  recover(
+    signal?: AbortSignal,
+    resolutionRecovery = false,
+    recoveryPermit?: symbol
+  ) {
     return this.exclusive(async () => {
       this.assertWritable();
       await assertEpochReadyForSession(this.state, this.session, {
         remote: this.remote,
         ...(signal ? { signal } : {}),
       });
-      await this.guardWrite?.(signal);
+      await this.guardWrite?.(signal, recoveryPermit);
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.ensureOssMigrated(signal);
       const precheckedHeads = await this.precheckHeadRollbacks(signal);
@@ -436,6 +468,10 @@ export class SyncEngine {
       const skipped: ScopeSkipped = {
         ...(await state.getScopeSkipped()),
       };
+      const caseAliases = await state.getCaseAliases();
+      const aliasLocals = new Set(
+        Object.values(caseAliases).map((entry) => entry.localPath)
+      );
       const attachmentState = cloneAttachmentState(
         await state.getAttachmentState()
       );
@@ -526,7 +562,7 @@ export class SyncEngine {
       };
       for (const [path, entry] of Object.entries(skipped)) {
         checkAbort(signal);
-        if (entry.kind === "case-collision") continue;
+        if (path in caseAliases || aliasLocals.has(path)) continue;
         const row = state.files.get(path);
         const attachment = attachmentState.entries[path];
         const reason =
@@ -734,11 +770,13 @@ export class SyncEngine {
     permit?: {
       allowFreshInitMarker?: boolean;
       readOnlyRootLoad?: boolean;
+      recoveryPermit?: symbol;
     },
     onProgress?: (progress: SyncProgress) => void
   ): Promise<PullReport> {
     return this.exclusive(async () => {
       if (!permit?.readOnlyRootLoad) {
+        await this.guardPull?.(signal, permit?.recoveryPermit);
         await assertNoEpochJoinInProgress(this.state);
         await assertEpochReadyForSession(this.state, this.session, {
           ...(permit?.allowFreshInitMarker
@@ -1029,6 +1067,9 @@ export class SyncEngine {
             ...(applied.scopeSkipped
               ? { scopeSkipped: applied.scopeSkipped }
               : {}),
+            ...(applied.caseAliases
+              ? { caseAliases: applied.caseAliases }
+              : {}),
             ...(applied.attachmentState
               ? { attachmentState: applied.attachmentState }
               : {}),
@@ -1289,6 +1330,7 @@ export class SyncEngine {
           ? { conflictInlineBytes: applied.conflictInlineBytes }
           : {}),
         ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
+        ...(applied.caseAliases ? { caseAliases: applied.caseAliases } : {}),
         ...(applied.attachmentState
           ? { attachmentState: applied.attachmentState }
           : {}),

@@ -96,15 +96,15 @@ export type OssUnknownVersioningAck = {
 export type LastSyncRecord = { atMs: number; pushed: number; pulled: number };
 export type ScopeSkippedEntry = {
   materializedSha256: string | null;
-  kind?:
-    | "put"
-    | "delete"
-    | "rename-source"
-    | "rename-target"
-    | "case-collision";
+  kind?: "put" | "delete" | "rename-source" | "rename-target";
   target?: string;
 };
 export type ScopeSkipped = Record<string, ScopeSkippedEntry>;
+export type CaseAliasEntry = {
+  localPath: string;
+  materializedSha256: string | null;
+};
+export type CaseAliases = Record<string, CaseAliasEntry>;
 export type ConflictSidecarTakeoverProof = {
   oldKey: string;
   plainSha256: string;
@@ -566,6 +566,7 @@ type Batch = {
   bulkRestore?: string[] | null;
   resolution?: PendingResolution | null;
   scopeSkipped?: ScopeSkipped;
+  caseAliases?: CaseAliases;
   attachmentState?: AttachmentState;
   metaPut?: Record<string, unknown>;
   metaDelete?: string[];
@@ -1641,6 +1642,37 @@ export class StateStore {
   }
   async getScopeSkipped(): Promise<ScopeSkipped> {
     return (await this.meta<ScopeSkipped>("scopeSkipped")) ?? {};
+  }
+  async getCaseAliases(): Promise<CaseAliases> {
+    const raw = (await this.meta<CaseAliases>("caseAliases")) ?? {};
+    const out: CaseAliases = { ...raw };
+    const skipped = (await this.meta<Record<string, unknown>>(
+      "scopeSkipped"
+    )) as
+      | Record<
+          string,
+          {
+            kind?: string;
+            target?: string;
+            materializedSha256?: string | null;
+          }
+        >
+      | undefined;
+    if (skipped) {
+      for (const [path, entry] of Object.entries(skipped)) {
+        if (
+          entry?.kind === "case-collision" &&
+          typeof entry.target === "string" &&
+          !(path in out)
+        ) {
+          out[path] = {
+            localPath: entry.target,
+            materializedSha256: entry.materializedSha256 ?? null,
+          };
+        }
+      }
+    }
+    return out;
   }
   getAttachmentStateSync(): AttachmentState {
     return cloneAttachmentState(this.attachmentStateCache);
@@ -2885,15 +2917,12 @@ export class StateStore {
         const legacyRow = legacySourcePath
           ? this.rows.get(legacySourcePath)
           : undefined;
-        // 14-13 旧配置目录 pending 映射必须核验原 baseBlob/来源版本身份：
-        // 仅当原 baseBlob 摘要与规范路径当前基线完全一致（且不存在版本冲突与目标碰撞）时才允许保留；
-        // 否则撤销自动待办，若规范基线存在不同版本则转入 held 保全记录交由人工确认。
-        const expectedBaseSha =
-          row.op.baseBlob?.plainSha256 ?? legacyRow?.blob.plainSha256;
+        // 14-13 旧配置目录 pending 映射必须严格核验原 op.baseBlob 身份：
+        // 缺少 baseBlob 时严禁借 legacyRow 兜底，必须撤销自动待办并保留 held 记录交由人工确认；
+        // 仅当原 baseBlob 摘要与规范路径当前基线完全一致（且无版本冲突与目标碰撞）时才允许保留。
+        const expectedBaseSha = row.op.baseBlob?.plainSha256;
         const legacyConsistent =
-          !legacyRow ||
-          !row.op.baseBlob ||
-          legacyRow.blob.plainSha256 === row.op.baseBlob.plainSha256;
+          !legacyRow || legacyRow.blob.plainSha256 === expectedBaseSha;
         const baseMatchesCanonical =
           !!expectedBaseSha &&
           legacyConsistent &&
@@ -2910,7 +2939,7 @@ export class StateStore {
             ...row,
             op: {
               ...op,
-              baseBlob: row.op.baseBlob ?? canonicalRow!.blob,
+              baseBlob: canonicalRow!.blob,
             } as Op,
           });
         } else {
@@ -2994,6 +3023,17 @@ export class StateStore {
       } else nextSkipped[path] = entry;
     }
     if (skippedChanged) migrated++;
+    const aliases = await this.getCaseAliases();
+    const nextAliases: CaseAliases = {};
+    let aliasesChanged = false;
+    for (const [path, entry] of Object.entries(aliases)) {
+      const mapped = mapPath(path);
+      const localPath = mapPath(entry.localPath);
+      nextAliases[mapped] = { ...entry, localPath };
+      if (mapped !== path || localPath !== entry.localPath)
+        aliasesChanged = true;
+    }
+    if (aliasesChanged) migrated++;
     const attachmentRaw = await this.getAttachmentState();
     const attachmentState = {
       ...attachmentRaw,
@@ -3021,6 +3061,7 @@ export class StateStore {
       ...(removePending.length ? { removePending } : {}),
       ...(conflictChanged ? { conflicts } : {}),
       ...(skippedChanged ? { scopeSkipped: nextSkipped } : {}),
+      ...(aliasesChanged ? { caseAliases: nextAliases } : {}),
       ...(attachmentChanged ? { attachmentState } : {}),
       metaPut: {
         ...(retainedChanged ? { [RETAINED_META_KEY]: nextRetained } : {}),
@@ -3289,6 +3330,7 @@ export class StateStore {
         if (Object.keys(args.scopeSkipped).length)
           m.put(args.scopeSkipped, "scopeSkipped");
         else m.delete("scopeSkipped");
+        m.delete("caseAliases");
         m.delete("bulkRestore");
         m.delete("salvage");
         m.delete("resolution");
@@ -3463,6 +3505,11 @@ export class StateStore {
         if (Object.keys(batch.scopeSkipped).length)
           m.put(batch.scopeSkipped, "scopeSkipped");
         else m.delete("scopeSkipped");
+      }
+      if (batch.caseAliases !== undefined) {
+        if (Object.keys(batch.caseAliases).length)
+          m.put(batch.caseAliases, "caseAliases");
+        else m.delete("caseAliases");
       }
       if (batch.attachmentState !== undefined) {
         const normalized = normalizeAttachmentState(batch.attachmentState);
