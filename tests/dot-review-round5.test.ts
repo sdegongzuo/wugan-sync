@@ -1,4 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
@@ -269,7 +279,7 @@ describe("dot 第 5 轮复审：同步层反例回归", () => {
       expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(expectSha);
       expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(expectText);
     },
-    240_000
+    30_000
   );
 
   it("P0-1b clean-align 已 done 后用户改回旧内容跨 E3 接续不得静默覆盖", async () => {
@@ -363,7 +373,7 @@ describe("dot 第 5 轮复审：同步层反例回归", () => {
     expect(decode(await readDiskBytes(v.disk, "doc1.md"))).toBe("doc1-A");
     expect(v.st.files.get("doc2.md")?.blob.plainSha256).toBe(await sha256(y2));
     expect(decode(await readDiskBytes(v.disk, "doc2.md"))).toBe("doc2-Y");
-  }, 240_000);
+  }, 30_000);
 
   it("P1-2 旧纪元只读取证得到只读 priorSession、不回退 pin/不安装旧密钥，错误凭据拒绝", async () => {
     const pwE1 = "pw-r5-p12-e1";
@@ -428,5 +438,5 @@ describe("dot 第 5 轮复审：同步层反例回归", () => {
         targetSession: uE2.session,
       })
     ).rejects.toThrow();
-  }, 180_000);
+  }, 30_000);
 });

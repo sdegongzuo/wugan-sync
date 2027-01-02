@@ -1,5 +1,15 @@
 import { parse } from "valibot";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import { KeyWrapV2Entry } from "../src/core/schema-v2";
 import { type Bytes, decode, random, sha256, utf8 } from "../src/crypto/bytes";
 import { generateSecretKey } from "../src/crypto/secret-key";
@@ -387,7 +397,7 @@ describe("EpochCutover state machine", () => {
       ) + 1;
     expect(nextInitiatorSeq).toBe(2);
     stB.close();
-  }, 180_000);
+  }, 30_000);
 
   it("FROZEN 可显式 open 放弃并清除加密盒、恢复普通改密；COMMITTING 禁止放弃", async () => {
     const newPw = "pw-abandon-E2";
@@ -460,7 +470,7 @@ describe("EpochCutover state machine", () => {
     ).rejects.toBeInstanceOf(EpochFrozenError);
     expect(await hasEpochCutoverBox(v3.st)).toBe(true);
     await expect(v3.st.assertResettable()).rejects.toThrow(/不可逆提交阶段/);
-  }, 120_000);
+  }, 30_000);
 
   it("AbortSignal 中断/lock 不清加密草稿与 pin，重启恢复后完成激活", async () => {
     const v = await setupVault();
@@ -536,7 +546,7 @@ describe("EpochCutover state machine", () => {
     });
     expect(out.session.epoch).toBe(2);
     expect(out.session.rootRecordSha256).toBe(rb.finalCard.rootRecordSha256);
-  }, 120_000);
+  }, 30_000);
 
   it("异机 recoverCommittingEpoch：无旧会话免旧钥精确续传候选原字节完成激活", async () => {
     const v = await setupVault();
@@ -597,7 +607,7 @@ describe("EpochCutover state machine", () => {
     ).rejects.toThrow();
     stB.close();
     stB2.close();
-  }, 120_000);
+  }, 30_000);
 
   it("异机续传前发现目标命名空间分片丢失：拒绝退役旧纪元且 key-wrap 零追加", async () => {
     const v = await setupVault();
@@ -637,7 +647,7 @@ describe("EpochCutover state machine", () => {
     const wrapAfter = await v.remote.get(keyWrapV2LogPath);
     expect(wrapAfter?.size).toBe(wrapBefore?.size);
     stB.close();
-  }, 120_000);
+  }, 30_000);
 
   it("position 被在途 rewrap 抢占：无旧会话拒绝；带旧会话重包 revision+1 新候选后激活成功", async () => {
     const v = await setupVault("pw-old-preempt");
@@ -748,7 +758,7 @@ describe("EpochCutover state machine", () => {
     expect(rotLines).toHaveLength(1);
     stB1.close();
     stB2.close();
-  }, 120_000);
+  }, 30_000);
   it("E2→E3 连续撤销：以 E2 认证根快照为基线叠加 admitted 增量，保留从未再修改的根继承文件", async () => {
     const v = await setupVault("pw-gen1");
     await v.engine.push(
@@ -874,5 +884,5 @@ describe("EpochCutover state machine", () => {
     expect((await st3.getV2VaultPin())?.epoch).toBe(3);
     st3.close();
     st2.close();
-  }, 180_000);
+  }, 30_000);
 });

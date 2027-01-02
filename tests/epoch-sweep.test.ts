@@ -1,4 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import type { Op } from "../src/core/schema";
 import type { Bytes } from "../src/crypto/bytes";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
@@ -400,7 +410,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     expect(txt(e2disk, "docs/f1.md")).toBe("body-1");
     dev2.st.close();
     dev2.st.close();
-  }, 120_000);
+  }, 30_000);
 
   it("epoch k>=2 清扫保留 root.json 与 admission.ndjson，拒绝清扫未退役纪元与错误 epochId", async () => {
     const v = await createE1Vault("pw-e1-sw2");
@@ -481,7 +491,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       [`wugan/e/${e2id}/admission.ndjson`, `wugan/e/${e2id}/root.json`].sort()
     );
     await expect(dev3.eng.pull()).resolves.toBeTruthy();
-  }, 120_000);
+  }, 30_000);
 
   it("PreSweepRecheck 在计划生成、恢复执行与批次间三个删除前时点严格拦截非 disabled 版控", async () => {
     const v = await createE1Vault("pw-e1-sw3");
@@ -589,7 +599,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     });
     expect(resumed.status).toBe("completed");
     expect(await listKeys(v.remote, "wugan/blobs/")).toEqual([]);
-  }, 120_000);
+  }, 30_000);
 
   it("T_now 新纪元 blob 缺失或 join 未完成时拒绝计划；中断恢复、新增残留须重新确认 planSha256", async () => {
     const v = await createE1Vault("pw-e1-sw4");
@@ -735,5 +745,5 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     });
     expect(done.status).toBe("completed");
     expect(await v.remote.head(extraKey)).toBeNull();
-  }, 120_000);
+  }, 30_000);
 });

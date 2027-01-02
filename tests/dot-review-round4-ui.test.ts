@@ -1,4 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
 
 const h = vi.hoisted(() => ({
   controls: [] as Array<Record<string, unknown>>,
@@ -267,7 +276,7 @@ function buttonControl(labelPart: string) {
   return c as { click: () => void; disabled: boolean };
 }
 
-async function waitIdle(modal: unknown, timeoutMs = 90000) {
+async function waitIdle(modal: unknown, timeoutMs = 5_000) {
   const start = Date.now();
   for (;;) {
     const m = modal as unknown as Record<string, unknown>;
@@ -484,7 +493,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(h.notices.some((n) => n.includes("会话已锁定"))).toBe(false);
     expect(c.manual).toBeUndefined();
     expect(await stA.getMeta("epochReadyForSync")).toBeTruthy();
-  }, 180_000);
+  }, 30_000);
 
   it("P1-3b 打开未运行的 join 向导后 lock 再点开始：远端写与本地改盘均为 0", async () => {
     const pwE2 = "pw-r4-ui-p13b-e2";
@@ -524,7 +533,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(diskApply).toBe(0);
     const status = String((modal as unknown as Record<string, unknown>).status);
     expect(status + JSON.stringify(h.notices)).toContain("向导已过期");
-  }, 120_000);
+  }, 30_000);
 
   it("P1-3b 打开未运行的 sweep 向导后 lock 再点执行：远端写与删除、本地改盘均为 0", async () => {
     const pwE2 = "pw-r4-ui-p13s-e2";
@@ -597,7 +606,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(diskApply).toBe(0);
     const status = String((modal as unknown as Record<string, unknown>).status);
     expect(status + JSON.stringify(h.notices)).toContain("向导已过期");
-  }, 120_000);
+  }, 30_000);
 
   it("P1-3b 打开 cutover 向导并生成草稿后 lock 再点后续冻结构建按钮：远端写与本地改盘均为 0", async () => {
     const pwE1 = "pw-r4-ui-p13c-e1";
@@ -659,7 +668,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(String(rec.statusLine) + JSON.stringify(h.notices)).toContain(
       "向导已过期"
     );
-  }, 120_000);
+  }, 30_000);
 
   it("P1-3c makeEpochRunTask 自动 restart 在 manual owner 内执行且 lock 后 ownerGuard 拒绝", async () => {
     const v = await setupE1Vault("pw-r4-ui-p13o-e1");
@@ -691,7 +700,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(typeof guard).toBe("function");
     await proto.lock.call(c);
     expect(() => guard!()).toThrow(/自动恢复同步启动/);
-  }, 120_000);
+  }, 30_000);
 
   it("P1-2 真实 openEpochJoinForSession 缺 priorSession 无法证明 admit 时挂起且零重推", async () => {
     const pwE2 = "pw-r4-ui-p12-e2";
@@ -747,7 +756,7 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(status).toContain("无法核实是否已在旧纪元 admit");
     expect(w.put + w.append + w.del).toBe(0);
     expect(await v.st.outbox()).toHaveLength(1);
-  }, 180_000);
+  }, 30_000);
 
   it.each(["present", "swept", "skip"])(
     "P1-2 重启后导入新卡并在 join 模态输入旧凭据完整恢复（%s）",
@@ -905,6 +914,6 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
         })
       ).toBe(act.skE);
     },
-    300_000
+    30_000
   );
 });

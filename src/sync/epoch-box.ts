@@ -8,6 +8,7 @@ import {
   utf8,
 } from "../crypto/bytes";
 import { base64, from64 } from "../crypto/keys";
+import { pbkdf2Sha256Bits } from "../crypto/pbkdf2";
 import type { StateStore } from "../local/state-store";
 
 export type EpochBoxPurpose = "cutover-draft" | "epoch-join";
@@ -75,24 +76,10 @@ async function deriveBoxKek(
   purpose: EpochBoxPurpose
 ): Promise<CryptoKey> {
   if (!password) throw new EpochBoxError("加密盒需要非空口令");
-  const pwBase = await crypto.subtle.importKey(
-    "raw",
-    utf8(password),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-  const pwBytes = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      {
-        name: "PBKDF2",
-        hash: "SHA-256",
-        salt: saltBox,
-        iterations: EPOCH_BOX_ITERATIONS,
-      },
-      pwBase,
-      256
-    )
+  const pwBytes = await pbkdf2Sha256Bits(
+    password,
+    saltBox,
+    EPOCH_BOX_ITERATIONS
   );
   const ikm = concat(pwBytes, secretRaw);
   try {

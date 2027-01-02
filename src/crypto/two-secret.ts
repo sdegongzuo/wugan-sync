@@ -8,6 +8,7 @@ import {
 } from "../core/schema-v2";
 import { type Bytes, concat, decode, random, sha256, utf8 } from "./bytes";
 import { deriveMasterKeys, type Keys } from "./keys";
+import { pbkdf2Sha256Bits } from "./pbkdf2";
 import { recoveryKeyId, secretKeyId } from "./secret-key";
 
 export const DEFAULT_2SKD_ITERATIONS = 600_000;
@@ -353,20 +354,7 @@ async function deriveKek(
     salt,
     utf8(`wugan-2skd-salt-v1:${vaultId}`)
   );
-  const pwKey = await crypto.subtle.importKey(
-    "raw",
-    utf8(password),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-  const kpw = new Uint8Array(
-    await crypto.subtle.deriveBits(
-      { name: "PBKDF2", salt: saltEff, iterations, hash: "SHA-256" },
-      pwKey,
-      256
-    )
-  );
+  const kpw = await pbkdf2Sha256Bits(password, saltEff, iterations);
   const kekRaw = await hkdfBytes(
     concat(kpw, secretKeyRaw),
     salt,

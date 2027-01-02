@@ -1,4 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
 
 vi.mock("../src/sync/admission", async (orig) => {
   const m = await orig<typeof import("../src/sync/admission")>();
@@ -46,7 +55,7 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
     ).state;
     expect(st.lastOffset).toBeLessThan(64 * 1024);
     expect(st.lastOffset).toBeGreaterThan(48 * 1024);
-  }, 180_000);
+  }, 60_000);
 
   it("软限临近（>= limit-16KiB）存在已冻结未 admit Outbox 时 C7 走保全例外不清零，切 E2 并 join 保全原文", async () => {
     const v = await setupE1Vault("pw-soft-pres");
@@ -186,5 +195,5 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
     const onDiskMatch =
       onDisk && decode(onDisk.data) === "VICTIM-UNADMITTED-EXACT-BYTES";
     expect(Boolean(onDiskMatch || inRetained || inConflicts)).toBe(true);
-  }, 180_000);
+  }, 60_000);
 });

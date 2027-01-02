@@ -1,4 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import type { Commit } from "../src/core/schema";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
 import { from64 } from "../src/crypto/keys";
@@ -285,7 +295,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const afterC = trackWrites(v.remote);
     await engB.push("after-ready.md", utf8("ok"), 99);
     expect(afterC.put + afterC.append).toBeGreaterThan(0);
-  }, 120_000);
+  }, 30_000);
 
   it("P0-2 E1 旧会话在 E2 激活后 push/pull 被远端有效纪元核对拒绝且 E1 无新 Head/commit 写入", async () => {
     const v = await setupE1Vault("pw-p02-old-e1");
@@ -303,7 +313,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect((await v.remote.list(headLogsRootFor(), {})).length).toBe(
       headsBefore
     );
-  }, 120_000);
+  }, 30_000);
 
   it("P1-1 baseFloors 65 个历史设备超首行 2048 字节自动外部化进不可变清单，bootstrap 一次成功且 frontier 完整", async () => {
     const v = await setupUnbootstrappedE1("pw-floors-e1");
@@ -373,7 +383,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const cs2 = computeAdmissionState(await expandAdmissionLines(v.remote, p2));
     expect(cs2.admittedSeq["floor-dev-a"]).toBe(7);
     expect(cs2.admittedSeq["floor-dev-b"]).toBe(12);
-  }, 180_000);
+  }, 30_000);
 
   it("P1-1 快照门禁区分：锁在但未收敛拒绝；bootstrap 收敛后 E1 正常生成快照", async () => {
     const v = await setupUnbootstrappedE1("pw-snap-lock");
@@ -508,7 +518,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(jr.status).toBe("completed");
     expect(v.st.files.get("doc.md")).toBeUndefined();
     expect(v.disk.files.get("doc.md")).toBeUndefined();
-  }, 180_000);
+  }, 30_000);
 
   it("P1-3b 已 admit delete 未本地落账，E2 重建同名文件后 join 不误删 R 新文件", async () => {
     const v = await setupE1Vault("pw-p13b-e1");
@@ -557,7 +567,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(jr.status).toBe("completed");
     expect(v.st.files.get("keep.md")).toBeTruthy();
     expect(decode(v.disk.files.get("keep.md")!.data)).toBe("R-recreated-body");
-  }, 180_000);
+  }, 30_000);
 
   it("P1-4 maximal tips：A/B 并发被 M 覆盖后不阻断，未覆盖仍抛冲突；E2 已解决并发→E3 建根成功", async () => {
     const mkCommit = (
@@ -651,7 +661,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
       secretKeyEncoded: prep3.secretKeyEncoded,
     });
     expect(root3.rootFingerprint.length).toBeGreaterThan(0);
-  }, 180_000);
+  }, 30_000);
 
   it("P1-4 R 同路径 3 个并发版本 A/B/C：held conflicts 中包含每个版本真实字节（含 B）", async () => {
     const v = await setupE1Vault("pw-p14-3-e1");
@@ -712,7 +722,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(texts.has("TRI-PLAIN-A")).toBe(true);
     expect(texts.has("TRI-PLAIN-B")).toBe(true);
     expect(texts.has("TRI-PLAIN-C")).toBe(true);
-  }, 180_000);
+  }, 30_000);
 
   it("P1-4 rename/delete 结构冲突保全：E1 本地编辑与 R rename 不丢本地编辑字节", async () => {
     const v = await setupE1Vault("pw-str-e1");
@@ -762,7 +772,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
             decode(from64(c.other.inlineBase64)) === "LOCAL-STRUCT-EDIT")
       );
     expect(foundOnDisk || foundInConflicts).toBe(true);
-  }, 180_000);
+  }, 30_000);
 
   it("P1-6a E2 fresh marker 残留跨 E3 激活后 join 完成原子清旧 marker 并可普通 pull", async () => {
     const v = await setupE1Vault("pw-p16-e1");
@@ -824,7 +834,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(jr.status).toBe("completed");
     expect(await getEpochFreshInitMarker(stF)).toBeNull();
     await expect(engE3.pull()).resolves.toBeTruthy();
-  }, 180_000);
+  }, 30_000);
 
   it("P1-6b E2 未完成 join 盒跨 E3：resume 明确拒绝，joinEpoch 归档旧盒并基于当前文件完成 E3 join", async () => {
     const v = await setupE1Vault("pw-p16b-e1");
@@ -930,7 +940,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const localKept = await dB.read("local-unsynced.md");
     expect(localKept && decode(localKept.data)).toBe("KEEP-LOCAL-UNSYNCED");
     await expect(e3Eng.pull()).resolves.toBeTruthy();
-  }, 180_000);
+  }, 30_000);
 
   it("P1-7 resetSyncIndex 保留 admissionCursors 钉扎并在远端回退到合法旧 MAC 前缀时拒绝；unbind 仍清", async () => {
     const v = await setupE1Vault("pw-p17-e1");
@@ -1103,5 +1113,5 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     ).rejects.toBeInstanceOf(EpochSweepGateError);
     expect(flippedInBatchRecheck).toBe(true);
     expect(deleteCalls).toBe(0);
-  }, 180_000);
+  }, 30_000);
 });

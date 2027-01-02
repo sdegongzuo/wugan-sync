@@ -1,4 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { readAdmission } from "../src/sync/admission-io";
@@ -338,15 +348,15 @@ describe("dot 第 4 轮复审：P0/P1 同步层真实链路", () => {
       "00000000-0000-4000-8000-000000000001",
       "deleter-first"
     );
-  }, 240_000);
+  }, 30_000);
 
   it("P0-2 断电停在 clean-align 落盘前跨 E3 join：E3 仍为 B 且无 A 新 admit，磁盘最终 B", async () => {
     await runCrossEpochCleanAlignResume("unchanged", false);
-  }, 180_000);
+  }, 30_000);
 
   it("P0-2 断电后用户真实新编辑跨 E3 join 保全新字节为 held 且不覆盖远端 B", async () => {
     await runCrossEpochCleanAlignResume("newedit", true);
-  }, 180_000);
+  }, 30_000);
 
   it("P1-2a 缺 priorSession 无法证明 admit 时挂起且不静默重推，补 priorSession 后恢复", async () => {
     const pwE2 = "pw-r4-p12a-e2";
@@ -410,7 +420,7 @@ describe("dot 第 4 轮复审：P0/P1 同步层真实链路", () => {
       )
     ).state;
     expect(adm2.lastOffset).toBe(adm0.lastOffset);
-  }, 180_000);
+  }, 30_000);
 
   it("P1-2b 远端旧 commit 对象被清扫后，本机冻结 commitBytes 仍恢复已 admit 的 P 基线", async () => {
     const pwE2 = "pw-r4-p12b-e2";
@@ -455,5 +465,5 @@ describe("dot 第 4 轮复审：P0/P1 同步层真实链路", () => {
     expect(decode((await v.disk.read("doc.md"))!.data)).toBe(
       "B-admitted-unacked"
     );
-  }, 180_000);
+  }, 30_000);
 });

@@ -1,4 +1,14 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { PULL_CURSOR, PULL_PLAN, StateStore } from "../src/local/state-store";
 import {
@@ -77,7 +87,7 @@ async function conflictsContainExactBytes(
 let e2PairSnap: Awaited<ReturnType<typeof createE2PairSnapshot>>;
 beforeAll(async () => {
   e2PairSnap = await createE2PairSnapshot(PW2);
-}, 120_000);
+}, 30_000);
 
 async function setupE2Pair() {
   return e2PairSnap.clone(`pull-takeover-y-${crypto.randomUUID()}`);

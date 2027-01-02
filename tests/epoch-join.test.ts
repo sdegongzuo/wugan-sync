@@ -1,4 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import type { ConflictEntry, Op } from "../src/core/schema";
 import type { Bytes } from "../src/crypto/bytes";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
@@ -368,7 +378,7 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     });
     expect(admAfterPush.state.admittedSeq[engA2.deviceId]).toBe(seqBefore + 1);
     B.stB.close();
-  }, 120_000);
+  }, 30_000);
 
   it("冲突与不可恢复冲突保全：inline 化旧冲突、unresolvedConflictsRaw 迁移 retainedUnrecoveredConflicts 并防覆盖", async () => {
     const v = await createE1Vault("pw-e1-conf");
@@ -478,7 +488,7 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     // 也不覆盖 keep-held.md（local-held 保护）
     expect(txt(v.disk, "keep-held.md")).toBe("held-local-version");
     B.stB.close();
-  }, 120_000);
+  }, 30_000);
 
   it("join 期间普通 pull/push/resume 与 assertResettable 全部拒绝，permit 内重放正常执行", async () => {
     const v = await createE1Vault("pw-e1-guard");
@@ -538,7 +548,7 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     expect(checkedInside).toBe(true);
     expect(txt(v.disk, "guard-local.md")).toBe("g-local-changed");
     expect(txt(v.disk, "guard-disk-clean.md")).toBe("clean-old");
-  }, 120_000);
+  }, 30_000);
 
   it("批量删除待确认时整个 join 挂起且保留 marker，用户确认 confirmDeletes 后续跑完成", async () => {
     const v = await createE1Vault("pw-e1-bulk");
@@ -590,7 +600,7 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     expect(r3.status).toBe("completed");
     expect(await v.st.getMeta(EPOCH_JOIN_MARKER_META_KEY)).toBeUndefined();
     expect(v.st.files.has("bulk/f0.md")).toBe(false);
-  }, 120_000);
+  }, 30_000);
 
   it("断电边界：commit 已落账（收据已写）但路径 stage 仍为 replay-queued 时断电，重启凭收据不重复提交", async () => {
     const v = await createE1Vault("pw-e1-crash");
@@ -683,7 +693,7 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     // 根初始 commit seq=1，加两条重放 commit seq=2,3；若重复提交 p1 会升到 4
     expect(adm.state.admittedSeq[engReopen.deviceId]).toBe(3);
     stReopen.close();
-  }, 120_000);
+  }, 30_000);
 
   it("盒与 marker 缺一、哈希不符、篡改密文一律 fail-closed，绝不猜测恢复", async () => {
     const v = await createE1Vault("pw-e1-tamper");
@@ -763,5 +773,5 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
       },
     });
     await expect(engA2.pull()).rejects.toBeInstanceOf(EpochJoinInProgressError);
-  }, 120_000);
+  }, 30_000);
 });

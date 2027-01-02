@@ -1,4 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
 
 const h = vi.hoisted(() => ({
   controls: [] as Array<Record<string, unknown>>,
@@ -276,7 +285,7 @@ function buttonControl(labelPart: string) {
   return c as { click: () => void; disabled: boolean };
 }
 
-async function waitIdle(modal: unknown, timeoutMs = 90000) {
+async function waitIdle(modal: unknown, timeoutMs = 5_000) {
   const start = Date.now();
   for (;;) {
     const m = modal as unknown as Record<string, unknown>;
@@ -474,7 +483,7 @@ describe("dot 第 8 轮复审：真实 UI/controller 恢复与归档导出", () 
     expect(await admissionCount({ remote: v.remote, state: st, session })).toBe(
       before
     );
-  }, 240_000);
+  }, 30_000);
 
   it("P1-2 真实 EpochArchiveModal：列出归档事务与纪元，旧凭据只读导出且 pin/远端不变", async () => {
     const pwE1 = "r8-ui-arch-e1";
@@ -631,5 +640,5 @@ describe("dot 第 8 轮复审：真实 UI/controller 恢复与归档导出", () 
     expect(await sha256(utf8("C"))).toBe(
       await sha256(v.disk.files.get(path)!.data)
     );
-  }, 300_000);
+  }, 30_000);
 });

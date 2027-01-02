@@ -1,5 +1,15 @@
 import type { Plugin } from "obsidian";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import type { ConflictEntry } from "../src/core/schema";
 import { sha256, utf8 } from "../src/crypto/bytes";
 import {
@@ -1402,7 +1412,7 @@ describe("本轮 P1-2 协议层末次 OSS 版控检查 unknown 授权", () => {
       expect((await readEffectiveV2(okRemote))?.keyVersion).toBe(2);
       okSt.close();
     }
-  }, 90000);
+  }, 30_000);
 
   test("协议末次 unknown 授权也不放行 enabled/suspended；无 bucketVersioning 方法时无授权拒绝", async () => {
     const remote = makeOssRemote();
@@ -1480,7 +1490,7 @@ describe("本轮 P1-2 协议层末次 OSS 版控检查 unknown 授权", () => {
       await f.controller.lock();
       f.st.close();
     }
-  }, 90000);
+  }, 30_000);
 });
 
 async function sha256Hex(data: Uint8Array<ArrayBuffer>) {
@@ -1949,7 +1959,7 @@ describe("第四轮收口：恢复秘密落盘取消保护、恢复后 unknown �
         f.st.close();
       }
     }
-  }, 90000);
+  }, 30_000);
 
   test("连续两次合法 pin CAS 冲突均不 sticky、分类为可退避重试；竞争解除后同一会话成功同步", async () => {
     const f = await setupOssController();

@@ -1,6 +1,7 @@
 import { parse } from "valibot";
 import { VaultMeta } from "../core/schema";
 import { type Bytes, concat, decode, random, randomUUID, utf8 } from "./bytes";
+import { pbkdf2Sha256AesKey } from "./pbkdf2";
 export type Keys = { contentKey: CryptoKey; metaKey: CryptoKey };
 const check = "wugan-key-check-v1";
 const defaultIterations = 600000;
@@ -10,20 +11,7 @@ export const from64 = (s: string) =>
 const aes = { name: "AES-GCM", length: 256 };
 async function kek(password: string, salt: Bytes, iterations: number) {
   if (!password) throw new Error("请输入口令");
-  const input = await crypto.subtle.importKey(
-    "raw",
-    utf8(password),
-    "PBKDF2",
-    false,
-    ["deriveKey"]
-  );
-  return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
-    input,
-    aes,
-    false,
-    ["encrypt", "decrypt"]
-  );
+  return pbkdf2Sha256AesKey(password, salt, iterations);
 }
 async function derive(master: Bytes): Promise<Keys> {
   const key = await crypto.subtle.importKey("raw", master, "HKDF", false, [

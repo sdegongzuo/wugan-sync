@@ -1,4 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
 
 const h = vi.hoisted(() => ({
   controls: [] as Array<Record<string, unknown>>,
@@ -259,7 +268,7 @@ function buttonControl(labelPart: string) {
   return c as { click: () => void; disabled: boolean };
 }
 
-async function waitIdle(modal: unknown, timeoutMs = 90000) {
+async function waitIdle(modal: unknown, timeoutMs = 5_000) {
   const start = Date.now();
   for (;;) {
     const m = modal as unknown as Record<string, unknown>;
@@ -424,7 +433,7 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
 
     for (const [p, data] of expected) v.disk.files.set(p, { data, mtimeMs: 1 });
     expect(await c7(v.engine)).toBe(true);
-  }, 120_000);
+  }, 30_000);
 
   it("P1-1 真实 EpochCutoverWizardModal：未勾 C8 拒绝启用，勾选后 runTask signal 贯穿 bootstrap 锁与草稿生成", async () => {
     const v = await setupUnbootstrappedE1("pw-ui-c8-e1");
@@ -486,7 +495,7 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     expect(lockSignals.length).toBeGreaterThan(0);
     expect(lockSignals.every((s) => s === ctrl.signal)).toBe(true);
     expect(await peekEpochCutoverIndex(v.st)).toBeTruthy();
-  }, 120_000);
+  }, 30_000);
 
   it("P1-5 Controller.lock 清缓存会话；真实 openEpochJoinForSession 的 join 在 lock 时 signal 中止且不复活启动", async () => {
     const v = await setupE1Vault("pw-ui-p15-e1");
@@ -634,5 +643,5 @@ describe("dot 第 3 轮复审：真实 modal/controller 调用链（UI 层）", 
     ).deps;
     await expect(deps.onCompleted()).rejects.toThrow(/会话已锁定/);
     expect(startCalls).toBe(0);
-  }, 120_000);
+  }, 30_000);
 });

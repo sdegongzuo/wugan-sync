@@ -1,4 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
 
 vi.mock("../src/sync/admission", async (orig) => {
   const m = await orig<typeof import("../src/sync/admission")>();
@@ -263,7 +272,7 @@ function buttonControl(labelPart: string) {
   return c as { click: () => void; disabled: boolean };
 }
 
-async function waitIdle(modal: unknown, timeoutMs = 90000) {
+async function waitIdle(modal: unknown, timeoutMs = 15_000) {
   const start = Date.now();
   for (;;) {
     const m = modal as unknown as Record<string, unknown>;
@@ -428,7 +437,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     ).rejects.toThrow(/请先执行普通同步/);
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
     expect(await v.st.outbox()).toHaveLength(0);
-  }, 180_000);
+  }, 60_000);
 
   it("真实 EpochCutoverWizardModal 显式保全切钥：Outbox=0、磁盘 B、切钥成功并可恢复 B", async () => {
     const pwE2 = "pw-r4-sl-ui-e2";
@@ -549,7 +558,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(B));
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
     expect(await v.st.outbox()).toHaveLength(0);
-  }, 240_000);
+  }, 60_000);
 
   it("P0-2 容量保全放弃后原子失效：普通同步确认 B、再次严格切钥后远端删除不复活且陈旧记录不消费", async () => {
     const pwE1 = "pw-r5-p02-e1";
@@ -667,7 +676,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     expect(v.st.files.get("doc.md")).toBeUndefined();
     expect(v.disk.files.has("doc.md")).toBe(false);
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
-  }, 240_000);
+  }, 60_000);
 
   it.each(["original", "edited", "restart"])(
     "真实 UI 保全切钥、删除确认与零字节 %s",
@@ -902,6 +911,6 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
       expect(await v.st.outbox()).toHaveLength(0);
     },
-    300_000
+    60_000
   );
 });
