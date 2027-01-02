@@ -6,7 +6,7 @@ import { cloneAttachmentState } from "../core/attachments";
 import type { SyncProgress } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import { type Bytes, sha256 } from "../crypto/bytes";
-import { PULL_PLAN } from "../local/state-store";
+import { PULL_PLAN, type ScopeSkipped } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { settleBulkRestore } from "./bulk-guard";
 import { resumePendingResolution } from "./conflicts";
@@ -93,18 +93,37 @@ export class Cycle {
   private async flushPending(
     signal: AbortSignal,
     skipped: Set<string>,
+    skippedMap: ScopeSkipped,
     held: Set<string>,
-    protectedLocal: Set<string>
+    protectedLocal: Set<string>,
+    dirty: Set<string>
   ) {
     const { e } = this;
+    const clearCaseAlias = async (from: string, removePendingId: string) => {
+      const current = await e.state.getScopeSkipped();
+      const had = current[from]?.kind === "case-collision";
+      const nextSkipped = had ? { ...current } : undefined;
+      if (nextSkipped) delete nextSkipped[from];
+      await e.state.commit({
+        removePending: [removePendingId],
+        ...(nextSkipped ? { scopeSkipped: nextSkipped } : {}),
+      });
+      if (had || skippedMap[from]?.kind === "case-collision") {
+        delete skippedMap[from];
+        skipped.delete(from);
+      }
+    };
     for (const row of await e.state.pending()) {
       checkAbort(signal);
       const op = row.op;
       if (op.kind === "rename") {
+        const isCaseAlias =
+          skippedMap[op.from]?.kind === "case-collision" &&
+          skippedMap[op.from]?.target === op.to;
         if (
           held.has(op.from) ||
           held.has(op.to) ||
-          skipped.has(op.from) ||
+          (!isCaseAlias && skipped.has(op.from)) ||
           skipped.has(op.to)
         )
           continue;
@@ -116,10 +135,13 @@ export class Cycle {
           (await this.outOfScope(op.from)) ||
           (await this.outOfScope(op.to, prior.blob.plainSize))
         ) {
-          await e.state.commit({ removePending: [row.opId] });
+          await clearCaseAlias(op.from, row.opId);
           continue;
         }
         await e.change({ kind: "rename", from: op.from, to: op.to }, signal);
+        await clearCaseAlias(op.from, row.opId);
+        if (isCaseAlias) dirty.add(op.to);
+        continue;
       } else if (op.kind === "delete") {
         if (held.has(op.path) || skipped.has(op.path)) continue;
         if (
@@ -250,7 +272,8 @@ export class Cycle {
     }
     if (Object.keys(await e.state.getScopeSkipped()).length)
       await e.reconcileScope(signal);
-    const skipped = new Set(Object.keys(await e.state.getScopeSkipped()));
+    const skippedMap = { ...(await e.state.getScopeSkipped()) };
+    const skipped = new Set(Object.keys(skippedMap));
     const attachmentState = cloneAttachmentState(
       await e.state.getAttachmentState()
     );
@@ -305,7 +328,18 @@ export class Cycle {
     for (const p of report.merged) dirty.add(p);
     let sweepRemaining = 0;
     try {
-      await this.flushPending(signal, skipped, held, protectedLocal);
+      await this.flushPending(
+        signal,
+        skipped,
+        skippedMap,
+        held,
+        protectedLocal,
+        dirty
+      );
+      for (const entry of Object.values(skippedMap)) {
+        if (entry.kind === "case-collision" && entry.target)
+          held.add(entry.target);
+      }
       const force = new Set(dirty);
       if (this.initial) {
         const listed = new Map(

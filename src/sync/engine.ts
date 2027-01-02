@@ -526,6 +526,7 @@ export class SyncEngine {
       };
       for (const [path, entry] of Object.entries(skipped)) {
         checkAbort(signal);
+        if (entry.kind === "case-collision") continue;
         const row = state.files.get(path);
         const attachment = attachmentState.entries[path];
         const reason =

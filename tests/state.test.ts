@@ -752,7 +752,11 @@ test("migrateConfigPaths removes legacy rows without forging unconfirmed canonic
       },
       {
         opId: "p1b",
-        op: { kind: "delete", path: ".custom/hotkeys.json" },
+        op: {
+          kind: "delete",
+          path: ".custom/hotkeys.json",
+          baseBlob: file.blob,
+        },
         retries: 0,
         createdAtMs: 1,
       },
@@ -818,13 +822,17 @@ test("migrateConfigPaths removes legacy rows without forging unconfirmed canonic
   expect(await state.readRetainedBytes(retainedAfter[0], "inline")).toEqual(
     retainedBytes
   );
-  // 仅当远端已确认存在规范基线（.obsidian/hotkeys.json）时保留映射后的 delete pending；
+  // 仅当远端已确认存在规范基线（.obsidian/hotkeys.json）且 baseBlob 一致时保留映射后的 delete pending；
   // 未确认的 .custom/appearance.json delete 不得盲目变成对 .obsidian/appearance.json 的删除
   const pending = (await state.pending()).sort((a, b) =>
     a.opId.localeCompare(b.opId)
   );
   expect(pending.map((row) => row.op)).toEqual([
-    { kind: "delete", path: ".obsidian/hotkeys.json" },
+    {
+      kind: "delete",
+      path: ".obsidian/hotkeys.json",
+      baseBlob: file.blob,
+    },
     { kind: "delete", path: ".notes/keep.md" },
   ]);
   const dirty = await state.getDirtyPaths();
@@ -857,4 +865,76 @@ test("migrateConfigPaths removes legacy rows without forging unconfirmed canonic
     )
   ).toEqual(retainedBytes);
   reopened.close();
+});
+
+test("R2 P1-1: migrateConfigPaths rejects legacy pending rename/delete whose baseBlob mismatches canonical version and retains held intent", async () => {
+  const appId = `config-pending-mismatch-${crypto.randomUUID()}`;
+  const state = await StateStore.open(appId);
+  const hashA = "a".repeat(64);
+  const hashB = "b".repeat(64);
+  const blobA = {
+    kind: "single" as const,
+    blobId: hashA,
+    plainSha256: hashA,
+    plainSize: 10,
+    cipherSize: 44,
+  };
+  const blobB = {
+    kind: "single" as const,
+    blobId: hashB,
+    plainSha256: hashB,
+    plainSize: 12,
+    cipherSize: 46,
+  };
+  await state.commit({
+    files: [
+      { ...file, path: ".custom/app.json", blob: blobA },
+      { ...file, path: ".obsidian/app.json", blob: blobB },
+      { ...file, path: ".obsidian/hotkeys.json", blob: blobB },
+    ],
+    pending: [
+      {
+        opId: "rename-mismatch",
+        op: {
+          kind: "rename",
+          from: ".custom/app.json",
+          to: ".custom/app-backup.json",
+          baseBlob: blobA,
+        },
+        retries: 0,
+        createdAtMs: 1,
+      },
+      {
+        opId: "delete-no-base",
+        op: {
+          kind: "delete",
+          path: ".custom/hotkeys.json",
+        },
+        retries: 0,
+        createdAtMs: 2,
+      },
+    ],
+  });
+
+  await state.migrateConfigPaths(".custom", "desktop");
+  // 旧版本 A 的 rename 与无 baseBlob 的 delete 均不得被自动授权施加到规范路径版本 B
+  expect(await state.pending()).toEqual([]);
+  expect(state.files.get(".obsidian/app.json")?.blob.plainSha256).toBe(hashB);
+  expect(state.files.get(".obsidian/hotkeys.json")?.blob.plainSha256).toBe(
+    hashB
+  );
+  const retained = state.getRetainedUnrecovered();
+  expect(retained).toHaveLength(2);
+  expect(
+    retained.every((r) => r.sourceKind === "legacy-config-pending-mismatch")
+  ).toBe(true);
+  expect(retained.map((r) => r.path).sort()).toEqual([
+    ".obsidian/app.json",
+    ".obsidian/hotkeys.json",
+  ]);
+  const dirty = await state.getDirtyPaths();
+  expect(dirty).toContain(".obsidian/app.json");
+  expect(dirty).toContain(".obsidian/app-backup.json");
+  expect(dirty).toContain(".obsidian/hotkeys.json");
+  state.close();
 });

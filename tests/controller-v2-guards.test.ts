@@ -11,7 +11,7 @@ afterAll(() => {
 });
 
 import type { ConflictEntry } from "../src/core/schema";
-import { sha256, utf8 } from "../src/crypto/bytes";
+import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
 import {
   StateStore,
   V2PinConcurrentUpdateError,
@@ -2002,4 +2002,303 @@ describe("跨 lock owner 交接", () => {
     expect(startCalls).toBe(0);
     expect(c.locked).toBe(true);
   });
+});
+
+describe("R2 P1-1 自定义配置目录升级受控恢复出口", () => {
+  test("真实 Controller 启动：未完成 PULL_PLAN 阻断任意新写 -> 受控恢复原计划 -> 原子规范迁移 -> 解除阻断并正常同步", async () => {
+    const remote = makeOssRemote();
+    const appId = `r2-p1-1-ctrl-${crypto.randomUUID()}`;
+    const pw = "pw-r2-p1-1";
+    const settings = settingsFor("oss");
+
+    // 1. 先在远端建好 v2 仓库并由另一台设备发布普通笔记 notes/in-flight.md（走 admission）
+    const stSeed = await StateStore.open(`seed-${crypto.randomUUID()}`);
+    const { draft: seedDraft, out: seedOut } = await createOssV2(
+      remote,
+      stSeed,
+      pw
+    );
+    const { confirmAndBootstrapAdmission } = await import(
+      "../src/sync/admission-io"
+    );
+    const { PULL_CURSOR, PULL_PLAN } = await import("../src/local/state-store");
+    const seedMem = new Map<string, { data: Bytes; mtimeMs: number }>();
+    const seedDisk = {
+      async read(p: string) {
+        return seedMem.get(p) ?? null;
+      },
+      async apply(op: { kind: string; path?: string }, data?: Bytes) {
+        if (op.kind === "delete" && op.path) seedMem.delete(op.path);
+        else if (op.kind === "put" && op.path && data)
+          seedMem.set(op.path, { data, mtimeMs: Date.now() });
+      },
+    };
+    const seedEng = await SyncEngine.open(
+      remote,
+      stSeed,
+      seedOut.session,
+      seedDisk,
+      false
+    );
+    await confirmAndBootstrapAdmission({
+      remote,
+      state: stSeed,
+      session: seedOut.session,
+    });
+    const noteBytes = utf8("in-flight-note-body");
+    seedMem.set("notes/in-flight.md", { data: noteBytes, mtimeMs: 100 });
+    await seedEng.push("notes/in-flight.md", noteBytes, 100);
+    stSeed.close();
+
+    // 2. 构造自定义配置目录 .custom 的旧数据库：已解锁 v2、含旧 .custom/app.json 行，并在拉取 notes/in-flight.md 时落盘前断电留下 PULL_PLAN
+    const st = await StateStore.open(appId);
+    await st.setCredentials(creds);
+    const unlocked = await unlockVaultV2({
+      remote,
+      state: st,
+      password: pw,
+      secretKeyText: seedDraft.secretKeyEncoded,
+    });
+    await st.setKeys(unlocked.session.keys);
+    await st.setV2AuthKey(unlocked.session.authKey ?? null);
+    await st.commit({ vaultId: unlocked.session.vaultId });
+    await st.setProtocolVersion(2);
+    const localFiles = new Map<string, { data: Bytes; mtimeMs: number }>();
+    localFiles.set(".custom/app.json", {
+      data: utf8('{"tabSize":4}'),
+      mtimeMs: 50,
+    });
+    const fakeBlob = {
+      kind: "single" as const,
+      blobId: await sha256(utf8('{"tabSize":4}')),
+      plainSha256: await sha256(utf8('{"tabSize":4}')),
+      plainSize: 13,
+      cipherSize: 47,
+    };
+    await st.commit({
+      files: [
+        {
+          path: ".custom/app.json",
+          blob: fakeBlob,
+          mtimeMs: 50,
+          lastCommit: { deviceId: "legacy-dev", seq: 1 },
+        },
+      ],
+    });
+    const origStCommit = st.commit.bind(st);
+    let planPersisted = false;
+    st.commit = async (batch) => {
+      await origStCommit(batch);
+      if (!planPersisted && batch.metaPut && PULL_PLAN in batch.metaPut) {
+        planPersisted = true;
+        throw new Error("power-cut-after-plan-persist");
+      }
+    };
+    const crashDisk = {
+      async read(p: string) {
+        return localFiles.get(p) ?? null;
+      },
+      async apply() {
+        throw new Error("should-not-reach-apply");
+      },
+      ignored: () => false,
+    };
+    const crashEng = await SyncEngine.open(
+      remote,
+      st,
+      unlocked.session,
+      crashDisk,
+      false
+    );
+    await expect(crashEng.pull()).rejects.toThrow(
+      "power-cut-after-plan-persist"
+    );
+    st.commit = origStCommit;
+    expect(await st.getMeta(PULL_PLAN)).toBeDefined();
+    expect(await st.getMeta(PULL_CURSOR)).toBeDefined();
+
+    // 3. 用真实 Controller 启动（自定义 configDir = ".custom"），构造支持普通文件与隐藏配置目录的内存 Vault
+    const makeTFile = (p: string) => ({
+      path: p,
+      stat: {
+        mtime: localFiles.get(p)?.mtimeMs ?? Date.now(),
+        size: localFiles.get(p)?.data.length ?? 0,
+      },
+    });
+    const adapter = {
+      exists: async (p: string) => localFiles.has(p),
+      stat: async (p: string) => {
+        const entry = localFiles.get(p);
+        return entry
+          ? { type: "file", mtime: entry.mtimeMs, size: entry.data.length }
+          : null;
+      },
+      list: async (dir: string) => {
+        const prefix = dir ? `${dir.replace(/\/+$/, "")}/` : "";
+        const files: string[] = [];
+        const folders = new Set<string>();
+        for (const k of localFiles.keys()) {
+          if (!k.startsWith(prefix)) continue;
+          const rest = k.slice(prefix.length);
+          const slash = rest.indexOf("/");
+          if (slash === -1) files.push(k);
+          else folders.add(`${prefix}${rest.slice(0, slash)}`);
+        }
+        return { files, folders: [...folders] };
+      },
+      readBinary: async (p: string) => {
+        const entry = localFiles.get(p);
+        if (!entry) throw new Error(`ENOENT ${p}`);
+        return entry.data.slice().buffer;
+      },
+      writeBinary: async (
+        p: string,
+        buf: ArrayBuffer,
+        opts?: { mtime?: number }
+      ) => {
+        localFiles.set(p, {
+          data: new Uint8Array(buf.slice(0)),
+          mtimeMs: opts?.mtime ?? Date.now(),
+        });
+      },
+      remove: async (p: string) => {
+        localFiles.delete(p);
+      },
+      mkdir: async () => {},
+      rename: async (from: string, to: string) => {
+        const entry = localFiles.get(from);
+        if (entry) {
+          localFiles.delete(from);
+          localFiles.set(to, entry);
+        }
+      },
+    };
+    const app = {
+      appId,
+      vault: {
+        configDir: ".custom",
+        adapter,
+        getFiles: () =>
+          [...localFiles.keys()]
+            .filter((p) => !p.startsWith("."))
+            .map(makeTFile),
+        getAbstractFileByPath: (p: string) =>
+          localFiles.has(p) && !p.startsWith(".") ? makeTFile(p) : null,
+        readBinary: async (f: { path: string }) => adapter.readBinary(f.path),
+        createBinary: async (
+          p: string,
+          buf: ArrayBuffer,
+          opts?: { mtime?: number }
+        ) => {
+          await adapter.writeBinary(p, buf, opts);
+          return makeTFile(p);
+        },
+        modifyBinary: async (
+          f: { path: string },
+          buf: ArrayBuffer,
+          opts?: { mtime?: number }
+        ) => {
+          await adapter.writeBinary(f.path, buf, opts);
+        },
+        delete: async (f: { path: string }) => {
+          localFiles.delete(f.path);
+        },
+        createFolder: async () => {},
+        on: () => ({}),
+      },
+      workspace: {
+        on: () => ({}),
+        onLayoutReady: () => {},
+        getActiveFile: () => null,
+        getActiveViewOfType: () => null,
+      },
+    };
+    const plugin = {
+      app,
+      loadData: vi.fn(async () => settings),
+      saveData: vi.fn(async () => {}),
+      registerDomEvent: vi.fn(),
+      registerEvent: vi.fn(),
+    } as unknown as Plugin;
+
+    const controller = new Controller(plugin, appId, st);
+    const internal = controller as unknown as {
+      store: (...args: unknown[]) => RemoteStore;
+      engine?: SyncEngine;
+      cycle?: { notify: (path: string) => number };
+      scheduler?: {
+        now: (hooks?: {
+          onFailure?: (err: unknown) => void;
+        }) => Promise<unknown>;
+        stop: () => Promise<void>;
+      };
+      configMigrationBlockedReason?: string;
+      restore: () => Promise<void>;
+    };
+    internal.store = () => remote;
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    if (prevDocument === undefined)
+      (globalThis as { document?: unknown }).document = {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+    if (prevWindow === undefined)
+      (globalThis as { window?: unknown }).window = {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+    try {
+      await controller.init();
+      // 升级启动时存在 PULL_PLAN：必须阻断迁移并保留旧行
+      expect(internal.configMigrationBlockedReason).toContain("拉取物化计划");
+      expect(st.files.has(".custom/app.json")).toBe(true);
+
+      // restore() 启动引擎，但未完成受控恢复前任意直接写入必须被阻断
+      await internal.restore();
+      expect(internal.engine).toBeDefined();
+      await expect(
+        internal.engine!.push("notes/unauth.md", utf8("blocked"), 200)
+      ).rejects.toThrow("配置路径迁移被未完成事务阻断");
+
+      // 4. 通过真实调度入口触发同步：受控恢复 PULL_PLAN -> 自动规范迁移 -> 解除阻断 -> 正常同步
+      let syncErr: unknown;
+      await internal.scheduler!.now({
+        onFailure: (err) => {
+          syncErr = err;
+        },
+      });
+      expect(syncErr).toBeUndefined();
+
+      expect(await st.getMeta(PULL_PLAN)).toBeUndefined();
+      expect(await st.getMeta(PULL_CURSOR)).toBeUndefined();
+      expect(internal.configMigrationBlockedReason).toBeUndefined();
+      expect(st.files.has(".custom/app.json")).toBe(false);
+      expect(st.files.has(".obsidian/app.json")).toBe(true);
+      expect(localFiles.get("notes/in-flight.md")?.data).toEqual(noteBytes);
+
+      // 5. 阻断解除后新命名空间可正常写入并推送新笔记到远端
+      localFiles.set("notes/after-recovery.md", {
+        data: utf8("recovered-and-live"),
+        mtimeMs: 500,
+      });
+      internal.cycle!.notify("notes/after-recovery.md");
+      await internal.scheduler!.now({
+        onFailure: (err) => {
+          syncErr = err;
+        },
+      });
+      expect(syncErr).toBeUndefined();
+      expect(st.files.has("notes/after-recovery.md")).toBe(true);
+
+      await stopScheduler(internal as unknown as ControllerInternals);
+    } finally {
+      if (prevDocument === undefined)
+        delete (globalThis as { document?: unknown }).document;
+      if (prevWindow === undefined)
+        delete (globalThis as { window?: unknown }).window;
+      st.close();
+    }
+  }, 30_000);
 });

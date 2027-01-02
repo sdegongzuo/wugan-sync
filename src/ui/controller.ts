@@ -35,6 +35,7 @@ import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
 import { formatRecoveryKey } from "../crypto/secret-key";
 import {
+  PULL_PLAN,
   type StateStore,
   V2PinConcurrentUpdateError,
 } from "../local/state-store";
@@ -73,6 +74,7 @@ import {
   resolveConflict,
   resolveConflictWithRemote,
   resolveRetainedHeld,
+  resumePendingResolution,
 } from "../sync/conflicts";
 import {
   captureDateHeader,
@@ -127,6 +129,7 @@ import {
 } from "../sync/history";
 import type { Change } from "../sync/outbox";
 import { paths } from "../sync/protocol";
+import { recoverPull } from "../sync/pull-writes";
 import { type RunHooks, Scheduler, withLock } from "../sync/scheduler";
 import {
   createSnapshot,
@@ -373,6 +376,7 @@ export class Controller implements Actions {
   private settingsCommitChain: Promise<void> = Promise.resolve();
   private settingsPersistenceUnknown = false;
   private configMigrationBlockedReason?: string;
+  private configMigrationRecovering = false;
   private enabling = false;
   private epochSweepListeners = new Set<
     (status: EpochSweepStatusInfo) => void
@@ -960,6 +964,9 @@ export class Controller implements Actions {
       this.appId,
       this.state,
       async (signal, progress) => {
+        if (this.configMigrationBlockedReason) {
+          await this.recoverBlockedConfigMigration(engine, signal);
+        }
         this.assertRuntimeSyncAllowed();
         if (this.bulkPaused)
           throw new Error("批量变更已暂停，请点击立即同步重新确认");
@@ -1080,6 +1087,7 @@ export class Controller implements Actions {
   }
   private async prepareSession(engine: SyncEngine) {
     if (this.preparedEngine === engine || this.engine !== engine) return;
+    if (this.configMigrationBlockedReason) return;
     this.preparedEngine = engine;
     try {
       await this.verifySessionIntegrity(
@@ -1116,13 +1124,135 @@ export class Controller implements Actions {
     }
     if (!refreshed && this.engine === engine) await this.refreshDevices();
   }
+  private async collectLegacyConfigRecoveryPaths(
+    baseScope: ReturnType<typeof createScopePolicy>
+  ): Promise<Set<string>> {
+    const allowed = new Set<string>();
+    const addIfLegacyConfig = (p: string | undefined) => {
+      if (!p) return;
+      const canonical = baseScope.toSyncPath(p);
+      if (canonical === p) return;
+      if (baseScope.ignored(canonical)) return;
+      allowed.add(p);
+    };
+    const pullPlan = await this.state.getMeta<{
+      steps?: Array<{
+        op?: { kind?: string; path?: string; from?: string; to?: string };
+        edges?: Array<{ path?: string }>;
+      }>;
+    }>(PULL_PLAN);
+    for (const step of pullPlan?.steps ?? []) {
+      for (const edge of step.edges ?? []) addIfLegacyConfig(edge.path);
+      if (step.op?.kind === "rename") {
+        addIfLegacyConfig(step.op.from);
+        addIfLegacyConfig(step.op.to);
+      } else {
+        addIfLegacyConfig(step.op?.path);
+      }
+    }
+    const resolution = await this.state.getResolution();
+    if (resolution) {
+      addIfLegacyConfig(resolution.path);
+      addIfLegacyConfig(resolution.copyPath);
+    }
+    for (const row of await this.state.outbox()) {
+      for (const b of row.blobs) addIfLegacyConfig(b.path);
+      for (const op of row.ops ?? []) {
+        for (const p of paths(op)) addIfLegacyConfig(p);
+      }
+    }
+    const salvage = await this.state.getSalvage();
+    for (const p of salvage?.affected ?? []) addIfLegacyConfig(p);
+    const bulkRestore = await this.state.getBulkRestore();
+    for (const p of bulkRestore ?? []) addIfLegacyConfig(p);
+    return allowed;
+  }
+  // 28 三阶段受控恢复出口：先在旧命名空间仅重放原持久化事务，再原子执行规范迁移，最后解除普通同步阻断。
+  private async recoverBlockedConfigMigration(
+    engine: SyncEngine,
+    signal?: AbortSignal
+  ) {
+    if (this.settingsPersistenceUnknown)
+      throw new SettingsCommitError(
+        "无法确认上次设置是否已保存，已暂停后续写入与数据同步；请重新加载插件核对 data.json",
+        false
+      );
+    if (
+      (await this.state.getMeta<unknown>("epochJoinMarker")) != null ||
+      (await this.state.getMeta<unknown>("epochFreshInitMarker")) != null
+    ) {
+      throw new Error(
+        `配置路径迁移被未完成纪元事务阻断，请先完成纪元加入或空库初始化恢复：${this.configMigrationBlockedReason ?? ""}`
+      );
+    }
+    this.configMigrationRecovering = true;
+    try {
+      await this.verifySessionIntegrity(
+        signal,
+        { remote: engine.remote, session: engine.session },
+        engine
+      );
+      const baseScope = this.scopePolicy();
+      const legacyPaths =
+        await this.collectLegacyConfigRecoveryPaths(baseScope);
+      if (legacyPaths.size > 0) {
+        this.disk.setScope({
+          ...baseScope,
+          ignored: (p: string) =>
+            legacyPaths.has(p) ? false : baseScope.ignored(p),
+        });
+      }
+      if ((await this.state.getMeta<unknown>(PULL_PLAN)) != null) {
+        const adm = await readAdmission(
+          {
+            remote: engine.remote,
+            state: this.state,
+            session: engine.session,
+          },
+          { signal }
+        );
+        await recoverPull(engine, adm.state, signal);
+      }
+      if ((await this.state.getResolution()) != null) {
+        if (!engine.writeBlockedReason)
+          await engine.precheckHeadRollbacks(signal);
+        await resumePendingResolution(engine, signal);
+      }
+      if (
+        !engine.writeBlockedReason &&
+        ((await this.state.outbox()).length > 0 ||
+          (await this.state.getSalvage()) != null)
+      ) {
+        await engine.recover(signal);
+      }
+      if ((await this.state.getBulkRestore())?.length) {
+        await engine.pull(signal);
+      }
+      this.applyDiskScope();
+      await this.state.migrateConfigPaths(
+        this.plugin.app.vault.configDir,
+        Platform.isMobile ? "mobile" : "desktop"
+      );
+      this.configMigrationBlockedReason = undefined;
+      this.cycle?.rescan();
+      this.recordLog({
+        level: "info",
+        summary:
+          "已完成旧配置路径未完成事务的受控恢复并完成规范迁移，恢复正常同步",
+      });
+      this.renderStatus();
+    } finally {
+      this.configMigrationRecovering = false;
+      this.applyDiskScope();
+    }
+  }
   private assertRuntimeSyncAllowed() {
     if (this.settingsPersistenceUnknown)
       throw new SettingsCommitError(
         "无法确认上次设置是否已保存，已暂停后续写入与数据同步；请重新加载插件核对 data.json",
         false
       );
-    if (this.configMigrationBlockedReason)
+    if (this.configMigrationBlockedReason && !this.configMigrationRecovering)
       throw new Error(
         `配置路径迁移被未完成事务阻断，已暂停普通同步：${this.configMigrationBlockedReason}`
       );

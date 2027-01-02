@@ -20,6 +20,7 @@ import { parseSecretKey } from "../crypto/secret-key";
 import {
   type ConflictInlineBytes,
   type ConflictRole,
+  type ConflictSidecarTakeoverProof,
   EPOCH_LOCAL_SOURCE_META_KEY,
   isEpochLocalSource,
   type PendingResolution,
@@ -645,7 +646,7 @@ type ConflictPreservation = {
   unrecoveredPaths: string[];
   unresolvedRaw: string[];
   partialRetained: Omit<RetainedUnrecoveredRecord, "txId">[];
-  verifiedConflictByteKeys: string[];
+  conflictSidecarProofs: ConflictSidecarTakeoverProof[];
 };
 
 async function preserveOldConflicts(args: {
@@ -675,7 +676,20 @@ async function preserveOldConflicts(args: {
   const unrecoveredPaths = new Set<string>();
   const unresolvedRaw: string[] = [];
   const partialRetained: Omit<RetainedUnrecoveredRecord, "txId">[] = [];
-  const verifiedConflictByteKeys = new Set<string>();
+  const conflictSidecarProofs = new Map<string, ConflictSidecarTakeoverProof>();
+  const addSidecarProof = async (
+    oldKey: string | undefined,
+    bytes: Bytes | null,
+    target: ConflictSidecarTakeoverProof["target"]
+  ) => {
+    if (!oldKey || !bytes) return;
+    conflictSidecarProofs.set(oldKey, {
+      oldKey,
+      plainSha256: await sha256(bytes),
+      byteLength: bytes.byteLength,
+      target,
+    });
+  };
 
   const tryDiskMatch = async (
     path: string,
@@ -704,15 +718,36 @@ async function preserveOldConflicts(args: {
       entryId && role ? conflictInlineBytes?.[entryId]?.[role] : undefined;
     if (provided !== undefined) {
       if ((await sha256(provided)) === v.plainSha256) return provided;
-    } else if (v.inlineBase64 !== undefined) {
+    }
+    if (entryId && role && v.inlineBytesKey) {
+      // 27-7 旁键读取异常或摘要不符必须阻断纪元加入并完整保留旧旁键，严禁吞错降级为不可恢复。
+      let b: Bytes | undefined;
+      try {
+        b = await state.readConflictVersionBytes(entryId, role);
+      } catch (err) {
+        throw new EpochJoinGateError(
+          `读取冲突旁键失败，已阻断纪元加入并保留现场（${v.inlineBytesKey}）：${String(err)}`
+        );
+      }
+      if (b !== undefined) {
+        if ((await sha256(b)) !== v.plainSha256) {
+          throw new EpochJoinGateError(
+            `冲突旁键载荷摘要不符，已阻断纪元加入并保留现场：${v.inlineBytesKey}`
+          );
+        }
+        return b;
+      }
+      const rawSidecar = await state.getMeta<unknown>(v.inlineBytesKey);
+      if (rawSidecar !== undefined) {
+        throw new EpochJoinGateError(
+          `冲突旁键载荷损坏，已阻断纪元加入并保留现场：${v.inlineBytesKey}`
+        );
+      }
+    }
+    if (v.inlineBase64 !== undefined) {
       try {
         const b = decodeBytesBase64(v.inlineBase64);
         if ((await sha256(b)) === v.plainSha256) return b;
-      } catch {}
-    } else if (entryId && role && v.inlineBytesKey) {
-      try {
-        const b = await state.readConflictVersionBytes(entryId, role);
-        if (b && (await sha256(b)) === v.plainSha256) return b;
       } catch {}
     }
     if (preferDisk) {
@@ -845,12 +880,21 @@ async function preserveOldConflicts(args: {
           sourceKind: `partial-conflict-${item.role}`,
         });
       }
-      if (entry.current.inlineBytesKey)
-        verifiedConflictByteKeys.add(entry.current.inlineBytesKey);
-      if (entry.other.inlineBytesKey)
-        verifiedConflictByteKeys.add(entry.other.inlineBytesKey);
-      if (entry.baseVersion?.inlineBytesKey)
-        verifiedConflictByteKeys.add(entry.baseVersion.inlineBytesKey);
+      await addSidecarProof(
+        entry.current.inlineBytesKey,
+        curB,
+        "retained-sidecar"
+      );
+      await addSidecarProof(
+        entry.other.inlineBytesKey,
+        othB,
+        "retained-sidecar"
+      );
+      await addSidecarProof(
+        entry.baseVersion?.inlineBytesKey,
+        baseB,
+        "retained-sidecar"
+      );
       continue;
     }
     const next: ConflictEntry = {
@@ -876,12 +920,21 @@ async function preserveOldConflicts(args: {
     } else {
       next.baseUnavailable = true;
     }
-    if (entry.current.inlineBytesKey)
-      verifiedConflictByteKeys.add(entry.current.inlineBytesKey);
-    if (entry.other.inlineBytesKey)
-      verifiedConflictByteKeys.add(entry.other.inlineBytesKey);
-    if (entry.baseVersion?.inlineBytesKey)
-      verifiedConflictByteKeys.add(entry.baseVersion.inlineBytesKey);
+    await addSidecarProof(
+      entry.current.inlineBytesKey,
+      curB,
+      "preserved-conflict"
+    );
+    await addSidecarProof(
+      entry.other.inlineBytesKey,
+      othB,
+      "preserved-conflict"
+    );
+    await addSidecarProof(
+      entry.baseVersion?.inlineBytesKey,
+      baseB,
+      "preserved-conflict"
+    );
     preserved.push(next);
   }
   return {
@@ -890,7 +943,7 @@ async function preserveOldConflicts(args: {
     unrecoveredPaths: [...unrecoveredPaths],
     unresolvedRaw,
     partialRetained,
-    verifiedConflictByteKeys: [...verifiedConflictByteKeys],
+    conflictSidecarProofs: [...conflictSidecarProofs.values()],
   };
 }
 
@@ -3501,7 +3554,7 @@ async function runEpochJoin(
       },
       planIndex: planIndexRecordFor(tx, dataHash, Date.now()),
       retainedUnrecovered: nextRetainedForCommit,
-      verifiedConflictByteKeys: preservation.verifiedConflictByteKeys,
+      conflictSidecarProofs: preservation.conflictSidecarProofs,
       extraMetaPut: {
         ...(crossEpochArchive
           ? { [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: crossEpochArchive }

@@ -1287,3 +1287,217 @@ test("P1-5: read-only device keeps authentic remote baseline on case-collision r
   b.state.close();
   ro.state.close();
 });
+
+test("R2 P0-2: read-only case-collision copy local edits survive remote put/delete/rename and local deletes follow 3-way contract", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
+  const a = await winDevice(
+    remote,
+    session,
+    new Map([
+      ["甲.md", "甲"],
+      ["乙.md", "乙"],
+    ])
+  );
+  const b = await winDevice(remote, session);
+  const ro = await winDevice(remote, session);
+  ro.engine.writeBlockedReason = "只读模式";
+
+  await a.engine.push("甲.md", utf8("甲"), 1);
+  await a.engine.push("乙.md", utf8("乙"), 2);
+  await b.engine.pull();
+  await ro.engine.pull();
+
+  let now = 2000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    now = 2000;
+    a.files.delete("甲.md");
+    a.files.set("Shared.md", "甲");
+    await a.engine.change({ kind: "rename", from: "甲.md", to: "Shared.md" });
+
+    now = 3000;
+    b.files.delete("乙.md");
+    b.files.set("shared.md", "乙");
+    await b.engine.change({ kind: "rename", from: "乙.md", to: "shared.md" });
+  } finally {
+    clock.mockRestore();
+  }
+
+  // 只读端拉取形成 case-collision 正式别名
+  await ro.engine.pull();
+  const roSkipped = await ro.state.getScopeSkipped();
+  expect(roSkipped["shared.md"]?.kind).toBe("case-collision");
+  const copyPath = roSkipped["shared.md"]!.target!;
+  expect(ro.files.get(copyPath)).toBe("乙");
+
+  // 1. 只读端用户修改副本为独有内容 L，远端 B 继续发布 put(B2)：严禁覆盖 L，必须持久保全为 local-held
+  ro.files.set(copyPath, "本地独有编辑-L");
+  b.files.set("shared.md", "远端更新-B2");
+  await b.engine.push("shared.md", utf8("远端更新-B2"), 4000);
+  await ro.engine.pull();
+
+  expect(ro.files.get(copyPath)).toBe("本地独有编辑-L");
+  expect(ro.files.get("Shared.md")).toBe("甲");
+  const editConflict = ro.state
+    .getConflicts()
+    .find((c) => c.path === copyPath && c.mode === "local-held");
+  expect(editConflict).toBeDefined();
+  expect(
+    await ro.state.readConflictVersionBytes(editConflict!.id, "current")
+  ).toEqual(utf8("本地独有编辑-L"));
+  // 别名仍保持原已物化摘要（乙），后续远端再次提交同样不会误判为未修改
+  expect((await ro.state.getScopeSkipped())["shared.md"]?.kind).toBe(
+    "case-collision"
+  );
+
+  // 2. 远端 B 再发布 delete(shared.md)：遵循 Modify > Delete，不得删除本地编辑 L
+  b.files.delete("shared.md");
+  await b.engine.change({ kind: "delete", path: "shared.md" });
+  await ro.engine.pull();
+  expect(ro.files.get(copyPath)).toBe("本地独有编辑-L");
+  expect(ro.files.get("Shared.md")).toBe("甲");
+  expect((await ro.state.getScopeSkipped())["shared.md"]).toBeUndefined();
+
+  // 3. 重新构造 case-collision 后，只读端编辑副本为 L2，远端直接 rename 到新路径：L2 绝不被覆盖
+  const ro2 = await winDevice(remote, session);
+  ro2.engine.writeBlockedReason = "只读模式";
+  await ro2.engine.pull();
+
+  let now2 = 5000;
+  const clock2 = vi.spyOn(Date, "now").mockImplementation(() => now2);
+  try {
+    now2 = 5000;
+    a.files.set("CaseTwo.md", "胜方2");
+    await a.engine.push("CaseTwo.md", utf8("胜方2"), 5000);
+    now2 = 6000;
+    b.files.set("casetwo.md", "落败2");
+    await b.engine.push("casetwo.md", utf8("落败2"), 6000);
+  } finally {
+    clock2.mockRestore();
+  }
+  await ro2.engine.pull();
+  const copyPath2 = (await ro2.state.getScopeSkipped())["casetwo.md"]!.target!;
+  ro2.files.set(copyPath2, "本地独有编辑-L2");
+  b.files.delete("casetwo.md");
+  b.files.set("renamed-loser.md", "落败2");
+  await b.engine.change({
+    kind: "rename",
+    from: "casetwo.md",
+    to: "renamed-loser.md",
+  });
+  await ro2.engine.pull();
+  expect(ro2.files.get(copyPath2)).toBe("本地独有编辑-L2");
+  expect(ro2.files.get("renamed-loser.md")).toBe("落败2");
+  expect(ro2.files.get("CaseTwo.md")).toBe("胜方2");
+  const renConflict = ro2.state
+    .getConflicts()
+    .find((c) => c.path === copyPath2 && c.mode === "local-held");
+  expect(renConflict).toBeDefined();
+  expect(
+    await ro2.state.readConflictVersionBytes(renConflict!.id, "current")
+  ).toEqual(utf8("本地独有编辑-L2"));
+
+  // 4. 只读端删除副本后：远端发同内容 put 不静默复活，发新内容 put(B2) 按 Modify > Delete 落盘
+  const ro3 = await winDevice(remote, session);
+  ro3.engine.writeBlockedReason = "只读模式";
+  await ro3.engine.pull();
+  let now3 = 7000;
+  const clock3 = vi.spyOn(Date, "now").mockImplementation(() => now3);
+  try {
+    now3 = 7000;
+    a.files.set("DelCase.md", "胜方3");
+    await a.engine.push("DelCase.md", utf8("胜方3"), 7000);
+    now3 = 8000;
+    b.files.set("delcase.md", "落败3");
+    await b.engine.push("delcase.md", utf8("落败3"), 8000);
+  } finally {
+    clock3.mockRestore();
+  }
+  await ro3.engine.pull();
+  const copyPath3 = (await ro3.state.getScopeSkipped())["delcase.md"]!.target!;
+  ro3.files.delete(copyPath3);
+  b.files.set("delcase.md", "落败3-新版本");
+  await b.engine.push("delcase.md", utf8("落败3-新版本"), 8500);
+  await ro3.engine.pull();
+  expect(ro3.files.get(copyPath3)).toBe("落败3-新版本");
+
+  a.state.close();
+  b.state.close();
+  ro.state.close();
+  ro2.state.close();
+  ro3.state.close();
+});
+
+test("R2 P0-2: writable pending window shares 3-way protection and plain scopeSkipped rename-source is never treated as case alias", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
+  const a = await winDevice(remote, session);
+  const b = await winDevice(remote, session);
+  const w = await winDevice(remote, session);
+
+  let now = 2000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    now = 2000;
+    a.files.set("Win.md", "胜方A");
+    await a.engine.push("Win.md", utf8("胜方A"), 2000);
+    now = 3000;
+    b.files.set("win.md", "落败B1");
+    await b.engine.push("win.md", utf8("落败B1"), 3000);
+  } finally {
+    clock.mockRestore();
+  }
+
+  // 可写端仅执行 pull（模拟 flushPending 尚未运行前的断电窗口）
+  await w.engine.pull();
+  const wSkipped = await w.state.getScopeSkipped();
+  expect(wSkipped["win.md"]?.kind).toBe("case-collision");
+  const copyPath = wSkipped["win.md"]!.target!;
+  expect((await w.state.pending()).some((p) => p.op.kind === "rename")).toBe(
+    true
+  );
+
+  // 断电窗口内用户编辑副本为独有内容 L，同时远端 B 发布新版本 B2
+  w.files.set(copyPath, "可写端窗口编辑-L");
+  b.files.set("win.md", "落败B2");
+  await b.engine.push("win.md", utf8("落败B2"), 3500);
+
+  // 可写端恢复后运行完整 Cycle：L 不得被 B2 覆盖，且落盘与 conflict-bytes 均完好保留
+  await new Cycle(w.engine, w.disk).run(new AbortController().signal);
+  expect(w.files.get(copyPath)).toBe("可写端窗口编辑-L");
+  expect(w.files.get("Win.md")).toBe("胜方A");
+  const c = w.state
+    .getConflicts()
+    .find((entry) => entry.path === copyPath && entry.mode === "local-held");
+  expect(c).toBeDefined();
+  expect(await w.state.readConflictVersionBytes(c!.id, "current")).toEqual(
+    utf8("可写端窗口编辑-L")
+  );
+
+  // 普通 scopeSkipped (kind: "rename-source", target: "other.md") 绝不能被误判为大小写别名
+  a.files.set("plain.md", "orig");
+  await a.engine.push("plain.md", utf8("orig"), 4000);
+  await w.engine.pull();
+  w.files.set("other-target.md", "独立目标内容");
+  await w.state.commit({
+    scopeSkipped: {
+      ...(await w.state.getScopeSkipped()),
+      "plain.md": {
+        kind: "rename-source",
+        target: "other-target.md",
+        materializedSha256: await sha256(utf8("orig")),
+      },
+    },
+  });
+  a.files.delete("plain.md");
+  await a.engine.change({ kind: "delete", path: "plain.md" });
+  await w.engine.pull();
+  expect(w.files.get("other-target.md")).toBe("独立目标内容");
+
+  a.state.close();
+  b.state.close();
+  w.state.close();
+});

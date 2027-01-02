@@ -1002,4 +1002,182 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     await verifyExportHasSha("note-base.md", baseSha);
     stReopen.close();
   }, 30_000);
+
+  it("R2 P0-1: 旁键读取抛错、摘要不符、仅 base 失败与孤儿旁键均阻断删除，故障恢复重试后逐字节一致", async () => {
+    const v = await createE1Vault("pw-e1-r2p01");
+    await pushLocal(v, "fail-other.md", "base-other", 100);
+    await pushLocal(v, "fail-base.md", "base-origin", 101);
+    const { act: actE2, skE: skE2 } = await activateE2(v, "pw-e2-r2p01");
+
+    const uniqueOther = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x99]);
+    const uniqueCurrent = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+    const uniqueBase = new Uint8Array([0x55, 0x66, 0x77, 0x88, 0x00]);
+    const otherSha = await sha256(uniqueOther);
+    const currentSha = await sha256(uniqueCurrent);
+    const baseSha = await sha256(uniqueBase);
+
+    const conflicts: ConflictEntry[] = [
+      {
+        id: "r2p01-other-fail",
+        path: "fail-other.md",
+        kind: "edit",
+        mode: "local-held",
+        current: {
+          deviceId: "dev-local",
+          createdAtMs: 100,
+          plainSha256: "f".repeat(64),
+          plainSize: 10,
+        },
+        other: {
+          deviceId: "dev-remote",
+          createdAtMs: 101,
+          plainSha256: otherSha,
+          plainSize: uniqueOther.length,
+        },
+        detectedAtMs: 102,
+      },
+      {
+        id: "r2p01-base-fail",
+        path: "fail-base.md",
+        kind: "edit",
+        mode: "local-held",
+        current: {
+          deviceId: "dev-local",
+          createdAtMs: 200,
+          plainSha256: currentSha,
+          plainSize: uniqueCurrent.length,
+        },
+        other: {
+          deviceId: "dev-remote",
+          createdAtMs: 201,
+          plainSha256: otherSha,
+          plainSize: uniqueOther.length,
+        },
+        baseVersion: {
+          deviceId: "dev-base",
+          createdAtMs: 199,
+          plainSha256: baseSha,
+          plainSize: uniqueBase.length,
+        },
+        detectedAtMs: 202,
+      },
+    ];
+
+    await v.st.commit({
+      conflicts,
+      conflictInlineBytes: {
+        "r2p01-other-fail": { other: uniqueOther },
+        "r2p01-base-fail": {
+          current: uniqueCurrent,
+          other: uniqueOther,
+          base: uniqueBase,
+        },
+      },
+    });
+    v.disk.files.set("fail-other.md", { data: utf8("disk-C"), mtimeMs: 300 });
+
+    const otherKey =
+      v.st.conflicts.get("r2p01-other-fail")!.other.inlineBytesKey!;
+    const baseKey =
+      v.st.conflicts.get("r2p01-base-fail")!.baseVersion!.inlineBytesKey!;
+
+    const engE2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      actE2.session,
+      v.disk as unknown as Disk,
+      false
+    );
+
+    // 1. 注入 other 旁键读取抛错：必须阻断 join，旧旁键与冲突记录均完好保留
+    const origRead = v.st.readConflictVersionBytes.bind(v.st);
+    v.st.readConflictVersionBytes = async (id, role) => {
+      if (id === "r2p01-other-fail" && role === "other")
+        throw new Error("injected-idb-read-error-other");
+      return origRead(id, role);
+    };
+    await expect(
+      joinEpoch({
+        engine: engE2,
+        password: "pw-e2-r2p01",
+        secretKeyEncoded: skE2,
+      })
+    ).rejects.toThrow("读取冲突旁键失败");
+    expect(await v.st.getMeta<Uint8Array>(otherKey)).toEqual(uniqueOther);
+    expect(v.st.conflicts.get("r2p01-other-fail")?.other.inlineBytesKey).toBe(
+      otherKey
+    );
+
+    // 2. 注入仅 base 旁键读取抛错（current/other 均正常）：同样必须阻断 join，绝不删除 base 旁键
+    v.st.readConflictVersionBytes = async (id, role) => {
+      if (id === "r2p01-base-fail" && role === "base")
+        throw new Error("injected-idb-read-error-base");
+      return origRead(id, role);
+    };
+    await expect(
+      joinEpoch({
+        engine: engE2,
+        password: "pw-e2-r2p01",
+        secretKeyEncoded: skE2,
+      })
+    ).rejects.toThrow("读取冲突旁键失败");
+    expect(await v.st.getMeta<Uint8Array>(baseKey)).toEqual(uniqueBase);
+    v.st.readConflictVersionBytes = origRead;
+
+    // 3. 旁键字节篡改（摘要不符）：必须阻断 join 并保留原旁键供排障，不得假装材料不存在
+    await v.st.commit({
+      metaPut: { [otherKey]: new Uint8Array([0x00, 0x01, 0x02]) },
+    });
+    await expect(
+      joinEpoch({
+        engine: engE2,
+        password: "pw-e2-r2p01",
+        secretKeyEncoded: skE2,
+      })
+    ).rejects.toThrow("摘要不符");
+    expect(await v.st.getMeta<Uint8Array>(otherKey)).toEqual(
+      new Uint8Array([0x00, 0x01, 0x02])
+    );
+    // 恢复正确字节
+    await v.st.commit({ metaPut: { [otherKey]: uniqueOther } });
+
+    // 4. IDB 中存在未登记在内存 conflictRows 里的孤儿 conflict-bytes:* 旁键：commitEpochJoin 必须拒绝删除并中止事务
+    const orphanKey = "conflict-bytes:orphan-untracked:other";
+    const orphanBytes = new Uint8Array([0xaa, 0xbb, 0xcc]);
+    await v.st.commit({ metaPut: { [orphanKey]: orphanBytes } });
+    await expect(
+      joinEpoch({
+        engine: engE2,
+        password: "pw-e2-r2p01",
+        secretKeyEncoded: skE2,
+      })
+    ).rejects.toThrow("未经真实载荷接管证明");
+    expect(await v.st.getMeta<Uint8Array>(orphanKey)).toEqual(orphanBytes);
+    await v.st.commit({ metaDelete: [orphanKey] });
+
+    // 5. 清除所有故障后重试 join：成功完成，other(partialRetained) 与 base(preserved) 均逐字节一致
+    const res = await joinEpoch({
+      engine: engE2,
+      password: "pw-e2-r2p01",
+      secretKeyEncoded: skE2,
+    });
+    expect(res.status).toBe("completed");
+    const retainedOther = v.st
+      .getRetainedUnrecovered()
+      .find(
+        (r) =>
+          r.path === "fail-other.md" &&
+          r.sourceKind === "partial-conflict-other"
+      );
+    expect(retainedOther).toBeDefined();
+    expect(await v.st.readRetainedBytes(retainedOther!, "inline")).toEqual(
+      uniqueOther
+    );
+    const preservedBase = await v.st.readConflictVersionBytes(
+      "r2p01-base-fail",
+      "base"
+    );
+    expect(preservedBase).toEqual(uniqueBase);
+    v.st.close();
+  }, 30_000);
 });

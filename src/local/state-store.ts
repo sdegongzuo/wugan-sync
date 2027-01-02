@@ -96,10 +96,21 @@ export type OssUnknownVersioningAck = {
 export type LastSyncRecord = { atMs: number; pushed: number; pulled: number };
 export type ScopeSkippedEntry = {
   materializedSha256: string | null;
-  kind?: "put" | "delete" | "rename-source" | "rename-target";
+  kind?:
+    | "put"
+    | "delete"
+    | "rename-source"
+    | "rename-target"
+    | "case-collision";
   target?: string;
 };
 export type ScopeSkipped = Record<string, ScopeSkippedEntry>;
+export type ConflictSidecarTakeoverProof = {
+  oldKey: string;
+  plainSha256: string;
+  byteLength: number;
+  target: "preserved-conflict" | "retained-sidecar";
+};
 export type HeadLogCacheEntry = {
   gen: number;
   offset: number;
@@ -502,18 +513,30 @@ function normalizeConflictWritePlan(args: {
 function applyConflictWritePlanInTx(
   m: IDBObjectStore,
   plan: ConflictWritePlan,
-  replaceAll: boolean
+  replaceAll: boolean,
+  provenDeletableKeys?: ReadonlySet<string>,
+  onUnprovenKey?: (key: string) => void
 ) {
   if (replaceAll) {
     m.delete("conflicts");
     m.delete(conflictKeyRange(CONFLICT_KEY_PREFIX));
-    // 14-5 replaceAll 时仅清理未被新记录引用的旧 conflict-bytes:* 键，保留无新载荷的既有字节
+    // 14-5 replaceAll 时仅清理未被新记录引用且持有真实接管证明的旧 conflict-bytes:* 键
     const cursorReq = m.openKeyCursor(conflictKeyRange(CONFLICT_BYTES_PREFIX));
     cursorReq.onsuccess = () => {
       const c = cursorReq.result;
       if (!c) return;
       const key = String(c.key);
-      if (!plan.preservedByteKeys.has(key)) m.delete(key);
+      if (!plan.preservedByteKeys.has(key)) {
+        if (
+          provenDeletableKeys !== undefined &&
+          !provenDeletableKeys.has(key)
+        ) {
+          onUnprovenKey?.(key);
+          m.transaction.abort();
+          return;
+        }
+        m.delete(key);
+      }
       c.continue();
     };
   } else {
@@ -2838,21 +2861,79 @@ export class StateStore {
     let migrated = 0;
     const pendingRows: Pending[] = [];
     const removePending: string[] = [];
+    const mismatchedPendingRetained: RetainedUnrecoveredRecord[] = [];
     for (const row of await this.pending()) {
       const op = mapOp(row.op);
       if (op !== row.op) {
         const opPaths = op.kind === "rename" ? [op.from, op.to] : [op.path];
         for (const path of opPaths) dirtyAdditions.add(path);
-        // 仅当远端已确认存在对应规范路径基线时才保留映射后的 pending（如 delete/rename），
-        // 否则移除旧非规范路径待办并交由后续正常同步对账，避免对未确认的规范路径误发删除。
+        const canonicalSourcePath =
+          op.kind === "delete"
+            ? op.path
+            : op.kind === "rename"
+              ? op.from
+              : undefined;
+        const canonicalRow = canonicalSourcePath
+          ? this.rows.get(canonicalSourcePath)
+          : undefined;
+        const legacySourcePath =
+          row.op.kind === "delete"
+            ? row.op.path
+            : row.op.kind === "rename"
+              ? row.op.from
+              : undefined;
+        const legacyRow = legacySourcePath
+          ? this.rows.get(legacySourcePath)
+          : undefined;
+        // 14-13 旧配置目录 pending 映射必须核验原 baseBlob/来源版本身份：
+        // 仅当原 baseBlob 摘要与规范路径当前基线完全一致（且不存在版本冲突与目标碰撞）时才允许保留；
+        // 否则撤销自动待办，若规范基线存在不同版本则转入 held 保全记录交由人工确认。
+        const expectedBaseSha =
+          row.op.baseBlob?.plainSha256 ?? legacyRow?.blob.plainSha256;
+        const legacyConsistent =
+          !legacyRow ||
+          !row.op.baseBlob ||
+          legacyRow.blob.plainSha256 === row.op.baseBlob.plainSha256;
+        const baseMatchesCanonical =
+          !!expectedBaseSha &&
+          legacyConsistent &&
+          !!canonicalRow &&
+          canonicalRow.blob.plainSha256 === expectedBaseSha;
         const canKeepMappedPending =
           op.kind === "delete"
-            ? this.rows.has(op.path)
+            ? baseMatchesCanonical
             : op.kind === "rename"
-              ? this.rows.has(op.from)
+              ? baseMatchesCanonical && !this.rows.has(op.to)
               : false;
-        if (canKeepMappedPending) pendingRows.push({ ...row, op });
-        else removePending.push(row.opId);
+        if (canKeepMappedPending) {
+          pendingRows.push({
+            ...row,
+            op: {
+              ...op,
+              baseBlob: row.op.baseBlob ?? canonicalRow!.blob,
+            } as Op,
+          });
+        } else {
+          removePending.push(row.opId);
+          if (canonicalRow) {
+            mismatchedPendingRetained.push({
+              path: canonicalRow.path,
+              txId: `config-migration:${row.opId}`,
+              recordedAtMs: Date.now(),
+              sourceKind: "legacy-config-pending-mismatch",
+              rawEntries: [
+                JSON.stringify({
+                  opId: row.opId,
+                  legacyOp: row.op,
+                  mappedOp: op,
+                  expectedBaseSha: expectedBaseSha ?? null,
+                  canonicalPlainSha256: canonicalRow.blob.plainSha256,
+                }),
+              ],
+              unrecovered: false,
+            });
+          }
+        }
         migrated++;
       }
     }
@@ -2893,9 +2974,12 @@ export class StateStore {
         ...(copyPath !== undefined ? { copyPath } : {}),
       };
     });
-    const retainedChanged = mappedRetained.some(
-      (entry, idx) => entry !== originalRetained[idx]
-    );
+    const nextRetained = mismatchedPendingRetained.length
+      ? [...mappedRetained, ...mismatchedPendingRetained]
+      : mappedRetained;
+    const retainedChanged =
+      mismatchedPendingRetained.length > 0 ||
+      mappedRetained.some((entry, idx) => entry !== originalRetained[idx]);
     if (retainedChanged) migrated++;
     const skipped = await this.getScopeSkipped();
     const nextSkipped: ScopeSkipped = {};
@@ -2939,7 +3023,7 @@ export class StateStore {
       ...(skippedChanged ? { scopeSkipped: nextSkipped } : {}),
       ...(attachmentChanged ? { attachmentState } : {}),
       metaPut: {
-        ...(retainedChanged ? { [RETAINED_META_KEY]: mappedRetained } : {}),
+        ...(retainedChanged ? { [RETAINED_META_KEY]: nextRetained } : {}),
         configCanonicalMigrated: {
           configDir: rawConfigDir,
           platform,
@@ -3071,7 +3155,7 @@ export class StateStore {
     admissionCursorPut?: AdmissionCursorPut;
     planIndex?: unknown;
     retainedUnrecovered?: RetainedUnrecoveredRecord[];
-    verifiedConflictByteKeys?: string[];
+    conflictSidecarProofs?: ConflictSidecarTakeoverProof[];
     extraMetaPut?: Record<string, unknown>;
     extraMetaDelete?: string[];
   }): Promise<void> {
@@ -3088,20 +3172,6 @@ export class StateStore {
       inlineBytes: args.conflictInlineBytes,
       replaceAll: true,
     });
-    // 14-10 安全清理前置校验：任何旧 conflict-bytes 旁键在被 replaceAll 删除前，必须已被新冲突保留或经接管核验
-    const verifiedKeys = new Set(args.verifiedConflictByteKeys ?? []);
-    for (const oldEntry of this.conflictRows.values()) {
-      for (const role of CONFLICT_ROLES) {
-        const oldKey = getConflictVersionByRole(oldEntry, role)?.inlineBytesKey;
-        if (
-          oldKey &&
-          !conflictPlan.preservedByteKeys.has(oldKey) &&
-          !verifiedKeys.has(oldKey)
-        ) {
-          throw new Error(`拒绝删除未经接管核验的冲突载荷旁键：${oldKey}`);
-        }
-      }
-    }
     const joinRetainedInput =
       args.retainedUnrecovered !== undefined
         ? args.retainedUnrecovered
@@ -3117,53 +3187,147 @@ export class StateStore {
             next: joinRetainedInput,
           })
         : undefined;
-    await write(this.db, stores, (tx) => {
-      const files = tx.objectStore("files");
-      files.clear();
-      for (const row of rows) files.put(row);
-      tx.objectStore("outbox").clear();
-      tx.objectStore("pending").clear();
-      tx.objectStore("textBaseCache").clear();
-      const m = tx.objectStore("meta");
-      m.put(args.seen, "seen");
-      m.put(
-        { seen: args.seen, createdAtMs: args.snapshotCreatedAtMs },
-        "snapshot"
-      );
-      m.put(args.deviceId, "deviceId");
-      m.put({}, "headEtags");
-      m.put({}, "headLogCache");
-      m.put(true, "ossHeadLogMigrated");
-      if (args.attachmentState) m.put(args.attachmentState, "attachmentState");
-      if (Object.keys(args.scopeSkipped).length)
-        m.put(args.scopeSkipped, "scopeSkipped");
-      else m.delete("scopeSkipped");
-      m.delete("bulkRestore");
-      m.delete("salvage");
-      m.delete("resolution");
-      applyConflictWritePlanInTx(m, conflictPlan, true);
-      m.delete("dirtyPaths");
-      m.put(args.rootRecordSha256, "appliedRootSha256");
-      m.put(true, "admissionEnabled");
-      m.delete("admissionCursor");
-      if (args.admissionCursor !== undefined)
-        m.put(args.admissionCursor, "admissionCursor");
-      if (args.admissionCursorPut)
-        applyCursorMergeInTx(m, args.admissionCursorPut);
-      if (args.planIndex !== undefined)
-        m.put(args.planIndex, "epochJoinPlanIndexV1");
-      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) {
-        if (k === RETAINED_META_KEY) continue;
-        m.put(v, k);
+    // 14-10 真实逐版本载荷接管校验：仅当旧旁键实际字节与证明一致、且新事务确定写入或保留相同 SHA-256 与长度的字节时，才授予删除资格。
+    const preservedTargetDigests = new Set<string>();
+    for (const [, bytes] of conflictPlan.bytePuts) {
+      preservedTargetDigests.add(`${await sha256(bytes)}:${bytes.byteLength}`);
+    }
+    const retainedTargetDigests = new Set<string>();
+    const retainedPutKeys = new Set<string>();
+    for (const [key, bytes] of joinRetainedPlan?.bytePuts ?? []) {
+      retainedPutKeys.add(key);
+      retainedTargetDigests.add(`${await sha256(bytes)}:${bytes.byteLength}`);
+    }
+    for (const entry of joinRetainedPlan?.nextEntries.values() ?? []) {
+      for (const existingKey of [
+        entry.inlineBytesKey,
+        entry.copyInlineBytesKey,
+      ]) {
+        if (!existingKey || retainedPutKeys.has(existingKey)) continue;
+        const raw = await this.meta<unknown>(existingKey);
+        const rawBytes =
+          raw instanceof Uint8Array
+            ? new Uint8Array(raw)
+            : raw instanceof ArrayBuffer
+              ? new Uint8Array(raw)
+              : undefined;
+        if (rawBytes) {
+          retainedTargetDigests.add(
+            `${await sha256(rawBytes)}:${rawBytes.byteLength}`
+          );
+        }
       }
-      for (const k of args.extraMetaDelete ?? []) {
-        if (k === RETAINED_META_KEY) continue;
-        m.delete(k);
+    }
+    const provenDeletableKeys = new Set<string>();
+    for (const proof of args.conflictSidecarProofs ?? []) {
+      const sig = `${proof.plainSha256}:${proof.byteLength}`;
+      const targetOk =
+        proof.target === "preserved-conflict"
+          ? preservedTargetDigests.has(sig)
+          : retainedTargetDigests.has(sig);
+      if (!targetOk)
+        throw new Error(
+          `冲突旁键接管证明无效（新事务未持久化匹配字节）：${proof.oldKey}`
+        );
+      const existingRaw = await this.meta<unknown>(proof.oldKey);
+      if (existingRaw !== undefined) {
+        const existingBytes =
+          existingRaw instanceof Uint8Array
+            ? new Uint8Array(existingRaw)
+            : existingRaw instanceof ArrayBuffer
+              ? new Uint8Array(existingRaw)
+              : undefined;
+        if (
+          !existingBytes ||
+          existingBytes.byteLength !== proof.byteLength ||
+          (await sha256(existingBytes)) !== proof.plainSha256
+        ) {
+          throw new Error(
+            `旧冲突旁键内容与接管证明不符，拒绝删除：${proof.oldKey}`
+          );
+        }
       }
-      if (joinRetainedPlan) applyRetainedWritePlanInTx(m, joinRetainedPlan);
-      m.put(args.boxVal, args.boxMetaKey);
-      m.put(args.marker, args.markerMetaKey);
-    });
+      provenDeletableKeys.add(proof.oldKey);
+    }
+    const actualConflictByteKeys = (
+      await request<IDBValidKey[]>(
+        this.db
+          .transaction("meta")
+          .objectStore("meta")
+          .getAllKeys(conflictKeyRange(CONFLICT_BYTES_PREFIX))
+      )
+    ).map((k) => String(k));
+    for (const key of actualConflictByteKeys) {
+      if (
+        !conflictPlan.preservedByteKeys.has(key) &&
+        !provenDeletableKeys.has(key)
+      ) {
+        throw new Error(`拒绝删除未经真实载荷接管证明的冲突旁键：${key}`);
+      }
+    }
+    let txAbortError: Error | undefined;
+    try {
+      await write(this.db, stores, (tx) => {
+        const files = tx.objectStore("files");
+        files.clear();
+        for (const row of rows) files.put(row);
+        tx.objectStore("outbox").clear();
+        tx.objectStore("pending").clear();
+        tx.objectStore("textBaseCache").clear();
+        const m = tx.objectStore("meta");
+        m.put(args.seen, "seen");
+        m.put(
+          { seen: args.seen, createdAtMs: args.snapshotCreatedAtMs },
+          "snapshot"
+        );
+        m.put(args.deviceId, "deviceId");
+        m.put({}, "headEtags");
+        m.put({}, "headLogCache");
+        m.put(true, "ossHeadLogMigrated");
+        if (args.attachmentState)
+          m.put(args.attachmentState, "attachmentState");
+        if (Object.keys(args.scopeSkipped).length)
+          m.put(args.scopeSkipped, "scopeSkipped");
+        else m.delete("scopeSkipped");
+        m.delete("bulkRestore");
+        m.delete("salvage");
+        m.delete("resolution");
+        applyConflictWritePlanInTx(
+          m,
+          conflictPlan,
+          true,
+          provenDeletableKeys,
+          (key) => {
+            txAbortError = new Error(
+              `拒绝删除未经真实载荷接管证明的冲突旁键：${key}`
+            );
+          }
+        );
+        m.delete("dirtyPaths");
+        m.put(args.rootRecordSha256, "appliedRootSha256");
+        m.put(true, "admissionEnabled");
+        m.delete("admissionCursor");
+        if (args.admissionCursor !== undefined)
+          m.put(args.admissionCursor, "admissionCursor");
+        if (args.admissionCursorPut)
+          applyCursorMergeInTx(m, args.admissionCursorPut);
+        if (args.planIndex !== undefined)
+          m.put(args.planIndex, "epochJoinPlanIndexV1");
+        for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) {
+          if (k === RETAINED_META_KEY) continue;
+          m.put(v, k);
+        }
+        for (const k of args.extraMetaDelete ?? []) {
+          if (k === RETAINED_META_KEY) continue;
+          m.delete(k);
+        }
+        if (joinRetainedPlan) applyRetainedWritePlanInTx(m, joinRetainedPlan);
+        m.put(args.boxVal, args.boxMetaKey);
+        m.put(args.marker, args.markerMetaKey);
+      });
+    } catch (err) {
+      throw txAbortError ?? err;
+    }
     this.clearRows();
     for (const row of rows) this.setRow(row);
     if (args.attachmentState)
