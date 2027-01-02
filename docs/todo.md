@@ -13,7 +13,7 @@
 - **审计修复**：纪元命名空间历史列表（`src/sync/history.ts`）、结构化文本禁止拼接冲突（`src/sync/conflicts.ts`、`src/ui/conflict-modal.ts`）、离线导出工具增强与原子落盘（`tools/export.ts`、`tools/export-cli.mjs`）、`Scheduler.now()` 重放等待、`snapshot-manager` 缓存复用、`StateStore` `rowsByFoldPath` 索引、`apply.ts` 消除线性扫描、出站首传哈希复用、`vault-adapter.ts` `toArrayBuffer` 零拷贝、WebDAV 并发车道拆分（桌面 4 / 移动 2，小文件 16）。
 - **可支持性与诊断**：零遥测有界匿名诊断日志（`src/core/diagnostics.ts`，复用 `meta` 表保持 5 张 IDB 表；含 `summary` 健康聚合、纯文本脱敏摘要与导出前泄漏自检）、可视化「匿名诊断与只读预检」弹窗（`src/ui/diagnostic-report-modal.ts`，支持复制 JSON/文字摘要、桌面下载/移动分享、重新只读预检与二次确认清空）以及非抛出深度只读预检 `diagnoseTarget()`（保留部分能力结果、错误响应 `Date` 时钟偏差、OSS `probeBucketVersioning` 403 区分与修复建议，严格零远端写入/删除）。
 - **跨端加密二维码配对**：桌面端与手机端均支持「生成配对二维码」与「扫码导入配对」（`src/ui/qr-pairing.ts`、`src/ui/qr-pairing-modal.ts`、`src/ui/settings.ts`），复用 `config-transfer.ts` 的 PBKDF2-SHA256（600k）+ AES-GCM 加密，支持摄像头实时扫码、选择图片/系统拍照、粘贴配对文本三种方式，关闭弹窗时自动释放摄像头轨；不含同步口令、2SKD Secret Key、`deviceId` 与本地子密钥。
-- **回归测试补强**：`tests/audit-fixes.test.ts`、`tests/supportability.test.ts`、`tests/fault-injection.test.ts`（覆盖分片中断/清单 PUT 失败/本地变更恢复、`apply` 写盘/删除/重命名/部分批次中断、WebDAV 408/429/401/403/412/502/503/畸形 XML/缺 `href`）、`tests/diagnostic-report-modal.test.ts`、`tests/conflict-modal.test.ts`、`tests/audit-gaps.test.ts`、`tests/qr-pairing.test.ts`。
+- **回归测试补强**：`tests/audit-fixes.test.ts`（后续已归并入 `history`/`conflict`/`export`/`scheduler`/`snapshot`/`cycle`/`webdav-store.test.ts`）、`tests/supportability.test.ts`、`tests/fault-injection.test.ts`（覆盖分片中断/清单 PUT 失败/本地变更恢复、`apply` 写盘/删除/重命名/部分批次中断、WebDAV 408/429/401/403/412/502/503/畸形 XML/缺 `href`）、`tests/diagnostic-report-modal.test.ts`、`tests/conflict-modal.test.ts`、`tests/audit-gaps.test.ts`（已归并入 `scheduler`/`e2e-http.test.ts`）、`tests/qr-pairing.test.ts`。
 
 ---
 
@@ -56,9 +56,9 @@
 
 ### 1. iOS / Android 实机验收（对应审计报告 §5.2.5）
 
-- [x] **Android 真机**（realme `RMX5200` / Android `17` / WebView `144` / Obsidian `1.16.2`）：后台 `11.9 s` 回前台与 `am force-stop` 冷重启均正常恢复（详见 [`docs/perf-baseline-0.4.4.md`](perf-baseline-0.4.4.md) §12）。*（iOS 真机待补测）*
+- [x] **Android 真机**（realme `RMX5200` / Android `17` / WebView `144` / Obsidian `1.16.2`）：后台 `11.9 s` 回前台与 `am force-stop` 冷重启均正常恢复（详见 [`docs/perf-baseline-0.4.4.md`](perf-baseline-0.4.4.md) §12）。_（iOS 真机待补测）_
 - [ ] Wi-Fi ↔ 蜂窝网络切换与断网重连下的自动恢复与幂等性。
-- [x] **Android 真机** 12 MiB 加密分片上传/下载（`c2` 堆增量 `0 MB`，上传 `4.92 MiB/s`、下载 `2.39 MiB/s`；对照 `c4` 上传 `6.26 MiB/s`、下载 `4.88 MiB/s`，暂保留默认 `2`）。*（iOS 真机 OOM 峰值待补测）*
+- [x] **Android 真机** 12 MiB 加密分片上传/下载（`c2` 堆增量 `0 MB`，上传 `4.92 MiB/s`、下载 `2.39 MiB/s`；对照 `c4` 上传 `6.26 MiB/s`、下载 `4.88 MiB/s`，暂保留默认 `2`）。_（iOS 真机 OOM 峰值待补测）_
 - [x] **Android 真机** IndexedDB 持久化与多 Vault 隔离（`ms`/`valley` 与临时库均为精确 5 表，`data.json` 键名审计零 `deviceId` / S3 密钥 / 子密钥）。
 - [ ] 移动端「生成配对二维码」在深色/浅色主题下的清晰度与另一台设备实扫成功率（需实体双机摄像头）。
 - [ ] 移动端「扫码导入配对」在系统相机权限拒绝时的降级体验（相册选图 / 系统拍照 / 粘贴文本）。

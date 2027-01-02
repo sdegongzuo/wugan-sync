@@ -22,8 +22,8 @@
 
 - 生产代码运行在 Obsidian 的 Electron/WebView；`src/` 不引入 Node 内置模块。IndexedDB 只有 `meta`、`files`、`pending`、`outbox`、`textBaseCache` 五张表；不缓存附件二进制，不维护独立 Lamport 时钟（`AGENTS.md`）。
 - `package.json` 开发依赖为 Biome、esbuild、fake-indexeddb、Obsidian 类型、TypeScript、Vitest，**没有直接声明 `tsx` 或 `@playwright/test`**。因此按需微基准优先走现有 esbuild 打包到 `bench-results/` 后用 Node 22+ 执行，或直接写 `.mjs`。
-- `tests/` 有 94 个 `*.test.ts`（另有辅助 `.ts`）。`vitest.config.ts` 默认包含 `tests/**/*.test.ts`，并加载 `fake-indexeddb/auto` 与只补全局 `window` 的 `tests/setup.ts`。真实 UI 自动化已有 `scripts/e2e/cdp.mjs`、`scripts/e2e/obsidian-e2e.mjs`、`scripts/e2e/servers.mjs`。
-- 交付门禁是 `pnpm typecheck && pnpm check && pnpm test && pnpm build`。性能脚本若新增依赖，必须单独说明理由，并保持默认测试/安装不被重工具拖慢。
+- `tests/` 有 88 个 `*.test.ts`（另有辅助 `.ts`）。`vitest.config.mts` 默认包含 L1（排除 `e2e-http`/`webdav`），并加载 `fake-indexeddb/auto` 与只补全局 `window` 的 `tests/setup.ts`。真实 UI 自动化已有 `scripts/e2e/cdp.mjs`、`scripts/e2e/obsidian-e2e.mjs`、`scripts/e2e/servers.mjs`。
+- 交付门禁是 `pnpm typecheck && pnpm check && pnpm check:tests && pnpm test && pnpm build`（测试规范见 [docs/testing/README.md](testing/README.md)）。性能脚本若新增依赖，必须单独说明理由，并保持默认测试/安装不被重工具拖慢。
 
 ### 2.2 课题 1：万级库的打开、扫描、增量应用与索引
 

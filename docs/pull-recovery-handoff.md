@@ -37,8 +37,8 @@ gh run list --commit $review --json databaseId,headSha,status,conclusion,url
 ```powershell
 pnpm exec vitest run tests/admission-partitions.test.ts
 pnpm exec vitest run tests/pull-plan-cross-epoch.test.ts
-pnpm exec vitest run tests/dot-review-round14.test.ts -t 第24轮
-pnpm typecheck && pnpm check && pnpm test && pnpm build
+pnpm exec vitest run tests/epoch-auth-convergence.test.ts -t 第24轮
+pnpm typecheck && pnpm check && pnpm check:tests && pnpm test && pnpm build
 pnpm build:export
 pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 ```

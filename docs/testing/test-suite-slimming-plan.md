@@ -216,13 +216,17 @@ time UV_THREADPOOL_SIZE=4 node node_modules/vitest/vitest.mjs run --maxWorkers=6
 - 首轮方案（基线 `cb2305c`）：2 轮评审已完成，记录链接 `https://gemini.google.com/app/3990291ef1cd461f`。
 - 本轮修订（基线 `4639446`）：完成 2 轮评审定稿——对齐 `4639446` 887 实测全绿（386.45s）与 384s 单文件长尾基线，对齐“v1 停止常规同步、强制升级 v2”产品策略，修正 `pbkdf2.ts` 双签名与顶层 `vi.mock` 探针规范，改用合法 v2 快照克隆替代裸 session，补齐跨平台测量与 `Scheduler.stop()`/`closeAllConnections` 清理，明确 `dot-review-*` 五批独立归并顺序；记录链接 `https://gemini.google.com/app/669dd7800bb8e847`。
 - 当前状态：**全部完成**（原始基线 `386.45s` / 94 文件 / 887 用例 → 瘦身后 `30.66s` / 81 文件 / 894 用例 → **二轮去冗余优化后 L1 `25.41s`（进程退出 `25.86s`、86 文件、896 用例全绿；提速约 15.0×）+ L2 `12.61s` 并发争抢时全绿（单跑 `~5.7s`、2 文件、9 用例）**，`pnpm build:only` 与 `pnpm build:export` 全绿；仅余 `tests/oss-head-log.test.ts` 为并发会话未提交改动，未混入本轮提交）：
-  - **二轮去冗余优化（`dde8377`、`9bd259c`、`2ab4466`、`5276d5b` + 本提交）**：
+  - **二轮去冗余优化（`dde8377`、`9bd259c`、`2ab4466`、`5276d5b`、`b6815a5`）**：
     - CI/脚本去重：新增 `build:only` 与 `test:e2e:http:nobuild`，`.github/workflows/ci.yml` 消除重复 `tsc --noEmit` 与重复 `pnpm build:export`。
     - 调试日志与超大超时回收：移除 `epoch-held-invariants.test.ts` 3 处遗留 `console.log`；回收 7 个 `fast-kdf` 文件内 69 处 `60_000`–`300_000` 遗留超时至 `30_000`（保留 `epoch-cutover-real-kdf.test.ts` 真实 600k 的 `60_000`）。
     - 长尾拆分（消除 28.5s 串行尾部）：`epoch-auth-adjudication`（28.52s）拆为 `epoch-auth-preimage` / `epoch-auth-adjudication` / `epoch-auth-convergence` / `epoch-auth-interrupts`；`epoch-held-invariants`（28.42s）拆为 `epoch-held-invariants` / `epoch-held-recovery` / `epoch-held-ui`。
     - 消除 v1 `connect()` 500ms 延迟与脚手架去 v1 化：`rollback.test.ts`（`6.90s` → `0.21s–0.36s`）与 `oss-migration.test.ts`（`6.31s` → `0.28s–0.31s`）接入 `fast-kdf` 并复用 `beforeAll` 单次 `vault.json` 种子；`vault.test.ts` 与 `sync.test.ts` 纯夹具调用迁至 `createEnvelopeKeysOnly()`（保留 `same-target`/`vault-list-bound`/`oss-append-adapter` 及 `sync` 前 5 条真 v1 契约测试）。
     - 共享 helper 统一（净删 651 行）：新增 `tests/helpers/mem-disk.ts` 统一 9 处本地 `memDisk`/`textDisk`/`auditMemDisk`；扩展 `tests/helpers/obsidian-dom.ts` 并统一剩余 6 处重复 `FakeEl`/`MockEl` 及 6 个拆分 epoch 文件里的 `ModalEl` 子类。
     - `scripts/e2e/obsidian-e2e.mjs` step 12 补齐独立跑 `--only 12` 的明确提示（`--only 1,12`）；`vitest.config.mts` 评估确认 84 个 L1 文件中仅 22 个无 mock/IDB（62 个依赖 `vi.mock` 或 `fake-indexeddb`），故保留 `isolate: true` 以避免全局状态串扰（理论上限节省仅 `~1.6s`）。
+  - **防劣化守卫与新会话指引（`e1a7274`、`30d4209`）**：
+    - 新增零依赖守卫 `scripts/check-test-hygiene.mjs`（`pnpm check:tests`），接入 `.github/workflows/ci.yml` 硬门禁，拦截新建 `dot-review-round*.test.ts`、私建 `FakeEl`/`MockEl`/`memDisk`/`textDisk`/`auditMemDisk`、遗留 `console.log`、非白名单 `> 30_000` 超时、11 个真 600k 文件误 mock `pbkdf2` 及缺失 `fast-kdf` 探针。
+    - CI 的 `Test` 步骤同时输出 JSON 报告至 `${{ runner.temp }}/vitest-l1.json`，经 `--report` 打印最慢 Top 5 并对超软预算（总计 `45s` / 单文件 `15s`）发 warning。
+    - 新增一页式最佳测试指引 [README.md](README.md) 并在 `AGENTS.md` 第 12 条挂为单行入口。
   - Phase 1（`ec1e0f2`）：L1/L2 配置拆分与 CI 接入、`closeAllConnections` 与 `Scheduler.stop()` 句柄清理、`tests/helpers/v2-fixture.ts` 快照复用（`pull-plan-cross-epoch` / `sync-terminal-invariants`）。
   - Phase 2（`0ef088b`）：提取 `src/crypto/pbkdf2.ts` 双纯函数 seam 与 `tests/helpers/fast-kdf.ts` 探针，接入 26 个非 600k 重文件并保留 10 个强制真实 600k 文件 + `epoch-cutover-real-kdf.test.ts`；首次回收到 `59.74s`（`--maxWorkers=6` 为 `53.69s`）。
   - Phase 3a（`c0155ef`）：修复 `tools/export.ts` 允许合法 `v1→v2` 迁移锚点导出并补回归。
