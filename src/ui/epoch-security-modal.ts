@@ -74,11 +74,7 @@ export class EpochCardDisplayModal extends Modal {
     });
     this.contentEl.createEl("pre", {
       text: this.cardJson,
-      cls: "wugan-log-detail",
-      attr: {
-        style:
-          "white-space: pre-wrap; word-break: break-all; user-select: text;",
-      },
+      cls: "wugan-log-detail wugan-card-pre",
     });
     new Setting(this.contentEl)
       .addButton((b) =>
@@ -132,9 +128,9 @@ export class EpochCardImportModal extends Modal {
       text: "粘贴恢复卡 JSON 或选择 .json 文件。新设备选「解锁此纪元」；本机保留旧数据需并入已激活新纪元时选「本机数据对账并入（join）」；撤销卡在 COMMITTING 未完成激活时选「异机续传撤销」。",
     });
     const ta = contentEl.createEl("textarea", {
+      cls: "wugan-card-textarea",
       attr: {
         rows: "7",
-        style: "width: 100%; font-family: monospace; margin-bottom: 8px;",
         placeholder: '{ "v": 1, "epoch": 2, ... }',
       },
     });
@@ -664,10 +660,7 @@ export class EpochCutoverWizardModal extends Modal {
     });
     contentEl.createEl("pre", {
       text: this.cardJson,
-      attr: {
-        style:
-          "white-space: pre-wrap; word-break: break-all; user-select: text; max-height: 180px; overflow: auto;",
-      },
+      cls: "wugan-card-pre wugan-card-pre-scroll",
     });
     new Setting(contentEl)
       .addButton((b) =>

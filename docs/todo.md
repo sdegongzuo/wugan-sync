@@ -1,8 +1,8 @@
 # 无感同步（wugan-sync）待办清单
 
-> 整理日期：2026-12-31  
-> 对应分支：`fix/audit-findings`（基于 `2a8f1a2`）  
-> 相关文档：[功能规划总表](feature-backlog.md) · [设计文档](design.md) · [E2E 验收](e2e.md)
+> 整理日期：2027-01-02  
+> 对应分支：`main`（v0.5 路线图见 [roadmap-v0.5.md](roadmap-v0.5.md)）  
+> 相关文档：[v0.5 路线图](roadmap-v0.5.md) · [功能规划总表](feature-backlog.md) · [设计文档](design.md) · [E2E 验收](e2e.md)
 
 本文记录 `fix/audit-findings` 分支完成源码审计修复与跨端加密二维码配对后，仍待完成、合入或验收的全部事项。
 

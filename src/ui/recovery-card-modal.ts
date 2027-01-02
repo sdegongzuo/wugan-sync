@@ -13,7 +13,7 @@ export function buildRecoveryCardText(info: RecoveryCardInfo) {
   return [
     "wugan-sync 2SKD 双秘密恢复卡（高权限解密材料，请离线保管，勿与云存储 AK/SK 放在一起）",
     "说明：日常解锁需要同步口令 + Secret Key；忘记口令时用 Recovery Key + Secret Key 重置口令。",
-    "注意：2SKD 不是多因素身份认证（MFA）。改密不会轮换数据主密钥；若 Secret Key 或 Recovery Key 已泄露，泄露者仍能解锁，需新建仓库迁移才能彻底撤销。",
+    "注意：2SKD 不是多因素身份认证（MFA）。改密不会轮换数据主密钥；若 Secret Key 或 Recovery Key 已泄露，可在「安全与密钥纪元」中撤销并切换新纪元，再手动清扫退役旧纪元前缀（已外拷的明文副本无法收回）。",
     `生成时间（本地）：${new Date().toISOString()}`,
     `vaultId: ${info.vaultId}`,
     `genesisSha256: ${info.genesisSha256}`,

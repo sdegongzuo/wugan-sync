@@ -37,7 +37,11 @@ export class Prompt extends Modal {
     private title: string,
     private fields: PromptField[],
     private submit: (values: string[]) => Promise<void>,
-    private warning = ""
+    private warning = "",
+    private auxActions?: Array<{
+      label: string;
+      onClick: (setValue: (index: number, value: string) => void) => void;
+    }>
   ) {
     super(app);
   }
@@ -96,7 +100,21 @@ export class Prompt extends Modal {
         inputs.push(t.inputEl);
       });
     }
-    new Setting(this.contentEl).addButton((b) => {
+    const actionRow = new Setting(this.contentEl);
+    if (this.auxActions?.length) {
+      const setValue = (index: number, value: string) => {
+        if (index < 0 || index >= values.length) return;
+        values[index] = value;
+        const input = inputs[index];
+        if (input) input.value = value;
+      };
+      for (const act of this.auxActions) {
+        actionRow.addButton((b) =>
+          b.setButtonText(act.label).onClick(() => act.onClick(setValue))
+        );
+      }
+    }
+    actionRow.addButton((b) => {
       button = b;
       b.setButtonText("确认")
         .setCta()

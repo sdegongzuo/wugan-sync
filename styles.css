@@ -1146,3 +1146,26 @@ button.wugan-blame-origin-btn:hover {
     gap: 6px;
   }
 }
+
+.wugan-card-pre {
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+
+.wugan-card-pre-scroll {
+  max-height: 180px;
+  overflow: auto;
+}
+
+.wugan-card-textarea {
+  width: 100%;
+  font-family: var(--font-monospace);
+  margin-bottom: 8px;
+}
+
+.wugan-tech-details {
+  margin: 8px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}

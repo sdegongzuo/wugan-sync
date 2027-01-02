@@ -34,7 +34,8 @@ import {
 } from "../core/scope";
 import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
-import { formatRecoveryKey } from "../crypto/secret-key";
+import { formatRecoveryKey, parseSecretKey } from "../crypto/secret-key";
+import { withUnlockedMasterV2 } from "../crypto/two-secret";
 import {
   bulkRestorePaths,
   PULL_PLAN,
@@ -222,6 +223,7 @@ import {
 } from "./recovery-card-modal";
 import { RecycleModal } from "./recycle-modal";
 import { sameTarget } from "./same-target";
+import { SecretKeyExportModal } from "./secret-key-transfer";
 import {
   deriveWriteBlockReason,
   v2IfMatchReadOnlyReasonForRemote,
@@ -4645,6 +4647,59 @@ export class Controller implements Actions {
     }).open();
   };
 
+  showLocalSecretKey = async () => {
+    const engine = this.engine;
+    if (!engine || engine.session.protocolVersion !== 2) {
+      new Notice("请先解锁 2SKD（v2）仓库后再查看或传输本机 Secret Key");
+      return;
+    }
+    const prompt = new Prompt(
+      this.plugin.app,
+      "验证当前同步口令",
+      ["当前同步口令"],
+      async ([password]) => {
+        if (!password) throw new Error("请输入当前同步口令");
+        const st = await readEffectiveV2(engine.remote);
+        if (!st || st.vaultId !== engine.session.vaultId) {
+          throw new Error("无法读取远端仓库元数据或仓库标识不一致");
+        }
+        const sk = await this.state.getV2SecretKey({
+          vaultId: engine.session.vaultId,
+          genesisSha256: st.genesisSha256,
+        });
+        if (!sk) {
+          throw new Error("本机未保存当前纪元的 Secret Key");
+        }
+        const parsedSk = await parseSecretKey(sk);
+        try {
+          await withUnlockedMasterV2(
+            {
+              password,
+              secretKeyRaw: parsedSk.raw,
+              crypto: st.crypto,
+              vaultId: st.vaultId,
+              keyVersion: st.keyVersion,
+            },
+            async () => undefined
+          );
+        } catch {
+          throw new Error("当前同步口令不正确，已拒绝展示 Secret Key");
+        }
+        new SecretKeyExportModal(this.plugin.app, {
+          v: 1,
+          vaultId: st.vaultId,
+          genesisSha256: st.genesisSha256,
+          secretKey: parsedSk.encoded,
+          epoch: engine.session.epoch ?? 1,
+          ...(engine.session.epochId
+            ? { epochId: engine.session.epochId }
+            : {}),
+        }).open();
+      },
+      "安全验证：展示或生成加密传输二维码前，必须重新验证当前同步口令。"
+    );
+    prompt.open();
+  };
   showEpochCard = async () => {
     const engine = this.engine;
     if (

@@ -38,6 +38,7 @@ import {
 } from "./messages";
 import { OSS_ENVIRONMENT_HINT } from "./oss-gate";
 import { QrPairExportModal, QrPairImportModal } from "./qr-pairing-modal";
+import { parseSecretKeyFromRecoveryInput } from "./secret-key-transfer";
 import {
   ExportConfigModal,
   ImportConfigModal,
@@ -193,6 +194,7 @@ export interface Actions {
   openEpochCutover?: () => void;
   importEpochCard?: () => void;
   showEpochCard?: () => void;
+  showLocalSecretKey?: () => Promise<void>;
   openEpochJoin?: () => void;
   openEpochArchive?: () => void;
   openEpochSweep?: (onClose?: () => void) => void;
@@ -863,7 +865,32 @@ export class SettingsTab extends PluginSettingTab {
           throw new Error(text);
         }
       },
-      "空前缀默认创建 2SKD 双秘密仓库（需先在弹窗备份恢复卡并回填 Secret Key 末组字符）。连接已有 2SKD 仓库且本机首次使用时需填入 Secret Key；经典 v1 仓库只需口令。"
+      "空前缀默认创建 2SKD 双秘密仓库（需先在弹窗备份恢复卡并回填 Secret Key 末组字符）。连接已有 2SKD 仓库且本机首次使用时需填入 Secret Key；经典 v1 仓库只需口令。",
+      [
+        {
+          label: "从恢复卡回填 Secret Key",
+          onClick: (setValue) => {
+            const doc = this.containerEl?.ownerDocument;
+            if (!doc) return;
+            const picker = doc.createElement("input");
+            picker.type = "file";
+            picker.accept = ".json,.txt,application/json,text/plain";
+            picker.addEventListener("change", () => {
+              const file = picker.files?.[0];
+              if (!file) return;
+              void file
+                .text()
+                .then((text) => parseSecretKeyFromRecoveryInput(text))
+                .then((sk) => {
+                  setValue(1, sk);
+                  new Notice("已从恢复卡文件回填 Secret Key");
+                })
+                .catch((err: unknown) => new Notice(message(err)));
+            });
+            picker.click();
+          },
+        },
+      ]
     ).open();
   }
 
@@ -1706,6 +1733,7 @@ export class SettingsTab extends PluginSettingTab {
             a.openEpochCutover ||
               a.importEpochCard ||
               a.showEpochCard ||
+              a.showLocalSecretKey ||
               a.openEpochJoin ||
               a.openEpochArchive ||
               a.openEpochSweep
@@ -1778,6 +1806,26 @@ export class SettingsTab extends PluginSettingTab {
                 if (a.isLocked()) {
                   b.setDisabled(true);
                   b.setTooltip?.("请先解锁 2SKD 仓库后再切新纪元");
+                }
+              });
+            },
+          },
+          {
+            id: "local-secret-key-transfer",
+            name: "查看 / 扫码传输本机 Secret Key",
+            desc: "E1 与 E2+ 通用：需重新输入当前同步口令验证后，可复制或生成加密二维码传给新设备（本机不含 Recovery Key）。",
+            visible: () =>
+              this.epochSecurityOpen && Boolean(a.showLocalSecretKey),
+            render: (setting) => {
+              if (!a.showLocalSecretKey) return;
+              const showSk = a.showLocalSecretKey;
+              setting.settingEl?.addClass?.("wugan-epoch-subitem");
+              setting.settingEl?.addClass?.("wugan-btn-row");
+              setting.addButton((b) => {
+                b.setButtonText("查看 / 扫码传输").onClick(() => showSk());
+                if (a.isLocked()) {
+                  b.setDisabled(true);
+                  b.setTooltip?.("请先解锁 2SKD 仓库");
                 }
               });
             },

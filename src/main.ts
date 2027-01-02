@@ -153,7 +153,7 @@ export default class WuganSyncPlugin extends Plugin {
     });
     this.addCommand({
       id: "verify-snapshots",
-      name: "全量校验快照",
+      name: "立即对齐并生成/校验快照",
       callback: controller.verify,
     });
     this.addCommand({
