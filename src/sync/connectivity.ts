@@ -242,7 +242,11 @@ export async function inspectTarget(
   remote: RemoteStore,
   signal?: AbortSignal
 ): Promise<TargetState> {
-  const objects = await remote.list("wugan/", { signal, maxKeys: 1 });
+  const objects = await remote.list("wugan/", {
+    signal,
+    maxKeys: 1,
+    unordered: true,
+  });
   if (!objects.length) return "empty";
   if (
     objects.some(
@@ -264,7 +268,11 @@ export async function probeTarget(
   } = {}
 ): Promise<TargetProbeReport> {
   const { signal, serverDateMs, nowMs = Date.now() } = options;
-  const objects = await remote.list("wugan/", { signal, maxKeys: 1 });
+  const objects = await remote.list("wugan/", {
+    signal,
+    maxKeys: 1,
+    unordered: true,
+  });
   let target: TargetState;
   let head: ProbeCapabilityState = "not-needed";
   if (!objects.length) {
@@ -361,7 +369,11 @@ export async function diagnoseTarget(
   let fatalError: unknown;
 
   try {
-    const objects = await remote.list("wugan/", { signal, maxKeys: 1 });
+    const objects = await remote.list("wugan/", {
+      signal,
+      maxKeys: 1,
+      unordered: true,
+    });
     capabilities.list = "ok";
     if (!objects.length) {
       target = "empty";

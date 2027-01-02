@@ -201,6 +201,43 @@ export function isConfigScopeConfirmed(
   );
 }
 
+// 3. 判定目标设置相对当前本地设置是否开启或扩大了 .obsidian 配置/插件同步范围
+export function configScopeExpanded(
+  base: ScopeSettings,
+  next: ScopeSettings,
+  platform: "desktop" | "mobile"
+): boolean {
+  if (next.syncObsidianConfig === false) return false;
+  if (base.syncObsidianConfig === false) return true;
+  const prevSel = configSelection(base);
+  const nextSel = configSelection(next);
+  const prevGroups = new Set(prevSel.configGroups[platform]);
+  for (const g of nextSel.configGroups[platform]) {
+    if (!prevGroups.has(g)) return true;
+  }
+  if (!prevGroups.has("plugins")) {
+    const prevPlugins = new Set(prevSel.pluginIds[platform]);
+    for (const id of nextSel.pluginIds[platform]) {
+      if (!prevPlugins.has(id)) return true;
+    }
+  }
+  return false;
+}
+
+export function requiresConfigScopeConfirmation(
+  base: ScopeSettings & { configScopeConsent?: ConfigScopeConsent },
+  next: ScopeSettings & { configScopeConsent?: ConfigScopeConsent },
+  platform: "desktop" | "mobile",
+  options?: { imported?: boolean }
+): boolean {
+  if (next.syncObsidianConfig === false) return false;
+  const enablingFromDisabled = base.syncObsidianConfig === false;
+  const expandedByImport =
+    options?.imported === true && configScopeExpanded(base, next, platform);
+  if (!enablingFromDisabled && !expandedByImport) return false;
+  return !isConfigScopeConfirmed(next, platform);
+}
+
 export type ScopeSettings = {
   configGroups?: PlatformLists<ConfigGroup>;
   pluginIds?: PlatformLists<string>;

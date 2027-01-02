@@ -1032,3 +1032,52 @@ test("cycle reads changed file once and StateStore foldPath index stays consiste
     state.close();
   }
 });
+
+test("P1-3: upgraded custom configDir device uploads canonical .obsidian/app.json so default device receives it", async () => {
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+
+  // 1. 模拟旧版自定义目录设备曾经把 .custom/app.json 推到远端（远端从未提交过 .obsidian/app.json）
+  const legacyFiles = new Map([[".custom/app.json", '{"tabSize":4}']]);
+  const legacyDisk = syncDisk(legacyFiles);
+  const stateA = await StateStore.open(`p13-legacy-a-${crypto.randomUUID()}`);
+  const engOld = await SyncEngine.open(remote, stateA, session, legacyDisk);
+  await engOld.push(".custom/app.json", utf8('{"tabSize":4}'), 1);
+  expect(stateA.files.has(".custom/app.json")).toBe(true);
+  expect(stateA.files.has(".obsidian/app.json")).toBe(false);
+
+  // 2. 升级后执行 migrateConfigPaths：移除旧 .custom 行但不伪造 .obsidian/app.json 基线
+  const migrated = await stateA.migrateConfigPaths(".custom", "desktop");
+  expect(migrated).toBeGreaterThan(0);
+  expect(stateA.files.has(".custom/app.json")).toBe(false);
+  expect(stateA.files.has(".obsidian/app.json")).toBe(false);
+
+  // 3. 升级后磁盘适配器将本地 .custom/app.json 映射为规范路径 .obsidian/app.json，跑一轮 Cycle 自动补传
+  const canonicalFilesA = new Map([[".obsidian/app.json", '{"tabSize":4}']]);
+  const diskA = {
+    ...syncDisk(canonicalFilesA),
+    ignored: (p: string) => p.startsWith(".custom/"),
+  };
+  const engA = await SyncEngine.open(remote, stateA, session, diskA);
+  const cycleA = new Cycle(engA, diskA);
+  const signal = new AbortController().signal;
+  const runA = await cycleA.run(signal);
+  expect(runA.pushed).toBe(1);
+  expect(stateA.files.has(".obsidian/app.json")).toBe(true);
+
+  // 4. 第三台默认 .obsidian 目录空设备拉取远端，应无损收到 .obsidian/app.json
+  const filesC = new Map<string, string>();
+  const diskC = {
+    ...syncDisk(filesC),
+    ignored: (p: string) => p.startsWith(".custom/"),
+  };
+  const stateC = await StateStore.open(`p13-default-c-${crypto.randomUUID()}`);
+  const engC = await SyncEngine.open(remote, stateC, session, diskC);
+  await new Cycle(engC, diskC).run(signal);
+  expect(filesC.get(".obsidian/app.json")).toBe('{"tabSize":4}');
+
+  stateA.close();
+  stateC.close();
+});

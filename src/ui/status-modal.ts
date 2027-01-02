@@ -18,6 +18,7 @@ import {
 } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import type { Bytes } from "../crypto/bytes";
+import { from64 } from "../crypto/keys";
 import type { AttachmentOverview } from "../sync/attachments";
 import { remoteOverwritePlan } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
@@ -25,8 +26,15 @@ import {
   type RetainedRecordConfirmation,
   type RetainedUnrecoveredRecord,
   retainedConfirmationFor,
-  retainedRecordKind,
 } from "../sync/epoch-join-guard";
+import {
+  base64ByteLength,
+  buildRetainedExportBundle,
+  decodeUtf8Strict,
+  type RetainedExportIntegrityIssue,
+  type RetainedExportRecord,
+  retainedMaterialPayloadSync,
+} from "../sync/retained-export";
 import type { DiagnosticRow } from "./diagnostics";
 import { exportText } from "./export-actions";
 import {
@@ -149,19 +157,22 @@ function groupSignature(groups: RetainedHeldGroup[]) {
 function retainedSignature(s: StatusSnapshot) {
   return `${groupSignature(s.retained ?? [])}#${groupSignature(s.archives ?? [])}`;
 }
-function base64ByteLength(b64?: string) {
-  if (!b64) return null;
-  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
-}
+
+export {
+  buildRetainedExportBundle,
+  type RetainedExportBundle,
+  type RetainedExportIntegrityIssue,
+  type RetainedExportRecord,
+} from "../sync/retained-export";
+
 function previewInlineBytes(b64?: string) {
-  if (!b64 || b64.length > 16384) return "";
+  if (b64 === undefined || b64.length > 16384) return "";
   try {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const bytes = from64(b64);
+    const decoded = decodeUtf8Strict(bytes);
+    if (decoded === null) return "";
     let cleaned = "";
-    for (const ch of new TextDecoder().decode(bytes)) {
+    for (const ch of decoded) {
       const code = ch.charCodeAt(0);
       cleaned += code < 0x20 || code === 0x7f ? " " : ch;
     }
@@ -170,80 +181,6 @@ function previewInlineBytes(b64?: string) {
   } catch {
     return "";
   }
-}
-function decodeInlineFull(b64?: string): string | null {
-  if (!b64) return null;
-  try {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
-}
-function decodeBytesText(bytes?: Bytes): string | null {
-  if (!bytes) return null;
-  try {
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
-}
-// 11-14 归档/保全材料完整内容载荷：包含原始条目与完整解码文本，供查看与导出
-function retainedMaterialPayloadSync(r: RetainedUnrecoveredRecord) {
-  return {
-    path: r.path,
-    txId: r.txId,
-    sourceKind: r.sourceKind ?? null,
-    recordedAtMs: r.recordedAtMs,
-    deleted: r.deleted === true,
-    unrecovered: r.unrecovered === true,
-    copyPath: r.copyPath ?? null,
-    kind: retainedRecordKind(r),
-    confirmation: retainedConfirmationFor(r),
-    inlineBytesBase64: r.inlineBytesBase64 ?? null,
-    inlineByteLength: r.inlineByteLength ?? null,
-    inlineText: decodeInlineFull(r.inlineBytesBase64),
-    copyInlineBase64: r.copyInlineBase64 ?? null,
-    copyByteLength: r.copyByteLength ?? null,
-    copyText: decodeInlineFull(r.copyInlineBase64),
-    rawEntries: r.rawEntries ?? [],
-  };
-}
-async function loadRetainedMaterialPayload(
-  r: RetainedUnrecoveredRecord,
-  loadBytes?: (
-    record: RetainedUnrecoveredRecord,
-    role: "inline" | "copy"
-  ) => Promise<Bytes | undefined>
-) {
-  const base = retainedMaterialPayloadSync(r);
-  if (
-    base.inlineText === null &&
-    base.inlineBytesBase64 === null &&
-    loadBytes &&
-    r.inlineBytesKey
-  ) {
-    const raw = await loadBytes(r, "inline");
-    if (raw) {
-      base.inlineByteLength = raw.length;
-      base.inlineText = decodeBytesText(raw);
-    }
-  }
-  if (
-    base.copyText === null &&
-    base.copyInlineBase64 === null &&
-    loadBytes &&
-    r.copyInlineBytesKey
-  ) {
-    const raw = await loadBytes(r, "copy");
-    if (raw) {
-      base.copyByteLength = raw.length;
-      base.copyText = decodeBytesText(raw);
-    }
-  }
-  return base;
 }
 function retainedRecordLine(r: RetainedUnrecoveredRecord, index: number) {
   const parts = [`记录 #${index + 1}`];
@@ -385,29 +322,46 @@ export class RetainedMaterialModal extends Modal {
       text: `路径：${c.path}（共 ${c.records.length} 条记录）`,
     });
     const renderPayloads = (
-      payloads: ReturnType<typeof retainedMaterialPayloadSync>[]
+      payloads: RetainedExportRecord[],
+      issues: RetainedExportIntegrityIssue[] = []
     ) => {
+      if (issues.length) {
+        root.createEl("p", {
+          cls: "wugan-notice-warn",
+          text: `完整性警告：发现 ${issues.length} 项材料字节缺失或校验异常（${issues[0].detail}），无法保证完整导出，请勿清理归档。`,
+        });
+      }
       for (const [index, payload] of payloads.entries()) {
         root.createEl("h4", {
           text: `记录 #${index + 1} · 来源：${payload.sourceKind ?? "未标注"} · 身份：${payload.confirmation.key} · 摘要：${payload.confirmation.digest}`,
         });
         const body =
-          payload.inlineText ??
-          payload.inlineBytesBase64 ??
-          (payload.inlineByteLength !== null
-            ? `（二进制内容，${payload.inlineByteLength} 字节）`
-            : payload.deleted
-              ? "（删除意图，无内联字节）"
-              : "（无内联字节）");
+          payload.inlineText !== null
+            ? payload.inlineText
+            : payload.inlineBytesBase64 !== null
+              ? `（二进制内容，${payload.inlineByteLength ?? 0} 字节${payload.inlineSha256 ? `，SHA-256: ${payload.inlineSha256}` : ""}）`
+              : payload.inlineByteLength !== null
+                ? `（字节缺失或无法读取，预期 ${payload.inlineByteLength} 字节）`
+                : payload.deleted
+                  ? "（删除意图，无内联字节）"
+                  : "（无内联字节）";
         root.createEl("pre", { text: body });
         if (
-          payload.copyText ||
-          payload.copyInlineBase64 ||
+          payload.copyText !== null ||
+          payload.copyInlineBase64 !== null ||
           payload.copyByteLength !== null ||
           payload.copyPath
         )
           root.createEl("pre", {
-            text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${payload.copyText ?? payload.copyInlineBase64 ?? (payload.copyByteLength !== null ? `（二进制内容，${payload.copyByteLength} 字节）` : "（无字节）")}`,
+            text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${
+              payload.copyText !== null
+                ? payload.copyText
+                : payload.copyInlineBase64 !== null
+                  ? `（二进制内容，${payload.copyByteLength ?? 0} 字节${payload.copySha256 ? `，SHA-256: ${payload.copySha256}` : ""}）`
+                  : payload.copyByteLength !== null
+                    ? `（字节缺失或无法读取，预期 ${payload.copyByteLength} 字节）`
+                    : "（无字节）"
+            }`,
           });
         if (payload.rawEntries.length)
           root.createEl("pre", {
@@ -417,26 +371,32 @@ export class RetainedMaterialModal extends Modal {
       new Setting(root)
         .addButton((b) =>
           b.setButtonText("导出全部材料").onClick(() => {
-            const safePath = c.path.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
-            void exportText(
-              JSON.stringify(
-                { path: c.path, exportedAtMs: Date.now(), records: payloads },
-                null,
-                2
-              ),
-              `wugan-retained-${safePath || "records"}.json`,
-              Platform.isMobile
-            ).then((result) => {
-              new Notice(
-                result === "cancelled"
-                  ? "已取消"
-                  : result === "manual"
-                    ? "导出失败"
-                    : result === "copied"
-                      ? "已复制到剪贴板"
-                      : "已导出，请确认保存位置"
-              );
-            });
+            void buildRetainedExportBundle(c.path, c.records, c.loadBytes).then(
+              (bundle) => {
+                if (!bundle.complete) {
+                  new Notice(
+                    `无法完整导出：发现 ${bundle.integrityIssues.length} 项材料字节缺失或校验失败（${bundle.integrityIssues[0]?.detail ?? "未知异常"}），请勿清理归档`
+                  );
+                  return;
+                }
+                const safePath = c.path.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
+                return exportText(
+                  JSON.stringify(bundle, null, 2),
+                  `wugan-retained-${safePath || "records"}.json`,
+                  Platform.isMobile
+                ).then((result) => {
+                  new Notice(
+                    result === "cancelled"
+                      ? "已取消"
+                      : result === "manual"
+                        ? "导出失败"
+                        : result === "copied"
+                          ? "已复制到剪贴板"
+                          : "已导出，请确认保存位置"
+                  );
+                });
+              }
+            );
           })
         )
         .addButton((b) =>
@@ -449,22 +409,24 @@ export class RetainedMaterialModal extends Modal {
       !!c.loadBytes &&
       c.records.some(
         (r) =>
-          (r.inlineBytesBase64 === undefined && !!r.inlineBytesKey) ||
-          (r.copyInlineBase64 === undefined && !!r.copyInlineBytesKey)
+          (r.inlineBytesBase64 === undefined &&
+            r.inlineBytes === undefined &&
+            !!r.inlineBytesKey) ||
+          (r.copyInlineBase64 === undefined &&
+            r.copyInlineBytes === undefined &&
+            !!r.copyInlineBytesKey)
       );
     if (!needsLazyLoad) {
       renderPayloads(c.records.map(retainedMaterialPayloadSync));
       return;
     }
     const loadingEl = root.createEl("p", { text: "正在按需读取保全内容…" });
-    void Promise.all(
-      c.records.map((r) => loadRetainedMaterialPayload(r, c.loadBytes))
-    ).then(
-      (payloads) => {
+    void buildRetainedExportBundle(c.path, c.records, c.loadBytes).then(
+      (bundle) => {
         if (this.closed) return;
         if (typeof loadingEl.remove === "function") loadingEl.remove();
         else loadingEl.setText("");
-        renderPayloads(payloads);
+        renderPayloads(bundle.records, bundle.integrityIssues);
       },
       (err) => {
         if (this.closed) return;
@@ -628,7 +590,8 @@ export class StatusPanel {
       const barRow = card.createDiv({ cls: "wugan-progress-bar-row" });
       const bar = barRow.createDiv({ cls: "wugan-progress-bar" });
       const fill = bar.createDiv({ cls: "wugan-progress-fill" });
-      if (fill.style) fill.style.width = `${pct}%`;
+      if (typeof fill.setCssProps === "function")
+        fill.setCssProps({ "--wugan-progress": `${pct}%` });
       barRow.createEl("span", {
         text: `${pct}%`,
         cls: "wugan-progress-percent",

@@ -291,7 +291,7 @@ export async function connect(
   });
   const existing = await read();
   if (existing) return use(existing.meta);
-  const listOptions = { signal, maxKeys: 1 };
+  const listOptions = { signal, maxKeys: 1, unordered: true };
   if ((await remote.list("wugan/", listOptions)).length) {
     const winner = await read();
     if (winner) return use(winner.meta);

@@ -68,17 +68,17 @@ M1 基线（`docs/perf-baseline-0.4.4.md`，Node + `fake-indexeddb`）实测出�
 4. **安全拦截与清理**：
    - `clearBlockReason()` 同时拦截 `"conflicts"`、`key.startsWith("conflict:")`、`key.startsWith("conflict-bytes:")`。
    - `assertResettable()` 同时检查 `meta["conflicts"]` 与 `conflict:` 前缀计数（非零拒绝重置/解绑）。
-5. **平滑迁移与回滚边界**：
+5. **平滑迁移与不可逆降级阻断（IDB v3 门禁）**：
    - 读取端永久兼容旧 `meta["conflicts"]` 与 `inlineBase64`。
    - 写入端在一次原子事务里将旧数组迁为分键并删除旧键 `meta["conflicts"]`（仅在逐条校验无丢字后删除）。
-   - **回滚提醒**：迁移删除旧键后，旧版插件（`< 0.4.5`）将无法识别新分键格式；如需保留跨版本回退窗口，可先双写一个版本或仅在确认不降级后启用删除（待确认）。
+   - **降级阻断**：IndexedDB schema 版本已升级至 `version = 3`（仍严格维持原有 5 张表：`meta`、`files`、`pending`、`outbox`、`textBaseCache`），不支持原地降级回 `< 0.4.5`（旧版尝试以 `version = 2` 打开将被 IndexedDB 原生 `VersionError` 拒绝，避免静默忽略分键冲突与 held 保护；本版若遇更高版本库也会抛出明确升级提示）。
 
 ### 4.3 Phase 2：`meta["retainedUnrecoveredConflicts"]`（已落地）
 
 - 已按同一方案 A1 模式落地 `retained:<id>`（轻量元数据 + 持久化 `contentDigest` / `inlineDigest` / `copyDigest` / `inlineByteLength` / `copyByteLength`）+ `retained-bytes:<id>:<inline|copy>`（原始 `Uint8Array` 结构化克隆旁键）。
 - `retainedRecordDigest()` 在 `inlineBytesBase64`/`copyInlineBase64` 被剥离后回退持久化 `contentDigest`，保持与原始记录的确认摘要比特级一致；`RetainedMaterialModal` 在打开时按需懒读字节（无旁键时保持同步零闪烁渲染）。
 - `open()` 仅扫描 `retained:*` 元数据游标，不加载 `retained-bytes:*`；遇旧 `meta["retainedUnrecoveredConflicts"]` 仅在全部合法且写事务成功后删除旧键（含损坏项时 fail-safe 保留）。
-- `resetSyncIndex()` 保留 `retained:*` 与 `retained-bytes:*`，`unbindRemote()` 一并清除。
+- `resetSyncIndex()` 保留 `retained:*` 与 `retained-bytes:*`（不删唯一保全材料）；`unbindRemote()` 在存在未处理的 `retained` / `retained:*` / `retained-bytes:*` 时强制拦截拒绝清理，防止静默丢弃唯一材料。
 
 ## 5. 验证计划（批准后执行）
 

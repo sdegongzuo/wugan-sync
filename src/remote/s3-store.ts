@@ -414,12 +414,16 @@ export class S3Store implements RemoteStore {
       if (!isStrongEtag(etag) || etag !== ifNoneMatch)
         throw new Error("Invalid 304 ETag");
       const rawNext = headers.get("x-oss-next-append-position");
-      const parsedNext =
-        rawNext !== null && /^\d+$/.test(rawNext) ? Number(rawNext) : undefined;
-      const nextAppendPosition =
-        parsedNext !== undefined && Number.isSafeInteger(parsedNext)
-          ? parsedNext
-          : undefined;
+      let nextAppendPosition: number | undefined;
+      if (rawNext !== null) {
+        const trimmed = rawNext.trim();
+        if (!/^\d+$/.test(trimmed))
+          throw new Error("Invalid x-oss-next-append-position");
+        const parsedNext = Number(trimmed);
+        if (!Number.isSafeInteger(parsedNext))
+          throw new Error("Invalid x-oss-next-append-position");
+        nextAppendPosition = parsedNext;
+      }
       return {
         status: 304,
         bytes: new Uint8Array(0),

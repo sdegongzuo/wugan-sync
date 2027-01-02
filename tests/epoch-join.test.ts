@@ -12,6 +12,7 @@ afterAll(() => {
 import type { ConflictEntry, Op } from "../src/core/schema";
 import type { Bytes } from "../src/crypto/bytes";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
+import { from64 } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import {
@@ -48,6 +49,7 @@ import {
   publish,
   publishMany,
 } from "../src/sync/outbox";
+import { buildRetainedExportBundle } from "../src/sync/retained-export";
 import {
   commitPreparedVaultV2,
   prepareVaultV2Draft,
@@ -733,5 +735,271 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
       },
     });
     await expect(engA2.pull()).rejects.toBeInstanceOf(EpochJoinInProgressError);
+  }, 30_000);
+
+  it("P0-1: 跨纪元接管部分可恢复冲突时，current/other/base 旁键唯一载荷绝不因 replaceAll 丢失，支持断电续跑与 E3->E4 接续并可无损导出", async () => {
+    const v = await createE1Vault("pw-e1-p01");
+    await pushLocal(v, "note-other.md", "base-other", 1000);
+    await pushLocal(v, "note-current.md", "base-current", 1001);
+    await pushLocal(v, "note-base.md", "base-origin", 1002);
+
+    // 另一设备先切到 E2（随后再切 E3），旧设备仅持有唯一存于 conflict-bytes:* 旁键的载荷，且另一侧远端 blob 已不可读
+    const {
+      act: actE2,
+      skE: skE2,
+      finalCardJson: cardE2,
+    } = await activateE2(v, "pw-e2-p01");
+    const uniqueOther = new Uint8Array([0xff, 0xfe, 0x00, 0x80, 0x4c, 0x4c]);
+    const uniqueCurrent = new Uint8Array([0x00, 0xaa, 0xbb, 0xcc, 0x43]);
+    const uniqueBase = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x42]);
+    const missingBlob = {
+      kind: "single" as const,
+      blobId: "f".repeat(64),
+      plainSize: 12,
+      cipherSize: 46,
+      plainSha256: "a".repeat(64),
+      epochId: "gone-epoch-id",
+    };
+
+    const otherSha = await sha256(uniqueOther);
+    const currentSha = await sha256(uniqueCurrent);
+    const baseSha = await sha256(uniqueBase);
+
+    const conflicts: ConflictEntry[] = [
+      // 场景 1: other 唯一存于 conflict-bytes:*，current 远端不可读且磁盘被改写成新内容 C
+      {
+        id: "p01-other-only",
+        path: "note-other.md",
+        kind: "rename-target",
+        mode: "converged",
+        current: {
+          blob: missingBlob,
+          deviceId: "dev-remote",
+          createdAtMs: 1100,
+          plainSha256: missingBlob.plainSha256,
+          plainSize: 12,
+        },
+        other: {
+          deviceId: "dev-local",
+          createdAtMs: 1200,
+          plainSha256: otherSha,
+          plainSize: uniqueOther.length,
+        },
+        detectedAtMs: 1200,
+      },
+      // 场景 2: current 唯一存于 conflict-bytes:*，other 远端不可读且磁盘被删除
+      {
+        id: "p01-current-only",
+        path: "note-current.md",
+        kind: "edit",
+        mode: "local-held",
+        current: {
+          deviceId: "dev-local",
+          createdAtMs: 1300,
+          plainSha256: currentSha,
+          plainSize: uniqueCurrent.length,
+        },
+        other: {
+          blob: missingBlob,
+          deviceId: "dev-remote",
+          createdAtMs: 1301,
+          plainSha256: missingBlob.plainSha256,
+          plainSize: 12,
+        },
+        detectedAtMs: 1300,
+      },
+      // 场景 3: base 唯一存于 conflict-bytes:*，current 与 other 均不可读
+      {
+        id: "p01-base-only",
+        path: "note-base.md",
+        kind: "edit",
+        mode: "converged",
+        current: {
+          blob: missingBlob,
+          deviceId: "dev-remote",
+          createdAtMs: 1400,
+          plainSha256: missingBlob.plainSha256,
+          plainSize: 12,
+        },
+        other: {
+          blob: missingBlob,
+          deviceId: "dev-remote-2",
+          createdAtMs: 1401,
+          plainSha256: missingBlob.plainSha256,
+          plainSize: 12,
+        },
+        baseVersion: {
+          deviceId: "dev-origin",
+          createdAtMs: 1002,
+          plainSha256: baseSha,
+          plainSize: uniqueBase.length,
+        },
+        detectedAtMs: 1400,
+      },
+    ];
+
+    await v.st.commit({
+      conflicts,
+      conflictInlineBytes: {
+        "p01-other-only": { other: uniqueOther },
+        "p01-current-only": { current: uniqueCurrent },
+        "p01-base-only": { base: uniqueBase },
+      },
+    });
+
+    // 确认已以分键存储（JSON 中只有 inlineBytesKey，无 inlineBase64）
+    const storedOther = v.st.conflicts.get("p01-other-only")!;
+    expect(storedOther.other.inlineBytesKey).toBeTruthy();
+    expect(storedOther.other.inlineBase64).toBeUndefined();
+
+    // 离线期间用户改写 note-other.md 为 C，并删除 note-current.md
+    const diskEditC = utf8("offline-edit-C");
+    const diskEditCSha = await sha256(diskEditC);
+    v.disk.files.set("note-other.md", { data: diskEditC, mtimeMs: 2000 });
+    v.disk.files.delete("note-current.md");
+    // 顺手加一个普通本地修改让 join 在 commitEpochJoin 安装后因远端故障中断，以测试断电续跑
+    v.disk.files.set("extra-replay.md", {
+      data: utf8("replay-1"),
+      mtimeMs: 2100,
+    });
+
+    const engE2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      actE2.session,
+      v.disk as unknown as Disk,
+      false
+    );
+
+    // 注入首次 commit 上传失败，验证 commitEpochJoin 落盘后即已安全接管唯一载荷（即便此时断电）
+    let tripped = false;
+    const origPut = v.remote.put.bind(v.remote);
+    v.remote.put = async (key, body, ct, opts) => {
+      if (!tripped && key.includes("/commits/")) {
+        tripped = true;
+        throw new Error("simulated-power-loss-after-install");
+      }
+      return origPut(key, body, ct, opts);
+    };
+    await expect(
+      joinEpoch({
+        engine: engE2,
+        password: "pw-e2-p01",
+        secretKeyEncoded: skE2,
+        // 故意不提供 priorSession，模拟旧纪元认证材料不可用/已清扫
+      })
+    ).rejects.toThrow("simulated-power-loss-after-install");
+    v.remote.put = origPut;
+
+    // 断电重启恢复：重新打开 StateStore，验证旧 conflict-bytes:* 删除后，retained-bytes:* 已持有三份唯一字节
+    const appId = v.st.vaultAppId;
+    v.st.close();
+    const stReopen = await StateStore.open(appId);
+    const engResume = await SyncEngine.open(
+      v.remote,
+      stReopen,
+      actE2.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const res = await resumeEpochJoin({
+      engine: engResume,
+      password: "pw-e2-p01",
+      secretKeyEncoded: skE2,
+    });
+    expect(res.status).toBe("completed");
+
+    // 逐路径通过 buildRetainedExportBundle 真实导出并核验逐字节 SHA-256
+    const verifyExportHasSha = async (path: string, expectedSha: string) => {
+      const recs = stReopen
+        .getRetainedUnrecovered()
+        .filter((r) => r.path === path);
+      expect(recs.length).toBeGreaterThan(0);
+      const bundle = await buildRetainedExportBundle(path, recs, (r, role) =>
+        stReopen.readRetainedBytes(r, role)
+      );
+      expect(bundle.complete).toBe(true);
+      expect(bundle.integrityIssues).toEqual([]);
+      const shas = new Set<string>();
+      for (const rec of bundle.records) {
+        if (rec.inlineBytesBase64 !== null) {
+          const decoded = from64(rec.inlineBytesBase64);
+          expect(await sha256(decoded)).toBe(rec.inlineSha256);
+          shas.add(rec.inlineSha256!);
+        }
+      }
+      expect(shas.has(expectedSha)).toBe(true);
+    };
+
+    await verifyExportHasSha("note-other.md", otherSha);
+    await verifyExportHasSha("note-other.md", diskEditCSha);
+    await verifyExportHasSha("note-current.md", currentSha);
+    await verifyExportHasSha("note-base.md", baseSha);
+
+    // E2 -> E3 连续跨纪元接续：切到 E3 后再次 join，所有唯一保全字节依然完整无损可导出
+    const devCut = await openDeviceB(v.remote, cardE2, "pw-e2-p01");
+    const prep3 = await prepareEpochCutover({
+      remote: v.remote,
+      state: devCut.stB,
+      session: devCut.sessionB,
+      newPassword: "pw-e3-p01",
+      stage1SecretsConfirmed: true,
+    });
+    await freezeEpochCutover({
+      remote: v.remote,
+      state: devCut.stB,
+      sourceSession: devCut.sessionB,
+      password: "pw-e3-p01",
+      secretKeyEncoded: prep3.secretKeyEncoded,
+    });
+    await buildEpochCutoverRoot({
+      remote: v.remote,
+      state: devCut.stB,
+      sourceSession: devCut.sessionB,
+      password: "pw-e3-p01",
+      secretKeyEncoded: prep3.secretKeyEncoded,
+    });
+    await confirmEpochCutoverFinalCard({
+      state: devCut.stB,
+      password: "pw-e3-p01",
+      secretKeyEncoded: prep3.secretKeyEncoded,
+      confirmedByUser: true,
+    });
+    await enterEpochCutoverCommitting({
+      remote: v.remote,
+      state: devCut.stB,
+      sourceSession: devCut.sessionB,
+      password: "pw-e3-p01",
+      secretKeyEncoded: prep3.secretKeyEncoded,
+      confirmFinalCardBackedUp: true,
+    });
+    const actE3 = await sendEpochCutoverActivation({
+      remote: v.remote,
+      state: devCut.stB,
+      sourceSession: devCut.sessionB,
+      password: "pw-e3-p01",
+      secretKeyEncoded: prep3.secretKeyEncoded,
+    });
+    devCut.stB.close();
+
+    const engE3 = await SyncEngine.open(
+      v.remote,
+      stReopen,
+      actE3.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const res3 = await joinEpoch({
+      engine: engE3,
+      password: "pw-e3-p01",
+      secretKeyEncoded: prep3.secretKeyEncoded,
+    });
+    expect(res3.status).toBe("completed");
+
+    await verifyExportHasSha("note-other.md", otherSha);
+    await verifyExportHasSha("note-other.md", diskEditCSha);
+    await verifyExportHasSha("note-current.md", currentSha);
+    await verifyExportHasSha("note-base.md", baseSha);
+    stReopen.close();
   }, 30_000);
 });

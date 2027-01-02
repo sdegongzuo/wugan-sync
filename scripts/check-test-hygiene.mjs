@@ -31,14 +31,18 @@ const SOFT_FILE_BUDGET_MS = Number(
   process.env.WUGAN_SOFT_FILE_BUDGET_MS || 15_000
 );
 
-function walkTestFiles(dir) {
+function walkFilesWithSuffix(dir, suffix) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkTestFiles(full));
-    else if (entry.name.endsWith(".test.ts")) out.push(full);
+    if (entry.isDirectory()) out.push(...walkFilesWithSuffix(full, suffix));
+    else if (entry.name.endsWith(suffix)) out.push(full);
   }
   return out.sort();
+}
+
+function walkTestFiles(dir) {
+  return walkFilesWithSuffix(dir, ".test.ts");
 }
 
 function parseArgs(argv) {
@@ -116,6 +120,23 @@ function checkStaticHygiene() {
         if (Number.isFinite(ms) && ms > maxTimeout) {
           errors.push(
             `${rel}:${lineNo}: test timeout ${ms}ms exceeds allowed cap ${maxTimeout}ms`
+          );
+        }
+      }
+    }
+  }
+
+  const srcDir = path.resolve(process.cwd(), "src");
+  if (fs.existsSync(srcDir)) {
+    for (const file of walkFilesWithSuffix(srcDir, ".ts")) {
+      const rel = path.relative(process.cwd(), file).replace(/\\/g, "/");
+      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        // 禁止 Obsidian 社区审核报错的直接 .style.<prop> = 赋值（统一用 CSS 类、setCssProps 或 setCssStyles）
+        if (/\.style\.[a-zA-Z_$][\w$]*\s*=/.test(line)) {
+          errors.push(
+            `${rel}:${i + 1}: avoid direct .style.* assignment (use CSS classes, setCssProps, or setCssStyles)`
           );
         }
       }

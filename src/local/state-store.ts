@@ -783,7 +783,7 @@ function applyRetainedWritePlanInTx(
 }
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
-const version = 2;
+const version = 3;
 const stores = ["meta", "files", "pending", "outbox", "textBaseCache"];
 
 function toError(value: unknown, fallback: string): Error {
@@ -1011,6 +1011,12 @@ function clearBlockReason(key: string, value: unknown): string | undefined {
     key.startsWith(CONFLICT_BYTES_PREFIX)
   )
     return "存在未解决的冲突记录，可能保存着未上传的唯一版本；请先在冲突收件箱处理后再重置或解绑";
+  if (
+    (key === RETAINED_META_KEY && Array.isArray(value) && value.length) ||
+    key.startsWith(RETAINED_KEY_PREFIX) ||
+    key.startsWith(RETAINED_BYTES_PREFIX)
+  )
+    return "存在未处理的跨纪元保全材料，可能保存着未上传的唯一版本；请先在状态面板导出备份并确认处理后再解绑";
 }
 async function secretId(appId: string) {
   return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-creds`;
@@ -1042,8 +1048,26 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
         entry.onsuccess = () => meta.put(entry.result, ["backup-v1", k]);
       }
       meta.put(version, "schemaVersion");
+      meta.put(
+        {
+          version,
+          format: "sharded-conflicts-v1",
+          upgradedAtMs: Date.now(),
+        },
+        "storageFormat"
+      );
     };
-  } else meta.put(version, "schemaVersion");
+  } else {
+    meta.put(version, "schemaVersion");
+    meta.put(
+      {
+        version,
+        format: "sharded-conflicts-v1",
+        upgradedAtMs: Date.now(),
+      },
+      "storageFormat"
+    );
+  }
   for (const [name, keyPath] of Object.entries({
     files: "path",
     pending: "opId",
@@ -1109,6 +1133,18 @@ export class StateStore {
     if (typeof entry === "string") return this.rows.get(entry);
     for (const path of entry) {
       const row = this.rows.get(path);
+      if (row) return row;
+    }
+    return undefined;
+  }
+  findOtherByFoldPath(path: string): FileRow | undefined {
+    const entry = this.rowsByFoldPath.get(path.toLowerCase());
+    if (!entry) return undefined;
+    if (typeof entry === "string")
+      return entry === path ? undefined : this.rows.get(entry);
+    for (const candidate of entry) {
+      if (candidate === path) continue;
+      const row = this.rows.get(candidate);
       if (row) return row;
     }
     return undefined;
@@ -1235,7 +1271,19 @@ export class StateStore {
     req.onupgradeneeded = (e) => {
       if (req.transaction) upgrade(req.result, req.transaction, e.oldVersion);
     };
-    const db = await request<IDBDatabase>(req);
+    let db: IDBDatabase;
+    try {
+      db = await request<IDBDatabase>(req);
+    } catch (err) {
+      if (err instanceof Error && err.name === "VersionError") {
+        const downgradeErr = new Error(
+          "本地同步数据库由更新版本的插件创建，不支持直接降级打开；请升级至最新版本插件后再使用"
+        );
+        downgradeErr.name = "VersionError";
+        throw downgradeErr;
+      }
+      throw err;
+    }
     const store = new StateStore(db, limit, appId, secrets);
     db.onversionchange = () => store.close();
     try {
@@ -1933,7 +1981,7 @@ export class StateStore {
       } else clearContents();
     });
   }
-  async assertResettable() {
+  async assertResettable(options?: { allowRetained?: boolean }) {
     const conflictEntryCount = await request<number>(
       this.db
         .transaction("meta")
@@ -1946,7 +1994,28 @@ export class StateStore {
         .objectStore("meta")
         .count(conflictKeyRange(CONFLICT_BYTES_PREFIX))
     );
+    const retainedEntryCount = options?.allowRetained
+      ? 0
+      : await request<number>(
+          this.db
+            .transaction("meta")
+            .objectStore("meta")
+            .count(conflictKeyRange(RETAINED_KEY_PREFIX))
+        );
+    const retainedBytesCount = options?.allowRetained
+      ? 0
+      : await request<number>(
+          this.db
+            .transaction("meta")
+            .objectStore("meta")
+            .count(conflictKeyRange(RETAINED_BYTES_PREFIX))
+        );
     const entries: [string, unknown][] = [
+      [PULL_PLAN, await this.getMeta(PULL_PLAN)],
+      [PULL_CURSOR, await this.getMeta(PULL_CURSOR)],
+      ["epochJoinMarker", await this.getMeta("epochJoinMarker")],
+      ["epochFreshInitMarker", await this.getMeta("epochFreshInitMarker")],
+      ["epochCutoverGuard", await this.getMeta("epochCutoverGuard")],
       ["resolution", await this.getResolution()],
       ["salvage", await this.getSalvage()],
       ["bulkRestore", await this.getBulkRestore()],
@@ -1963,11 +2032,23 @@ export class StateStore {
             unknown,
           ][])
         : []),
-      ["epochJoinMarker", await this.getMeta("epochJoinMarker")],
-      ["epochFreshInitMarker", await this.getMeta("epochFreshInitMarker")],
-      ["epochCutoverGuard", await this.getMeta("epochCutoverGuard")],
-      [PULL_PLAN, await this.getMeta(PULL_PLAN)],
-      [PULL_CURSOR, await this.getMeta(PULL_CURSOR)],
+      ...(!options?.allowRetained
+        ? ([
+            [RETAINED_META_KEY, await this.meta<unknown>(RETAINED_META_KEY)],
+            ...(retainedEntryCount > 0
+              ? ([[`${RETAINED_KEY_PREFIX}count`, retainedEntryCount]] as [
+                  string,
+                  unknown,
+                ][])
+              : []),
+            ...(retainedBytesCount > 0
+              ? ([[`${RETAINED_BYTES_PREFIX}count`, retainedBytesCount]] as [
+                  string,
+                  unknown,
+                ][])
+              : []),
+          ] as [string, unknown][])
+        : []),
     ];
     for (const [key, value] of entries) {
       const reason = clearBlockReason(key, value);
@@ -2550,6 +2631,7 @@ export class StateStore {
     await this.clearLocalState(
       new Set([
         "schemaVersion",
+        "storageFormat",
         "snapshotGuard",
         "vaultId",
         "keys",
@@ -2577,9 +2659,12 @@ export class StateStore {
   }
   async unbindRemote() {
     const v2Pin = await this.currentV2SecretPin();
-    await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]), {
-      requireEmptyOutbox: true,
-    });
+    await this.clearLocalState(
+      new Set(["schemaVersion", "storageFormat", "snapshotGuard"]),
+      {
+        requireEmptyOutbox: true,
+      }
+    );
     this.attachmentStateCache = emptyAttachmentState();
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
@@ -2697,6 +2782,42 @@ export class StateStore {
         return [".obsidian", ".platform", platform, ...relOrig].join("/");
       return [".obsidian", ...relOrig].join("/");
     };
+    const isLegacyConfigPath = (path: string) => mapPath(path) !== path;
+    // 14-11 未完成事务阻断校验：存在进行中的拉取计划/纪元加入/冲突裁决/涉及旧配置目录的 Outbox 时，
+    // 拒绝盲目改写路径，保留原状态等待恢复完成后再迁移。
+    if ((await this.getMeta<unknown>(PULL_PLAN)) != null)
+      throw new Error("存在未完成的拉取物化计划，暂不迁移配置路径");
+    if ((await this.getMeta<unknown>("epochJoinMarker")) != null)
+      throw new Error("存在未完成的纪元加入事务，暂不迁移配置路径");
+    if ((await this.getMeta<unknown>("epochFreshInitMarker")) != null)
+      throw new Error("存在未完成的新纪元初始化事务，暂不迁移配置路径");
+    const outboxRows = await this.outbox();
+    for (const row of outboxRows) {
+      const ops = row.ops;
+      const blobPaths = row.blobs.map((b) => b.path);
+      if (
+        (!ops && blobPaths.length === 0) ||
+        blobPaths.some(isLegacyConfigPath) ||
+        (ops ?? []).some((op) =>
+          (op.kind === "rename" ? [op.from, op.to] : [op.path]).some(
+            isLegacyConfigPath
+          )
+        )
+      ) {
+        throw new Error(
+          "Outbox 中存在未上传的旧配置目录或未解析变更，暂不迁移配置路径"
+        );
+      }
+    }
+    const resolution = await this.getResolution();
+    if (resolution && isLegacyConfigPath(resolution.path))
+      throw new Error("存在未完成的旧配置目录冲突裁决，暂不迁移配置路径");
+    const salvage = await this.getSalvage();
+    if (salvage?.affected.some(isLegacyConfigPath))
+      throw new Error("存在未完成的旧配置目录恢复事务，暂不迁移配置路径");
+    const bulkRestore = await this.getBulkRestore();
+    if (bulkRestore?.some(isLegacyConfigPath))
+      throw new Error("存在未完成的旧配置目录批量恢复，暂不迁移配置路径");
     const mapOp = (op: Op): Op => {
       if (op.kind === "rename") {
         const from = mapPath(op.from);
@@ -2707,17 +2828,31 @@ export class StateStore {
       return path === op.path ? op : ({ ...op, path } as Op);
     };
     const removeFiles: string[] = [];
-    const mappedFiles: Omit<FileRow, "foldPath">[] = [];
-    const mappedFilePaths = new Set<string>();
     const dirtyAdditions = new Set<string>();
+    const legacyEvidence: Array<{
+      legacyPath: string;
+      canonicalPath: string;
+      legacyPlainSha256: string;
+      remoteCanonicalPresent: boolean;
+    }> = [];
     let migrated = 0;
     const pendingRows: Pending[] = [];
+    const removePending: string[] = [];
     for (const row of await this.pending()) {
       const op = mapOp(row.op);
       if (op !== row.op) {
-        pendingRows.push({ ...row, op });
-        const paths = op.kind === "rename" ? [op.from, op.to] : [op.path];
-        for (const path of paths) dirtyAdditions.add(path);
+        const opPaths = op.kind === "rename" ? [op.from, op.to] : [op.path];
+        for (const path of opPaths) dirtyAdditions.add(path);
+        // 仅当远端已确认存在对应规范路径基线时才保留映射后的 pending（如 delete/rename），
+        // 否则移除旧非规范路径待办并交由后续正常同步对账，避免对未确认的规范路径误发删除。
+        const canKeepMappedPending =
+          op.kind === "delete"
+            ? this.rows.has(op.path)
+            : op.kind === "rename"
+              ? this.rows.has(op.from)
+              : false;
+        if (canKeepMappedPending) pendingRows.push({ ...row, op });
+        else removePending.push(row.opId);
         migrated++;
       }
     }
@@ -2725,16 +2860,16 @@ export class StateStore {
       const mapped = mapPath(row.path);
       if (mapped === row.path) continue;
       removeFiles.push(row.path);
-      if (!this.rows.has(mapped) && !mappedFilePaths.has(mapped)) {
-        mappedFilePaths.add(mapped);
-        mappedFiles.push({
-          path: normalizeSyncPath(mapped).path,
-          mtimeMs: row.mtimeMs,
-          blob: row.blob,
-          lastCommit: row.lastCommit,
-        });
-        dirtyAdditions.add(mapped);
-      }
+      // 14-12 严禁把旧自定义配置目录的 FileRow 伪造为已认证的规范路径基线：
+      // 若远端尚未提交规范路径，移除旧行并将规范路径标脏，让后续 Cycle 先 pull 对账再按需上传。
+      const canonical = normalizeSyncPath(mapped).path;
+      dirtyAdditions.add(canonical);
+      legacyEvidence.push({
+        legacyPath: row.path,
+        canonicalPath: canonical,
+        legacyPlainSha256: row.blob.plainSha256,
+        remoteCanonicalPresent: this.rows.has(canonical),
+      });
       migrated++;
     }
     const mappedPending = pendingRows.length ? pendingRows : undefined;
@@ -2746,6 +2881,22 @@ export class StateStore {
     const conflictChanged = conflicts.some(
       (entry, idx) => entry !== originalConflicts[idx]
     );
+    if (conflictChanged) migrated++;
+    const originalRetained = this.getRetainedUnrecovered();
+    const mappedRetained = originalRetained.map((entry) => {
+      const path = mapPath(entry.path);
+      const copyPath = entry.copyPath ? mapPath(entry.copyPath) : undefined;
+      if (path === entry.path && copyPath === entry.copyPath) return entry;
+      return {
+        ...entry,
+        path,
+        ...(copyPath !== undefined ? { copyPath } : {}),
+      };
+    });
+    const retainedChanged = mappedRetained.some(
+      (entry, idx) => entry !== originalRetained[idx]
+    );
+    if (retainedChanged) migrated++;
     const skipped = await this.getScopeSkipped();
     const nextSkipped: ScopeSkipped = {};
     let skippedChanged = false;
@@ -2758,6 +2909,7 @@ export class StateStore {
         if (mapped !== path || target !== entry.target) skippedChanged = true;
       } else nextSkipped[path] = entry;
     }
+    if (skippedChanged) migrated++;
     const attachmentRaw = await this.getAttachmentState();
     const attachmentState = {
       ...attachmentRaw,
@@ -2771,6 +2923,7 @@ export class StateStore {
     const attachmentChanged = Object.keys(attachmentRaw.entries).some(
       (path) => mapPath(path) !== path
     );
+    if (attachmentChanged) migrated++;
     const dirtyRaw = await this.getDirtyPaths();
     const dirtySet = new Set(dirtyRaw.map(mapPath));
     for (const p of dirtyAdditions) dirtySet.add(p);
@@ -2780,17 +2933,21 @@ export class StateStore {
     const legacyPrefixes = [...new Set([...priorLegacy, rawConfigDir])];
     await this.commit({
       ...(removeFiles.length ? { removeFiles } : {}),
-      ...(mappedFiles.length ? { files: mappedFiles } : {}),
       ...(mappedPending ? { pending: mappedPending } : {}),
+      ...(removePending.length ? { removePending } : {}),
       ...(conflictChanged ? { conflicts } : {}),
       ...(skippedChanged ? { scopeSkipped: nextSkipped } : {}),
       ...(attachmentChanged ? { attachmentState } : {}),
       metaPut: {
+        ...(retainedChanged ? { [RETAINED_META_KEY]: mappedRetained } : {}),
         configCanonicalMigrated: {
           configDir: rawConfigDir,
           platform,
           migratedAtMs: Date.now(),
         },
+        ...(legacyEvidence.length
+          ? { legacyConfigMaterializedEvidence: legacyEvidence }
+          : {}),
         legacyConfigPrefixes: legacyPrefixes,
         dirtyPaths: dirtyList,
       },
@@ -2914,6 +3071,7 @@ export class StateStore {
     admissionCursorPut?: AdmissionCursorPut;
     planIndex?: unknown;
     retainedUnrecovered?: RetainedUnrecoveredRecord[];
+    verifiedConflictByteKeys?: string[];
     extraMetaPut?: Record<string, unknown>;
     extraMetaDelete?: string[];
   }): Promise<void> {
@@ -2930,6 +3088,20 @@ export class StateStore {
       inlineBytes: args.conflictInlineBytes,
       replaceAll: true,
     });
+    // 14-10 安全清理前置校验：任何旧 conflict-bytes 旁键在被 replaceAll 删除前，必须已被新冲突保留或经接管核验
+    const verifiedKeys = new Set(args.verifiedConflictByteKeys ?? []);
+    for (const oldEntry of this.conflictRows.values()) {
+      for (const role of CONFLICT_ROLES) {
+        const oldKey = getConflictVersionByRole(oldEntry, role)?.inlineBytesKey;
+        if (
+          oldKey &&
+          !conflictPlan.preservedByteKeys.has(oldKey) &&
+          !verifiedKeys.has(oldKey)
+        ) {
+          throw new Error(`拒绝删除未经接管核验的冲突载荷旁键：${oldKey}`);
+        }
+      }
+    }
     const joinRetainedInput =
       args.retainedUnrecovered !== undefined
         ? args.retainedUnrecovered

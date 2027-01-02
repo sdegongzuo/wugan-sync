@@ -49,13 +49,10 @@ export type RangeGetResult =
       totalSize?: number;
       nextAppendPosition?: number;
     };
+// RFC 9110 §8.8.3 单个合法强实体标签（DQUOTE *etagc DQUOTE），拒绝弱标签、多标签列表、通配符、空白与控制字符
+const STRONG_ETAG_RE = /^"[\x21\x23-\x7e\x80-\xff]+"$/;
 export function isStrongEtag(etag: string | null | undefined): etag is string {
-  return (
-    typeof etag === "string" &&
-    etag.length > 0 &&
-    !etag.startsWith("W/") &&
-    !etag.startsWith("w/")
-  );
+  return typeof etag === "string" && STRONG_ETAG_RE.test(etag);
 }
 export interface RemoteStore {
   readonly supportsPutIfMatch?: boolean;
@@ -80,7 +77,11 @@ export interface RemoteStore {
   ): Promise<BucketVersioningProbe | undefined>;
   list(
     prefix: string,
-    options?: Options & { startAfter?: string; maxKeys?: number }
+    options?: Options & {
+      startAfter?: string;
+      maxKeys?: number;
+      unordered?: boolean;
+    }
   ): Promise<RemoteObject[]>;
   head(key: string, signal?: AbortSignal): Promise<RemoteObject | null>;
   get(

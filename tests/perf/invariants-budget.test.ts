@@ -336,10 +336,52 @@ describe("Tier 0 性能与资源确定性不变量", () => {
         k.startsWith(RETAINED_BYTES_PREFIX)
       )
     ).toEqual([]);
+    // 23b P1-2: 存在未处理的 retained 唯一材料时，assertResettable 与 unbindRemote 必须拒绝静默丢弃
+    await expect(reopened.assertResettable()).rejects.toThrow("保全材料");
+    await expect(reopened.unbindRemote()).rejects.toThrow("保全材料");
+    expect(reopened.getRetainedUnrecovered()).toHaveLength(50);
+    expect(
+      (await reopened.readRetainedBytes(kept50!, "inline"))?.byteLength
+    ).toBe(2048);
+
+    // 清空已处理的 retained 后，unbindRemote 才能放行并零残留
+    await reopened.commit({ metaPut: { retainedUnrecoveredConflicts: [] } });
     await reopened.unbindRemote();
     expect(reopened.getRetainedUnrecovered()).toHaveLength(0);
     expect(await reopened.getMeta(kept50!.inlineBytesKey!)).toBeUndefined();
     reopened.close();
+
+    // 23c P1-2: IDB 版本门禁（version = 3）阻断 0.4.4 (v2) 原地降级打开，并拦截更高版本库降级
+    await expect(
+      new Promise<IDBDatabase>((resolve, reject) => {
+        const r = indexedDB.open(`wugan-sync-${dbId}`, 2);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      })
+    ).rejects.toMatchObject({ name: "VersionError" });
+
+    const futureDbId = `perf-future-v4-${crypto.randomUUID()}`;
+    const futureDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = indexedDB.open(`wugan-sync-${futureDbId}`, 4);
+      r.onupgradeneeded = () => {
+        for (const s of [
+          "meta",
+          "files",
+          "pending",
+          "outbox",
+          "textBaseCache",
+        ]) {
+          if (!r.result.objectStoreNames.contains(s))
+            r.result.createObjectStore(s);
+        }
+      };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    futureDb.close();
+    await expect(StateStore.open(futureDbId)).rejects.toThrow(
+      "不支持直接降级打开"
+    );
 
     // 24 legacy 数组迁移：全合法时原子转存并删 legacy 键；含损坏项时保留 legacy 键
     const migOkId = `perf-m3-ret-mig-ok-${crypto.randomUUID()}`;
@@ -474,12 +516,44 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     const sorted = [...all.map((o) => o.key)].sort();
     expect(all.map((o) => o.key)).toEqual(sorted);
 
-    // 6b 修复 M1 基线缺陷：带 maxKeys 时严格按字典序 oracle 返回 startAfter 后的前 5 项
+    // 6b 修复 M1/P1-6 缺陷：带 maxKeys 时严格按字典序 oracle 返回 startAfter 后的前 5 项，且通过上下界剪枝减少 PROPFIND 请求数
+    wire.reset();
     const paged = await store.list("wugan/blobs/", {
       startAfter: sorted[4],
       maxKeys: 5,
     });
     expect(paged.map((o) => o.key)).toEqual(sorted.slice(5, 10));
+    expect(wire.snapshot().byMethod.PROPFIND).toBeLessThan(11);
+
+    // 6b-2 存在性探测（unordered: true, maxKeys: 1）命中首个匹配对象后立即早停，不遍历全仓目录
+    const largeDav = createInMemoryWebDavTransport({
+      root: "files/bench",
+      delayMs: 2,
+    });
+    largeDav.seedDirectoryTree(20, 4, false);
+    const probeWire = createCountingTransport(largeDav.transport);
+    const probeStore = new WebDavStore(davConfig, probeWire.send);
+    const foundOne = await probeStore.list("wugan/blobs/", {
+      maxKeys: 1,
+      unordered: true,
+    });
+    expect(foundOne).toHaveLength(1);
+    expect(probeWire.snapshot().byMethod.PROPFIND).toBeLessThanOrEqual(5);
+
+    // 根目录直接包含文件时，存在性探测仅 1 次 PROPFIND，零子目录递归
+    await largeDav.transport({
+      url: "https://dav.example.com/files/bench/wugan/vault.v2.json",
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: utf8('{"v":2}').buffer,
+    });
+    probeWire.reset();
+    const rootProbe = await probeStore.list("wugan/", {
+      maxKeys: 1,
+      unordered: true,
+    });
+    expect(rootProbe).toHaveLength(1);
+    expect(probeWire.snapshot().byMethod.PROPFIND).toBe(1);
 
     // 6c 移动端并发上限为 2
     const mobileDav = createInMemoryWebDavTransport({

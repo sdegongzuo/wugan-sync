@@ -46,5 +46,5 @@
 9. 仅在必要时写注释，并为注释编号。
 10. 使用 Node.js 22+ 和 pnpm，插件兼容 Obsidian 1.7.2 及以上版本。交付前须通过 `pnpm typecheck && pnpm check && pnpm check:tests && pnpm test && pnpm build`；改动网络层/WebDAV/v1→v2/导出 CLI 时追加 `pnpm test:e2e:http`（默认 `pnpm test` 仅跑 L1，L4 黑盒永不进入默认 `pnpm test` 或 CI）。
 11. UI 严禁直接赋值 `el.style.*`（社区审核 `obsidianmd/no-static-styles-assignment` 报 Error），统一改用 CSS 类、`setCssProps` 或 `setCssStyles`。若 `pnpm check` 退出码非 0 却被输出过滤隐藏详情，用 `rtk bypass pnpm exec biome check --diagnostic-level=error .` 定位。改动默认建库或核心弹窗流程时，发版前需跑 `pnpm test:e2e:obsidian`（v1 已停止常规同步与新建，WebDAV 默认不声明 `supportsPutIfMatch`，桌面 E2E 仅验预置 v2 只读拉取与拒绝写入）。
-12. **测试最佳实践与防劣化**：新增/修改测试、选夹具、拆长尾或跑 E2E 时先读 [docs/testing/README.md](docs/testing/README.md)（由 `pnpm check:tests` 与 CI 软预算 `45s / 15s` 自动守卫；11 个真 600k 文件严禁 mock `src/crypto/pbkdf2`）。
+12. **测试最佳实践与防劣化**：新增/修改测试、选夹具、拆长尾或跑 E2E 时先读 [docs/testing/README.md](docs/testing/README.md)（由 `pnpm check:tests` 自动守卫：本地 L1 软预算 `45s / 15s`，CI 2-vCPU runner 通过环境变量校准为 `120s / 20s`；11 个真 600k 文件严禁 mock `src/crypto/pbkdf2`）。
 13. **完成任务后自动提交并推送**：每个独立任务通过必要门禁后，自动执行 `git commit` 与 `git push`（仅暂存本任务相关改动，不得混入工作区无关或并发会话的未验证修改、构建产物外的临时文件）。

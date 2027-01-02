@@ -1892,5 +1892,63 @@ describe("SettingsTab 审阅回归用例", () => {
       ).children.find((c) => c.type === "search");
       expect(search?.getAttribute("aria-label")).toBe("按插件 ID 搜索");
     });
+
+    it("P1-4: settingsPersistenceUnknown 立即暂停数据同步调度并阻断 verifySessionIntegrity / guardWrite", async () => {
+      const { controller, setSaveImpl, setLoadImpl } = makeFakeController({
+        syncObsidianConfig: true,
+      });
+      const pauseByUser = vi.fn();
+      (
+        controller as unknown as { scheduler: { pauseByUser: () => void } }
+      ).scheduler = { pauseByUser };
+      setSaveImpl(async () => {
+        throw new Error("disk write failed");
+      });
+      setLoadImpl(async () => {
+        throw new Error("disk read failed");
+      });
+
+      await expect(
+        controller.commitSettingsPatch({ syncObsidianConfig: false })
+      ).rejects.toThrow("暂停后续写入与数据同步");
+      expect(pauseByUser).toHaveBeenCalledTimes(1);
+
+      // 正常数据同步的 verifySessionIntegrity / guardWrite 也必须被阻断
+      await expect(
+        (
+          controller as unknown as {
+            verifySessionIntegrity: (
+              signal: AbortSignal | undefined,
+              target: unknown
+            ) => Promise<void>;
+          }
+        ).verifySessionIntegrity(undefined, {})
+      ).rejects.toThrow("暂停后续写入与数据同步");
+    });
+
+    it("P1-4: 老设备 syncObsidianConfig=false 时，经 enable 导入 true 或直接 commit 扩大范围若无本机 consent 一律被 Controller 拦截", async () => {
+      const { controller } = makeFakeController({
+        syncObsidianConfig: false,
+      });
+
+      // 直接 commit 试图从未确认关闭态切到开启：拦截
+      await expect(
+        controller.commitSettingsPatch({ syncObsidianConfig: true })
+      ).rejects.toThrow("必须先在本机确认同步范围");
+
+      // 导入 bundle 带 syncObsidianConfig: true 直接调 enable（即使未走开关 UI）：拦截
+      await expect(
+        controller.enable(
+          publicSettings({
+            endpoint: "https://s3.example.com",
+            bucket: "b",
+            syncObsidianConfig: true,
+          }),
+          { accessKeyId: "ak", secretAccessKey: "sk" },
+          "pass",
+          { importedFields: ["syncObsidianConfig"] }
+        )
+      ).rejects.toThrow("必须先在本机确认同步范围");
+    });
   });
 });

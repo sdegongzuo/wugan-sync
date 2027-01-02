@@ -1166,3 +1166,124 @@ test("rename with locally modified source and absent target keeps edit at source
   a.state.close();
   b.state.close();
 });
+
+test("P1-5: winning device publishes losing rename even when losing publisher stays permanently offline, and fresh device C converges", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await winDevice(
+    remote,
+    session,
+    new Map([
+      ["甲.md", "甲"],
+      ["乙.md", "乙"],
+    ])
+  );
+  const b = await winDevice(remote, session);
+  await a.engine.push("甲.md", utf8("甲"), 1);
+  await a.engine.push("乙.md", utf8("乙"), 2);
+  await b.engine.pull();
+
+  let now = 2000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    // caseCollision 按时间戳早者为胜方：A(2000) 胜，B(3000) 落败
+    now = 2000;
+    a.files.delete("甲.md");
+    a.files.set("Shared.md", "甲");
+    await a.engine.change({ kind: "rename", from: "甲.md", to: "Shared.md" });
+
+    now = 3000;
+    b.files.delete("乙.md");
+    b.files.set("shared.md", "乙");
+    await b.engine.change({ kind: "rename", from: "乙.md", to: "shared.md" });
+  } finally {
+    clock.mockRestore();
+  }
+
+  // B 发布后永久离线，仅由 A 运行 Cycle 完成 pull + flushPending
+  await new Cycle(a.engine, a.disk).run(new AbortController().signal);
+  expect(await a.state.pending()).toEqual([]);
+  expect(a.state.files.has("Shared.md")).toBe(true);
+  expect(a.state.files.has("shared.md")).toBe(false);
+  const conflictCopyPath = [...a.files.keys()].find((p) =>
+    p.includes(".case-conflict-")
+  );
+  expect(conflictCopyPath).toBeDefined();
+  expect(a.files.get("Shared.md")).toBe("甲");
+  expect(a.files.get(conflictCopyPath!)).toBe("乙");
+
+  // 第三台全新设备 C（即使 B 从不再上线）直接拉取远端即可与 A 逐文件一致
+  const c = await winDevice(remote, session);
+  await new Cycle(c.engine, c.disk).run(new AbortController().signal);
+  const snapshot = (files: Map<string, string>) =>
+    [...files.entries()].sort(([left], [right]) => left.localeCompare(right));
+  expect(snapshot(c.files)).toEqual(snapshot(a.files));
+  expect(c.state.getConflicts()).toEqual([]);
+
+  a.state.close();
+  b.state.close();
+  c.state.close();
+});
+
+test("P1-5: read-only device keeps authentic remote baseline on case-collision rename and converges without touching winner when writable device resolves", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await winDevice(
+    remote,
+    session,
+    new Map([
+      ["甲.md", "甲"],
+      ["乙.md", "乙"],
+    ])
+  );
+  const b = await winDevice(remote, session);
+  const ro = await winDevice(remote, session);
+  ro.engine.writeBlockedReason = "只读模式";
+
+  await a.engine.push("甲.md", utf8("甲"), 1);
+  await a.engine.push("乙.md", utf8("乙"), 2);
+  await b.engine.pull();
+  await ro.engine.pull();
+
+  let now = 2000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    // caseCollision 按时间戳早者为胜方：A(2000) 胜，B(3000) 落败
+    now = 2000;
+    a.files.delete("甲.md");
+    a.files.set("Shared.md", "甲");
+    await a.engine.change({ kind: "rename", from: "甲.md", to: "Shared.md" });
+
+    now = 3000;
+    b.files.delete("乙.md");
+    b.files.set("shared.md", "乙");
+    await b.engine.change({ kind: "rename", from: "乙.md", to: "shared.md" });
+  } finally {
+    clock.mockRestore();
+  }
+
+  // 只读端先拉取 A/B 并发提交：不得宣称远端已改名为 .case-conflict-*，应保留真实远端路径与局部映射
+  await ro.engine.pull();
+  expect(ro.state.files.has("Shared.md")).toBe(true);
+  expect(ro.state.files.has("shared.md")).toBe(true);
+  const roSkipped = await ro.state.getScopeSkipped();
+  expect(roSkipped["shared.md"]?.target).toContain(".case-conflict-");
+  expect(ro.files.get("Shared.md")).toBe("甲");
+  expect(ro.files.get(roSkipped["shared.md"]!.target!)).toBe("乙");
+
+  // 随后可写端 A 推进远端改名裁决，只读端再次拉取后收敛且胜方 Shared.md 完好无损
+  await new Cycle(a.engine, a.disk).run(new AbortController().signal);
+  await ro.engine.pull();
+  expect(ro.files.get("Shared.md")).toBe("甲");
+  expect([...ro.files.values()].sort()).toEqual(["乙", "甲"].sort());
+  expect(ro.state.files.has("shared.md")).toBe(false);
+  expect((await ro.state.getScopeSkipped())["shared.md"]).toBeUndefined();
+
+  a.state.close();
+  b.state.close();
+  ro.state.close();
+});

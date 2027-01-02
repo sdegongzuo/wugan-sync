@@ -723,8 +723,8 @@ test("v2 secret key dual-writes, heals and survives unbind tombstones", async ()
   d.close();
 });
 
-test("migrateConfigPaths canonicalizes local state without touching unrelated paths and is idempotent", async () => {
-  const appId = "config-paths-migrate";
+test("migrateConfigPaths removes legacy rows without forging unconfirmed canonical baselines, migrates retained held paths, and blocks on in-flight transactions", async () => {
+  const appId = `config-paths-migrate-${crypto.randomUUID()}`;
   const state = await StateStore.open(appId);
   const row = (path: string) => ({ ...file, path });
   const version = (deviceId: string) => ({
@@ -733,18 +733,26 @@ test("migrateConfigPaths canonicalizes local state without touching unrelated pa
     plainSha256: hash,
     plainSize: 1,
   });
+  const retainedBytes = new Uint8Array([0x01, 0x02, 0xfe, 0xff]);
   await state.commit({
     files: [
       row(".custom/app.json"),
       row(".custom/community-plugins.json"),
       row(".custom/plugins/alpha/main.js"),
       row(".custom/.platform/mobile/plugins/beta/data.json"),
+      row(".obsidian/hotkeys.json"),
       row(".notes/app.json"),
     ],
     pending: [
       {
         opId: "p1",
         op: { kind: "delete", path: ".custom/appearance.json" },
+        retries: 0,
+        createdAtMs: 1,
+      },
+      {
+        opId: "p1b",
+        op: { kind: "delete", path: ".custom/hotkeys.json" },
         retries: 0,
         createdAtMs: 1,
       },
@@ -766,33 +774,64 @@ test("migrateConfigPaths canonicalizes local state without touching unrelated pa
         detectedAtMs: 1,
       },
     ],
+    metaPut: {
+      retainedUnrecoveredConflicts: [
+        {
+          path: ".custom/app.json",
+          copyPath: ".custom/plugins/alpha/data.json",
+          txId: "tx-ret-1",
+          recordedAtMs: 10,
+          rawEntries: ['{"path":".custom/app.json"}'],
+          inlineBytes: retainedBytes,
+          sourceKind: "partial-conflict-other",
+          unrecovered: false,
+        },
+      ],
+    },
     addDirtyPaths: [".custom/app.json", ".notes/app.json"],
   });
+
+  // 存在未完成 PULL_PLAN 时必须阻断迁移且不写迁移完成标记
+  await state.commit({ metaPut: { admissionPullPlanV1: { v: 1 } } });
+  await expect(state.migrateConfigPaths(".custom", "desktop")).rejects.toThrow(
+    "拉取物化计划"
+  );
+  expect(state.files.has(".custom/app.json")).toBe(true);
+  await state.commit({ metaDelete: ["admissionPullPlanV1"] });
+
   const migrated = await state.migrateConfigPaths(".custom", "desktop");
   expect(migrated).toBeGreaterThan(0);
+  // 绝不伪造未经远端确认的规范路径基线：只保留已有真实规范行与无关笔记行
   expect([...state.files.keys()].sort()).toEqual(
-    [
-      ".notes/app.json",
-      ".obsidian/.platform/desktop/community-plugins.json",
-      ".obsidian/.platform/desktop/plugins/alpha/main.js",
-      ".obsidian/.platform/mobile/plugins/beta/data.json",
-      ".obsidian/app.json",
-    ].sort()
+    [".notes/app.json", ".obsidian/hotkeys.json"].sort()
   );
   expect(await state.getConflicts()).toEqual([
     expect.objectContaining({ id: "c1", path: ".obsidian/app.json" }),
   ]);
+  // retainedUnrecovered held 路径同步迁移至规范路径，且旁键字节完好无损
+  const retainedAfter = state.getRetainedUnrecovered();
+  expect(retainedAfter).toHaveLength(1);
+  expect(retainedAfter[0].path).toBe(".obsidian/app.json");
+  expect(retainedAfter[0].copyPath).toBe(
+    ".obsidian/.platform/desktop/plugins/alpha/data.json"
+  );
+  expect(await state.readRetainedBytes(retainedAfter[0], "inline")).toEqual(
+    retainedBytes
+  );
+  // 仅当远端已确认存在规范基线（.obsidian/hotkeys.json）时保留映射后的 delete pending；
+  // 未确认的 .custom/appearance.json delete 不得盲目变成对 .obsidian/appearance.json 的删除
   const pending = (await state.pending()).sort((a, b) =>
     a.opId.localeCompare(b.opId)
   );
   expect(pending.map((row) => row.op)).toEqual([
-    { kind: "delete", path: ".obsidian/appearance.json" },
+    { kind: "delete", path: ".obsidian/hotkeys.json" },
     { kind: "delete", path: ".notes/keep.md" },
   ]);
   const dirty = await state.getDirtyPaths();
   for (const path of [
     ".obsidian/app.json",
     ".obsidian/appearance.json",
+    ".obsidian/hotkeys.json",
     ".obsidian/.platform/desktop/community-plugins.json",
     ".obsidian/.platform/desktop/plugins/alpha/main.js",
     ".obsidian/.platform/mobile/plugins/beta/data.json",
@@ -808,13 +847,14 @@ test("migrateConfigPaths canonicalizes local state without touching unrelated pa
 
   const reopened = await StateStore.open(appId);
   expect([...reopened.files.keys()].sort()).toEqual(
-    [
-      ".notes/app.json",
-      ".obsidian/.platform/desktop/community-plugins.json",
-      ".obsidian/.platform/desktop/plugins/alpha/main.js",
-      ".obsidian/.platform/mobile/plugins/beta/data.json",
-      ".obsidian/app.json",
-    ].sort()
+    [".notes/app.json", ".obsidian/hotkeys.json"].sort()
   );
+  expect(reopened.getRetainedUnrecovered()[0]?.path).toBe(".obsidian/app.json");
+  expect(
+    await reopened.readRetainedBytes(
+      reopened.getRetainedUnrecovered()[0]!,
+      "inline"
+    )
+  ).toEqual(retainedBytes);
   reopened.close();
 });

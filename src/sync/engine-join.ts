@@ -540,6 +540,11 @@ function toInlineVersion(v: ConflictVersion, bytes: Bytes): ConflictVersion {
   };
 }
 
+function stripDanglingInlineKey(v: ConflictVersion): ConflictVersion {
+  const { inlineBytesKey: _dropped, ...rest } = v;
+  return { ...rest };
+}
+
 async function persistJoinBox(
   state: StateStore,
   boxSess: BoxSession,
@@ -639,6 +644,8 @@ type ConflictPreservation = {
   heldPaths: string[];
   unrecoveredPaths: string[];
   unresolvedRaw: string[];
+  partialRetained: Omit<RetainedUnrecoveredRecord, "txId">[];
+  verifiedConflictByteKeys: string[];
 };
 
 async function preserveOldConflicts(args: {
@@ -667,6 +674,8 @@ async function preserveOldConflicts(args: {
   const heldPaths = new Set<string>();
   const unrecoveredPaths = new Set<string>();
   const unresolvedRaw: string[] = [];
+  const partialRetained: Omit<RetainedUnrecoveredRecord, "txId">[] = [];
+  const verifiedConflictByteKeys = new Set<string>();
 
   const tryDiskMatch = async (
     path: string,
@@ -787,8 +796,61 @@ async function preserveOldConflicts(args: {
     }
     if (!curB || !othB) {
       heldPaths.add(entry.path);
-      unresolvedRaw.push(JSON.stringify(entry));
+      // 27-6 逐版本载荷所有权接管：任何已成功读出的 current/other/base 字节立即转为自包含 retained 持久记录，
+      // 严禁在 replaceAll 删除旧 conflict-bytes 旁键后丢失唯一载荷或遗留悬空 inlineBytesKey。
+      const materializedEntry: ConflictEntry = {
+        ...entry,
+        current: curB
+          ? toInlineVersion(entry.current, curB)
+          : stripDanglingInlineKey(entry.current),
+        other: othB
+          ? toInlineVersion(entry.other, othB)
+          : stripDanglingInlineKey(entry.other),
+        ...(baseB
+          ? {
+              baseVersion: {
+                inlineBase64: encodeBytesBase64(baseB),
+                deviceId: entry.baseVersion?.deviceId ?? entry.other.deviceId,
+                ...(entry.baseVersion?.seq !== undefined
+                  ? { seq: entry.baseVersion.seq }
+                  : {}),
+                createdAtMs:
+                  entry.baseVersion?.createdAtMs ?? entry.detectedAtMs,
+                plainSha256: await sha256(baseB),
+                plainSize: baseB.length,
+              },
+            }
+          : entry.baseVersion
+            ? { baseVersion: stripDanglingInlineKey(entry.baseVersion) }
+            : {}),
+      };
+      const rawSnapshot = JSON.stringify(materializedEntry);
+      unresolvedRaw.push(rawSnapshot);
       unrecoveredPaths.add(entry.path);
+      const nowMs = Date.now();
+      const recoveredRoles: Array<{
+        role: "current" | "other" | "base";
+        bytes: Bytes;
+      }> = [];
+      if (curB) recoveredRoles.push({ role: "current", bytes: curB });
+      if (othB) recoveredRoles.push({ role: "other", bytes: othB });
+      if (baseB) recoveredRoles.push({ role: "base", bytes: baseB });
+      for (const item of recoveredRoles) {
+        partialRetained.push({
+          path: entry.path,
+          recordedAtMs: nowMs,
+          rawEntries: [rawSnapshot],
+          inlineBytesBase64: encodeBytesBase64(item.bytes),
+          unrecovered: false,
+          sourceKind: `partial-conflict-${item.role}`,
+        });
+      }
+      if (entry.current.inlineBytesKey)
+        verifiedConflictByteKeys.add(entry.current.inlineBytesKey);
+      if (entry.other.inlineBytesKey)
+        verifiedConflictByteKeys.add(entry.other.inlineBytesKey);
+      if (entry.baseVersion?.inlineBytesKey)
+        verifiedConflictByteKeys.add(entry.baseVersion.inlineBytesKey);
       continue;
     }
     const next: ConflictEntry = {
@@ -814,6 +876,12 @@ async function preserveOldConflicts(args: {
     } else {
       next.baseUnavailable = true;
     }
+    if (entry.current.inlineBytesKey)
+      verifiedConflictByteKeys.add(entry.current.inlineBytesKey);
+    if (entry.other.inlineBytesKey)
+      verifiedConflictByteKeys.add(entry.other.inlineBytesKey);
+    if (entry.baseVersion?.inlineBytesKey)
+      verifiedConflictByteKeys.add(entry.baseVersion.inlineBytesKey);
     preserved.push(next);
   }
   return {
@@ -821,6 +889,8 @@ async function preserveOldConflicts(args: {
     heldPaths: [...heldPaths],
     unrecoveredPaths: [...unrecoveredPaths],
     unresolvedRaw,
+    partialRetained,
+    verifiedConflictByteKeys: [...verifiedConflictByteKeys],
   };
 }
 
@@ -2765,6 +2835,7 @@ async function runEpochJoin(
     const extraSourceConflicts: ConflictEntry[] = [];
     const retainedExtra: RetainedUnrecoveredRecord[] = [
       ...carriedRetained,
+      ...preservation.partialRetained.map((r) => ({ ...r, txId })),
       ...(pullTakeover?.retained.map((r) => {
         const { inlineBytes, copyInlineBytes, ...rest } = r;
         return {
@@ -3430,6 +3501,7 @@ async function runEpochJoin(
       },
       planIndex: planIndexRecordFor(tx, dataHash, Date.now()),
       retainedUnrecovered: nextRetainedForCommit,
+      verifiedConflictByteKeys: preservation.verifiedConflictByteKeys,
       extraMetaPut: {
         ...(crossEpochArchive
           ? { [EPOCH_SUPERSEDED_JOIN_BOX_META_KEY]: crossEpochArchive }
@@ -3588,31 +3660,66 @@ async function runEpochJoin(
       }
     } catch {}
   }
-  // 26-8 按原始条目覆盖判定，禁止仅因同路径已有其他 retained 记录而丢弃未恢复冲突条目
+  // 26-8 按原始条目覆盖判定，禁止仅因同路径已有其他 retained 记录而丢弃未恢复冲突条目；
+  // 同时若磁盘当前存在与已保存 partial-conflict 载荷不同的本地编辑，一并保全避免丢失。
   const extraRawByPath = new Map<string, Set<string>>();
+  const extraBytesFpByPath = new Map<string, Set<string>>();
   for (const r of tx.retainedExtra ?? []) {
     const set = extraRawByPath.get(r.path) ?? new Set<string>();
     for (const entry of r.rawEntries ?? []) set.add(entry);
     extraRawByPath.set(r.path, set);
+    const fps = extraBytesFpByPath.get(r.path) ?? new Set<string>();
+    if (r.inlineBytesBase64 !== undefined) {
+      try {
+        fps.add(
+          retainedBytesFingerprint(decodeBytesBase64(r.inlineBytesBase64))
+        );
+      } catch {}
+    } else if (r.inlineBytes !== undefined) {
+      fps.add(retainedBytesFingerprint(r.inlineBytes));
+    } else if (r.inlineDigest) {
+      fps.add(r.inlineDigest);
+    }
+    extraBytesFpByPath.set(r.path, fps);
   }
   const newRetained: RetainedUnrecoveredRecord[] = [];
   for (const path of tx.unrecoveredConflictPaths) {
     const raws = rawByPath.get(path) ?? [];
     const covered = extraRawByPath.get(path);
     const missingRaws = covered ? raws.filter((x) => !covered.has(x)) : raws;
-    if (covered && !missingRaws.length) continue;
-    let inline: string | undefined;
+    let diskBytes: Bytes | undefined;
     try {
       const d = await disk.read?.(path);
-      if (d) inline = encodeBytesBase64(d.data);
+      if (d) diskBytes = d.data;
     } catch {}
+    const existingFps = extraBytesFpByPath.get(path);
+    const diskAlreadySaved =
+      diskBytes !== undefined &&
+      existingFps !== undefined &&
+      existingFps.has(retainedBytesFingerprint(diskBytes));
+    if (covered && !missingRaws.length) {
+      if (diskBytes !== undefined && !diskAlreadySaved) {
+        newRetained.push({
+          path,
+          txId: tx.txId,
+          recordedAtMs: Date.now(),
+          rawEntries: raws,
+          inlineBytesBase64: encodeBytesBase64(diskBytes),
+          unrecovered: false,
+          sourceKind: "partial-conflict-disk",
+        });
+      }
+      continue;
+    }
+    const inline =
+      diskBytes !== undefined ? encodeBytesBase64(diskBytes) : undefined;
     newRetained.push({
       path,
       txId: tx.txId,
       recordedAtMs: Date.now(),
       rawEntries: missingRaws,
-      ...(inline ? { inlineBytesBase64: inline } : {}),
-      unrecovered: !inline,
+      ...(inline !== undefined ? { inlineBytesBase64: inline } : {}),
+      unrecovered: inline === undefined,
     });
   }
   newRetained.push(...(tx.retainedExtra ?? []));

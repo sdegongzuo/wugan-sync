@@ -241,10 +241,21 @@ export class WebDavStore implements RemoteStore {
       signal,
       startAfter = "",
       maxKeys,
-    }: Options & { startAfter?: string; maxKeys?: number } = {}
+      unordered = false,
+    }: Options & {
+      startAfter?: string;
+      maxKeys?: number;
+      unordered?: boolean;
+    } = {}
   ) {
     validPath(prefix);
     checkAbort(signal);
+    if (
+      maxKeys !== undefined &&
+      (!Number.isSafeInteger(maxKeys) || maxKeys < 1)
+    ) {
+      throw new RangeError("Invalid maxKeys");
+    }
     const rootDir = prefix.slice(0, prefix.lastIndexOf("/") + 1);
     const todo: string[] = [rootDir];
     const out: RemoteObject[] = [];
@@ -255,17 +266,90 @@ export class WebDavStore implements RemoteStore {
 
     let hasError = false;
     let firstError: unknown;
+    let earlyStop = false;
     const inFlight = new Set<Promise<void>>();
 
-    // 7 独立有界 listLane 并发遍历（保持 Depth:1）；首错触发内部取消并等待在途收敛
+    const insertTodoSorted = (dir: string) => {
+      // 8 startAfter 下界剪枝：非 startAfter 前缀且字典序小于 startAfter 的子树不可能产生 > startAfter 的 key
+      if (startAfter && !startAfter.startsWith(dir) && dir < startAfter) return;
+      if (
+        maxKeys !== undefined &&
+        !unordered &&
+        out.length >= maxKeys &&
+        dir > out[maxKeys - 1].key
+      ) {
+        return;
+      }
+      let lo = 0;
+      let hi = todo.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (todo[mid] < dir) lo = mid + 1;
+        else hi = mid;
+      }
+      todo.splice(lo, 0, dir);
+    };
+
+    const acceptObject = (item: RemoteObject) => {
+      if (maxKeys === undefined) {
+        out.push(item);
+        return;
+      }
+      if (unordered) {
+        if (out.length < maxKeys) out.push(item);
+        if (out.length >= maxKeys && !earlyStop) {
+          earlyStop = true;
+          todo.length = 0;
+          localAbort.abort();
+        }
+        return;
+      }
+      // 9 有界候选集合（内存严格 <= maxKeys）：仅保留当前字典序最小的 maxKeys 个对象
+      if (out.length >= maxKeys && item.key >= out[maxKeys - 1].key) return;
+      let lo = 0;
+      let hi = out.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (out[mid].key < item.key) lo = mid + 1;
+        else hi = mid;
+      }
+      out.splice(lo, 0, item);
+      if (out.length > maxKeys) out.pop();
+    };
+
+    const pruneTodoByCutoff = () => {
+      if (maxKeys === undefined || unordered || out.length < maxKeys) return;
+      const cutoff = out[maxKeys - 1].key;
+      while (todo.length > 0 && todo[todo.length - 1] > cutoff) {
+        todo.pop();
+      }
+    };
+
+    // 7 独立有界 listLane 并发遍历（保持 Depth:1）；存在性探测早停，有序分页按字典序剪枝并限制候选内存 <= maxKeys
     try {
-      while (!hasError && (todo.length > 0 || inFlight.size > 0)) {
+      while (
+        !hasError &&
+        !earlyStop &&
+        (todo.length > 0 || inFlight.size > 0)
+      ) {
+        pruneTodoByCutoff();
         while (
           !hasError &&
+          !earlyStop &&
           todo.length > 0 &&
           inFlight.size < this.listConcurrency
         ) {
+          if (
+            maxKeys !== undefined &&
+            !unordered &&
+            out.length >= maxKeys &&
+            todo[0] > out[maxKeys - 1].key
+          ) {
+            todo.length = 0;
+            break;
+          }
           const dir = todo.shift() ?? "";
+          const dirOut: RemoteObject[] = [];
           let p: Promise<void>;
           p = this.listDir(
             dir,
@@ -274,12 +358,20 @@ export class WebDavStore implements RemoteStore {
             startAfter,
             localAbort.signal,
             visited,
-            out
+            dirOut
           )
             .then((subdirs) => {
-              if (!hasError) todo.push(...subdirs);
+              if (hasError || earlyStop) return;
+              for (const item of dirOut) {
+                acceptObject(item);
+                if (earlyStop) break;
+              }
+              if (earlyStop) return;
+              pruneTodoByCutoff();
+              for (const sub of subdirs) insertTodoSorted(sub);
             })
             .catch((err) => {
+              if (earlyStop && !signal?.aborted) return;
               if (!hasError) {
                 hasError = true;
                 firstError = err;
@@ -294,9 +386,13 @@ export class WebDavStore implements RemoteStore {
         if (inFlight.size > 0) await Promise.race(inFlight);
       }
       if (inFlight.size > 0) await Promise.allSettled(inFlight);
+      if (signal?.aborted) checkAbort(signal);
       if (hasError) throw firstError;
-      out.sort((a, b) => (a.key < b.key ? -1 : 1));
-      return maxKeys !== undefined ? out.slice(0, maxKeys) : out;
+      if (maxKeys === undefined) {
+        out.sort((a, b) => (a.key < b.key ? -1 : 1));
+        return out;
+      }
+      return out.slice(0, maxKeys);
     } finally {
       signal?.removeEventListener("abort", onExternalAbort);
     }

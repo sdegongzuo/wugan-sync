@@ -79,8 +79,15 @@ vi.mock("obsidian", async () => {
   };
 });
 
+import { sha256 } from "../src/crypto/bytes";
+import { from64 } from "../src/crypto/keys";
+import { StateStore } from "../src/local/state-store";
 import type { ActivityEntry } from "../src/ui/messages";
-import type { StatusActions, StatusSnapshot } from "../src/ui/status-modal";
+import {
+  buildRetainedExportBundle,
+  type StatusActions,
+  type StatusSnapshot,
+} from "../src/ui/status-modal";
 import { StatusView, VIEW_TYPE_STATUS } from "../src/ui/status-view";
 
 function makeSnapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
@@ -345,5 +352,104 @@ describe("StatusView sidebar tab", () => {
     expect(summary.textContent).toBe("未同步 / 已跳过（2）");
 
     await view.onClose();
+  });
+
+  test("P1-1: buildRetainedExportBundle preserves lossless binary, zero-byte, 4 MiB attachments and rejects missing/corrupted sidecars", async () => {
+    const dbId = `retained-export-${crypto.randomUUID()}`;
+    const state = await StateStore.open(dbId);
+    const illegalUtf8 = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
+    const zeroBytes = new Uint8Array(0);
+    const big4MiB = new Uint8Array(4 * 1024 * 1024);
+    for (let i = 0; i < big4MiB.length; i += 4093) big4MiB[i] = (i * 31) & 0xff;
+    const copyBin = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+
+    await state.commit({
+      metaPut: {
+        retainedUnrecoveredConflicts: [
+          {
+            path: "assets/bin.dat",
+            txId: "tx-exp-1",
+            recordedAtMs: 100,
+            rawEntries: ['{"kind":"binary"}'],
+            inlineBytes: illegalUtf8,
+            copyPath: "assets/bin.copy.dat",
+            copyInlineBytes: copyBin,
+            sourceKind: "partial-conflict-other",
+            unrecovered: false,
+          },
+          {
+            path: "assets/empty.bin",
+            txId: "tx-exp-1",
+            recordedAtMs: 101,
+            rawEntries: ['{"kind":"empty"}'],
+            inlineBytes: zeroBytes,
+            sourceKind: "partial-conflict-current",
+            unrecovered: false,
+          },
+          {
+            path: "assets/big.bin",
+            txId: "tx-exp-1",
+            recordedAtMs: 102,
+            rawEntries: ['{"kind":"big"}'],
+            inlineBytes: big4MiB,
+            sourceKind: "partial-conflict-base",
+            unrecovered: false,
+          },
+        ],
+      },
+    });
+
+    const records = state.getRetainedUnrecovered();
+    const bundle = await buildRetainedExportBundle(
+      "assets/*",
+      records,
+      (r, role) => state.readRetainedBytes(r, role)
+    );
+    expect(bundle.complete).toBe(true);
+    expect(bundle.integrityIssues).toEqual([]);
+
+    const recBin = bundle.records.find((r) => r.path === "assets/bin.dat")!;
+    expect(recBin.inlineText).toBeNull();
+    expect(recBin.inlineBytesBase64).not.toBeNull();
+    expect(from64(recBin.inlineBytesBase64!)).toEqual(illegalUtf8);
+    expect(recBin.inlineByteLength).toBe(4);
+    expect(recBin.inlineSha256).toBe(await sha256(illegalUtf8));
+    expect(recBin.copyText).toBeNull();
+    expect(from64(recBin.copyInlineBase64!)).toEqual(copyBin);
+    expect(recBin.copySha256).toBe(await sha256(copyBin));
+
+    const recEmpty = bundle.records.find((r) => r.path === "assets/empty.bin")!;
+    expect(recEmpty.inlineBytesBase64).toBe("");
+    expect(recEmpty.inlineByteLength).toBe(0);
+    expect(recEmpty.inlineSha256).toBe(await sha256(zeroBytes));
+
+    const recBig = bundle.records.find((r) => r.path === "assets/big.bin")!;
+    expect(recBig.inlineByteLength).toBe(4 * 1024 * 1024);
+    expect(recBig.inlineSha256).toBe(await sha256(big4MiB));
+    expect(from64(recBig.inlineBytesBase64!).byteLength).toBe(4 * 1024 * 1024);
+
+    // 旁键缺失时，必须拒绝声明完整导出
+    const missingBundle = await buildRetainedExportBundle(
+      "assets/bin.dat",
+      [records[0]],
+      async () => undefined
+    );
+    expect(missingBundle.complete).toBe(false);
+    expect(
+      missingBundle.integrityIssues.some((i) => i.reason === "missing-sidecar")
+    ).toBe(true);
+
+    // 旁键被篡改导致长度/摘要不匹配时，必须标记不完整
+    const tamperedBundle = await buildRetainedExportBundle(
+      "assets/bin.dat",
+      [records[0]],
+      async () => new Uint8Array([0x01, 0x02])
+    );
+    expect(tamperedBundle.complete).toBe(false);
+    expect(
+      tamperedBundle.integrityIssues.some((i) => i.reason === "length-mismatch")
+    ).toBe(true);
+
+    state.close();
   });
 });

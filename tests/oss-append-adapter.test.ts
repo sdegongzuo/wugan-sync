@@ -555,6 +555,11 @@ describe("S3Store OSS adapter request tests", () => {
   test("getRange supports conditional If-None-Match 304 and rejects weak/mismatched ETags", async () => {
     let mode:
       | "304-ok"
+      | "304-no-next"
+      | "304-bad-next-alpha"
+      | "304-bad-next-neg"
+      | "304-bad-next-empty"
+      | "304-multi-etag"
       | "304-missing-etag"
       | "304-weak-etag"
       | "304-mismatch-etag"
@@ -568,6 +573,30 @@ describe("S3Store OSS adapter request tests", () => {
           etag: '"r1"',
           "x-oss-next-append-position": "16",
         });
+      }
+      if (mode === "304-no-next") {
+        return httpRes(304, "", { etag: '"r1"' });
+      }
+      if (mode === "304-bad-next-alpha") {
+        return httpRes(304, "", {
+          etag: '"r1"',
+          "x-oss-next-append-position": "16abc",
+        });
+      }
+      if (mode === "304-bad-next-neg") {
+        return httpRes(304, "", {
+          etag: '"r1"',
+          "x-oss-next-append-position": "-1",
+        });
+      }
+      if (mode === "304-bad-next-empty") {
+        return httpRes(304, "", {
+          etag: '"r1"',
+          "x-oss-next-append-position": "",
+        });
+      }
+      if (mode === "304-multi-etag") {
+        return httpRes(304, "", { etag: '"r1", "r2"' });
       }
       if (mode === "304-missing-etag") return httpRes(304, "");
       if (mode === "304-weak-etag") return httpRes(304, "", { etag: 'W/"r1"' });
@@ -626,11 +655,43 @@ describe("S3Store OSS adapter request tests", () => {
       "304-missing-etag",
       "304-weak-etag",
       "304-mismatch-etag",
+      "304-multi-etag",
     ] as const) {
       mode = m;
       await expect(
         store.getRange("wugan/admission.ndjson", 16, { ifNoneMatch: '"r1"' })
       ).rejects.toThrow("Invalid 304 ETag");
+    }
+
+    // 2. 区分缺失 next-append-position（允许，返回 undefined）与非法值（拒绝）
+    mode = "304-no-next";
+    const okNoNext = await store.getRange("wugan/admission.ndjson", 16, {
+      ifNoneMatch: '"r1"',
+    });
+    expect(okNoNext?.status).toBe(304);
+    if (okNoNext?.status === 304) {
+      expect(okNoNext.nextAppendPosition).toBeUndefined();
+    }
+
+    for (const m of [
+      "304-bad-next-alpha",
+      "304-bad-next-neg",
+      "304-bad-next-empty",
+    ] as const) {
+      mode = m;
+      await expect(
+        store.getRange("wugan/admission.ndjson", 16, { ifNoneMatch: '"r1"' })
+      ).rejects.toThrow("Invalid x-oss-next-append-position");
+    }
+
+    // 3. 非单个合法强实体标签（无引号、多标签、通配符、空白）不发送 If-None-Match
+    mode = "304-ok";
+    for (const badTag of ["r1", '""', "*", '"r1", "r2"', '"r 1"']) {
+      await expect(
+        store.getRange("wugan/admission.ndjson", 16, { ifNoneMatch: badTag })
+      ).rejects.toMatchObject({ status: 304 });
+      const lastH = reqs[reqs.length - 1].headers as Record<string, string>;
+      expect(lastH["if-none-match"]).toBeUndefined();
     }
 
     mode = "206-tail";

@@ -19,6 +19,7 @@ import {
   normalizeIgnorePrefix,
   normalizeIgnoreSuffix,
   parseConfigScopeConsent,
+  requiresConfigScopeConfirmation,
   type ScopeSettings,
 } from "../core/scope";
 import type { Config } from "../remote/sign";
@@ -172,6 +173,7 @@ export interface Actions {
     options?: {
       secretKeyText?: string;
       importedFields?: Array<keyof Settings>;
+      confirmedConfigScopeConsent?: ConfigScopeConsent;
     }
   ) => Promise<void>;
   testConnection: (
@@ -349,6 +351,7 @@ export class SettingsTab extends PluginSettingTab {
   private fieldCommitSeq = new Map<string, number>();
   private nextFieldSeq = 0;
   private importedExplicitFields: Array<keyof Settings> | null = null;
+  private confirmedImportedConsent?: ConfigScopeConsent;
   private scopeSummaryEl?: HTMLElement;
   private connectionSummaryEl?: HTMLElement;
   private scopeSaveDescEl?: HTMLElement;
@@ -824,10 +827,15 @@ export class SettingsTab extends PluginSettingTab {
               this.assignCopiedField(payload, key, this.draft);
             }
           }
+          const confirmedConsent = this.confirmedImportedConsent;
           await a.enable(payload, this.resolvedCredentials(), password, {
             ...(secretKey?.trim() ? { secretKeyText: secretKey.trim() } : {}),
             ...(importedFields?.length ? { importedFields } : {}),
+            ...(confirmedConsent
+              ? { confirmedConfigScopeConsent: confirmedConsent }
+              : {}),
           });
+          this.confirmedImportedConsent = undefined;
           progress.done("已解锁并开始同步");
           this.resetDraft();
           this.refresh();
@@ -864,17 +872,88 @@ export class SettingsTab extends PluginSettingTab {
         bundle.settings[k as keyof Settings] !== undefined &&
         k !== "configScopeConsent"
     );
+    const sanitizedBundleSettings = cloneSettingsPatch(bundle.settings);
+    delete sanitizedBundleSettings.configScopeConsent;
     this.importedExplicitFields = importedKeys;
+    this.confirmedImportedConsent = undefined;
     this.draft = {
       ...this.actions.settings,
       ...scopePrefs(this.actions.settings),
       confirmIncomingDeletes: this.actions.settings.confirmIncomingDeletes,
-      ...cloneSettingsPatch(bundle.settings),
+      ...sanitizedBundleSettings,
+      configScopeConsent: this.actions.settings.configScopeConsent,
     };
     this.syncRawRulesFromDraft();
     this.credentials = { ...bundle.credentials };
     this.credentialsDirty = true;
     this.refresh();
+    const target = this.actions.desktop ? "desktop" : "mobile";
+    if (
+      requiresConfigScopeConfirmation(
+        this.actions.settings,
+        this.draft,
+        target,
+        { imported: true }
+      )
+    ) {
+      new Notice(
+        "导入的配置将开启或扩大 .obsidian 同步范围，请先确认范围后再解锁"
+      );
+      window.setTimeout(() => {
+        new ConfigSelectionModal(
+          this.app,
+          this.draft,
+          target,
+          (selected, meta: ConfigSelectionSubmitMeta) => {
+            const normalized = cloneConfigSelection(configSelection(selected));
+            const consent = buildConfigScopeConsent(normalized, meta.target);
+            this.draft = {
+              ...this.draft,
+              ...normalized,
+              syncObsidianConfig: true,
+              configScopeConsent: consent,
+            };
+            this.confirmedImportedConsent = consent;
+            const nextFields = new Set(this.importedExplicitFields ?? []);
+            nextFields.add("syncObsidianConfig");
+            nextFields.add("configGroups");
+            nextFields.add("pluginIds");
+            this.importedExplicitFields = [...nextFields];
+            this.refresh();
+            window.setTimeout(() => this.openEnable(), 0);
+          },
+          false,
+          {
+            confirmToEnable: true,
+            allowUnchangedConfirm: true,
+            onCancel: () => {
+              const preserved = configSelection(this.actions.settings);
+              this.draft = {
+                ...this.draft,
+                syncObsidianConfig: this.actions.settings.syncObsidianConfig,
+                ...cloneConfigSelection(preserved),
+                configScopeConsent: this.actions.settings.configScopeConsent,
+              };
+              this.confirmedImportedConsent = undefined;
+              this.importedExplicitFields = (
+                this.importedExplicitFields ?? []
+              ).filter(
+                (k) =>
+                  k !== "syncObsidianConfig" &&
+                  k !== "configGroups" &&
+                  k !== "pluginIds"
+              );
+              this.refresh();
+              new Notice(
+                "未确认扩大 .obsidian 配置同步范围，已保留本机原有配置同步设置"
+              );
+              window.setTimeout(() => this.openEnable(), 0);
+            },
+          }
+        ).open();
+      }, 0);
+      return;
+    }
     new Notice("已导入配置，请输入同步口令解锁并开始同步");
     window.setTimeout(() => this.openEnable(), 0);
   }

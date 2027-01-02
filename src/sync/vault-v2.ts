@@ -1722,7 +1722,10 @@ export async function commitPreparedVaultV2(args: {
     throw new Error(
       "目标前缀已存在 v1 vault.json，拒绝混合创建 v2（v1/v2 不可混用同一前缀）"
     );
-  if ((await remote.list("wugan/", { signal, maxKeys: 1 })).length) {
+  if (
+    (await remote.list("wugan/", { signal, maxKeys: 1, unordered: true }))
+      .length
+  ) {
     throw new Error("目标前缀下已存在同步数据，拒绝在非空目录初始化 v2 仓库");
   }
   if (updateMode === "oss-append-log" || remote.supportsAppendObject === true)

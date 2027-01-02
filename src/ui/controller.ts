@@ -25,7 +25,12 @@ import {
 } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import { EpochRecoveryCard as EpochRecoveryCardSchema } from "../core/schema-v2";
-import { createScopePolicy, parseConfigScopeConsent } from "../core/scope";
+import {
+  type ConfigScopeConsent,
+  createScopePolicy,
+  parseConfigScopeConsent,
+  requiresConfigScopeConfirmation,
+} from "../core/scope";
 import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
 import { formatRecoveryKey } from "../crypto/secret-key";
@@ -367,6 +372,7 @@ export class Controller implements Actions {
   private settingsGeneration = 0;
   private settingsCommitChain: Promise<void> = Promise.resolve();
   private settingsPersistenceUnknown = false;
+  private configMigrationBlockedReason?: string;
   private enabling = false;
   private epochSweepListeners = new Set<
     (status: EpochSweepStatusInfo) => void
@@ -619,10 +625,13 @@ export class Controller implements Actions {
         this.plugin.app.vault.configDir,
         Platform.isMobile ? "mobile" : "desktop"
       );
+      this.configMigrationBlockedReason = undefined;
     } catch (e) {
+      const reason = actionError(e);
+      this.configMigrationBlockedReason = reason;
       this.recordLog({
         level: "warn",
-        summary: `配置路径规范化迁移未完成：${actionError(e)}`,
+        summary: `配置路径规范化迁移未完成：${reason}`,
       });
     }
     this.disk.setPinnedMatcher((path) =>
@@ -951,6 +960,7 @@ export class Controller implements Actions {
       this.appId,
       this.state,
       async (signal, progress) => {
+        this.assertRuntimeSyncAllowed();
         if (this.bulkPaused)
           throw new Error("批量变更已暂停，请点击立即同步重新确认");
         this.pausedByUser = false;
@@ -1106,12 +1116,30 @@ export class Controller implements Actions {
     }
     if (!refreshed && this.engine === engine) await this.refreshDevices();
   }
+  private assertRuntimeSyncAllowed() {
+    if (this.settingsPersistenceUnknown)
+      throw new SettingsCommitError(
+        "无法确认上次设置是否已保存，已暂停后续写入与数据同步；请重新加载插件核对 data.json",
+        false
+      );
+    if (this.configMigrationBlockedReason)
+      throw new Error(
+        `配置路径迁移被未完成事务阻断，已暂停普通同步：${this.configMigrationBlockedReason}`
+      );
+  }
+  private enterSettingsPersistenceUnknown(reason: string) {
+    this.settingsPersistenceUnknown = true;
+    this.scheduler?.pauseByUser();
+    this.issue = classifyError(new Error(reason));
+    this.renderStatus();
+  }
   private async verifySessionIntegrity(
     signal: AbortSignal | undefined,
     target: { remote: RemoteStore; session: VaultSession },
     writeTarget?: SyncEngine,
     retriedPinRace = false
   ): Promise<void> {
+    this.assertRuntimeSyncAllowed();
     if (this.sessionIntegrityError) throw new Error(this.sessionIntegrityError);
     const { remote, session } = target;
     let st: Awaited<ReturnType<typeof readEffectiveV2>> = null;
@@ -2645,6 +2673,7 @@ export class Controller implements Actions {
     options?: {
       secretKeyText?: string;
       importedFields?: Array<keyof Settings>;
+      confirmedConfigScopeConsent?: ConfigScopeConsent;
     }
   ) {
     const skOpt = options?.secretKeyText?.trim()
@@ -2652,8 +2681,52 @@ export class Controller implements Actions {
       : {};
     if (this.manual || this.disposed || this.enabling)
       throw new Error("操作进行中");
+    if (this.settingsPersistenceUnknown)
+      throw new SettingsCommitError(
+        "无法确认上次设置是否已保存，已暂停后续写入；请重新加载插件核对 data.json",
+        false
+      );
     if (!credentials.accessKeyId || !credentials.secretAccessKey)
       throw new Error("未读取到存储凭据，请在设置中重新填写或解锁");
+    const preEnablePatch: SettingsCommitPatch = {};
+    for (const key of connectionOnlyKeys) {
+      (preEnablePatch as Record<string, unknown>)[key] = settings[key];
+    }
+    const fromImport = Boolean(options?.importedFields?.length);
+    if (options?.importedFields) {
+      for (const key of options.importedFields) {
+        if (key === "configScopeConsent") continue;
+        (preEnablePatch as Record<string, unknown>)[key] = settings[key];
+      }
+    }
+    if (options?.confirmedConfigScopeConsent) {
+      const parsedConsent = parseConfigScopeConsent(
+        options.confirmedConfigScopeConsent
+      );
+      if (parsedConsent) preEnablePatch.configScopeConsent = parsedConsent;
+    }
+    const platform = Platform.isMobile ? "mobile" : "desktop";
+    const baseSettings = publicSettings(this.settings);
+    const candidateEnableSettings = publicSettings({
+      ...baseSettings,
+      ...preEnablePatch,
+      ...(preEnablePatch.configScopeConsent
+        ? { configScopeConsent: preEnablePatch.configScopeConsent }
+        : {}),
+    });
+    if (
+      requiresConfigScopeConfirmation(
+        baseSettings,
+        candidateEnableSettings,
+        platform,
+        { imported: fromImport }
+      )
+    ) {
+      throw new SettingsCommitError(
+        "开启或扩大 .obsidian 配置同步范围前，必须先在本机确认同步范围",
+        false
+      );
+    }
     this.enabling = true;
     this.lockGeneration++;
     this.settingsGeneration++;
@@ -2902,11 +2975,18 @@ export class Controller implements Actions {
             (enablePatch as Record<string, unknown>)[key] = settings[key];
           }
         }
+        if (options?.confirmedConfigScopeConsent) {
+          const parsedConsent = parseConfigScopeConsent(
+            options.confirmedConfigScopeConsent
+          );
+          if (parsedConsent) enablePatch.configScopeConsent = parsedConsent;
+        }
         await this.commitSettingsPatchLocked({
           patch: enablePatch,
           credentials,
           skipVerify: true,
           applyScopeEffects: true,
+          fromImport,
           signal,
         });
         checkAbort(signal);
@@ -3008,7 +3088,7 @@ export class Controller implements Actions {
   resetLocalIndex = async () => {
     try {
       if (this.manual) throw new Error("操作进行中，请稍后再试");
-      await this.state.assertResettable();
+      await this.state.assertResettable({ allowRetained: true });
       const vaultId = await this.state.getVaultId();
       const keys = await this.state.getKeys();
       if (!vaultId || !keys) throw new Error("请先解锁同步仓库");
@@ -4606,6 +4686,7 @@ export class Controller implements Actions {
     replaceAll?: Settings;
     skipVerify?: boolean;
     applyScopeEffects?: boolean;
+    fromImport?: boolean;
     expectedGeneration?: number;
     expectedTargetKey?: string;
     signal?: AbortSignal;
@@ -4631,6 +4712,18 @@ export class Controller implements Actions {
             ? { configScopeConsent: patch.configScopeConsent }
             : {}),
         });
+    const platform = Platform.isMobile ? "mobile" : "desktop";
+    if (
+      !args.replaceAll &&
+      requiresConfigScopeConfirmation(base, next, platform, {
+        imported: args.fromImport === true,
+      })
+    ) {
+      throw new SettingsCommitError(
+        "开启或扩大 .obsidian 配置同步范围前，必须先在本机确认同步范围",
+        false
+      );
+    }
     const nextCanonical = canonicalSettingsString(next);
     const updatedScope = scopeSettings(next);
     const changed =
@@ -4658,12 +4751,9 @@ export class Controller implements Actions {
       try {
         readbackRaw = await this.plugin.loadData();
       } catch (readErr) {
-        this.settingsPersistenceUnknown = true;
-        throw new SettingsCommitError(
-          `设置保存异常且回读失败，无法确认状态，已暂停后续写入：${message(readErr)}`,
-          false,
-          saveErr
-        );
+        const reason = `设置保存异常且回读失败，无法确认状态，已暂停后续写入与数据同步：${message(readErr)}`;
+        this.enterSettingsPersistenceUnknown(reason);
+        throw new SettingsCommitError(reason, false, saveErr);
       }
       if (readbackRaw === null || readbackRaw === undefined) {
         // Only treat empty readback as "definitely not saved" if we had no prior saved file;
@@ -4671,12 +4761,9 @@ export class Controller implements Actions {
         if (baseCanonical === canonicalSettingsString(publicSettings({}))) {
           throw new SettingsCommitError(message(saveErr), false, saveErr);
         }
-        this.settingsPersistenceUnknown = true;
-        throw new SettingsCommitError(
-          `设置保存异常且回读为空，无法确认状态，已暂停后续写入：${message(saveErr)}`,
-          false,
-          saveErr
-        );
+        const reason = `设置保存异常且回读为空，无法确认状态，已暂停后续写入与数据同步：${message(saveErr)}`;
+        this.enterSettingsPersistenceUnknown(reason);
+        throw new SettingsCommitError(reason, false, saveErr);
       }
       const readbackCanonical = canonicalSettingsString(
         publicSettings(readbackRaw as Partial<Settings>)
@@ -4686,12 +4773,9 @@ export class Controller implements Actions {
       } else if (readbackCanonical === baseCanonical) {
         throw new SettingsCommitError(message(saveErr), false, saveErr);
       } else {
-        this.settingsPersistenceUnknown = true;
-        throw new SettingsCommitError(
-          `设置保存异常且回读内容与新旧版本均不一致，已暂停后续写入：${message(saveErr)}`,
-          false,
-          saveErr
-        );
+        const reason = `设置保存异常且回读内容与新旧版本均不一致，无法确认状态，已暂停后续写入与数据同步：${message(saveErr)}`;
+        this.enterSettingsPersistenceUnknown(reason);
+        throw new SettingsCommitError(reason, false, saveErr);
       }
     }
     if (!saveConfirmed) {

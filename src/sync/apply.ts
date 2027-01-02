@@ -265,6 +265,25 @@ export async function applyCommit(
       createdAtMs: Date.now(),
     });
   }
+  // 15 统一大小写碰撞落败侧契约：逻辑基线始终反映已认证远端提交；
+  // 可写端将落败路径到副本的 rename 原子持久化到 pending，只读端仅保留明确本地映射而不宣称远端已改名。
+  function recordCaseCollisionLoser(
+    loserPath: string,
+    conflictPath: string,
+    loserBlob: BlobRef | undefined
+  ) {
+    if (canPush && loserBlob) {
+      clearSkipped(loserPath);
+      queueRename(loserPath, conflictPath, loserBlob);
+    } else {
+      recordSkip(
+        loserPath,
+        loserBlob?.plainSha256 ?? null,
+        "rename-target",
+        conflictPath
+      );
+    }
+  }
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   const prefetched = new Map<Op, Bytes>();
   const retainedPaths = await getRetainedUnrecoveredPaths(state);
@@ -583,6 +602,29 @@ export async function applyCommit(
         : blobId(prior?.blob) !== blobId(op.baseBlob);
     checkAbort(signal);
     if (op.kind === "delete") {
+      const mappedLocalCopy = skipped.get(path)?.target;
+      if (mappedLocalCopy && prior) {
+        const copyActual = await readDisk(mappedLocalCopy);
+        const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+        if (copyActual) {
+          await disk.apply(
+            { kind: "delete", path: mappedLocalCopy, baseBlob: prior.blob },
+            undefined,
+            copyDigest
+          );
+          changes.push({
+            direction: "pull",
+            action: "delete",
+            path: mappedLocalCopy,
+          });
+        }
+        clearAttachmentEntry(path);
+        clearAttachmentEntry(mappedLocalCopy);
+        clearSkipped(path);
+        clearSuperseded(path, null);
+        acceptApplied(op);
+        continue;
+      }
       if (changed && digest !== null && digest !== undefined) {
         dirtyPaths.add(path);
         continue;
@@ -595,6 +637,59 @@ export async function applyCommit(
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
       let targetRow = state.files.get(op.to);
+      // 16 只读端已将落败大小写路径映射到局部副本：收到远端实际 rename 时只在局部副本上收敛，绝不触碰同 fold 胜方文件
+      const mappedSourceCopy = skipped.get(op.from)?.target;
+      if (mappedSourceCopy && prior) {
+        const copyActual = await readDisk(mappedSourceCopy);
+        const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+        if (mappedSourceCopy === op.to) {
+          if (!copyActual && base) {
+            const bytes = await load(base, op.to);
+            finishDownloadProgress(base, op.to);
+            checkAbort(signal);
+            await disk.apply(
+              { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+              bytes,
+              null
+            );
+            await cacheMd(engine, op.to, base, bytes);
+          }
+        } else if (copyActual) {
+          await disk.apply(
+            {
+              kind: "rename",
+              from: mappedSourceCopy,
+              to: op.to,
+              baseBlob: base,
+            },
+            undefined,
+            copyDigest
+          );
+          changes.push({
+            direction: "pull",
+            action: "rename",
+            from: mappedSourceCopy,
+            path: op.to,
+          });
+        } else if (base) {
+          const bytes = await load(base, op.to);
+          finishDownloadProgress(base, op.to);
+          checkAbort(signal);
+          await disk.apply(
+            { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+            bytes,
+            null
+          );
+          await cacheMd(engine, op.to, base, bytes);
+        }
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(mappedSourceCopy);
+        clearAttachmentEntry(op.to);
+        clearSkipped(op.from);
+        clearSkipped(op.to);
+        acceptApplied(op);
+        continue;
+      }
       if (await oversizedLocal(op.to)) {
         recordSkip(
           op.from,
@@ -620,7 +715,7 @@ export async function applyCommit(
       };
       const sameFold = op.from.toLowerCase() === op.to.toLowerCase();
       if (!sameFold) {
-        const foldRow = state.findByFoldPath(op.to);
+        const foldRow = state.findOtherByFoldPath(op.to);
         if (foldRow && foldRow.path !== op.to && foldRow.path !== op.from) {
           const decision = caseCollision(
             {
@@ -667,12 +762,9 @@ export async function applyCommit(
               action: "create",
               path: conflictPath,
             });
-            accepted.push({
-              kind: "rename",
-              from: op.from,
-              to: conflictPath,
-              baseBlob: base,
-            });
+            // 17 逻辑基线先如实安装已认证远端提交 op.from -> op.to，再由统一碰撞契约推进落败分支
+            acceptApplied(op);
+            recordCaseCollisionLoser(op.to, conflictPath, base);
             continue;
           }
           await disk.apply(
@@ -693,14 +785,7 @@ export async function applyCommit(
             from: foldRow.path,
             path: conflictPath,
           });
-          if (canPush) queueRename(foldRow.path, conflictPath, foldRow.blob);
-          else
-            accepted.push({
-              kind: "rename",
-              from: foldRow.path,
-              to: conflictPath,
-              baseBlob: foldRow.blob,
-            });
+          recordCaseCollisionLoser(foldRow.path, conflictPath, foldRow.blob);
           targetRow = state.files.get(op.to);
         }
       }
@@ -980,6 +1065,35 @@ export async function applyCommit(
       }
       continue;
     } else {
+      const mappedLocalCopy = skipped.get(path)?.target;
+      if (mappedLocalCopy && prior) {
+        const otherFold = state.findOtherByFoldPath(path);
+        if (otherFold && otherFold.path !== path) {
+          const incoming = prefetched.get(op) ?? (await load(op.blob, path));
+          finishDownloadProgress(op.blob, path);
+          checkAbort(signal);
+          const copyActual = await readDisk(mappedLocalCopy);
+          const copyDigest = copyActual ? await sha256(copyActual.data) : null;
+          await disk.apply(
+            { ...op, path: mappedLocalCopy },
+            incoming,
+            copyDigest
+          );
+          changes.push({
+            direction: "pull",
+            action: copyActual ? "update" : "create",
+            path: mappedLocalCopy,
+          });
+          recordSkip(
+            path,
+            op.blob.plainSha256,
+            "rename-target",
+            mappedLocalCopy
+          );
+          accepted.push(op);
+          continue;
+        }
+      }
       if (actual && digest === op.blob.plainSha256) {
         await cacheMd(engine, path, op.blob, actual.data);
         clearAttachmentEntry(path);
@@ -990,7 +1104,7 @@ export async function applyCommit(
       const incoming = prefetched.get(op) ?? (await load(op.blob, path));
       finishDownloadProgress(op.blob, path);
       checkAbort(signal);
-      const collision = !prior && state.findByFoldPath(path);
+      const collision = !prior && state.findOtherByFoldPath(path);
       if (collision) {
         const decision = caseCollision(
           {
@@ -1004,10 +1118,8 @@ export async function applyCommit(
         if (decision.loser.path === path) {
           await disk.apply({ ...op, path: to }, incoming, null);
           changes.push({ direction: "pull", action: "create", path: to });
-          if (canPush) {
-            acceptApplied(op);
-            queueRename(path, to, op.blob);
-          } else accepted.push({ ...op, path: to });
+          acceptApplied(op);
+          recordCaseCollisionLoser(path, to, op.blob);
           continue;
         }
         await disk.apply(
@@ -1015,14 +1127,7 @@ export async function applyCommit(
           undefined,
           collision.blob.plainSha256
         );
-        if (canPush) queueRename(collision.path, to, collision.blob);
-        else
-          accepted.push({
-            kind: "rename",
-            from: collision.path,
-            to,
-            baseBlob: collision.blob,
-          });
+        recordCaseCollisionLoser(collision.path, to, collision.blob);
         actual = await readDisk(path);
         digest = actual
           ? await sha256(actual.data)
