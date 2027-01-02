@@ -12,6 +12,7 @@ import { listHeadRefs } from "../src/sync/head-store";
 import type { VaultSession } from "../src/sync/vault";
 import { readEffectiveVaultMeta } from "../src/sync/vault";
 import {
+  assertNoMixedGenesis,
   authenticateEpoch,
   readAdmissionBoundEffectiveV2,
 } from "../src/sync/vault-v2";
@@ -108,8 +109,7 @@ export async function exportToSink(
   let session: VaultSession;
   const isV2 = (await remote.head("wugan/vault-v2.json")) !== null;
   if (isV2) {
-    if (await remote.head("wugan/vault.json"))
-      throw new Error("远端 v1 与 v2 创世文件共存，拒绝导出");
+    await assertNoMixedGenesis(remote);
     const st = await readAdmissionBoundEffectiveV2({ remote, state });
     if (!st) throw new Error("远端缺少 v2 创世对象");
     const skText = options?.secretKeyText?.trim();

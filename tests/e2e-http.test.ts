@@ -478,6 +478,15 @@ test("local HTTP S3 end-to-end two-device v1 to v2 in-place upgrade with large f
       signal,
     });
     expect(reUnlockA.session.keyVersion).toBe(2);
+    const exportedV2 = await restoreFiles(remoteB, "pw-v2-new", {
+      secretKeyText: draft.secretKeyEncoded,
+    });
+    expect(
+      await sha256(exportedV2.get("目录/A离线.md")?.data ?? utf8(""))
+    ).toBe(await sha256(utf8("升级前 A 离线新增")));
+    expect(
+      await sha256(exportedV2.get("附件/大图.bin")?.data ?? utf8(""))
+    ).toBe(await sha256(big));
   } finally {
     stateA.close();
     stateB.close();
