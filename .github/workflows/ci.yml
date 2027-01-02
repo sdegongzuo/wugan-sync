@@ -37,8 +37,14 @@ jobs:
       - name: Lint and format check
         run: pnpm check
 
+      - name: Test hygiene check
+        run: pnpm check:tests
+
       - name: Test
-        run: pnpm test
+        run: pnpm test --reporter=default --reporter=json --outputFile.json="${{ runner.temp }}/vitest-l1.json"
+
+      - name: Check L1 timing soft budget
+        run: node scripts/check-test-hygiene.mjs --report "${{ runner.temp }}/vitest-l1.json"
 
       - name: Build
         run: pnpm build:only

@@ -18,6 +18,7 @@
     "build:only": "node esbuild.config.mjs production",
     "build:export": "esbuild tools/export-cli.mjs --platform=node --format=esm --bundle --target=node22 --outfile=dist/export.mjs",
     "typecheck": "tsc --noEmit --skipLibCheck",
+    "check:tests": "node scripts/check-test-hygiene.mjs",
     "check": "biome check .",
     "format": "biome check --write ."
   },
