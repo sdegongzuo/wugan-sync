@@ -1,6 +1,5 @@
 import { expect, test, vi } from "vitest";
 import { sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { reviewBatch } from "../src/sync/bulk-guard";
@@ -8,9 +7,11 @@ import { loadConflict, resolveConflict } from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 test("bulk guard restores local edits without publishing and blocks inbound deletes before seen advances", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   async function device(name: string) {
@@ -111,7 +112,8 @@ test("bulk guard restores local edits without publishing and blocks inbound dele
 });
 
 test("remaining restore recheck skips reading oversized or size-changed files", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("bulk-size-precheck");
   const files = new Map([
@@ -164,7 +166,8 @@ test("remaining restore recheck skips reading oversized or size-changed files", 
 });
 
 test("stale bulk restore markers clear without prompting", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("bulk-settled");
@@ -220,7 +223,8 @@ test("stale bulk restore markers clear without prompting", async () => {
 });
 
 test("initial scan, no-op cycle, offline retry, rename and deletion", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("cycle");
   const files = new Map([["x.md", "one"]]);
@@ -278,7 +282,8 @@ test("initial scan, no-op cycle, offline retry, rename and deletion", async () =
   state.close();
 });
 test("cold start verifies unchanged files by content instead of trusting mtime and size", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const files = new Map([["x.md", "one"]]);
@@ -316,7 +321,8 @@ test("cold start verifies unchanged files by content instead of trusting mtime a
   state.close();
 });
 test("periodic background sweep catches same-size same-mtime edits", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const files = new Map([["x.md", "aaaa"]]);
@@ -352,7 +358,8 @@ test("periodic background sweep catches same-size same-mtime edits", async () =>
   state.close();
 });
 test("initial scan deletes files removed while closed", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const state = await StateStore.open("cycle-closed");
@@ -382,7 +389,8 @@ test("initial scan deletes files removed while closed", async () => {
   state.close();
 });
 test("initial import batches ops into one commit and head write", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const state = await StateStore.open("cycle-batch");
@@ -432,7 +440,8 @@ test("initial import batches ops into one commit and head write", async () => {
   state.close();
 });
 test("large change sets split into commits of at most 256 ops", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const state = await StateStore.open("cycle-split");
@@ -481,7 +490,8 @@ test("large change sets split into commits of at most 256 ops", async () => {
   state.close();
 });
 test("rename followed by recreating the old path keeps op order", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const state = await StateStore.open("cycle-order");
@@ -559,7 +569,8 @@ function syncDisk(files: Map<string, string>) {
   };
 }
 test("uncommitted local conflict is held without polluting vault and converges on resolve", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["同步测试.md", "111223"]]);
@@ -617,7 +628,8 @@ test("uncommitted local conflict is held without polluting vault and converges o
   stateB.close();
 });
 test("concurrent hard conflict converges cleanly in inbox and resolving on one device clears all devices", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["同步测试.md", "111223"]]);
@@ -670,7 +682,8 @@ test("concurrent hard conflict converges cleanly in inbox and resolving on one d
 });
 
 test("batched chained structural changes resolve against in-batch state", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const files = new Map([["a.md", "one"]]);
   const disk = syncDisk(files);
@@ -711,7 +724,8 @@ test("batched chained structural changes resolve against in-batch state", async 
 });
 
 test("cycle summary reports pushed, pulled, merged and progress phases", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["notes.md", "a\nb\nc\n"]]);
@@ -765,7 +779,8 @@ test("cycle summary reports pushed, pulled, merged and progress phases", async (
 });
 
 test("cycle summary reports inbox conflict persisted across restarts and optional save-copy", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["同步测试.md", "same"]]);
@@ -814,7 +829,8 @@ test("cycle summary reports inbox conflict persisted across restarts and optiona
 });
 
 test("concurrent append-append across two devices auto-merges with zero conflicts", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["日记.md", "- 第一条"]]);
@@ -851,7 +867,8 @@ test("concurrent append-append across two devices auto-merges with zero conflict
 });
 
 test("CycleSummary reports push and pull file-level activity changes", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([

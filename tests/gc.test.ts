@@ -3,7 +3,6 @@ import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE, GcState } from "../src/core/schema";
 import { utf8 } from "../src/crypto/bytes";
 import { encodeMetadata } from "../src/crypto/envelope";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import {
@@ -18,6 +17,7 @@ import { manualGC, prepareSweep } from "../src/sync/gc-manager";
 import { executeSweep } from "../src/sync/gc-sweep";
 import { blobKey, commitKey, headKey, readCommit } from "../src/sync/protocol";
 import { createSnapshot } from "../src/sync/snapshot-manager";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 const day = 86400000;
 
@@ -42,7 +42,8 @@ async function runSweep(
 }
 
 test("dry-run is read-only, destructive execution requires a matching preview", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-dry");
   const e = await SyncEngine.open(
@@ -96,7 +97,8 @@ test("dry-run is read-only, destructive execution requires a matching preview", 
 });
 
 test("storage counts encrypted objects once and separates history from current", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("storage-stats");
   const e = await SyncEngine.open(
@@ -127,7 +129,8 @@ test("storage counts encrypted objects once and separates history from current",
   state.close();
 });
 test("dry-run ignores legacy sweep markers and never writes gc state", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-busy");
   const e = await SyncEngine.open(
@@ -164,7 +167,8 @@ test("dry-run ignores legacy sweep markers and never writes gc state", async () 
 });
 
 test("dry-run flags 90-day devices after three covering snapshots without cleaning", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const r = new FakeRemoteStore();
   const a = await StateStore.open("zombie-dry");
@@ -200,7 +204,8 @@ test("dry-run flags 90-day devices after three covering snapshots without cleani
 });
 
 test("archive removes retired heads and commits while preserving snapshot catchup", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const r = new FakeRemoteStore();
   const a = await StateStore.open("retired-gc-a");
@@ -246,7 +251,8 @@ test("archive removes retired heads and commits while preserving snapshot catchu
 });
 
 test("dry-run reports active device old commits without writing", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const r = new FakeRemoteStore();
   const a = await StateStore.open("prune-a");
@@ -299,7 +305,8 @@ test("dry-run reports active device old commits without writing", async () => {
 });
 
 test("dry-run requires one covering snapshot for every removed device", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const r = new FakeRemoteStore();
   const disk = { async apply() {} };
@@ -339,7 +346,8 @@ test("dry-run requires one covering snapshot for every removed device", async ()
 test.each(["head", "abort", "lease", "stale", "busy", "unsupported", "mobile"])(
   "GC fails closed on %s",
   async (mode) => {
-    const { keys, meta } = await createVault("pw");
+    const keys = await createEnvelopeKeysOnly();
+    const meta = { vaultId: crypto.randomUUID() };
     const r = new FakeRemoteStore();
     const state = await StateStore.open(`guard-${mode}`);
     const e = await SyncEngine.open(
@@ -410,7 +418,8 @@ test.each(["head", "abort", "lease", "stale", "busy", "unsupported", "mobile"])(
 );
 
 test("owner advances its retained boundary via CAS before pruning and resumes a failed sweep", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-owner");
   const session = { keys, vaultId: meta.vaultId };
@@ -479,7 +488,8 @@ test("owner advances its retained boundary via CAS before pruning and resumes a 
   state.close();
 }, 30000);
 test("bulk delete stops after 500 on cancellation and rechecks the next batch", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("gc-batches");
   const engine = await SyncEngine.open(
@@ -559,7 +569,8 @@ test("bulk delete stops after 500 on cancellation and rechecks the next batch", 
 });
 
 test("stopped sweep reports deleted objects that remain listed", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("gc-confirm-lingering");
   const engine = await SyncEngine.open(
@@ -606,7 +617,8 @@ test("stopped sweep reports deleted objects that remain listed", async () => {
   state.close();
 });
 test("publish waits for an active sweep before writing head", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-wait");
   const data = utf8("wait");
@@ -644,7 +656,8 @@ test("publish waits for an active sweep before writing head", async () => {
 });
 
 test("publish repacks blobs when GC epoch advances during commit upload", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-barrier");
   const data = utf8("frozen body");
@@ -689,7 +702,8 @@ test("publish repacks blobs when GC epoch advances during commit upload", async 
 });
 
 test("publish repacks a missing chunk without a GC epoch change", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const r = new FakeRemoteStore();
   const state = await StateStore.open("gc-barrier-chunk");
   const data = new Uint8Array(CHUNK_SIZE + 1);
@@ -730,7 +744,8 @@ test("publish repacks a missing chunk without a GC epoch change", async () => {
 });
 
 test("dry-run counts recent device presence as activity for zombies", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const r = new FakeRemoteStore();
   const a = await StateStore.open("zombie-seen-a");

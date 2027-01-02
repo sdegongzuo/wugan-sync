@@ -8,7 +8,6 @@ import {
 import { CHUNK_SIZE } from "../src/core/schema";
 import { createScopePolicy } from "../src/core/scope";
 import { sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import {
@@ -22,6 +21,7 @@ import {
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { composeDiagnostics } from "../src/ui/diagnostics";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 function makeDevice(
   name: string,
@@ -227,7 +227,8 @@ describe("pure attachment helpers", () => {
 
 describe("on-demand download, eviction, and offline pinning", () => {
   test("mobile skips >5MB attachment as cloud-only, downloads on demand with chunk progress, and never deletes cloud", async () => {
-    const { keys, meta } = await createVault("pw");
+    const keys = await createEnvelopeKeysOnly();
+    const meta = { vaultId: crypto.randomUUID() };
     const session = { keys, vaultId: meta.vaultId };
     const remote = new FakeRemoteStore();
     const desktop = await makeDevice("att-d1", remote, session, {
@@ -295,7 +296,8 @@ describe("on-demand download, eviction, and offline pinning", () => {
   });
 
   test("evict protects cloud copy across limit changes, remote updates, renames, and index resets", async () => {
-    const { keys, meta } = await createVault("pw");
+    const keys = await createEnvelopeKeysOnly();
+    const meta = { vaultId: crypto.randomUUID() };
     const session = { keys, vaultId: meta.vaultId };
     const remote = new FakeRemoteStore();
     const desktop = await makeDevice("att-d2", remote, session);
@@ -394,7 +396,8 @@ describe("on-demand download, eviction, and offline pinning", () => {
   });
 
   test("pinFolder downloads missing large files and evictFolder releases synced files safely", async () => {
-    const { keys, meta } = await createVault("pw");
+    const keys = await createEnvelopeKeysOnly();
+    const meta = { vaultId: crypto.randomUUID() };
     const session = { keys, vaultId: meta.vaultId };
     const remote = new FakeRemoteStore();
     const desktop = await makeDevice("att-d3", remote, session);
@@ -455,7 +458,8 @@ describe("on-demand download, eviction, and offline pinning", () => {
 test.each(["single", "manifest", "chunk", "corrupt"])(
   "第17轮 云端 %s 不可恢复时不得释放本地附件",
   async (mode) => {
-    const { keys, meta } = await createVault("pw");
+    const keys = await createEnvelopeKeysOnly();
+    const meta = { vaultId: crypto.randomUUID() };
     const remote = new FakeRemoteStore();
     const dev = await makeDevice("release-" + mode, remote, {
       keys,
@@ -499,7 +503,8 @@ test.each(["single", "manifest", "chunk", "corrupt"])(
 test.each(["recreate", "power", "guard", "unchanged", "after-delete"])(
   "第18轮 eviction %s",
   async (mode) => {
-    const { keys, meta } = await createVault("pw");
+    const keys = await createEnvelopeKeysOnly();
+    const meta = { vaultId: crypto.randomUUID() };
     const remote = new FakeRemoteStore();
     const d = await makeDevice("evict-" + crypto.randomUUID(), remote, {
       keys,

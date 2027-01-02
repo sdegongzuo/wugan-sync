@@ -1,12 +1,12 @@
 import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError, withTimeout } from "../src/remote/store";
 import { WebDavStore } from "../src/remote/webdav-store";
 import { SyncEngine } from "../src/sync/engine";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 const davConfig = {
   endpoint: "https://dav.example/files/",
@@ -16,7 +16,8 @@ const davConfig = {
 };
 
 test("chunked upload interruption persists uploadedIndices and resumes without re-uploading completed chunks", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open(`fault-chunk-${crypto.randomUUID()}`);
@@ -96,7 +97,8 @@ test("chunked upload interruption persists uploadedIndices and resumes without r
 });
 
 test("chunked upload manifest PUT failure recovers by uploading only manifest", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open(`fault-manifest-${crypto.randomUUID()}`);
@@ -165,7 +167,8 @@ test("chunked upload manifest PUT failure recovers by uploading only manifest", 
 });
 
 test("apply disk-write interruption does not advance seen and re-pull converges cleanly", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open(`fault-apply-a-${crypto.randomUUID()}`);
@@ -210,7 +213,8 @@ test("apply disk-write interruption does not advance seen and re-pull converges 
 });
 
 test("apply delete and partial-batch interruption preserve consistency and converge on retry", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open(`fault-batch-a-${crypto.randomUUID()}`);
@@ -454,7 +458,8 @@ test("WebDAV handles 408 timeout, 429 retry/exhaustion, 401/403/412 no-retry, 50
 });
 
 test("apply rename interruption does not advance seen and converges cleanly on retry", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open(`fault-rename-a-${crypto.randomUUID()}`);
@@ -508,7 +513,8 @@ test("apply rename interruption does not advance seen and converges cleanly on r
 });
 
 test("chunked upload recovery detects changed local bytes and republishes consistent content without mixing chunks", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open(`fault-corrupt-${crypto.randomUUID()}`);

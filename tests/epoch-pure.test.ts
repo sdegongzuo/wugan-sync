@@ -8,7 +8,7 @@ import {
   decodeMetadata,
   encodeMetadata,
 } from "../src/crypto/envelope";
-import { base64, createVault } from "../src/crypto/keys";
+import { base64 } from "../src/crypto/keys";
 import {
   advanceWrapChain,
   computeEntryMacV2,
@@ -34,6 +34,7 @@ import {
   nsRoot,
   rootRecordKeyFor,
 } from "../src/sync/epoch-ns";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 function dummyCrypto(): KeyWrapV2Crypto {
   const b64 = (n: number) => base64(new Uint8Array(n).fill(7));
@@ -93,7 +94,10 @@ describe("epoch namespace and AAD", () => {
   });
 
   it("packFile/unpackFile 按 epochId 绑定 AAD 并隔离密文", async () => {
-    const v = await createVault("pw");
+    const v = {
+      keys: await createEnvelopeKeysOnly(),
+      meta: { vaultId: crypto.randomUUID() },
+    };
     const vaultId = "vault-test-1";
     for (const size of [100, 5 * 1024 * 1024 + 17]) {
       const plain = new Uint8Array(size);

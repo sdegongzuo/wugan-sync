@@ -2,12 +2,12 @@ import type { App } from "obsidian";
 import { expect, test } from "vitest";
 import { createScopePolicy } from "../src/core/scope";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { VaultAdapter } from "../src/local/vault-adapter";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 type LowAdapter = {
   stat(path: string): Promise<{
@@ -629,7 +629,8 @@ test("plugin settings sync only by consent when plugins group is off, replay and
   });
   const b = lowLevelApp({});
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
   const setup = async (app: App, id: string) => {
@@ -698,7 +699,8 @@ test("default config and plugins sync shared files across platforms while keepin
   });
   const mobD = lowLevelApp({});
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
   const setup = async (app: App, id: string, mobile: boolean) => {
@@ -787,7 +789,8 @@ test("cycle catches hidden changes made by another writer during inbound apply",
   const a = lowLevelApp(initial);
   const b = lowLevelApp(initial);
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const storeA = await StateStore.open("hidden-cycle-apply-a");
   const storeB = await StateStore.open("hidden-cycle-apply-b");
@@ -993,7 +996,8 @@ test("custom configDir maps canonical sync keys to local hidden adapter", async 
 
 test("custom desktop config stays out of disabled mobile and shares only common config when enabled", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const expectedDesktop = [
     ".obsidian/.platform/desktop/community-plugins.json",

@@ -2,14 +2,15 @@ import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { packFile } from "../src/crypto/blob";
 import { decode, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError } from "../src/remote/store";
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, headKey, readCommit } from "../src/sync/protocol";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
-const { keys, meta } = await createVault("pw");
+const keys = await createEnvelopeKeysOnly();
+const meta = { vaultId: crypto.randomUUID() };
 const session = { keys, vaultId: meta.vaultId };
 test.each([true, false])(
   "parallel blob transfer stays bounded and ordered, mobile=%s",

@@ -1,11 +1,11 @@
 import { expect, test } from "vitest";
 import { createScopePolicy } from "../src/core/scope";
 import { sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 type Policy = ReturnType<typeof createScopePolicy>;
 
@@ -188,7 +188,8 @@ test("scope policy combines fixed ignores, user prefixes/suffixes, obsidian whit
 });
 
 test("outbound scope excludes new files and never deletes already synced paths", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const files = new Map([["keep.md", "keep"]]);
@@ -239,7 +240,8 @@ test("outbound scope excludes new files and never deletes already synced paths",
 });
 
 test("inbound scope skips disk writes and reconcileScope materializes after widening", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map<string, string>([
@@ -378,7 +380,8 @@ test("scope permanently protects obsidian roots, plugin secrets and custom confi
 });
 
 test("non-config dot paths round-trip unchanged across platforms", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map<string, string>([
@@ -416,7 +419,8 @@ test("non-config dot paths round-trip unchanged across platforms", async () => {
 });
 
 test("scope re-enable applies remote updates and deletions to stale local copies without republishing", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -475,7 +479,8 @@ test("scope re-enable applies remote updates and deletions to stale local copies
 });
 
 test("scope re-enable holds local edits as conflicts instead of overwriting or pushing", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -527,7 +532,8 @@ test("scope re-enable holds local edits as conflicts instead of overwriting or p
 });
 
 test("scope re-enable republishes local edits to remotely deleted paths", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -565,7 +571,8 @@ test("scope re-enable republishes local edits to remotely deleted paths", async 
 });
 
 test("re-enabled scope runs inbound batch delete guard before deleting local files and keeps skip marks on pause", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -616,7 +623,8 @@ test("re-enabled scope runs inbound batch delete guard before deleting local fil
 });
 
 test("scope re-enable materializes skipped renames without resurrecting old paths", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -664,7 +672,8 @@ test("scope re-enable materializes skipped renames without resurrecting old path
 });
 
 test("excluded pending operations and local-held conflicts never block other paths", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -748,7 +757,8 @@ test("excluded pending operations and local-held conflicts never block other pat
 });
 
 test("oversized and excluded files are never read by cycle or reconcile", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -802,7 +812,8 @@ test("oversized and excluded files are never read by cycle or reconcile", async 
 });
 
 test("scope reconcile keeps local edits made during blob download and records conflict", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -862,7 +873,8 @@ test("scope reconcile keeps local edits made during blob download and records co
 });
 
 test("scope reconcile never resurrects an ordinary local deletion", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -884,7 +896,8 @@ test("scope reconcile never resurrects an ordinary local deletion", async () => 
 });
 
 test("cycle reconciles persisted scope skips before scanning dirty paths after restart", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -929,7 +942,8 @@ test("cycle reconciles persisted scope skips before scanning dirty paths after r
 });
 
 test("inbound small update never reads an oversized local file", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -963,7 +977,8 @@ test("inbound small update never reads an oversized local file", async () => {
   stateB.close();
 });
 test("cycle skips remaining reconcile markers instead of pushing race edits", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;
@@ -1033,7 +1048,8 @@ test("cycle skips remaining reconcile markers instead of pushing race edits", as
 });
 
 test("oversized inbound update keeps skip baseline and materializes after widening", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
   const signal = new AbortController().signal;

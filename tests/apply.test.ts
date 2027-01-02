@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault, type Keys } from "../src/crypto/keys";
+import type { Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import {
@@ -18,6 +18,7 @@ import {
   createSnapshot,
   snapshotBlockReason,
 } from "../src/sync/snapshot-manager";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 type Session = { keys: Keys; vaultId: string };
 function diskOf(files: Map<string, string>): Disk & {
@@ -112,7 +113,8 @@ async function winDevice(
 }
 test("rename onto an existing target preserves displaced content in conflict inbox without vault pollution", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["A.md", "a"]]));
   const b = await device(remote, session);
@@ -143,7 +145,8 @@ test("rename onto an existing target preserves displaced content in conflict inb
 });
 test("rename with a locally deleted source restores remote content", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["A.md", "a"]]));
   const b = await device(remote, session);
@@ -164,7 +167,8 @@ test("rename with a locally deleted source restores remote content", async () =>
 });
 test("multiple remote commits on same competing branch coalesce into one inbox entry", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.md", "base"]]));
   const b = await device(remote, session);
@@ -201,7 +205,8 @@ test("multiple remote commits on same competing branch coalesce into one inbox e
 });
 test("case collision loser rename is pushed back and converges", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["Note.md", "A"]]));
   const b = await device(remote, session, new Map([["note.md", "B"]]));
@@ -250,7 +255,8 @@ test("case collision loser rename is pushed back and converges", async () => {
 });
 test("rename-target conflict is persisted before disk changes and survives crash", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["A.md", "a"]]));
   const b = await device(remote, session);
@@ -288,7 +294,8 @@ test("rename-target conflict is persisted before disk changes and survives crash
 });
 test("conflict stays in inbox until resolution push succeeds", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.bin", "base"]]));
   const b = await device(remote, session);
@@ -327,7 +334,8 @@ test("conflict stays in inbox until resolution push succeeds", async () => {
 });
 test("persisted concat resolution resumes after reopen without duplicated append", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["x.md", "base"]]);
   const diskA = diskOf(filesA);
@@ -383,7 +391,8 @@ test("persisted concat resolution resumes after reopen without duplicated append
 });
 test("conflict retry preserves edits made after an interrupted resolution", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["x.md", "base"]]);
   const diskA = diskOf(filesA);
@@ -427,7 +436,8 @@ test("conflict retry preserves edits made after an interrupted resolution", asyn
 });
 test("conflict retry rejects when the reserved main sequence was consumed", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["x.md", "base"]]);
   const diskA = diskOf(filesA);
@@ -481,7 +491,8 @@ test("conflict retry rejects when the reserved main sequence was consumed", asyn
 });
 test("conflict retry rejects when the reserved copy sequence was consumed", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["x.md", "base"]]);
   const diskA = diskOf(filesA);
@@ -528,7 +539,8 @@ test("conflict retry rejects when the reserved copy sequence was consumed", asyn
 });
 test("pending resolution blocks snapshots and pushes and Cycle resumes it first", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map([["x.md", "base"]]);
   const diskA = diskOf(filesA);
@@ -592,7 +604,8 @@ test("pending resolution blocks snapshots and pushes and Cycle resumes it first"
 });
 test("failed local-held resolution never publishes a later edit during recovery", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.md", "base"]]));
   const b = await device(remote, session);
@@ -635,7 +648,8 @@ test("failed local-held resolution never publishes a later edit during recovery"
 });
 test("conflict resolution rejects local edits made while the other version downloads", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.bin", "\0base"]]));
   const b = await device(remote, session);
@@ -689,7 +703,8 @@ test("conflict resolution rejects local edits made while the other version downl
 });
 test("incoming case collision loser is stored and renamed remotely", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const b = await device(remote, session, new Map([["note.md", "B"]]));
   const a = await device(remote, session, new Map([["Note.md", "A"]]));
@@ -800,7 +815,8 @@ test("remoteOverwritePlan picks remote version without reverting converged remot
 
 test("batch remote overwrite resolves all local-held and converged conflicts and keeps partial progress on failure", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(
     remote,
@@ -907,7 +923,8 @@ test("batch remote overwrite resolves all local-held and converged conflicts and
 
 test("overwriteFileFromRemote pulls latest remote content, resolves active conflicts, and protects untracked local files", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["note.md", "v1"]]));
   const b = await device(remote, session);
@@ -952,7 +969,8 @@ test("overwriteFileFromRemote pulls latest remote content, resolves active confl
 
 test("concurrent case-variant rename targets on fold-colliding disk do not block and converge", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await winDevice(
     remote,
@@ -991,7 +1009,8 @@ test("concurrent case-variant rename targets on fold-colliding disk do not block
 
 test("concurrent different files renamed to the same path expose symmetric current and other versions", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(
     remote,
@@ -1058,7 +1077,8 @@ test("concurrent different files renamed to the same path expose symmetric curre
 
 test("staggered rename collision holds local content on the later device and resolves with save-copy", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(
     remote,
@@ -1108,7 +1128,8 @@ test("staggered rename collision holds local content on the later device and res
 
 test("rename with locally modified source and absent target keeps edit at source and materializes remote target", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session);
   const b = await device(remote, session);

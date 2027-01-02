@@ -1,6 +1,5 @@
 import { expect, test, vi } from "vitest";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import {
@@ -20,6 +19,7 @@ import {
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, headKey } from "../src/sync/protocol";
 import { createSnapshot } from "../src/sync/snapshot-manager";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 function filesDisk(files: Map<string, string>) {
   return {
@@ -49,7 +49,8 @@ function filesDisk(files: Map<string, string>) {
 }
 
 test("device profiles, labels, retirement and listing stay idempotent", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const aFiles = new Map([["a.md", "alpha"]]);
@@ -128,7 +129,8 @@ test("device profiles, labels, retirement and listing stay idempotent", async ()
 });
 
 test("retirement marker rotates a reconnecting device without dropping data", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const filesA = new Map([["a.md", "alpha"]]);
@@ -167,7 +169,8 @@ test("retirement marker rotates a reconnecting device without dropping data", as
 });
 
 test("retirement lookup failure refuses publishing but keeps a preparing outbox", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open("devices-tombstone-fail");
@@ -196,7 +199,8 @@ test("retirement lookup failure refuses publishing but keeps a preparing outbox"
 });
 
 test("retirement before commit upload blocks old identity and rotates on recovery", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open("devices-precommit-a");
@@ -246,7 +250,8 @@ test("retirement before commit upload blocks old identity and rotates on recover
 });
 
 test("retirement before head upload blocks old identity and rotates on recovery", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open("devices-prehead-a");
@@ -297,7 +302,8 @@ test("retirement before head upload blocks old identity and rotates on recovery"
 });
 
 test("rotation refreshes the new device profile with old identity metadata", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const filesA = new Map([["a.md", "alpha"]]);
@@ -326,7 +332,8 @@ test("rotation refreshes the new device profile with old identity metadata", asy
 });
 
 test("device profiles distinguish last seen from last publish", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const state = await StateStore.open(`devices-seen-${crypto.randomUUID()}`);

@@ -1,13 +1,14 @@
 import { expect, test } from "vitest";
 import type { BlobRef, Commit, ConflictEntry, Op } from "../src/core/schema";
 import { decode, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault, type Keys } from "../src/crypto/keys";
+import type { Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { loadConflict, supersededConflicts } from "../src/sync/conflicts";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { foldCommits, orderCommits } from "../src/sync/fold";
 import { blobKey } from "../src/sync/protocol";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 type Session = { keys: Keys; vaultId: string };
 function diskOf(
@@ -70,7 +71,8 @@ async function pushHistory(remote: FakeRemoteStore, session: Session) {
 
 test("non-empty vault matching final content joins history without downloads or conflicts", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await pushHistory(remote, session);
   const b = await device(remote, session, new Map([["final.md", "v3"]]));
@@ -96,7 +98,8 @@ test("non-empty vault matching final content joins history without downloads or 
 });
 test("fresh join replays folded history to final files and downloads only final blobs", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await pushHistory(remote, session);
   const applied: string[] = [];
@@ -127,7 +130,8 @@ test("fresh join replays folded history to final files and downloads only final 
 });
 test("incremental pull folds modify-rename-modify history against the synced baseline", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.md", "old"]]));
   await a.engine.push("x.md", utf8("old"), 1);
@@ -162,7 +166,8 @@ test("incremental pull folds modify-rename-modify history against the synced bas
 });
 test("uncommitted local edits merge against the baseline when remote history advances multiple commits", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const base = "one\ntwo\nthree\n";
   const a = await device(remote, session, new Map([["x.md", base]]));
@@ -184,7 +189,8 @@ test("uncommitted local edits merge against the baseline when remote history adv
 });
 test("stale local-held conflict is replaced when a newer commit covers its remote version", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.md", "base"]]));
   await a.engine.push("x.md", utf8("base"), 1);
@@ -226,7 +232,8 @@ test("stale local-held conflict is replaced when a newer commit covers its remot
 
 test("put then delete on an untracked path cancels without touching disk or downloading", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["temp.md", "temp"]]));
   await a.engine.push("temp.md", utf8("temp"), 1);
@@ -255,7 +262,8 @@ test("put then delete on an untracked path cancels without touching disk or down
 });
 test("put followed by rename carries the modified content to the target", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["a.md", "v1"]]));
   await a.engine.push("a.md", utf8("v1"), 1);
@@ -296,7 +304,8 @@ test("put followed by rename carries the modified content to the target", async 
 });
 test("rename target creation does not use the source blob as merge base", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["a.md", "remote-a"]]));
   await a.engine.push("a.md", utf8("remote-a"), 1);
@@ -317,7 +326,8 @@ test("rename target creation does not use the source blob as merge base", async 
 });
 test("concurrent local row merges remote put chain against the chain head base without intermediate downloads", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const base = "one\ntwo\nthree\n";
   const a = await device(remote, session, new Map([["x.md", base]]));
@@ -350,7 +360,8 @@ test("concurrent local row merges remote put chain against the chain head base w
 });
 test("delete target then rename overwrites baseline target without false conflict", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["a.md", "a-content"]]));
   await a.engine.push("a.md", utf8("a-content"), 1);

@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault, type Keys } from "../src/crypto/keys";
+import type { Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
@@ -12,6 +12,7 @@ import {
   readVersion,
   restoreVersion,
 } from "../src/sync/history";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 type Session = { keys: Keys; vaultId: string };
 function diskOf(files: Map<string, string>): Disk & {
@@ -54,7 +55,8 @@ async function device(
 }
 test("history scans all devices newest first and restores as copy and overwrite", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["note.md", "v1"]]));
   const b = await device(remote, session);
@@ -103,7 +105,8 @@ test("history scans all devices newest first and restores as copy and overwrite"
 }, 15000);
 test("history records rename and delete with restorable base content", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session);
   await a.engine.push("a.md", utf8("alpha"), 1);
@@ -126,7 +129,8 @@ test("history records rename and delete with restorable base content", async () 
 }, 15000);
 test("chunked historical versions decrypt and restore", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const state = await StateStore.open(`history-${crypto.randomUUID()}`);
   const files = new Map<string, Bytes>();
@@ -171,7 +175,8 @@ test("chunked historical versions decrypt and restore", async () => {
 
 test("history pagination and commit index cache", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["note.md", "v1"]]));
   for (let n = 1; n <= 4; n++) {
@@ -196,7 +201,8 @@ test("history pagination and commit index cache", async () => {
 
 test("deletedHistory filters by path and time and keeps rename-chain content", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session);
   await a.engine.push("a.md", utf8("alpha"), 1);
@@ -234,7 +240,8 @@ test("deletedHistory filters by path and time and keeps rename-chain content", a
 
 test("path reuse creates a fresh identity while rename chains stay traceable", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session);
   await a.engine.push("a.md", utf8("v1"), 1);
@@ -259,7 +266,8 @@ test("path reuse creates a fresh identity while rename chains stay traceable", a
 
 test("history orders commits causally when clocks roll back", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["a.md", "alpha"]]));
   const b = await device(remote, session);
@@ -283,7 +291,8 @@ test("history orders commits causally when clocks roll back", async () => {
 
 test("history follows cross-device seen dependencies when clocks roll back", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["x.md", "alpha"]]));
   const b = await device(remote, session);
@@ -310,7 +319,8 @@ test("history follows cross-device seen dependencies when clocks roll back", asy
 
 test("restore gates scope size and resolution before downloading blobs", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["note.md", "v1"]]));
   await a.engine.push("note.md", utf8("v1"), 1);
@@ -354,7 +364,8 @@ test("restore gates scope size and resolution before downloading blobs", async (
 
 test("restore cancels when the target changes during blob download", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const a = await device(remote, session, new Map([["note.md", "v1"]]));
   await a.engine.push("note.md", utf8("v1"), 1);
