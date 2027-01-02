@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { decode, gunzip, gzip, randomUUID, utf8 } from "../src/crypto/bytes";
+import { toArrayBuffer } from "../src/local/vault-adapter";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -54,4 +55,15 @@ test("native and fflate gzip outputs decompress across environments", async () =
   expect(decode(await gunzip(fallbackPacked))).toBe(text);
   vi.stubGlobal("DecompressionStream", undefined);
   expect(decode(await gunzip(nativePacked))).toBe(text);
+});
+
+test("toArrayBuffer reuses full buffer and copies offset subarray views", () => {
+  const full = new Uint8Array([1, 2, 3, 4]);
+  const fullBuf = toArrayBuffer(full);
+  expect(fullBuf).toBe(full.buffer);
+
+  const sub = full.subarray(1, 3);
+  const subBuf = toArrayBuffer(sub);
+  expect(subBuf).not.toBe(sub.buffer);
+  expect(Array.from(new Uint8Array(subBuf))).toEqual([2, 3]);
 });
