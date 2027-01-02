@@ -8,77 +8,8 @@ const modalLog: Array<{
 }> = [];
 const notices: string[] = [];
 
-vi.mock("obsidian", () => {
-  class MockEl {
-    isConnected = true;
-    textContent = "";
-    value = "";
-    type = "";
-    placeholder = "";
-    hidden = false;
-    rows = 1;
-    attrs = new Map<string, string>();
-    classes = new Map<string, boolean>();
-    children: MockEl[] = [];
-    ownerDocument = { body: {} };
-    empty() {
-      this.children.length = 0;
-      this.textContent = "";
-    }
-    addClass(c: string) {
-      this.classes.set(c, true);
-      return this;
-    }
-    toggleClass(c: string, val?: boolean) {
-      this.classes.set(c, val ?? !this.classes.get(c));
-      return this;
-    }
-    setAttribute(k: string, v: string) {
-      this.attrs.set(k, v);
-    }
-    getAttribute(k: string) {
-      return this.attrs.get(k) ?? null;
-    }
-    setAttr(k: string, v: string) {
-      this.attrs.set(k, v);
-    }
-    remove() {}
-    addEventListener() {}
-    closest() {
-      return this;
-    }
-    querySelector() {
-      return null;
-    }
-    createEl(
-      _tag: string,
-      opts?: {
-        text?: string;
-        cls?: string;
-        attr?: Record<string, string>;
-        type?: string;
-        placeholder?: string;
-      }
-    ) {
-      const child = new MockEl();
-      if (opts?.text) child.textContent = opts.text;
-      if (opts?.cls) child.addClass(opts.cls);
-      if (opts?.type) child.type = opts.type;
-      if (opts?.placeholder) child.placeholder = opts.placeholder;
-      if (opts?.attr) {
-        for (const [k, v] of Object.entries(opts.attr))
-          child.setAttribute(k, v);
-      }
-      this.children.push(child);
-      return child;
-    }
-    createDiv(opts?: { cls?: string }) {
-      return this.createEl("div", opts);
-    }
-    createSpan(opts?: { cls?: string; text?: string }) {
-      return this.createEl("span", opts);
-    }
-  }
+vi.mock("obsidian", async () => {
+  const { FakeEl: MockEl } = await import("./helpers/obsidian-dom");
   class MockButton {
     buttonEl = new MockEl();
     text = "";
@@ -421,7 +352,7 @@ describe("SettingsTab 原有用例", () => {
   function noteTexts(item: GroupItem | undefined) {
     const { descEl } = collectSecurityButtons(item);
     return (descEl.children as any[])
-      .filter((child: any) => child.classes.get("wugan-security-note"))
+      .filter((child: any) => child.classes.has("wugan-security-note"))
       .flatMap((child: any) =>
         (child.children as any[]).map((p: any) => String(p.textContent ?? ""))
       );
@@ -1178,7 +1109,7 @@ describe("SettingsTab 原有用例", () => {
         );
         expect(
           collectSecurityButtons(item("epoch-sweep")).descEl.children.some(
-            (c: any) => c.classes.get("wugan-sweep-status")
+            (c: any) => c.classes.has("wugan-sweep-status")
           )
         ).toBe(true);
         expect(loadStatus).toHaveBeenCalledTimes(1);

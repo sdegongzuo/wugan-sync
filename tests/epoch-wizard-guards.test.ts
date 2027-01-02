@@ -51,46 +51,13 @@ const h = vi.hoisted(() => ({
   modals: [] as unknown[],
 }));
 
-vi.mock("obsidian", () => {
-  class FakeEl {
-    children: FakeEl[] = [];
-    textContent = "";
-    type = "";
-    isConnected = true;
-    style: Record<string, string> = {};
-    constructor(public isRoot = false) {}
-    createEl(_tag: string, opts?: { text?: string; cls?: string }) {
-      const c = new FakeEl(false);
-      if (opts?.text) c.textContent = opts.text;
-      this.children.push(c);
-      return c;
-    }
-    createDiv() {
-      const c = new FakeEl(false);
-      this.children.push(c);
-      return c;
-    }
-    createSpan(opts?: { text?: string }) {
-      const c = new FakeEl(false);
-      if (opts?.text) c.textContent = opts.text;
-      this.children.push(c);
-      return c;
-    }
-    empty() {
-      this.children = [];
-      if (this.isRoot) h.controls.length = 0;
-    }
-    setText(t: string) {
-      this.textContent = t;
-    }
-    addClass() {}
-    removeClass() {}
-    setAttribute() {}
-    setAttr() {}
-  }
+vi.mock("obsidian", async () => {
+  const { FakeEl } = await import("./helpers/obsidian-dom");
 
   class Modal {
-    contentEl = new FakeEl(true);
+    contentEl = new FakeEl(true, () => {
+      h.controls.length = 0;
+    });
     title = "";
     constructor(_app?: unknown) {
       h.modals.push(this);
@@ -118,7 +85,7 @@ vi.mock("obsidian", () => {
 
   class Setting {
     private name = "";
-    constructor(private el: FakeEl) {}
+    constructor(private el: InstanceType<typeof FakeEl>) {}
     setName(n: string) {
       this.name = String(n);
       return this;

@@ -59,30 +59,7 @@ function ossRemote() {
   return r;
 }
 
-function memDisk() {
-  const files = new Map<string, { data: Bytes; mtimeMs: number }>();
-  return {
-    files,
-    async read(p: string) {
-      return files.get(p) ?? null;
-    },
-    async size(p: string) {
-      return files.get(p)?.data.length ?? null;
-    },
-    async apply(op: Op, content?: Bytes) {
-      if (op.kind === "delete") files.delete(op.path);
-      else if (op.kind === "rename") {
-        const f = files.get(op.from);
-        if (f) {
-          files.delete(op.from);
-          files.set(op.to, f);
-        }
-      } else if (content) {
-        files.set(op.path, { data: content, mtimeMs: op.mtimeMs ?? 0 });
-      }
-    },
-  };
-}
+import { createSimpleMemDisk as memDisk } from "./helpers/mem-disk";
 
 async function createOssVault(remote: FakeRemoteStore) {
   const dbId = `adm-a-${crypto.randomUUID()}`;

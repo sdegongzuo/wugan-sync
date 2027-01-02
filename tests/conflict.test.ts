@@ -134,43 +134,7 @@ test("case collision converges, short conflict path is readable, and modify wins
   expect(concurrentAction("put", "rename")).toBe("copy-before-rename");
 });
 
-function auditMemDisk(
-  files: Map<string, { data: Bytes; mtimeMs: number }>
-): Disk & {
-  read: NonNullable<Disk["read"]>;
-  size: NonNullable<Disk["size"]>;
-  list: () => { path: string; size: number; mtimeMs: number }[];
-} {
-  return {
-    list() {
-      return [...files.entries()].map(([path, file]) => ({
-        path,
-        size: file.data.length,
-        mtimeMs: file.mtimeMs,
-      }));
-    },
-    async size(path) {
-      return files.get(path)?.data.length ?? null;
-    },
-    async read(path) {
-      const f = files.get(path);
-      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
-    },
-    async apply(op, data) {
-      if (op.kind === "put") {
-        if (!data) throw new Error("missing data");
-        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
-      } else if (op.kind === "delete") {
-        files.delete(op.path);
-      } else {
-        const f = files.get(op.from);
-        if (!f) throw new Error("missing rename source");
-        files.delete(op.from);
-        files.set(op.to, f);
-      }
-    },
-  };
-}
+import { createAuditMemDisk as auditMemDisk } from "./helpers/mem-disk";
 
 test("structured text conflicts forbid concat in predicate and backend while markdown allows it", async () => {
   for (const path of [

@@ -11,6 +11,10 @@ export class FakeEl {
   cls = "";
   title = "";
   type = "";
+  value = "";
+  placeholder = "";
+  hidden = false;
+  rows = 1;
   disabled = false;
   open = false;
   isConnected = true;
@@ -18,6 +22,7 @@ export class FakeEl {
   style: Record<string, string> = {};
   attrs = new Map<string, string>();
   listeners = new Map<string, Array<() => void>>();
+  ownerDocument = { body: {} };
   ontoggle?: () => void;
 
   constructor(
@@ -32,11 +37,19 @@ export class FakeEl {
 
   createEl(
     tag: string,
-    opts?: { text?: string; cls?: string; attr?: Record<string, string> }
+    opts?: {
+      text?: string;
+      cls?: string;
+      attr?: Record<string, string>;
+      type?: string;
+      placeholder?: string;
+    }
   ) {
     const c = new FakeEl(tag);
     if (opts?.text !== undefined) c.textContent = String(opts.text);
     if (opts?.cls) c.addClass(opts.cls);
+    if (opts?.type) c.type = opts.type;
+    if (opts?.placeholder) c.placeholder = opts.placeholder;
     if (opts?.attr) {
       for (const [k, v] of Object.entries(opts.attr)) c.setAttribute(k, v);
     }
@@ -81,19 +94,41 @@ export class FakeEl {
       }
     }
     this.cls = [...this.classes].join(" ");
+    return this;
   }
 
   removeClass(...names: string[]) {
     for (const name of names) this.classes.delete(name);
     this.cls = [...this.classes].join(" ");
+    return this;
+  }
+
+  toggleClass(name: string, val?: boolean) {
+    const add = val ?? !this.classes.has(name);
+    if (add) this.classes.add(name);
+    else this.classes.delete(name);
+    this.cls = [...this.classes].join(" ");
+    return this;
   }
 
   setAttribute(k: string, v: string) {
     this.attrs.set(k, v);
   }
 
+  getAttribute(k: string) {
+    return this.attrs.get(k) ?? null;
+  }
+
   setAttr(k: string, v: string) {
     this.attrs.set(k, v);
+  }
+
+  closest() {
+    return this;
+  }
+
+  querySelector() {
+    return null;
   }
 
   setCssProps(props: Record<string, string>) {
@@ -125,6 +160,16 @@ export class FakeEl {
     return [this.textContent, ...this.children.map((c) => c.collectText())]
       .filter(Boolean)
       .join("\n");
+  }
+
+  allText(): string {
+    if (!this.isConnected) return "";
+    let s = this.textContent;
+    for (const c of this.children) {
+      if (!c.isConnected) continue;
+      s += `\n${c.allText()}`;
+    }
+    return s;
   }
 }
 

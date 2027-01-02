@@ -17,32 +17,13 @@ import {
 } from "../src/sync/snapshot-manager";
 import { restoreFiles } from "../tools/export";
 import {
+  createAuditMemDisk as auditMemDisk,
+  createTextDisk as textDisk,
+} from "./helpers/mem-disk";
+import {
   createEnvelopeKeysOnly,
   createV2VaultSnapshot,
 } from "./helpers/v2-fixture";
-
-function textDisk(files: Map<string, string>) {
-  const disk = {
-    files,
-    async read(path: string) {
-      const text = files.get(path);
-      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
-    },
-    async apply(op: Op, data?: Bytes) {
-      if (op.kind === "put") {
-        if (!data) throw new Error("missing content");
-        files.set(op.path, decode(data));
-      } else if (op.kind === "delete") files.delete(op.path);
-      else {
-        const text = files.get(op.from);
-        if (text === undefined) throw new Error("missing rename source");
-        files.delete(op.from);
-        files.set(op.to, text);
-      }
-    },
-  };
-  return disk;
-}
 
 test("causal coverage beats newer wall time", () => {
   const a = {
@@ -452,44 +433,6 @@ test("legacy snapshot without strict guard is rejected after history sweep", asy
   stateA.close();
   stateC.close();
 });
-
-function auditMemDisk(
-  files: Map<string, { data: Bytes; mtimeMs: number }>
-): Disk & {
-  read: NonNullable<Disk["read"]>;
-  size: NonNullable<Disk["size"]>;
-  list: () => { path: string; size: number; mtimeMs: number }[];
-} {
-  return {
-    list() {
-      return [...files.entries()].map(([path, file]) => ({
-        path,
-        size: file.data.length,
-        mtimeMs: file.mtimeMs,
-      }));
-    },
-    async size(path) {
-      return files.get(path)?.data.length ?? null;
-    },
-    async read(path) {
-      const f = files.get(path);
-      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
-    },
-    async apply(op, data) {
-      if (op.kind === "put") {
-        if (!data) throw new Error("missing data");
-        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
-      } else if (op.kind === "delete") {
-        files.delete(op.path);
-      } else {
-        const f = files.get(op.from);
-        if (!f) throw new Error("missing rename source");
-        files.delete(op.from);
-        files.set(op.to, f);
-      }
-    },
-  };
-}
 
 test("catchUpSnapshot loads each valid snapshot only once without refetching best", async () => {
   const remote = new FakeRemoteStore();

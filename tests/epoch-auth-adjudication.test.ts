@@ -64,44 +64,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("obsidian", async () => {
-  const { FakeEl } = await import("./helpers/obsidian-dom");
-  class ModalEl extends FakeEl {
-    override createEl(
-      tag: string,
-      opts?: { text?: string; cls?: string; attr?: Record<string, string> }
-    ) {
-      const c = new ModalEl(tag);
-      if (opts?.text !== undefined) c.textContent = String(opts.text);
-      if (opts?.cls) c.addClass(opts.cls);
-      if (opts?.attr) {
-        for (const [k, v] of Object.entries(opts.attr)) c.setAttribute(k, v);
-      }
-      this.children.push(c);
-      return c;
-    }
-    override createDiv(opts?: {
-      text?: string;
-      cls?: string;
-      attr?: Record<string, string>;
-    }) {
-      return this.createEl("div", opts);
-    }
-    override createSpan(opts?: {
-      text?: string;
-      cls?: string;
-      attr?: Record<string, string>;
-    }) {
-      return this.createEl("span", opts);
-    }
-    toggleClass() {}
-    allText(): string {
-      let s = this.textContent;
-      for (const c of this.children) {
-        s += "\n" + (c instanceof ModalEl ? c.allText() : c.textContent);
-      }
-      return s;
-    }
-  }
+  const { FakeEl: ModalEl } = await import("./helpers/obsidian-dom");
   class FakeModalBase {
     contentEl = new ModalEl();
     title = "";
@@ -111,7 +74,12 @@ vi.mock("obsidian", async () => {
     }
     open() {
       (this as unknown as { onOpen?: () => void }).onOpen?.();
-      h.modals.push(this as unknown as { contentEl: ModalEl; title: string });
+      h.modals.push(
+        this as unknown as {
+          contentEl: InstanceType<typeof ModalEl>;
+          title: string;
+        }
+      );
     }
     close() {
       (this as unknown as { onClose?: () => void }).onClose?.();

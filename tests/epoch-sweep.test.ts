@@ -54,48 +54,7 @@ function ossRemote() {
   return r;
 }
 
-function memDisk(initial?: [string, string][]) {
-  const files = new Map<string, { data: Bytes; mtimeMs: number }>();
-  if (initial)
-    for (const [p, t] of initial)
-      files.set(p, { data: utf8(t), mtimeMs: 1000 });
-  const hooks: { beforeApply?: (op: Op) => Promise<void> } = {};
-  return {
-    files,
-    hooks,
-    ignored: (p: string) => p.startsWith(".obsidian/"),
-    exceedsLimit: (_s: number, _p?: string) => false,
-    size: async (p: string) => files.get(p)?.data.length ?? null,
-    list: () =>
-      [...files.entries()].map(([path, v]) => ({
-        path,
-        size: v.data.length,
-        mtimeMs: v.mtimeMs,
-      })),
-    assertOutboundAllowed: () => {},
-    async read(p: string) {
-      return files.get(p) ?? null;
-    },
-    async apply(op: Op, content?: Bytes, expected?: string | null) {
-      if (expected !== undefined) {
-        const cur = files.get(op.kind === "rename" ? op.to : op.path);
-        const curSha = cur ? await sha256(cur.data) : null;
-        if (curSha !== expected) throw new Error("Local file changed");
-      }
-      await hooks.beforeApply?.(op);
-      if (op.kind === "delete") files.delete(op.path);
-      else if (op.kind === "rename") {
-        const f = files.get(op.from);
-        if (f) {
-          files.delete(op.from);
-          files.set(op.to, f);
-        }
-      } else if (content) {
-        files.set(op.path, { data: content, mtimeMs: op.mtimeMs });
-      }
-    },
-  };
-}
+import { createHookedMemDisk as memDisk } from "./helpers/mem-disk";
 
 function _conflictsPathsHas(st: StateStore, p: string) {
   return st.getConflicts().some((c) => c.path === p);

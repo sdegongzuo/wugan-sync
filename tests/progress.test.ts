@@ -19,72 +19,19 @@ import { FakeRemoteStore } from "../src/remote/fake-store";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { Scheduler } from "../src/sync/scheduler";
+import { FakeEl } from "./helpers/obsidian-dom";
 import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
-const { FakeEl, FakeSetting } = vi.hoisted(() => {
-  class FakeEl {
-    tag: string;
-    textContent = "";
-    title = "";
-    disabled = false;
-    open = false;
-    isConnected = true;
-    style: { width?: string } = {};
-    classes = new Set<string>();
-    children: FakeEl[] = [];
-    listeners = new Map<string, Array<() => void>>();
-    ontoggle?: () => void;
+const { FakeSetting } = vi.hoisted(() => {
+  return {
+    FakeSetting: undefined as unknown as new (parent: FakeEl) => unknown,
+  };
+});
 
-    constructor(tag: string) {
-      this.tag = tag;
-    }
-    addClass(...names: string[]) {
-      for (const raw of names)
-        for (const n of raw.split(/\s+/).filter(Boolean)) this.classes.add(n);
-    }
-    removeClass(name: string) {
-      this.classes.delete(name);
-    }
-    setText(text: string) {
-      this.textContent = text;
-    }
-    empty() {
-      this.children = [];
-      this.textContent = "";
-    }
-    remove() {
-      this.isConnected = false;
-    }
-    addEventListener(event: string, fn: () => void) {
-      const list = this.listeners.get(event) ?? [];
-      list.push(fn);
-      this.listeners.set(event, list);
-    }
-    click() {
-      for (const fn of this.listeners.get("click") ?? []) fn();
-    }
-    createEl(tag: string, opts?: { text?: string; cls?: string }) {
-      const el = new FakeEl(tag);
-      if (opts?.text) el.textContent = opts.text;
-      if (opts?.cls) el.addClass(opts.cls);
-      this.children.push(el);
-      return el;
-    }
-    createDiv(opts?: { text?: string; cls?: string }) {
-      return this.createEl("div", opts);
-    }
-    findAll(predicate: (el: FakeEl) => boolean): FakeEl[] {
-      const out: FakeEl[] = [];
-      const visit = (node: FakeEl) => {
-        if (predicate(node)) out.push(node);
-        for (const child of node.children) visit(child);
-      };
-      visit(this);
-      return out;
-    }
-  }
+vi.mock("obsidian", async () => {
+  const { FakeEl: El } = await import("./helpers/obsidian-dom");
   class FakeButton {
-    buttonEl = new FakeEl("button");
+    buttonEl = new El("button");
     private onClickFn?: () => void;
     setButtonText(text: string) {
       this.buttonEl.setText(text);
@@ -108,10 +55,10 @@ const { FakeEl, FakeSetting } = vi.hoisted(() => {
       return this;
     }
   }
-  class FakeSetting {
-    settingEl = new FakeEl("div");
-    descEl = new FakeEl("div");
-    constructor(parent: FakeEl) {
+  class Setting {
+    settingEl = new El("div");
+    descEl = new El("div");
+    constructor(parent: InstanceType<typeof El>) {
       parent.children.push(this.settingEl);
       this.settingEl.children.push(this.descEl);
     }
@@ -130,24 +77,23 @@ const { FakeEl, FakeSetting } = vi.hoisted(() => {
       return this;
     }
   }
-  return { FakeEl, FakeSetting };
+  return {
+    Modal: class {
+      contentEl = new El("div");
+      setTitle() {}
+      close() {}
+    },
+    Notice: class {
+      setMessage() {}
+      hide() {}
+    },
+    Setting,
+    ItemView: class {
+      contentEl = new El("div");
+    },
+  };
 });
-
-vi.mock("obsidian", () => ({
-  Modal: class {
-    contentEl = new FakeEl("div");
-    setTitle() {}
-    close() {}
-  },
-  Notice: class {
-    setMessage() {}
-    hide() {}
-  },
-  Setting: FakeSetting,
-  ItemView: class {
-    contentEl = new FakeEl("div");
-  },
-}));
+void FakeSetting;
 
 import { StatusPanel } from "../src/ui/status-modal";
 

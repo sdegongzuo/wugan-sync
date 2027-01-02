@@ -2,56 +2,15 @@ import { expect, test, vi } from "vitest";
 import { exportDiagnosticSummary } from "../src/core/diagnostics";
 import type { TargetDiagnosticReport } from "../src/sync/connectivity";
 
+import type { FakeEl as SharedFakeEl } from "./helpers/obsidian-dom";
+
 const hoisted = vi.hoisted(() => {
   const notices: string[] = [];
-  class FakeEl {
-    tag: string;
-    cls = "";
-    text = "";
-    disabled = false;
-    children: FakeEl[] = [];
-    listeners = new Map<string, Array<() => void>>();
-    constructor(tag: string) {
-      this.tag = tag;
-    }
-    createDiv(opts?: { cls?: string; text?: string }) {
-      return this.createEl("div", opts);
-    }
-    createSpan(opts?: { cls?: string; text?: string }) {
-      return this.createEl("span", opts);
-    }
-    createEl(tag: string, opts?: { cls?: string; text?: string }) {
-      const child = new FakeEl(tag);
-      if (opts?.cls) child.cls = opts.cls;
-      if (opts?.text) child.text = opts.text;
-      this.children.push(child);
-      return child;
-    }
-    addClass(name: string) {
-      this.cls = `${this.cls} ${name}`.trim();
-    }
-    setText(text: string) {
-      this.text = text;
-    }
-    empty() {
-      this.children = [];
-      this.text = "";
-    }
-    addEventListener(type: string, fn: () => void) {
-      const arr = this.listeners.get(type) ?? [];
-      arr.push(fn);
-      this.listeners.set(type, arr);
-    }
-    click() {
-      for (const fn of this.listeners.get("click") ?? []) fn();
-    }
-    findAll(pred: (el: FakeEl) => boolean): FakeEl[] {
-      const out: FakeEl[] = [];
-      if (pred(this)) out.push(this);
-      for (const c of this.children) out.push(...c.findAll(pred));
-      return out;
-    }
-  }
+  return { notices };
+});
+
+vi.mock("obsidian", async () => {
+  const { FakeEl } = await import("./helpers/obsidian-dom");
   class FakeModal {
     title = "";
     modalEl = new FakeEl("div");
@@ -71,17 +30,15 @@ const hoisted = vi.hoisted(() => {
   }
   class FakeNotice {
     constructor(public message: string) {
-      notices.push(message);
+      hoisted.notices.push(message);
     }
   }
-  return { notices, FakeEl, FakeModal, FakeNotice };
+  return {
+    Modal: FakeModal,
+    Notice: FakeNotice,
+    Platform: { isMobile: false, isDesktop: true },
+  };
 });
-
-vi.mock("obsidian", () => ({
-  Modal: hoisted.FakeModal,
-  Notice: hoisted.FakeNotice,
-  Platform: { isMobile: false, isDesktop: true },
-}));
 
 import { DiagnosticReportModal } from "../src/ui/diagnostic-report-modal";
 
@@ -163,12 +120,10 @@ test("DiagnosticReportModal renders summary, capabilities, advice, probe and two
     mobile: true,
   });
   modal.onOpen();
-  const root = modal.contentEl as unknown as InstanceType<
-    typeof hoisted.FakeEl
-  >;
+  const root = modal.contentEl as unknown as SharedFakeEl;
   const allText = root
     .findAll(() => true)
-    .map((el) => el.text)
+    .map((el) => el.textContent)
     .join("\n");
   expect(allText).toContain("零遥测承诺");
   expect(allText).toContain("oss:GetBucketVersioning");
@@ -178,7 +133,7 @@ test("DiagnosticReportModal renders summary, capabilities, advice, probe and two
 
   // Run read-only probe button refreshes state
   const probeBtn = root.findAll(
-    (el) => el.tag === "button" && el.text === "重新只读预检"
+    (el) => el.tag === "button" && el.textContent === "重新只读预检"
   )[0];
   expect(probeBtn).toBeTruthy();
   probeBtn.click();
@@ -190,12 +145,12 @@ test("DiagnosticReportModal renders summary, capabilities, advice, probe and two
 
   // Clear requires two clicks
   const firstClear = root.findAll(
-    (el) => el.tag === "button" && el.text === "清空诊断记录"
+    (el) => el.tag === "button" && el.textContent === "清空诊断记录"
   )[0];
   firstClear.click();
   expect(cleared).toBe(false);
   const confirmClear = root.findAll(
-    (el) => el.tag === "button" && el.text === "再次点击确认清空"
+    (el) => el.tag === "button" && el.textContent === "再次点击确认清空"
   )[0];
   expect(confirmClear).toBeTruthy();
   confirmClear.click();
@@ -203,7 +158,7 @@ test("DiagnosticReportModal renders summary, capabilities, advice, probe and two
   expect(cleared).toBe(true);
   const afterClearText = root
     .findAll(() => true)
-    .map((el) => el.text)
+    .map((el) => el.textContent)
     .join("\n");
   expect(afterClearText).toContain("暂无诊断事件");
 });
@@ -246,12 +201,10 @@ test("DiagnosticReportModal derives persisted advice without in-memory probe and
     mobile: false,
   });
   modal.onOpen();
-  const root = modal.contentEl as unknown as InstanceType<
-    typeof hoisted.FakeEl
-  >;
+  const root = modal.contentEl as unknown as SharedFakeEl;
   const text = root
     .findAll(() => true)
-    .map((el) => el.text)
+    .map((el) => el.textContent)
     .join("\n");
   expect(text).toContain("预检结果");
   expect(text).toContain("异常");
@@ -261,7 +214,9 @@ test("DiagnosticReportModal derives persisted advice without in-memory probe and
 
   // Trigger probe and close modal before it resolves
   root
-    .findAll((el) => el.tag === "button" && el.text === "重新只读预检")[0]
+    .findAll(
+      (el) => el.tag === "button" && el.textContent === "重新只读预检"
+    )[0]
     .click();
   modal.onClose();
   resolveProbe({

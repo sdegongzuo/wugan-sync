@@ -1,79 +1,10 @@
 import type { App, WorkspaceLeaf } from "obsidian";
 import { describe, expect, test, vi } from "vitest";
 
-const { FakeEl, FakeSetting } = vi.hoisted(() => {
-  class FakeEl {
-    tag: string;
-    textContent = "";
-    title = "";
-    disabled = false;
-    open = false;
-    isConnected = true;
-    classes = new Set<string>();
-    children: FakeEl[] = [];
-    listeners = new Map<string, Array<() => void>>();
-    ontoggle?: () => void;
+import type { FakeEl as FakeElNode } from "./helpers/obsidian-dom";
 
-    constructor(tag: string) {
-      this.tag = tag;
-    }
-
-    addClass(...names: string[]) {
-      for (const raw of names) {
-        for (const name of raw.split(/\s+/).filter(Boolean))
-          this.classes.add(name);
-      }
-    }
-
-    removeClass(name: string) {
-      this.classes.delete(name);
-    }
-
-    setText(text: string) {
-      this.textContent = text;
-    }
-
-    empty() {
-      this.children = [];
-      this.textContent = "";
-    }
-
-    remove() {
-      this.isConnected = false;
-    }
-
-    addEventListener(event: string, fn: () => void) {
-      const list = this.listeners.get(event) ?? [];
-      list.push(fn);
-      this.listeners.set(event, list);
-    }
-
-    click() {
-      for (const fn of this.listeners.get("click") ?? []) fn();
-    }
-
-    createEl(tag: string, opts?: { text?: string; cls?: string }) {
-      const el = new FakeEl(tag);
-      if (opts?.text) el.textContent = opts.text;
-      if (opts?.cls) el.addClass(opts.cls);
-      this.children.push(el);
-      return el;
-    }
-
-    createDiv(opts?: { text?: string; cls?: string }) {
-      return this.createEl("div", opts);
-    }
-
-    findAll(predicate: (el: FakeEl) => boolean): FakeEl[] {
-      const out: FakeEl[] = [];
-      const visit = (node: FakeEl) => {
-        if (predicate(node)) out.push(node);
-        for (const child of node.children) visit(child);
-      };
-      visit(this);
-      return out;
-    }
-  }
+vi.mock("obsidian", async () => {
+  const { FakeEl } = await import("./helpers/obsidian-dom");
 
   class FakeButton {
     buttonEl = new FakeEl("button");
@@ -102,8 +33,8 @@ const { FakeEl, FakeSetting } = vi.hoisted(() => {
   }
 
   class FakeSetting {
-    settingEl: FakeEl;
-    constructor(parent: FakeEl) {
+    settingEl: InstanceType<typeof FakeEl>;
+    constructor(parent: InstanceType<typeof FakeEl>) {
       this.settingEl = parent.createDiv({ cls: "setting-item" });
     }
     setName(name: string) {
@@ -125,32 +56,28 @@ const { FakeEl, FakeSetting } = vi.hoisted(() => {
     }
   }
 
-  return { FakeEl, FakeSetting };
+  return {
+    ItemView: class {
+      app = {} as App;
+      leaf: WorkspaceLeaf;
+      contentEl = new FakeEl("div");
+      constructor(leaf: WorkspaceLeaf) {
+        this.leaf = leaf;
+      }
+    },
+    Modal: class {
+      app: App;
+      contentEl = new FakeEl("div");
+      constructor(app: App) {
+        this.app = app;
+      }
+      setTitle() {}
+      close() {}
+    },
+    Notice: class {},
+    Setting: FakeSetting,
+  };
 });
-
-type FakeElNode = InstanceType<typeof FakeEl>;
-
-vi.mock("obsidian", () => ({
-  ItemView: class {
-    app = {} as App;
-    leaf: WorkspaceLeaf;
-    contentEl = new FakeEl("div");
-    constructor(leaf: WorkspaceLeaf) {
-      this.leaf = leaf;
-    }
-  },
-  Modal: class {
-    app: App;
-    contentEl = new FakeEl("div");
-    constructor(app: App) {
-      this.app = app;
-    }
-    setTitle() {}
-    close() {}
-  },
-  Notice: class {},
-  Setting: FakeSetting,
-}));
 
 import type { ActivityEntry } from "../src/ui/messages";
 import type { StatusActions, StatusSnapshot } from "../src/ui/status-modal";

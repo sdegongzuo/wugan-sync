@@ -438,43 +438,7 @@ test("restore cancels when the target changes during blob download", async () =>
   a.state.close();
 }, 15000);
 
-function auditMemDisk(
-  files: Map<string, { data: Bytes; mtimeMs: number }>
-): Disk & {
-  read: NonNullable<Disk["read"]>;
-  size: NonNullable<Disk["size"]>;
-  list: () => { path: string; size: number; mtimeMs: number }[];
-} {
-  return {
-    list() {
-      return [...files.entries()].map(([path, file]) => ({
-        path,
-        size: file.data.length,
-        mtimeMs: file.mtimeMs,
-      }));
-    },
-    async size(path) {
-      return files.get(path)?.data.length ?? null;
-    },
-    async read(path) {
-      const f = files.get(path);
-      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
-    },
-    async apply(op, data) {
-      if (op.kind === "put") {
-        if (!data) throw new Error("missing data");
-        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
-      } else if (op.kind === "delete") {
-        files.delete(op.path);
-      } else {
-        const f = files.get(op.from);
-        if (!f) throw new Error("missing rename source");
-        files.delete(op.from);
-        files.set(op.to, f);
-      }
-    },
-  };
-}
+import { createAuditMemDisk as auditMemDisk } from "./helpers/mem-disk";
 
 test("history and deletedHistory read commits under epoch namespace", async () => {
   const remote = new FakeRemoteStore();

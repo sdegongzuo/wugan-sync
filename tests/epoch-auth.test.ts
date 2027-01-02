@@ -200,38 +200,7 @@ async function makeRotateRow(
   return parse(KeyWrapV2Entry, { v: 1, ...entryFields, prevMac, mac, macV: 2 });
 }
 
-function memDisk() {
-  const files = new Map<string, { data: Bytes; mtimeMs: number }>();
-  return {
-    async read(p: string) {
-      return files.get(p) ?? null;
-    },
-    async size(p: string) {
-      return files.get(p)?.data.length ?? null;
-    },
-    async apply(
-      op: {
-        kind: string;
-        path?: string;
-        from?: string;
-        to?: string;
-        mtimeMs?: number;
-      },
-      content?: Bytes
-    ) {
-      if (op.kind === "delete" && op.path) files.delete(op.path);
-      else if (op.kind === "rename" && op.from && op.to) {
-        const f = files.get(op.from);
-        if (f) {
-          files.delete(op.from);
-          files.set(op.to, f);
-        }
-      } else if (op.path && content) {
-        files.set(op.path, { data: content, mtimeMs: op.mtimeMs ?? 0 });
-      }
-    },
-  };
-}
+import { createSimpleMemDisk as memDisk } from "./helpers/mem-disk";
 
 describe("macV:2 key-wrap structure and rolling chain", () => {
   it("合法 macV:1 -> macV:2 rotate -> macV:2 rewrap 序列通过结构校验", async () => {
