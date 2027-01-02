@@ -1976,7 +1976,7 @@ export async function runObsidian({ scenario, settings = {}, only } = {}) {
           s3SecretKey,
         ]);
         await closeAllModals(dPageA);
-        await waitStatusContains(dPageA, "只读", 25_000);
+        await waitStatusContains(dPageA, "WebDAV 只读（暂停写入）", 25_000);
         await importConfigViaUI(dPageB, davBundle, "", null);
         await expandConnectionCard(dPageB);
         await clickButton(dPageB, "保存连接并解锁");
@@ -1985,7 +1985,7 @@ export async function runObsidian({ scenario, settings = {}, only } = {}) {
           s3SecretKey,
         ]);
         await closeAllModals(dPageB);
-        await waitStatusContains(dPageB, "只读", 25_000);
+        await waitStatusContains(dPageB, "WebDAV 只读（暂停写入）", 25_000);
         const davSizeAfterSeed = dav.files.size;
         for (const p of [dPageA, dPageB]) {
           await clearNotices(p);

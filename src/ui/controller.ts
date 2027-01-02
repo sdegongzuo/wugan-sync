@@ -276,6 +276,17 @@ const providerNames: Record<Settings["provider"], string> = {
   webdav: "WebDAV",
 };
 
+const readOnlyLabels: Record<Settings["provider"], string> = {
+  s3: "S3",
+  oss: "OSS",
+  r2: "R2",
+  webdav: "WebDAV",
+};
+
+export function readOnlyStatusText(provider: Settings["provider"]) {
+  return `☁ ${readOnlyLabels[provider]} 只读（暂停写入）`;
+}
+
 function remoteLabel(settings: Settings) {
   if (settings.provider === "webdav") return settings.endpoint || "未配置";
   const root = (settings.root ?? "").replace(/^\/+|\/+$/g, "");
@@ -817,74 +828,70 @@ export class Controller implements Actions {
         }
       }
     }
-    {
-      try {
-        const st = await verifyV2WithCachedKeys({
-          remote,
-          state: this.state,
-          keys,
-        });
-        if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
-        const authKey = await this.state.getV2AuthKey();
-        const block =
-          this.writeBlockReason ?? v2IfMatchReadOnlyReason(st, remote);
-        const restoreSession: VaultSession = {
-          keys,
-          vaultId,
-          protocolVersion: 2,
-          ...(authKey ? { authKey } : {}),
-          keyVersion: st.keyVersion,
-          epoch: st.epoch ?? 1,
-          ...(st.epochId !== undefined
-            ? {
-                epochId: st.epochId,
-                ...(st.rootRecordKey
-                  ? { rootRecordKey: st.rootRecordKey }
-                  : {}),
-                ...(st.rootRecordSha256
-                  ? { rootRecordSha256: st.rootRecordSha256 }
-                  : {}),
-              }
-            : {}),
-        };
-        const restoreGen = this.lockGeneration;
-        if (restoreSession.epochId !== undefined) {
-          const ready = await getEpochReadyForSync(this.state);
-          const joinM = await getEpochJoinMarker(this.state);
-          const freshM = await getEpochFreshInitMarker(this.state);
-          if (!isReadyForSession(ready, restoreSession) || joinM || freshM) {
-            if (this.disposed || this.lockGeneration !== restoreGen) return;
-            this.locked = true;
-            this.explicitUserLock = false;
-            this.unreadyEpochSession = restoreSession;
-            this.unreadyEpochRemote = remote;
-            this.writeBlockReason =
-              "本机新纪元尚未完成加入对账或空库初始化（存在未完成事务或 ready 屏障未就绪），请点击「纪元加入对账」或导入恢复卡完成恢复后再同步";
-            this.renderStatus();
-            new Notice(this.writeBlockReason, 10000);
-            return;
-          }
+    try {
+      const st = await verifyV2WithCachedKeys({
+        remote,
+        state: this.state,
+        keys,
+      });
+      if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
+      const authKey = await this.state.getV2AuthKey();
+      const block =
+        this.writeBlockReason ?? v2IfMatchReadOnlyReason(st, remote);
+      const restoreSession: VaultSession = {
+        keys,
+        vaultId,
+        protocolVersion: 2,
+        ...(authKey ? { authKey } : {}),
+        keyVersion: st.keyVersion,
+        epoch: st.epoch ?? 1,
+        ...(st.epochId !== undefined
+          ? {
+              epochId: st.epochId,
+              ...(st.rootRecordKey ? { rootRecordKey: st.rootRecordKey } : {}),
+              ...(st.rootRecordSha256
+                ? { rootRecordSha256: st.rootRecordSha256 }
+                : {}),
+            }
+          : {}),
+      };
+      const restoreGen = this.lockGeneration;
+      if (restoreSession.epochId !== undefined) {
+        const ready = await getEpochReadyForSync(this.state);
+        const joinM = await getEpochJoinMarker(this.state);
+        const freshM = await getEpochFreshInitMarker(this.state);
+        if (!isReadyForSession(ready, restoreSession) || joinM || freshM) {
+          if (this.disposed || this.lockGeneration !== restoreGen) return;
+          this.locked = true;
+          this.explicitUserLock = false;
+          this.unreadyEpochSession = restoreSession;
+          this.unreadyEpochRemote = remote;
+          this.writeBlockReason =
+            "本机新纪元尚未完成加入对账或空库初始化（存在未完成事务或 ready 屏障未就绪），请点击「纪元加入对账」或导入恢复卡完成恢复后再同步";
+          this.renderStatus();
+          new Notice(this.writeBlockReason, 10000);
+          return;
         }
-        await this.start(remote, restoreSession, undefined, block, () => {
-          if (this.disposed || this.lockGeneration !== restoreGen)
-            throw new Error("恢复启动已被锁定操作取代");
-        });
-      } catch (err) {
-        this.locked = true;
-        this.explicitUserLock = true;
-        this.issue = classifyError(err);
-        this.recordLog({
-          level: "error",
-          summary: "2SKD 完整性或钉扎校验未通过，已暂停同步",
-          detail: message(err),
-        });
-        new Notice(
-          `2SKD 完整性或钉扎校验未通过，已暂停同步：${actionError(err)}`
-        );
-        this.renderStatus();
       }
-      return;
+      await this.start(remote, restoreSession, undefined, block, () => {
+        if (this.disposed || this.lockGeneration !== restoreGen)
+          throw new Error("恢复启动已被锁定操作取代");
+      });
+    } catch (err) {
+      this.locked = true;
+      this.explicitUserLock = true;
+      this.issue = classifyError(err);
+      this.recordLog({
+        level: "error",
+        summary: "2SKD 完整性或钉扎校验未通过，已暂停同步",
+        detail: message(err),
+      });
+      new Notice(
+        `2SKD 完整性或钉扎校验未通过，已暂停同步：${actionError(err)}`
+      );
+      this.renderStatus();
     }
+    return;
   }
   private async start(
     remote: RemoteStore,
@@ -1464,7 +1471,7 @@ export class Controller implements Actions {
     }
     if (this.engine?.writeBlockedReason)
       return {
-        text: "☁ OSS 只读（暂停写入）",
+        text: readOnlyStatusText(this.settings.provider),
         title: this.engine.writeBlockedReason,
         tone: "warn",
       };

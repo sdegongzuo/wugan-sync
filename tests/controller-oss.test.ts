@@ -85,7 +85,7 @@ vi.mock("obsidian", () => ({
   },
 }));
 
-import { Controller } from "../src/ui/controller";
+import { Controller, readOnlyStatusText } from "../src/ui/controller";
 
 function response(
   status: number,
@@ -390,6 +390,13 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
     state.close();
   }
 }, 15000);
+
+test("只读状态栏文案按存储 provider 区分（OSS / WebDAV / S3 / R2）", () => {
+  expect(readOnlyStatusText("oss")).toBe("☁ OSS 只读（暂停写入）");
+  expect(readOnlyStatusText("webdav")).toBe("☁ WebDAV 只读（暂停写入）");
+  expect(readOnlyStatusText("s3")).toBe("☁ S3 只读（暂停写入）");
+  expect(readOnlyStatusText("r2")).toBe("☁ R2 只读（暂停写入）");
+});
 
 test("read-only OSS blocks change password without remote writes or pausing", async () => {
   const state = await StateStore.open(`ctrl-oss-pw-ro-${crypto.randomUUID()}`);
