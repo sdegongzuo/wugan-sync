@@ -278,6 +278,43 @@ export function buildSnapshotBlameCurOps(
   return ops;
 }
 
+export function buildBlameCurOpsFromMap(
+  blameMap: ReadonlyMap<string, BlameCurRecord>,
+  installedFiles: readonly {
+    path: string;
+    blob: { plainSha256: string };
+    lastCommit: CommitRef;
+    contentCommit?: CommitRef;
+  }[],
+  lineCountsByPath?: ReadonlyMap<string, number>
+): BlameTxOp[] {
+  const ops: BlameTxOp[] = [];
+  for (const row of installedFiles) {
+    if (!isBlameTextPath(row.path)) continue;
+    const entry = blameMap.get(row.path);
+    if (!entry) continue;
+    if (entry.blobSha256 !== row.blob.plainSha256) continue;
+    const expectedLines = lineCountsByPath?.get(row.path);
+    if (
+      expectedLines !== undefined &&
+      entry.blame.lineCount !== expectedLines
+    ) {
+      continue;
+    }
+    const cc = row.contentCommit ?? entry.contentCommit;
+    ops.push({
+      kind: "put",
+      key: blameCurKey(row.path),
+      value: {
+        blobSha256: row.blob.plainSha256,
+        contentCommit: { ...cc, ...(cc.path ? {} : { path: row.path }) },
+        blame: entry.blame,
+      },
+    });
+  }
+  return ops;
+}
+
 export async function buildStagedBlameRecord(
   text: string,
   plainSha256: string,
@@ -512,36 +549,31 @@ function resolveBlameEntryFromCommit(
   if (!commit.blame) return undefined;
   const targetPutPath = contentCommitPath ?? lookupPath;
   if (commit.ops) {
-    const directPut = commit.ops.find(
-      (op): op is Extract<Op, { kind: "put" }> =>
-        op.kind === "put" && op.path === targetPutPath
-    );
-    if (directPut) {
-      if (
-        expectedPlainSha256 === undefined ||
-        directPut.blob.plainSha256 === expectedPlainSha256
-      ) {
-        const compact = extractFileBlame(commit.blame, directPut.path);
-        return compact ? { compact, resolvedPath: directPut.path } : undefined;
-      }
-      if (contentCommitPath !== undefined) return undefined;
-    } else if (contentCommitPath !== undefined) {
-      return undefined;
-    }
-    // 4. Legacy fallback without contentCommit.path: accept only a strictly unique matching put digest.
+    // 4. Legacy fallback without contentCommit.path: require a strictly unique matching put digest
+    //    before accepting any path match so identical-digest multi-file commits cannot collide.
     if (contentCommitPath === undefined && expectedPlainSha256 !== undefined) {
       const matches = commit.ops.filter(
         (op): op is Extract<Op, { kind: "put" }> =>
           op.kind === "put" && op.blob.plainSha256 === expectedPlainSha256
       );
-      if (matches.length === 1) {
-        const matched = matches[0];
-        const compact = extractFileBlame(commit.blame, matched.path);
-        return compact ? { compact, resolvedPath: matched.path } : undefined;
-      }
+      if (matches.length !== 1) return undefined;
+      const matched = matches[0];
+      const compact = extractFileBlame(commit.blame, matched.path);
+      return compact ? { compact, resolvedPath: matched.path } : undefined;
+    }
+    const directPut = commit.ops.find(
+      (op): op is Extract<Op, { kind: "put" }> =>
+        op.kind === "put" && op.path === targetPutPath
+    );
+    if (!directPut) return undefined;
+    if (
+      expectedPlainSha256 !== undefined &&
+      directPut.blob.plainSha256 !== expectedPlainSha256
+    ) {
       return undefined;
     }
-    return undefined;
+    const compact = extractFileBlame(commit.blame, directPut.path);
+    return compact ? { compact, resolvedPath: directPut.path } : undefined;
   }
   if (expectedPlainSha256 !== undefined) return undefined;
   const compact = extractFileBlame(commit.blame, targetPutPath);
@@ -996,20 +1028,66 @@ export async function computeCommitBlame(
           }
         }
       }
+      let baseText: string | undefined;
       if (op.baseBlob.kind === "single") {
-        const baseText = await state.readText(op.baseBlob.blobId);
-        if (baseText !== undefined) {
-          const baseLinesLen = splitLines(baseText).length;
-          if (baseOrigins && baseOrigins.length === baseLinesLen) {
-            origins = diffBlame(baseText, baseOrigins, text, currentOrigin);
-          } else if (!baseOrigins) {
-            // 5. Bootstrap pre-blame notes cleanly: unchanged lines become unknown (flag=4), edits belong to current commit.
-            const unknownBase = Array.from(
-              { length: baseLinesLen },
-              () => UNKNOWN_ORIGIN
-            );
-            origins = diffBlame(baseText, unknownBase, text, currentOrigin);
+        baseText = await state.readText(op.baseBlob.blobId);
+      }
+      // 8. When textBaseCache misses (e.g. right after joinEpoch clears E1 cache or LRU eviction),
+      //    fetch op.baseBlob so exact old-epoch blame still diffs cleanly onto the new commit.
+      if (
+        baseText === undefined &&
+        baseOrigins &&
+        op.baseBlob.plainSize <= BLAME_MAX_PLAIN_SIZE
+      ) {
+        const timeoutCtrl = new AbortController();
+        const onAbort = () => timeoutCtrl.abort();
+        if (signal?.aborted) {
+          timeoutCtrl.abort();
+        } else {
+          signal?.addEventListener("abort", onAbort, { once: true });
+        }
+        const timer = setTimeout(() => timeoutCtrl.abort(), 2000);
+        try {
+          const baseBytes = await unpackFile(
+            engine.session.keys,
+            engine.session.vaultId,
+            op.baseBlob,
+            (hash, chunk) =>
+              required(
+                engine.remote,
+                blobKey(hash, engine.session.epochId),
+                timeoutCtrl.signal,
+                undefined,
+                chunk
+              ),
+            engine.chunkWidth,
+            engine.session.epochId
+          );
+          if ((await sha256(baseBytes)) === op.baseBlob.plainSha256) {
+            baseText = decode(baseBytes);
+            if (op.baseBlob.kind === "single") {
+              try {
+                await state.cacheText(op.path, op.baseBlob.blobId, baseText);
+              } catch {}
+            }
           }
+        } catch {
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        }
+      }
+      if (baseText !== undefined) {
+        const baseLinesLen = splitLines(baseText).length;
+        if (baseOrigins && baseOrigins.length === baseLinesLen) {
+          origins = diffBlame(baseText, baseOrigins, text, currentOrigin);
+        } else if (!baseOrigins) {
+          // 5. Bootstrap pre-blame notes cleanly: unchanged lines become unknown (flag=4), edits belong to current commit.
+          const unknownBase = Array.from(
+            { length: baseLinesLen },
+            () => UNKNOWN_ORIGIN
+          );
+          origins = diffBlame(baseText, unknownBase, text, currentOrigin);
         }
       }
     } else if (!origins && !op.baseBlob) {

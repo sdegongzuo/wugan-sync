@@ -49,7 +49,7 @@ import {
 } from "./admission-io";
 import {
   applyBlameOpsToL1,
-  buildSnapshotBlameCurOps,
+  buildBlameCurOpsFromMap,
   clearBlameL1,
   isRecordLineBlameEnabled,
   resolveBlameFromCommit,
@@ -335,6 +335,12 @@ export type JoinBaseR = {
   blob: BlobRef;
   mtimeMs: number;
   lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit?: {
+    deviceId: string;
+    seq: number;
+    createdAtMs?: number;
+    path?: string;
+  };
 };
 
 export type JoinIntent =
@@ -1650,9 +1656,15 @@ async function decideJoinPath(
                 try {
                   let remoteOrigins: LineOrigin[] | undefined;
                   try {
+                    const rcRef: {
+                      deviceId: string;
+                      seq: number;
+                      createdAtMs?: number;
+                      path?: string;
+                    } = baseR.contentCommit ?? baseR.lastCommit;
                     const ck = commitKey(
-                      baseR.lastCommit.deviceId,
-                      baseR.lastCommit.seq,
+                      rcRef.deviceId,
+                      rcRef.seq,
                       deps.session.epochId
                     );
                     const cObj = await deps.remote.get(ck, {
@@ -1662,11 +1674,16 @@ async function decideJoinPath(
                       const rc = await readCommit(
                         deps.session,
                         new Uint8Array(cObj.body),
-                        baseR.lastCommit.deviceId,
-                        baseR.lastCommit.seq
+                        rcRef.deviceId,
+                        rcRef.seq
                       );
                       const compact = rc.blame
-                        ? resolveBlameFromCommit(rc, p, baseR.blob.plainSha256)
+                        ? resolveBlameFromCommit(
+                            rc,
+                            p,
+                            baseR.blob.plainSha256,
+                            rcRef.path
+                          )
                         : undefined;
                       if (compact) remoteOrigins = decodeFileBlame(compact);
                     }
@@ -3231,6 +3248,9 @@ async function runEpochJoin(
         blob: row.blob,
         mtimeMs: row.mtimeMs,
         lastCommit: { ...row.lastCommit },
+        ...(row.contentCommit
+          ? { contentCommit: { ...row.contentCommit } }
+          : {}),
       };
     }
 
@@ -4545,17 +4565,9 @@ async function runEpochJoin(
       blob: r.blob,
       mtimeMs: r.mtimeMs,
       lastCommit: r.lastCommit,
+      ...(r.contentCommit ? { contentCommit: r.contentCommit } : {}),
     }));
-    const joinBlameOps =
-      rRes.rootSnapshotBlame && rRes.rootSnapshotFiles
-        ? buildSnapshotBlameCurOps(
-            {
-              blame: rRes.rootSnapshotBlame,
-              files: rRes.rootSnapshotFiles,
-            },
-            rFileRows
-          )
-        : [];
+    const joinBlameOps = buildBlameCurOpsFromMap(rRes.blameMap, rFileRows);
     // 16-9 state-installed 阶段不得提前丢弃未完成物化清理的退役别名所有权，
     // 仅在 completeEpochJoin 核实目标达成或持久 held 接管完成后才最终退役。
     const commitCaseAliases: CaseAliases = { ...(tx.nextCaseAliases ?? {}) };

@@ -240,9 +240,46 @@ describe("P1-1: contentCommit.path, unique resolver, and rename history restore"
     // Legacy row without contentCommitPath looking up C.md with ambiguous digest MUST return undefined
     expect(resolveBlameFromCommit(fakeCommit, "C.md", sha)).toBeUndefined();
 
-    // Explicit lookup A.md still matches A.md
+    // Legacy row without contentCommitPath MUST also reject nominal-path match when digest is ambiguous
+    expect(resolveBlameFromCommit(fakeCommit, "A.md", sha)).toBeUndefined();
+    expect(resolveBlameFromCommit(fakeCommit, "B.md", sha)).toBeUndefined();
+
+    // Explicit lookup A.md with contentCommitPath still matches A.md
     const exactA = resolveBlameFromCommit(fakeCommit, "A.md", sha, "A.md");
     expect(decodeFileBlame(exactA!)?.[0].deviceId).toBe(originA.deviceId);
+
+    // Unique digest without contentCommitPath still resolves cleanly
+    const uniqueSha = await sha256(utf8("only-one"));
+    const uniqueCommit = {
+      ops: [
+        {
+          kind: "put" as const,
+          path: "only.md",
+          mtimeMs: 1000,
+          blob: {
+            kind: "single" as const,
+            blobId: "c".repeat(64),
+            plainSha256: uniqueSha,
+            plainSize: 8,
+            cipherSize: 42,
+          },
+        },
+      ],
+      blame: {
+        v: 1 as const,
+        devs: ["devA"],
+        origins: [[0, 1, 1] as [number, number, number]],
+        files: {
+          "only.md": { lineCount: 1, runs: [1, 0] },
+        },
+      },
+    };
+    const resolvedUnique = resolveBlameFromCommit(
+      uniqueCommit,
+      "renamed-only.md",
+      uniqueSha
+    );
+    expect(decodeFileBlame(resolvedUnique!)?.[0].deviceId).toBe("devA");
   });
 
   test("restoreVersion on a rename HistoryVersion preserves original put author", async () => {

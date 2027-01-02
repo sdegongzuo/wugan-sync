@@ -6,7 +6,11 @@ vi.mock("../src/crypto/pbkdf2", async () => {
   return createFastPbkdf2Mock(kdfMock);
 });
 
-import { BLAME_FLAG_CROSS_EPOCH, decodeFileBlame } from "../src/core/blame";
+import {
+  BLAME_FLAG_CROSS_EPOCH,
+  BLAME_FLAG_EDIT,
+  decodeFileBlame,
+} from "../src/core/blame";
 import { utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { readCurrentBlame } from "../src/sync/blame";
@@ -19,6 +23,7 @@ import {
   memDisk,
   openFreshE2Device,
   setupE1Vault,
+  trustedDisk,
 } from "./helpers/epoch-harness";
 
 afterAll(() => {
@@ -182,5 +187,514 @@ describe("cross-epoch root snapshot blame handover (P1-4)", () => {
     fresh.st.close();
     v.st.close();
     stateB.close();
+  });
+
+  test("full matrix: E1 -> E2 (delete E1) -> unchanged/rename/edit+rename/delete+recreate -> fresh, delayed join, offline reopen -> E3 (delete E2)", async () => {
+    const v = await setupE1Vault("pw-e1-matrix");
+    const e1DevA = v.engine.deviceId;
+
+    // E1: seed 4 notes with exact blame (alpha edited by a second E1 device B)
+    const unchangedText = "unchanged 1\nunchanged 2";
+    const alphaV1 = "alpha 1\nalpha 2";
+    const alphaV2 = "alpha 1\nalpha 2\nalpha from E1-B";
+    const betaE1 = "beta 1\nbeta 2";
+    const gammaE1 = "gamma old 1\ngamma old 2";
+
+    v.disk.files.set("unchanged.md", {
+      data: utf8(unchangedText),
+      mtimeMs: 1000,
+    });
+    await v.engine.push("unchanged.md", utf8(unchangedText), 1000);
+    v.disk.files.set("alpha.md", { data: utf8(alphaV1), mtimeMs: 1100 });
+    await v.engine.push("alpha.md", utf8(alphaV1), 1100);
+    v.disk.files.set("beta.md", { data: utf8(betaE1), mtimeMs: 1200 });
+    await v.engine.push("beta.md", utf8(betaE1), 1200);
+    v.disk.files.set("gamma.md", { data: utf8(gammaE1), mtimeMs: 1300 });
+    await v.engine.push("gamma.md", utf8(gammaE1), 1300);
+
+    // Device B stays in E1 and will perform a DELAYED clean join to E2 later
+    const stateBId = `e1-matrix-b-${crypto.randomUUID()}`;
+    const stateB = await StateStore.open(stateBId);
+    const diskB = memDisk();
+    const engB = await SyncEngine.open(v.remote, stateB, v.session, diskB);
+    await engB.pull();
+    const e1DevB = engB.deviceId;
+
+    diskB.files.set("alpha.md", { data: utf8(alphaV2), mtimeMs: 2000 });
+    await engB.push("alpha.md", utf8(alphaV2), 2000);
+    await v.engine.pull();
+
+    // E1 -> E2 cutover and delete ALL E1 data objects
+    const pwE2 = "pw-e2-matrix";
+    const cut2 = await activateCutover(v, pwE2);
+    const e2EpochId = cut2.act.session.epochId!;
+
+    for (const obj of await v.remote.list("wugan/")) {
+      const keep =
+        obj.key.startsWith(`wugan/e/${e2EpochId}/`) ||
+        obj.key === "wugan/vault-v2.json" ||
+        obj.key === "wugan/key-wrap-v2.ndjson" ||
+        obj.key === "wugan/key-wrap-v2.json" ||
+        obj.key === "wugan/admission.ndjson";
+      if (!keep) await v.remote.delete(obj.key);
+    }
+    expect((await v.remote.list("wugan/commits/")).length).toBe(0);
+    expect((await v.remote.list("wugan/blobs/")).length).toBe(0);
+    expect((await v.remote.list("wugan/heads/")).length).toBe(0);
+    expect((await v.remote.list("wugan/snapshots/")).length).toBe(0);
+
+    // Immediate fresh E2 device joins right after root activation (before incremental E2 ops)
+    const freshImm = await openFreshE2Device(
+      v.remote,
+      cut2.finalCardJson,
+      pwE2
+    );
+
+    // Initiating device joins E2 and performs the 4 incremental mutation classes
+    const uInit2 = await unlockVaultV2({
+      remote: v.remote,
+      state: v.st,
+      password: pwE2,
+      recoveryCard: cut2.finalCardJson,
+    });
+    const initEng2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      uInit2.session,
+      v.disk as never,
+      false
+    );
+    const initJoin2 = await joinEpoch({
+      engine: initEng2,
+      password: pwE2,
+      secretKeyEncoded: cut2.skE,
+      priorSession: v.session,
+    });
+    expect(initJoin2.status).toBe("completed");
+    const e2DevA = initEng2.deviceId;
+
+    // 1. unchanged.md stays unchanged
+    // 2. alpha.md pure rename -> renamed.md
+    v.disk.files.delete("alpha.md");
+    v.disk.files.set("renamed.md", { data: utf8(alphaV2), mtimeMs: 1100 });
+    await initEng2.change({
+      kind: "rename",
+      from: "alpha.md",
+      to: "renamed.md",
+    });
+
+    // 3. beta.md edited in E2 (new line by e2DevA) then pure rename -> beta-renamed.md
+    const betaE2 = "beta 1\nbeta 2\nbeta from E2-A";
+    v.disk.files.set("beta.md", { data: utf8(betaE2), mtimeMs: 3000 });
+    await initEng2.push("beta.md", utf8(betaE2), 3000);
+    v.disk.files.delete("beta.md");
+    v.disk.files.set("beta-renamed.md", { data: utf8(betaE2), mtimeMs: 3000 });
+    await initEng2.change({
+      kind: "rename",
+      from: "beta.md",
+      to: "beta-renamed.md",
+    });
+
+    // 4. gamma.md deleted then recreated with fresh E2 content
+    v.disk.files.delete("gamma.md");
+    await initEng2.change({ kind: "delete", path: "gamma.md" });
+    const gammaE2 = "gamma new E2 1\ngamma new E2 2";
+    v.disk.files.set("gamma.md", { data: utf8(gammaE2), mtimeMs: 3500 });
+    await initEng2.push("gamma.md", utf8(gammaE2), 3500);
+
+    const assertE2Matrix = async (
+      eng: SyncEngine,
+      diskFiles: Map<string, { data: Uint8Array; mtimeMs: number }>,
+      checkOfflineRemote?: {
+        get: number;
+        head: number;
+        list: number;
+      }
+    ) => {
+      const readText = (p: string) =>
+        new TextDecoder().decode(diskFiles.get(p)!.data);
+      const getBefore = checkOfflineRemote?.get ?? 0;
+      const headBefore = checkOfflineRemote?.head ?? 0;
+      const listBefore = checkOfflineRemote?.list ?? 0;
+
+      const u = await readCurrentBlame(eng, "unchanged.md", {
+        diskText: readText("unchanged.md"),
+        offlineOnly: true,
+      });
+      expect(u?.estimated).toBe(false);
+      expect(u?.origins.length).toBe(2);
+      expect(u?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+      expect(u?.origins[1]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+
+      const r = await readCurrentBlame(eng, "renamed.md", {
+        diskText: readText("renamed.md"),
+        offlineOnly: true,
+      });
+      expect(r?.estimated).toBe(false);
+      expect(r?.origins.length).toBe(3);
+      expect(r?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+      expect(r?.origins[2]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevB,
+      });
+
+      const br = await readCurrentBlame(eng, "beta-renamed.md", {
+        diskText: readText("beta-renamed.md"),
+        offlineOnly: true,
+      });
+      expect(br?.estimated).toBe(false);
+      expect(br?.origins.length).toBe(3);
+      expect(br?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+      expect(br?.origins[2]).toMatchObject({
+        flag: BLAME_FLAG_EDIT,
+        deviceId: e2DevA,
+      });
+      expect(br?.origins[2].epoch).toBeUndefined();
+
+      const g = await readCurrentBlame(eng, "gamma.md", {
+        diskText: readText("gamma.md"),
+        offlineOnly: true,
+      });
+      expect(g?.estimated).toBe(false);
+      expect(g?.origins.length).toBe(2);
+      expect(g?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_EDIT,
+        deviceId: e2DevA,
+      });
+      expect(g?.origins[1]).toMatchObject({
+        flag: BLAME_FLAG_EDIT,
+        deviceId: e2DevA,
+      });
+      expect(g?.origins[0].epoch).toBeUndefined();
+
+      if (checkOfflineRemote) {
+        expect(checkOfflineRemote.get).toBe(getBefore);
+        expect(checkOfflineRemote.head).toBe(headBefore);
+        expect(checkOfflineRemote.list).toBe(listBefore);
+      }
+    };
+
+    const withRemoteSpy = (remote: typeof v.remote) => {
+      const counts = { get: 0, head: 0, list: 0 };
+      const origGet = remote.get.bind(remote);
+      const origHead = remote.head.bind(remote);
+      const origList = remote.list.bind(remote);
+      const spyRemote = Object.create(remote) as typeof v.remote;
+      spyRemote.get = async (...args) => {
+        counts.get += 1;
+        return origGet(...args);
+      };
+      spyRemote.head = async (...args) => {
+        counts.head += 1;
+        return origHead(...args);
+      };
+      spyRemote.list = async (...args) => {
+        counts.list += 1;
+        return origList(...args);
+      };
+      return { spyRemote, counts };
+    };
+
+    // Immediate fresh E2 device pulls all 4 incremental changes
+    await freshImm.engine.pull();
+    await assertE2Matrix(freshImm.engine, freshImm.disk.files);
+    // Check contentCommit was preserved on beta-renamed.md (points to put commit beta.md, not rename commit)
+    expect(freshImm.st.files.get("beta-renamed.md")?.contentCommit?.path).toBe(
+      "beta.md"
+    );
+
+    // Delayed fresh E2 device (empty IDB & disk) opened AFTER all 4 E2 changes
+    const freshDelId = `e2-fresh-delayed-${crypto.randomUUID()}`;
+    const freshDelSt = await StateStore.open(freshDelId);
+    const freshDelUnlock = await unlockVaultV2({
+      remote: v.remote,
+      state: freshDelSt,
+      password: pwE2,
+      recoveryCard: cut2.finalCardJson,
+    });
+    const freshDelDisk = memDisk();
+    const freshDelEng = await SyncEngine.open(
+      v.remote,
+      freshDelSt,
+      freshDelUnlock.session,
+      freshDelDisk as never,
+      false
+    );
+    const { initFreshEpochDevice } = await import(
+      "../src/sync/epoch-fresh-init"
+    );
+    await initFreshEpochDevice({
+      engine: freshDelEng,
+      verifyLocalDiskEmpty: async () => freshDelDisk.files.size === 0,
+    });
+    expect(freshDelSt.files.get("beta-renamed.md")?.contentCommit?.path).toBe(
+      "beta.md"
+    );
+    await assertE2Matrix(freshDelEng, freshDelDisk.files);
+
+    // Close and reopen delayed fresh E2 IndexedDB -> verify offline with 0 remote requests
+    freshDelSt.close();
+    const freshDelReopenSt = await StateStore.open(freshDelId);
+    const spyFresh = withRemoteSpy(v.remote);
+    const freshDelReopenEng = await SyncEngine.open(
+      spyFresh.spyRemote,
+      freshDelReopenSt,
+      freshDelUnlock.session,
+      freshDelDisk as never,
+      false
+    );
+    await assertE2Matrix(
+      freshDelReopenEng,
+      freshDelDisk.files,
+      spyFresh.counts
+    );
+
+    // Delayed clean join device B (still in E1!) joins E2 AFTER all 4 incremental changes
+    const uJoin2 = await unlockVaultV2({
+      remote: v.remote,
+      state: stateB,
+      password: pwE2,
+      recoveryCard: cut2.finalCardJson,
+    });
+    const engJoin2 = await SyncEngine.open(
+      v.remote,
+      stateB,
+      uJoin2.session,
+      diskB,
+      false
+    );
+    const joinRes2 = await joinEpoch({
+      engine: engJoin2,
+      password: pwE2,
+      secretKeyEncoded: cut2.skE,
+      priorSession: v.session,
+    });
+    expect(joinRes2.status).toBe("completed");
+    expect(stateB.files.get("beta-renamed.md")?.contentCommit?.path).toBe(
+      "beta.md"
+    );
+    expect(stateB.files.get("renamed.md")?.contentCommit?.path).toBe(
+      "alpha.md"
+    );
+    await assertE2Matrix(engJoin2, diskB.files);
+
+    // Close and reopen delayed join device B IndexedDB -> verify offline with 0 remote requests
+    stateB.close();
+    const stateBReopen = await StateStore.open(stateBId);
+    const spyJoin = withRemoteSpy(v.remote);
+    const engJoin2Reopen = await SyncEngine.open(
+      spyJoin.spyRemote,
+      stateBReopen,
+      uJoin2.session,
+      diskB,
+      false
+    );
+    await assertE2Matrix(engJoin2Reopen, diskB.files, spyJoin.counts);
+
+    // E2 -> E3 cutover from initEng2, then delete ALL E2 objects
+    trustedDisk(v.disk);
+    const pwE3 = "pw-e3-matrix";
+    const cut3 = await activateCutover(
+      {
+        remote: v.remote,
+        st: v.st,
+        session: uInit2.session,
+        engine: initEng2,
+        disk: v.disk,
+        password: pwE2,
+      },
+      pwE3
+    );
+    const e3EpochId = cut3.act.session.epochId!;
+    const { admissionKeyFor, rootRecordKeyFor } = await import(
+      "../src/sync/epoch-ns"
+    );
+    const keepE2Control = new Set([
+      rootRecordKeyFor(e2EpochId),
+      admissionKeyFor(e2EpochId),
+    ]);
+    for (const obj of await v.remote.list(`wugan/e/${e2EpochId}/`)) {
+      if (!keepE2Control.has(obj.key)) await v.remote.delete(obj.key);
+    }
+    expect((await v.remote.list(`wugan/e/${e2EpochId}/commits/`)).length).toBe(
+      0
+    );
+    expect((await v.remote.list(`wugan/e/${e2EpochId}/blobs/`)).length).toBe(0);
+    expect((await v.remote.list(`wugan/e/${e2EpochId}/heads/`)).length).toBe(0);
+    expect(
+      (await v.remote.list(`wugan/e/${e2EpochId}/snapshots/`)).length
+    ).toBe(0);
+
+    // Verify E3 root snapshot carries self-contained cross-epoch blame for all 4 notes
+    const vrE3 = await verifyAndDecodeEpochRoot({
+      remote: v.remote,
+      metaKey: cut3.act.session.keys.metaKey,
+      authKey: cut3.act.session.authKey,
+      vaultId: cut3.act.session.vaultId,
+      epoch: cut3.act.session.epoch!,
+      epochId: e3EpochId,
+      rootRecordKey: cut3.act.session.rootRecordKey!,
+      rootRecordSha256: cut3.act.session.rootRecordSha256!,
+    });
+    expect(vrE3.snapshot.blame?.files["unchanged.md"]).toBeDefined();
+    expect(vrE3.snapshot.blame?.files["renamed.md"]).toBeDefined();
+    expect(vrE3.snapshot.blame?.files["beta-renamed.md"]).toBeDefined();
+    expect(vrE3.snapshot.blame?.files["gamma.md"]).toBeDefined();
+
+    const assertE3Matrix = async (
+      eng: SyncEngine,
+      diskFiles: Map<string, { data: Uint8Array; mtimeMs: number }>,
+      checkOfflineRemote?: {
+        get: number;
+        head: number;
+        list: number;
+      }
+    ) => {
+      const readText = (p: string) =>
+        new TextDecoder().decode(diskFiles.get(p)!.data);
+      expect(readText("unchanged.md")).toBe(unchangedText);
+      expect(readText("renamed.md")).toBe(alphaV2);
+      expect(readText("beta-renamed.md")).toBe(betaE2);
+      expect(readText("gamma.md")).toBe(gammaE2);
+
+      const getBefore = checkOfflineRemote?.get ?? 0;
+      const headBefore = checkOfflineRemote?.head ?? 0;
+      const listBefore = checkOfflineRemote?.list ?? 0;
+
+      const u = await readCurrentBlame(eng, "unchanged.md", {
+        diskText: readText("unchanged.md"),
+        offlineOnly: true,
+      });
+      expect(u?.estimated).toBe(false);
+      expect(u?.origins.length).toBe(2);
+      expect(u?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+
+      const r = await readCurrentBlame(eng, "renamed.md", {
+        diskText: readText("renamed.md"),
+        offlineOnly: true,
+      });
+      expect(r?.estimated).toBe(false);
+      expect(r?.origins.length).toBe(3);
+      expect(r?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+      expect(r?.origins[2]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevB,
+      });
+
+      const br = await readCurrentBlame(eng, "beta-renamed.md", {
+        diskText: readText("beta-renamed.md"),
+        offlineOnly: true,
+      });
+      expect(br?.estimated).toBe(false);
+      expect(br?.origins.length).toBe(3);
+      expect(br?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: "1",
+        deviceId: e1DevA,
+      });
+      expect(br?.origins[2]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: e2EpochId,
+        deviceId: e2DevA,
+      });
+
+      const g = await readCurrentBlame(eng, "gamma.md", {
+        diskText: readText("gamma.md"),
+        offlineOnly: true,
+      });
+      expect(g?.estimated).toBe(false);
+      expect(g?.origins.length).toBe(2);
+      expect(g?.origins[0]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: e2EpochId,
+        deviceId: e2DevA,
+      });
+      expect(g?.origins[1]).toMatchObject({
+        flag: BLAME_FLAG_CROSS_EPOCH,
+        epoch: e2EpochId,
+        deviceId: e2DevA,
+      });
+
+      if (checkOfflineRemote) {
+        expect(checkOfflineRemote.get).toBe(getBefore);
+        expect(checkOfflineRemote.head).toBe(headBefore);
+        expect(checkOfflineRemote.list).toBe(listBefore);
+      }
+    };
+
+    // Fresh E3 device
+    const freshE3 = await openFreshE2Device(v.remote, cut3.finalCardJson, pwE3);
+    const spyE3Fresh = withRemoteSpy(v.remote);
+    const freshE3Offline = await SyncEngine.open(
+      spyE3Fresh.spyRemote,
+      freshE3.st,
+      freshE3.session,
+      freshE3.disk as never,
+      false
+    );
+    await assertE3Matrix(freshE3Offline, freshE3.disk.files, spyE3Fresh.counts);
+
+    // Clean join E3 device (from device B's E2 state)
+    const uJoin3 = await unlockVaultV2({
+      remote: v.remote,
+      state: stateBReopen,
+      password: pwE3,
+      recoveryCard: cut3.finalCardJson,
+    });
+    const engJoin3 = await SyncEngine.open(
+      v.remote,
+      stateBReopen,
+      uJoin3.session,
+      diskB,
+      false
+    );
+    const joinRes3 = await joinEpoch({
+      engine: engJoin3,
+      password: pwE3,
+      secretKeyEncoded: cut3.skE,
+      priorSession: uJoin2.session,
+    });
+    expect(joinRes3.status).toBe("completed");
+    const spyE3Join = withRemoteSpy(v.remote);
+    const engJoin3Offline = await SyncEngine.open(
+      spyE3Join.spyRemote,
+      stateBReopen,
+      uJoin3.session,
+      diskB,
+      false
+    );
+    await assertE3Matrix(engJoin3Offline, diskB.files, spyE3Join.counts);
+
+    freshImm.st.close();
+    freshDelReopenSt.close();
+    freshE3.st.close();
+    stateBReopen.close();
+    v.st.close();
   });
 });

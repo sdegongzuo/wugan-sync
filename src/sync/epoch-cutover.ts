@@ -2,7 +2,6 @@ import { parse } from "valibot";
 import {
   buildCommitBlame,
   decodeFileBlame,
-  extractFileBlame,
   isBlameTextPath,
   type LineOrigin,
   splitLines,
@@ -32,7 +31,7 @@ import {
   verifyKeyCheckValue,
   withUnlockedMasterV2,
 } from "../crypto/two-secret";
-import type { StateStore } from "../local/state-store";
+import type { BlameCurRecord, StateStore } from "../local/state-store";
 import {
   bucketVersioningFailureMessage,
   checkAbort,
@@ -61,7 +60,7 @@ import {
   readAdmission,
 } from "./admission-io";
 import { expandAdmissionLines } from "./admission-manifest";
-import { resolveBlameFromCommit, toCrossEpochOrigin } from "./blame";
+import { toCrossEpochOrigin } from "./blame";
 import {
   deleteEpochBox,
   EpochBoxError,
@@ -85,17 +84,14 @@ import {
   epochOneBase,
   foldTreeFromCommits,
   freezeProof,
+  initEpochBlameMap,
   putImmutableVerified,
+  reduceEpochBlameFromCommits,
   serializeRootRecord,
   verifyAndDecodeEpochRoot,
   verifyFullRemoteTree,
 } from "./epoch-root";
 import { appendHeadLog, listHeadRefs } from "./head-store";
-import {
-  applyCommitMeta,
-  applyLogicalOps,
-  deleteApplies,
-} from "./logical-reduce";
 import { blobKey, readCommit, required } from "./protocol";
 import { SnapshotSchema, snapshotObjectKey } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
@@ -1208,7 +1204,7 @@ async function computeSourceBaseAndTree(args: {
   if (!draft.frozenAdmissionFrontier)
     throw new EpochCutoverGateError("缺少冻结前沿，拒绝构建源纯树");
   const baseFiles = new Map<string, EpochTreeFile>();
-  const baseBlame = new Map<string, SourceBlameEntry>();
+  let baseBlame = new Map<string, BlameCurRecord>();
   let baseSeen: Record<string, number> = {};
 
   if (draft.fromEpoch >= 2) {
@@ -1229,19 +1225,13 @@ async function computeSourceBaseAndTree(args: {
         path: f.path,
         blob: f.blob,
         mtimeMs: f.mtimeMs,
-        lastCommit: f.lastCommit,
+        lastCommit: { ...f.lastCommit },
+        contentCommit: f.contentCommit
+          ? { ...f.contentCommit }
+          : { ...f.lastCommit, path: f.path },
       });
-      if (vr.snapshot.blame && isBlameTextPath(f.path)) {
-        const compact = extractFileBlame(vr.snapshot.blame, f.path);
-        const decoded = compact ? decodeFileBlame(compact) : undefined;
-        if (decoded) {
-          baseBlame.set(f.path, {
-            blobSha256: f.blob.plainSha256,
-            origins: decoded,
-          });
-        }
-      }
     }
+    baseBlame = initEpochBlameMap(vr.snapshot.files, vr.snapshot.blame);
     baseSeen = { ...vr.snapshot.seen };
   } else {
     const adm = await readAdmission(
@@ -1257,18 +1247,17 @@ async function computeSourceBaseAndTree(args: {
     );
     if (base) {
       for (const f of base.files) {
-        baseFiles.set(f.path, f);
-        if (base.blame && isBlameTextPath(f.path)) {
-          const compact = extractFileBlame(base.blame, f.path);
-          const decoded = compact ? decodeFileBlame(compact) : undefined;
-          if (decoded) {
-            baseBlame.set(f.path, {
-              blobSha256: f.blob.plainSha256,
-              origins: decoded,
-            });
-          }
-        }
+        baseFiles.set(f.path, {
+          path: f.path,
+          blob: f.blob,
+          mtimeMs: f.mtimeMs,
+          lastCommit: { ...f.lastCommit },
+          contentCommit: f.contentCommit
+            ? { ...f.contentCommit }
+            : { ...f.lastCommit, path: f.path },
+        });
       }
+      baseBlame = initEpochBlameMap(base.files, base.blame);
       baseSeen = { ...base.seen };
     }
   }
@@ -1302,42 +1291,28 @@ async function computeSourceBaseAndTree(args: {
     baseSeen,
     fromEpochId,
   });
-  const work = new Map<string, EpochTreeFile>(baseFiles);
-  const blameByPath = new Map<string, SourceBlameEntry>(baseBlame);
-  for (const c of ordered) {
-    const meta = applyCommitMeta(c);
-    for (const op of c.ops) {
-      if (op.kind === "put") {
-        if (isBlameTextPath(op.path)) {
-          const compact = resolveBlameFromCommit(
-            c,
-            op.path,
-            op.blob.plainSha256,
-            op.path
-          );
-          const decoded = compact ? decodeFileBlame(compact) : undefined;
-          if (decoded) {
-            blameByPath.set(op.path, {
-              blobSha256: op.blob.plainSha256,
-              origins: decoded,
-            });
-          } else {
-            blameByPath.delete(op.path);
-          }
-        } else {
-          blameByPath.delete(op.path);
-        }
-      } else if (op.kind === "delete") {
-        if (deleteApplies(work.get(op.path), op.baseBlob, meta)) {
-          blameByPath.delete(op.path);
-        }
-      } else {
-        const prevBlame = blameByPath.get(op.from);
-        blameByPath.delete(op.from);
-        if (prevBlame) blameByPath.set(op.to, prevBlame);
-        else blameByPath.delete(op.to);
-      }
-      applyLogicalOps(work, meta, [op], (r) => r);
+  const { files: reducedFiles, blameMap } = reduceEpochBlameFromCommits({
+    ordered,
+    baseFiles,
+    baseBlame,
+  });
+  for (const [p, row] of files) {
+    const origin = reducedFiles.get(p);
+    if (
+      origin?.contentCommit &&
+      origin.blob.plainSha256 === row.blob.plainSha256
+    ) {
+      row.contentCommit = { ...origin.contentCommit };
+    }
+  }
+  const blameByPath = new Map<string, SourceBlameEntry>();
+  for (const [p, entry] of blameMap) {
+    const decoded = decodeFileBlame(entry.blame);
+    if (decoded) {
+      blameByPath.set(p, {
+        blobSha256: entry.blobSha256,
+        origins: decoded,
+      });
     }
   }
   return { files, blameByPath };
