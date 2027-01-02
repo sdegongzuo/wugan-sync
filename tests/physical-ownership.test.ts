@@ -639,4 +639,84 @@ describe("全局物理路径所有权契约（R8 根因验收）", () => {
     c.state.close();
     d.state.close();
   }, 30_000);
+
+  test("附件下载/释放作为未完成 PULL_PLAN 的恢复入口：先屏障恢复再授权，无 Q3 与孤儿、零误推", async () => {
+    const scenarios = [
+      { mode: "evict", point: "after-apply" },
+      { mode: "download", point: "before-apply" },
+      { mode: "download", point: "after-apply" },
+    ] as const;
+    for (const { mode, point } of scenarios) {
+      const { remote, session, c, copyPath: Q } = await setupAliasVault();
+      const indepText = "独立-断电专属内容";
+      c.d.ctrl.ignoredFn = (p) => p === Q;
+      const d = await pushIndependentQ(remote, session, Q, indepText);
+      await c.engine.pull();
+      c.d.ctrl.ignoredFn = undefined;
+      await c.state.commit({
+        removePending: (await c.state.pending()).map((p) => p.opId),
+      });
+
+      let fired = false;
+      const inject = (op: Op) => {
+        if (!fired && op.kind === "put" && foldOf(op.path) !== foldOf(Q)) {
+          fired = true;
+          throw new Error(`power-cut-${point}`);
+        }
+      };
+      if (point === "before-apply") c.d.ctrl.beforeApply = inject;
+      else c.d.ctrl.afterApply = inject;
+      await expect(c.engine.reconcileScope()).rejects.toThrow(
+        `power-cut-${point}`
+      );
+      expect(fired).toBe(true);
+      c.d.ctrl.beforeApply = undefined;
+      c.d.ctrl.afterApply = undefined;
+
+      const dbName = c.dbName;
+      const savedDisk = c.d;
+      c.state.close();
+
+      const st2 = await StateStore.open(dbName);
+      const eng2 = await SyncEngine.open(remote, st2, session, savedDisk.disk);
+      if (mode === "evict") {
+        await evictAttachment(eng2, Q);
+        const q2 = (await st2.getCaseAliases())[Q]?.localPath;
+        expect(q2).toBeTruthy();
+        if (!q2) throw new Error("missing q2 after evict");
+        expect(savedDisk.text(Q)).toBe("内容-B");
+        expect(savedDisk.text(q2)).toBeUndefined();
+        expect((await st2.getAttachmentState()).entries[Q]?.status).toBe(
+          "evicted"
+        );
+        await expectTwoColdCyclesClean(eng2, savedDisk.disk);
+        expect(savedDisk.text(Q)).toBe("内容-B");
+      } else {
+        const writes = trackWrites(remote);
+        await downloadAttachment(eng2, Q);
+        expect(writes.put).toBe(0);
+        const aliases = await st2.getCaseAliases();
+        const q2 = aliases[Q]?.localPath;
+        expect(q2).toBeTruthy();
+        if (!q2) throw new Error("missing q2 after download");
+        expect(foldOf(q2)).not.toBe(foldOf(Q));
+        expect(aliases["shared.md"]?.localPath).toBe(Q);
+        expect(savedDisk.text(Q)).toBe("内容-B");
+        expect(savedDisk.text("Shared.md")).toBe("内容-A");
+
+        const copiesWithIndep = [...savedDisk.files.entries()].filter(
+          ([, text]) => text === indepText
+        );
+        expect(copiesWithIndep.map(([p]) => p)).toEqual([q2]);
+        expect(await st2.getScopeSkipped()).not.toHaveProperty(Q);
+
+        await expectTwoColdCyclesClean(eng2, savedDisk.disk);
+        expect(savedDisk.text(q2)).toBe(indepText);
+        expect(savedDisk.text(Q)).toBe("内容-B");
+        expect((await st2.getCaseAliases())[Q]?.localPath).toBe(q2);
+      }
+      st2.close();
+      d.state.close();
+    }
+  }, 30_000);
 });

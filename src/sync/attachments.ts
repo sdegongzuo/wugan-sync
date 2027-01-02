@@ -101,6 +101,15 @@ async function buildAttachmentOwnership(
   return { caseAliases, heldPaths, ownership };
 }
 
+async function ensureNoPendingPullPlan(
+  engine: SyncEngine,
+  signal?: AbortSignal
+) {
+  if (await engine.state.getMeta(PULL_PLAN)) await engine.pull(signal);
+  if (await engine.state.getMeta(PULL_PLAN))
+    throw new Error("存在未完成的拉取物化计划，已暂缓附件操作");
+}
+
 function assertNotIgnored(engine: SyncEngine, path: string) {
   if (engine.disk.ignored?.(path))
     throw new Error(`「${path}」在忽略或系统保护范围内，无法执行此操作`);
@@ -183,6 +192,8 @@ export async function downloadAttachment(
 ): Promise<DownloadResult> {
   const path = normalizeSyncPath(rawPath).path;
   assertNotIgnored(engine, path);
+  await ensureNoPendingPullPlan(engine, opts?.signal);
+  const session = engine.session;
   const row = await checkedAttachment(engine, path, opts?.signal);
   if (!row) throw new Error(`云端同步索引中未找到「${path}」`);
   const { signal, onProgress } = opts ?? {};
@@ -266,17 +277,45 @@ export async function downloadAttachment(
   );
 
   checkAbort(signal);
-  if (await engine.state.getMeta(PULL_PLAN)) await engine.pull(signal);
+  if (session !== engine.session)
+    throw new Error("下载期间会话身份发生变化，已取消写入");
+  if (await engine.state.getMeta(PULL_PLAN))
+    throw new Error("下载期间出现未完成的拉取计划，已取消写入，请重试");
+  const freshRow = await checkedAttachment(engine, path, signal);
+  if (!freshRow || !sameLogicalRow(row, freshRow))
+    throw new Error("下载期间附件逻辑版本发生变化，已取消写入");
+  const freshCtx = await buildAttachmentOwnership(engine);
+  const freshPhys = freshCtx.ownership.resolvePhysicalForRead(path);
+  if (freshPhys !== phys || freshCtx.heldPaths.has(path))
+    throw new Error("下载期间附件物理归属或保留状态变化，已取消写入");
+
   const recheck = phys !== null ? await engine.disk.read?.(phys) : null;
   if (recheck) {
     const digest = await sha256(recheck.data);
     if (digest !== row.blob.plainSha256)
       throw new Error("下载期间本地出现了同名不同内容的文件，已取消写入");
-    await clearSkippedAndEntry(engine, path, attState);
+    const localAtt = cloneAttachmentState(
+      await engine.state.getAttachmentState()
+    );
+    if (opts?.pin) {
+      const pinFold = foldOf(path);
+      if (!localAtt.pinnedFiles.includes(pinFold)) {
+        localAtt.pinnedFiles.push(pinFold);
+        localAtt.pinnedFiles.sort();
+      }
+    }
+    await clearSkippedAndEntry(engine, path, localAtt);
     return { path, status: "already-local", size: recheck.data.length };
   }
 
-  const nextAtt = cloneAttachmentState(attState);
+  const nextAtt = cloneAttachmentState(await engine.state.getAttachmentState());
+  if (opts?.pin) {
+    const pinFold = foldOf(path);
+    if (!nextAtt.pinnedFiles.includes(pinFold)) {
+      nextAtt.pinnedFiles.push(pinFold);
+      nextAtt.pinnedFiles.sort();
+    }
+  }
   delete nextAtt.entries[path];
   const nextSkipped = { ...(await engine.state.getScopeSkipped()) };
   delete nextSkipped[path];
@@ -287,20 +326,20 @@ export async function downloadAttachment(
   let nextCaseAliases: CaseAliases | undefined;
   if (targetPhys === null) {
     const preferred = shortConflictPath(path, Date.now());
-    targetPhys = await ownership.reserveFree(
+    targetPhys = await freshCtx.ownership.reserveFree(
       path,
       preferred,
       (base, n) => (n === 0 ? base : `${base} (${n})`),
       async (name) =>
         !engine.state.files.has(name) &&
         !engine.state.findByFoldPath(foldOf(name)) &&
-        !Object.values(caseAliases).some(
+        !Object.values(freshCtx.caseAliases).some(
           (entry) => foldOf(entry.localPath) === foldOf(name)
         ) &&
         !(await wdisk.read?.(name))
     );
     nextCaseAliases = {
-      ...caseAliases,
+      ...freshCtx.caseAliases,
       [path]: {
         localPath: targetPhys,
         materializedSha256: row.blob.plainSha256,
@@ -345,6 +384,7 @@ export async function evictAttachment(
   const path = normalizeSyncPath(rawPath).path;
   const fold = normalizeSyncPath(rawPath).foldPath;
   assertNotIgnored(engine, path);
+  await ensureNoPendingPullPlan(engine, opts?.signal);
   const row = await checkedAttachment(engine, path, opts?.signal);
   if (!row) throw new Error(`「${path}」尚未同步到云端，无法释放本地空间`);
   await assertNoPendingOps(engine, path);
@@ -396,14 +436,19 @@ export async function evictAttachment(
   const current = await checkedAttachment(engine, path, opts?.signal);
   await assertNoPendingOps(engine, path);
   const latest = await engine.disk.read?.(phys);
+  const freshPhys = (
+    await buildAttachmentOwnership(engine)
+  ).ownership.resolvePhysicalForRead(path);
   if (
     !current ||
     !sameLogicalRow(row, current) ||
     !latest ||
     (await sha256(latest.data)) !== digest ||
-    session !== engine.session
+    session !== engine.session ||
+    freshPhys !== phys ||
+    (await engine.state.getMeta(PULL_PLAN))
   )
-    throw new Error("核验期间附件或会话发生变化，已取消释放");
+    throw new Error("核验期间附件、物理归属或会话发生变化，已取消释放");
   checkAbort(opts?.signal);
 
   // 1. Persist the evicted marker BEFORE removing the local copy so a crash never triggers cloud deletion.
