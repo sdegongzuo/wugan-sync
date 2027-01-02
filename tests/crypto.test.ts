@@ -1,5 +1,5 @@
 import { is } from "valibot";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE, VaultMeta } from "../src/core/schema";
 import { packFile, unpackFile } from "../src/crypto/blob";
 import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
@@ -13,6 +13,7 @@ import {
 import {
   base64,
   createVault,
+  from64,
   rekeyMasterKey,
   unlock,
 } from "../src/crypto/keys";
@@ -115,4 +116,121 @@ test.each([0, CHUNK_SIZE, CHUNK_SIZE + 1])("retry %i", async (size) => {
   await expect(
     packFile(keys, "v", utf8("changed"), draft, async () => {})
   ).rejects.toThrow("Stale");
+});
+
+test("base64 encodes large buffers without stack overflow", () => {
+  const data = new Uint8Array(256 * 1024);
+  for (let i = 0; i < data.length; i++) data[i] = i & 0xff;
+  const encoded = base64(data);
+  expect(from64(encoded)).toEqual(data);
+});
+
+test("unpackFile uses sliding window and tags chunk reads", async () => {
+  const data = new Uint8Array(CHUNK_SIZE * 4 + 17);
+  data.fill(7);
+  const draft = {
+    fileSeedBase64: base64(seed),
+    plainSha256: await sha256(data),
+  };
+  const keys = { contentKey: key, metaKey: key };
+  const objects = new Map<string, Bytes>();
+  const chunkIds: string[] = [];
+  const ref = await packFile(
+    keys,
+    "v",
+    data,
+    draft,
+    async ({ blobId, bytes, index }) => {
+      objects.set(blobId, bytes);
+      if (index !== undefined && index < 5) chunkIds[index] = blobId;
+    },
+    4
+  );
+  expect(ref.kind).toBe("chunked");
+  const seenChunkFlag = new Map<string, boolean | undefined>();
+  const completed: string[] = [];
+  let releaseFirst = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let othersDone = () => {};
+  const allOthersCompleted = new Promise<void>((resolve) => {
+    othersDone = resolve;
+  });
+  const pending = unpackFile(
+    keys,
+    "v",
+    ref,
+    async (hash, chunk) => {
+      seenChunkFlag.set(hash, chunk);
+      if (hash === chunkIds[0]) await gate;
+      if (chunk) {
+        completed.push(hash);
+        if (completed.length === 4) othersDone();
+      }
+      return objects.get(hash) ?? new Uint8Array();
+    },
+    2
+  );
+  // 1. 分片 0 阻塞时，滑动窗口第 2 槽仍应继续拉完其余 4 个分片。
+  await allOthersCompleted;
+  expect(completed).toContain(chunkIds[1]);
+  expect(completed).toContain(chunkIds[2]);
+  expect(completed).toContain(chunkIds[3]);
+  expect(completed).toContain(chunkIds[4]);
+  expect(completed).not.toContain(chunkIds[0]);
+  releaseFirst();
+  const unpacked = await pending;
+  expect(unpacked).toEqual(data);
+  if (ref.kind === "chunked")
+    expect(seenChunkFlag.get(ref.manifestBlobId)).toBe(false);
+  for (const id of chunkIds) expect(seenChunkFlag.get(id)).toBe(true);
+});
+
+test("packFile skipChunks skips re-encrypting uploaded chunks and matches fresh manifest", async () => {
+  const data = new Uint8Array(CHUNK_SIZE * 2 + 11);
+  data.fill(42);
+  const draft = {
+    fileSeedBase64: base64(seed),
+    plainSha256: await sha256(data),
+  };
+  const keys = { contentKey: key, metaKey: key };
+  const targetBlobIds: string[] = [];
+  const fullRef = await packFile(
+    keys,
+    "v",
+    data,
+    draft,
+    async ({ blobId, index }) => {
+      if (index !== undefined) targetBlobIds[index] = blobId;
+    }
+  );
+  const encryptSpy = vi.spyOn(crypto.subtle, "encrypt");
+  try {
+    const skip = new Map<number, string>([
+      [0, targetBlobIds[0]],
+      [1, targetBlobIds[1]],
+    ]);
+    const resumedIds: (number | undefined)[] = [];
+    const resumedRef = await packFile(
+      keys,
+      "v",
+      data,
+      draft,
+      async ({ index }) => {
+        resumedIds.push(index);
+      },
+      4,
+      undefined,
+      draft.plainSha256,
+      undefined,
+      skip
+    );
+    expect(resumedRef).toEqual(fullRef);
+    // 2. 分片 0/1 跳过加密；仅加密剩余分片 2 与 manifest（共 2 次 encrypt）。
+    expect(encryptSpy).toHaveBeenCalledTimes(2);
+    expect(resumedIds).toEqual([2, 3]);
+  } finally {
+    encryptSpy.mockRestore();
+  }
 });

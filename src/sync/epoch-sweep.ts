@@ -418,7 +418,14 @@ export async function preSweepRecheck(args: {
       session.keys,
       session.vaultId,
       blob,
-      (hash) => required(remote, blobKeyFor(hash, session.epochId), signal),
+      (hash, chunk) =>
+        required(
+          remote,
+          blobKeyFor(hash, session.epochId),
+          signal,
+          undefined,
+          chunk
+        ),
       4,
       session.epochId
     );

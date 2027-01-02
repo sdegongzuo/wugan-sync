@@ -5,7 +5,13 @@ import { pbkdf2Sha256AesKey } from "./pbkdf2";
 export type Keys = { contentKey: CryptoKey; metaKey: CryptoKey };
 const check = "wugan-key-check-v1";
 const defaultIterations = 600000;
-export const base64 = (data: Bytes) => btoa(String.fromCharCode(...data));
+export const base64 = (data: Bytes) => {
+  let out = "";
+  const step = 0x8000;
+  for (let i = 0; i < data.length; i += step)
+    out += String.fromCharCode(...data.subarray(i, i + step));
+  return btoa(out);
+};
 export const from64 = (s: string) =>
   Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const aes = { name: "AES-GCM", length: 256 };

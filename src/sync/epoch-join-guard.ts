@@ -1,6 +1,7 @@
 import { normalizeSyncPath } from "../core/path";
 import type { BlobRef } from "../core/schema";
 import type { Seen } from "../core/vector";
+import type { Bytes } from "../crypto/bytes";
 import type { EpochReadyForSync, StateStore } from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
 
@@ -256,8 +257,10 @@ export type RetainedUnrecoveredRecord = {
   recordedAtMs: number;
   rawEntries: string[];
   inlineBytesBase64?: string;
+  inlineBytes?: Bytes;
   copyPath?: string;
   copyInlineBase64?: string;
+  copyInlineBytes?: Bytes;
   inlineBytesKey?: string;
   copyInlineBytesKey?: string;
   inlineByteLength?: number;
@@ -346,20 +349,42 @@ export function retainedFingerprint(text: string): string {
   const b = fnv1a32(text, 0x9e3779b9);
   return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
 }
+export function retainedBytesFingerprint(bytes: Uint8Array): string {
+  let a = 0x811c9dc5 >>> 0;
+  let b = 0x9e3779b9 >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const v = bytes[i];
+    a ^= v;
+    a = Math.imul(a, 0x01000193) >>> 0;
+    b ^= v;
+    b = Math.imul(b, 0x01000193) >>> 0;
+  }
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
 // 11-7 记录内容摘要覆盖原始条目与全部保全字节，授权绑定具体内容
 // 14-8 分键存储剥离 base64 后回退持久化 contentDigest，保持与原记录摘要比特级一致
 export function retainedRecordDigest(r: RetainedUnrecoveredRecord): string {
   if (
+    r.inlineBytes === undefined &&
+    r.copyInlineBytes === undefined &&
     r.inlineBytesBase64 === undefined &&
     r.copyInlineBase64 === undefined &&
     typeof r.contentDigest === "string" &&
     r.contentDigest.length > 0
   )
     return r.contentDigest;
+  const inlinePart =
+    r.inlineBytes !== undefined
+      ? `b:${retainedBytesFingerprint(r.inlineBytes)}`
+      : (r.inlineBytesBase64 ?? "");
+  const copyPart =
+    r.copyInlineBytes !== undefined
+      ? `b:${retainedBytesFingerprint(r.copyInlineBytes)}`
+      : (r.copyInlineBase64 ?? "");
   const content = JSON.stringify([
     retainedRecordKey(r),
-    r.inlineBytesBase64 ?? "",
-    r.copyInlineBase64 ?? "",
+    inlinePart,
+    copyPart,
     r.rawEntries ?? [],
   ]);
   return retainedFingerprint(content);

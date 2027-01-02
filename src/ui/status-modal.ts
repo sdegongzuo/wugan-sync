@@ -19,7 +19,7 @@ import {
 import type { ConflictEntry } from "../core/schema";
 import type { Bytes } from "../crypto/bytes";
 import type { AttachmentOverview } from "../sync/attachments";
-import { encodeBytesBase64, remoteOverwritePlan } from "../sync/conflicts";
+import { remoteOverwritePlan } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
 import {
   type RetainedRecordConfirmation,
@@ -203,8 +203,10 @@ function retainedMaterialPayloadSync(r: RetainedUnrecoveredRecord) {
     kind: retainedRecordKind(r),
     confirmation: retainedConfirmationFor(r),
     inlineBytesBase64: r.inlineBytesBase64 ?? null,
+    inlineByteLength: r.inlineByteLength ?? null,
     inlineText: decodeInlineFull(r.inlineBytesBase64),
     copyInlineBase64: r.copyInlineBase64 ?? null,
+    copyByteLength: r.copyByteLength ?? null,
     copyText: decodeInlineFull(r.copyInlineBase64),
     rawEntries: r.rawEntries ?? [],
   };
@@ -217,17 +219,27 @@ async function loadRetainedMaterialPayload(
   ) => Promise<Bytes | undefined>
 ) {
   const base = retainedMaterialPayloadSync(r);
-  if (base.inlineBytesBase64 === null && loadBytes && r.inlineBytesKey) {
+  if (
+    base.inlineText === null &&
+    base.inlineBytesBase64 === null &&
+    loadBytes &&
+    r.inlineBytesKey
+  ) {
     const raw = await loadBytes(r, "inline");
     if (raw) {
-      base.inlineBytesBase64 = encodeBytesBase64(raw);
+      base.inlineByteLength = raw.length;
       base.inlineText = decodeBytesText(raw);
     }
   }
-  if (base.copyInlineBase64 === null && loadBytes && r.copyInlineBytesKey) {
+  if (
+    base.copyText === null &&
+    base.copyInlineBase64 === null &&
+    loadBytes &&
+    r.copyInlineBytesKey
+  ) {
     const raw = await loadBytes(r, "copy");
     if (raw) {
-      base.copyInlineBase64 = encodeBytesBase64(raw);
+      base.copyByteLength = raw.length;
       base.copyText = decodeBytesText(raw);
     }
   }
@@ -382,11 +394,20 @@ export class RetainedMaterialModal extends Modal {
         const body =
           payload.inlineText ??
           payload.inlineBytesBase64 ??
-          (payload.deleted ? "（删除意图，无内联字节）" : "（无内联字节）");
+          (payload.inlineByteLength !== null
+            ? `（二进制内容，${payload.inlineByteLength} 字节）`
+            : payload.deleted
+              ? "（删除意图，无内联字节）"
+              : "（无内联字节）");
         root.createEl("pre", { text: body });
-        if (payload.copyText || payload.copyInlineBase64 || payload.copyPath)
+        if (
+          payload.copyText ||
+          payload.copyInlineBase64 ||
+          payload.copyByteLength !== null ||
+          payload.copyPath
+        )
           root.createEl("pre", {
-            text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${payload.copyText ?? payload.copyInlineBase64 ?? "（无字节）"}`,
+            text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${payload.copyText ?? payload.copyInlineBase64 ?? (payload.copyByteLength !== null ? `（二进制内容，${payload.copyByteLength} 字节）` : "（无字节）")}`,
           });
         if (payload.rawEntries.length)
           root.createEl("pre", {

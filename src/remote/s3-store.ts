@@ -367,18 +367,24 @@ export class S3Store implements RemoteStore {
       throw e;
     }
   }
-  async get(key: string, { signal, etag }: Options & { etag?: string } = {}) {
-    const r = await this.lookup("GET", key, {
-      signal,
-      headers: {
-        "accept-encoding": "identity",
-        ...(etag ? { "if-match": etag } : {}),
-      },
-    });
-    if (!r) return null;
-    const obj = info(key, r, r.arrayBuffer.byteLength);
-    if (etag && obj.etag !== etag) throw new RemoteError(412);
-    return { ...obj, body: r.arrayBuffer };
+  async get(
+    key: string,
+    { signal, etag, chunk }: Options & { etag?: string; chunk?: boolean } = {}
+  ) {
+    const run = async () => {
+      const r = await this.lookup("GET", key, {
+        signal,
+        headers: {
+          "accept-encoding": "identity",
+          ...(etag ? { "if-match": etag } : {}),
+        },
+      });
+      if (!r) return null;
+      const obj = info(key, r, r.arrayBuffer.byteLength);
+      if (etag && obj.etag !== etag) throw new RemoteError(412);
+      return { ...obj, body: r.arrayBuffer };
+    };
+    return chunk ? this.chunks.run(run, signal) : run();
   }
   async getRange(
     key: string,

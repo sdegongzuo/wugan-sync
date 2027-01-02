@@ -173,8 +173,14 @@ export async function initFreshEpochDevice(args: {
           session.keys,
           session.vaultId,
           row.blob,
-          (hash) =>
-            required(engine.remote, blobKey(hash, session.epochId), signal),
+          (hash, chunk) =>
+            required(
+              engine.remote,
+              blobKey(hash, session.epochId),
+              signal,
+              undefined,
+              chunk
+            ),
           engine.chunkWidth,
           session.epochId
         );

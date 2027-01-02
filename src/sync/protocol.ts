@@ -35,9 +35,10 @@ export async function required(
   remote: RemoteStore,
   key: string,
   signal?: AbortSignal,
-  etag?: string
+  etag?: string,
+  chunk?: boolean
 ) {
-  const r = await remote.get(key, { signal, etag });
+  const r = await remote.get(key, { signal, etag, chunk });
   if (!r) throw new Error(`Missing object ${key}`);
   return new Uint8Array(r.body);
 }

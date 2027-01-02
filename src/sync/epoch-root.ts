@@ -419,7 +419,14 @@ export async function verifyFullRemoteTree(args: {
       args.keys,
       args.vaultId,
       row.blob,
-      (hash) => required(args.remote, blobKey(hash, args.epochId), args.signal),
+      (hash, chunk) =>
+        required(
+          args.remote,
+          blobKey(hash, args.epochId),
+          args.signal,
+          undefined,
+          chunk
+        ),
       4,
       args.epochId
     );

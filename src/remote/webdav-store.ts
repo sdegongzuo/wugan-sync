@@ -315,8 +315,11 @@ export class WebDavStore implements RemoteStore {
   async head(key: string, signal?: AbortSignal) {
     return this.small.run(() => this.headRaw(key, signal), signal);
   }
-  async get(key: string, { signal, etag }: Options & { etag?: string } = {}) {
-    return this.small.run(async () => {
+  async get(
+    key: string,
+    { signal, etag, chunk }: Options & { etag?: string; chunk?: boolean } = {}
+  ) {
+    return (chunk ? this.chunks : this.small).run(async () => {
       const r = await this.request(
         "GET",
         this.root + objectKey(key),

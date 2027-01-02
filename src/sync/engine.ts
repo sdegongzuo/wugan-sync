@@ -301,15 +301,17 @@ export class SyncEngine {
       await this.guardWrite?.(signal);
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.ensureOssMigrated(signal);
-      await this.precheckHeadRollbacks(signal);
-      await this.rotateIfRetired(signal);
+      const precheckedHeads = await this.precheckHeadRollbacks(signal);
+      const rotated = await this.rotateIfRetired(signal);
       if (await this.state.getSalvage()) {
         await this.completeSalvage(signal, resolutionRecovery);
         return;
       }
       const seen = (await this.state.getSeen()) ?? {};
       if (seen[this.deviceId]) {
-        const list = await listHeadRefs(this, { signal });
+        const list = rotated
+          ? await listHeadRefs(this, { signal })
+          : precheckedHeads;
         if (!list.some((ref) => ref.deviceId === this.deviceId)) return;
       }
       await resume(this, signal, resolutionRecovery);
@@ -491,7 +493,14 @@ export class SyncEngine {
           session.keys,
           session.vaultId,
           row.blob,
-          (hash) => required(remote, blobKey(hash, session.epochId), signal),
+          (hash, chunk) =>
+            required(
+              remote,
+              blobKey(hash, session.epochId),
+              signal,
+              undefined,
+              chunk
+            ),
           this.chunkWidth,
           session.epochId
         );
@@ -1413,7 +1422,7 @@ export class SyncEngine {
       checkAbort(signal);
     }
   }
-  async precheckHeadRollbacks(signal?: AbortSignal) {
+  async precheckHeadRollbacks(signal?: AbortSignal): Promise<HeadRef[]> {
     const { state } = this;
     if (!this.writeBlockedReason) await this.ensureOssMigrated(signal);
     let seen = (await state.getSeen()) ?? {};
@@ -1434,7 +1443,7 @@ export class SyncEngine {
         etags = (await state.getHeadEtags()) ?? {};
         continue;
       }
-      return;
+      return listHeads;
     }
     throw new Error("同步游标回退：远端 Head 持续变化，稍后自动重试");
   }

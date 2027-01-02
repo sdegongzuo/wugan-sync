@@ -42,6 +42,7 @@ import type { Keys } from "../crypto/keys";
 import {
   RETAINED_UNRECOVERED_META_KEY as RETAINED_META_KEY,
   type RetainedUnrecoveredRecord,
+  retainedBytesFingerprint,
   retainedFingerprint,
   retainedRecordDigest,
   retainedRecordKey,
@@ -612,6 +613,8 @@ function normalizeRetainedWritePlan(args: {
     const id = dup === 0 ? baseId : `${baseId}#${dup}`;
     const prev = args.existing.get(id);
     const {
+      inlineBytes: rawInlineBytes,
+      copyInlineBytes: rawCopyBytes,
       inlineBytesBase64: rawInlineB64,
       copyInlineBase64: rawCopyB64,
       ...rest
@@ -622,7 +625,28 @@ function normalizeRetainedWritePlan(args: {
       contentDigest,
     };
 
-    if (typeof rawInlineB64 === "string") {
+    if (rawInlineBytes instanceof Uint8Array) {
+      const inlineKey = retainedBytesKey(id, "inline");
+      const inlineDigest = retainedBytesFingerprint(rawInlineBytes);
+      preservedByteKeys.add(inlineKey);
+      if (
+        prev?.inlineBytesKey === inlineKey &&
+        prev.inlineDigest === inlineDigest &&
+        prev.inlineByteLength !== undefined
+      ) {
+        nextEntry.inlineBytesKey = inlineKey;
+        nextEntry.inlineByteLength = prev.inlineByteLength;
+        nextEntry.inlineDigest = inlineDigest;
+      } else {
+        const copy = new Uint8Array(rawInlineBytes);
+        bytePuts.push([inlineKey, copy]);
+        nextEntry.inlineBytesKey = inlineKey;
+        nextEntry.inlineByteLength = copy.length;
+        nextEntry.inlineDigest = inlineDigest;
+      }
+      if (prev?.inlineBytesKey && prev.inlineBytesKey !== inlineKey)
+        deleteSet.add(prev.inlineBytesKey);
+    } else if (typeof rawInlineB64 === "string") {
       const inlineKey = retainedBytesKey(id, "inline");
       const inlineDigest = retainedFingerprint(rawInlineB64);
       preservedByteKeys.add(inlineKey);
@@ -656,7 +680,28 @@ function normalizeRetainedWritePlan(args: {
       if (prev?.inlineBytesKey) deleteSet.add(prev.inlineBytesKey);
     }
 
-    if (typeof rawCopyB64 === "string") {
+    if (rawCopyBytes instanceof Uint8Array) {
+      const copyKey = retainedBytesKey(id, "copy");
+      const copyDigest = retainedBytesFingerprint(rawCopyBytes);
+      preservedByteKeys.add(copyKey);
+      if (
+        prev?.copyInlineBytesKey === copyKey &&
+        prev.copyDigest === copyDigest &&
+        prev.copyByteLength !== undefined
+      ) {
+        nextEntry.copyInlineBytesKey = copyKey;
+        nextEntry.copyByteLength = prev.copyByteLength;
+        nextEntry.copyDigest = copyDigest;
+      } else {
+        const copy = new Uint8Array(rawCopyBytes);
+        bytePuts.push([copyKey, copy]);
+        nextEntry.copyInlineBytesKey = copyKey;
+        nextEntry.copyByteLength = copy.length;
+        nextEntry.copyDigest = copyDigest;
+      }
+      if (prev?.copyInlineBytesKey && prev.copyInlineBytesKey !== copyKey)
+        deleteSet.add(prev.copyInlineBytesKey);
+    } else if (typeof rawCopyB64 === "string") {
       const copyKey = retainedBytesKey(id, "copy");
       const copyDigest = retainedFingerprint(rawCopyB64);
       preservedByteKeys.add(copyKey);

@@ -18,6 +18,7 @@ import {
 import { base64, from64 } from "../crypto/keys";
 import { parseSecretKey } from "../crypto/secret-key";
 import {
+  type ConflictInlineBytes,
   type ConflictRole,
   EPOCH_LOCAL_SOURCE_META_KEY,
   isEpochLocalSource,
@@ -71,6 +72,7 @@ import {
   isRetainedHeldRecord,
   parseEpochJoinMarker,
   type RetainedUnrecoveredRecord,
+  retainedBytesFingerprint,
   retainedFingerprint,
 } from "./epoch-join-guard";
 import {
@@ -120,10 +122,18 @@ function retainedRecordKey(r: RetainedUnrecoveredRecord): string {
   const raw = [...(r.rawEntries ?? [])].sort().join("\u0001");
   const inlineFp =
     r.inlineDigest ??
-    (r.inlineBytesBase64 ? retainedFingerprint(r.inlineBytesBase64) : "");
+    (r.inlineBytes
+      ? `b:${retainedBytesFingerprint(r.inlineBytes)}`
+      : r.inlineBytesBase64
+        ? retainedFingerprint(r.inlineBytesBase64)
+        : "");
   const copyFp =
     r.copyDigest ??
-    (r.copyInlineBase64 ? retainedFingerprint(r.copyInlineBase64) : "");
+    (r.copyInlineBytes
+      ? `b:${retainedBytesFingerprint(r.copyInlineBytes)}`
+      : r.copyInlineBase64
+        ? retainedFingerprint(r.copyInlineBase64)
+        : "");
   return JSON.stringify([
     normalizeSyncPath(r.path).path,
     r.sourceKind ?? "",
@@ -611,9 +621,10 @@ async function fetchBlobPlain(args: {
     args.keys,
     args.vaultId,
     args.blob,
-    async (hash) => {
+    async (hash, chunk) => {
       const obj = await args.remote.get(blobKey(hash, args.epochId), {
         signal: args.signal,
+        chunk,
       });
       if (!obj) throw new Error(`远端 Blob 不存在: ${hash}`);
       return new Uint8Array(obj.body) as Bytes;
@@ -632,6 +643,7 @@ type ConflictPreservation = {
 
 async function preserveOldConflicts(args: {
   oldConflicts: ConflictEntry[];
+  conflictInlineBytes?: Record<string, ConflictInlineBytes>;
   state: StateStore;
   disk: JoinDiskLike;
   remote: RemoteStore;
@@ -642,6 +654,7 @@ async function preserveOldConflicts(args: {
 }): Promise<ConflictPreservation> {
   const {
     oldConflicts,
+    conflictInlineBytes,
     state,
     disk,
     remote,
@@ -678,7 +691,11 @@ async function preserveOldConflicts(args: {
     role?: ConflictRole
   ): Promise<Bytes | null> => {
     checkAbort(signal);
-    if (v.inlineBase64 !== undefined) {
+    const provided =
+      entryId && role ? conflictInlineBytes?.[entryId]?.[role] : undefined;
+    if (provided !== undefined) {
+      if ((await sha256(provided)) === v.plainSha256) return provided;
+    } else if (v.inlineBase64 !== undefined) {
       try {
         const b = decodeBytesBase64(v.inlineBase64);
         if ((await sha256(b)) === v.plainSha256) return b;
@@ -2652,6 +2669,9 @@ async function runEpochJoin(
 
     const preservation = await preserveOldConflicts({
       oldConflicts: effectiveOldConflicts,
+      ...(pullTakeover?.conflictInlineBytes
+        ? { conflictInlineBytes: pullTakeover.conflictInlineBytes }
+        : {}),
       state,
       disk,
       remote,
@@ -2745,7 +2765,19 @@ async function runEpochJoin(
     const extraSourceConflicts: ConflictEntry[] = [];
     const retainedExtra: RetainedUnrecoveredRecord[] = [
       ...carriedRetained,
-      ...(pullTakeover?.retained.map((r) => ({ ...r, txId })) ?? []),
+      ...(pullTakeover?.retained.map((r) => {
+        const { inlineBytes, copyInlineBytes, ...rest } = r;
+        return {
+          ...rest,
+          txId,
+          ...(inlineBytes
+            ? { inlineBytesBase64: encodeBytesBase64(inlineBytes) }
+            : {}),
+          ...(copyInlineBytes
+            ? { copyInlineBase64: encodeBytesBase64(copyInlineBytes) }
+            : {}),
+        };
+      }) ?? []),
     ];
     for (const entry of staleCapacity) {
       retainedExtra.push({

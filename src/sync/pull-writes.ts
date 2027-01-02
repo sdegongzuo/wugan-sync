@@ -8,10 +8,15 @@ import type {
 import type { Seen } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, randomUUID, sha256 } from "../crypto/bytes";
-import { PULL_CURSOR, PULL_PLAN, type StateStore } from "../local/state-store";
+import {
+  type ConflictInlineBytes,
+  PULL_CURSOR,
+  PULL_PLAN,
+  type StateStore,
+} from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import type { AdmissionState } from "./admission";
-import { conflictId, decodeBytesBase64, encodeBytesBase64 } from "./conflicts";
+import { conflictId, decodeBytesBase64 } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
 import {
   assertDurableHeldPaths,
@@ -60,6 +65,7 @@ export type PullPlanCleanAlign = {
 export type PullPlanTakeover = {
   planId: string;
   conflicts: ConflictEntry[];
+  conflictInlineBytes: Record<string, ConflictInlineBytes>;
   pending: PendingItem[];
   heldPaths: Set<string>;
   retained: RetainedUnrecoveredRecord[];
@@ -272,11 +278,13 @@ async function execute(
                 session.keys,
                 session.vaultId,
                 op.blob,
-                (hash) =>
+                (hash, chunk) =>
                   required(
                     engine.remote,
                     blobKey(hash, session.epochId),
-                    signal
+                    signal,
+                    undefined,
+                    chunk
                   ),
                 engine.chunkWidth,
                 session.epochId
@@ -317,7 +325,7 @@ async function execute(
       ...record,
       sourceKind: "uncertain-materialization",
       deleted: !ignored && !local,
-      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      ...(local ? { inlineBytes: local.data } : {}),
     });
     const seenMerged = new Set<string>();
     for (const [stepIndex, step] of plan.steps.entries()) {
@@ -334,7 +342,7 @@ async function execute(
         txId: plan.id,
         recordedAtMs: Date.now(),
         sourceKind: "pull-write-merged",
-        inlineBytesBase64: encodeBytesBase64(bytes),
+        inlineBytes: bytes,
         unrecovered: false,
         rawEntries: [
           JSON.stringify({
@@ -401,9 +409,7 @@ async function execute(
             ...(!alreadyExpected
               ? {
                   deleted: !tpIgnored && !tpLocal,
-                  ...(tpLocal
-                    ? { inlineBytesBase64: encodeBytesBase64(tpLocal.data) }
-                    : {}),
+                  ...(tpLocal ? { inlineBytes: tpLocal.data } : {}),
                 }
               : {}),
             unrecovered: false,
@@ -641,6 +647,7 @@ export async function takeoverPullPlanForJoin(args: {
   const existingById = new Map<string, ConflictEntry>();
   for (const c of existingConflicts) existingById.set(c.id, c);
   const reusedConflicts: ConflictEntry[] = [];
+  const conflictInlineBytes: Record<string, ConflictInlineBytes> = {};
 
   // 26-2 接管 plan.batch.conflicts 中所有冲突及其内联字节（如 rename-target 唯一未上传 L）。
   // 27-4 仅 local-held 冲突或含内联字节落盘 retained 的冲突才进入 heldPaths；普通无内联 converged 交由终态分类（受守卫对齐或持久保全）。
@@ -649,28 +656,41 @@ export async function takeoverPullPlanForJoin(args: {
       throw Error("拉取物化计划包含损坏的冲突记录，已保留现场");
     const path = normalizeSyncPath(entry.path).path;
     let emittedRetained = false;
-    const versions: [string, ConflictVersion | undefined][] = [
+    const entryBytes: ConflictInlineBytes = {};
+    const versions: [
+      "current" | "other" | "base",
+      ConflictVersion | undefined,
+    ][] = [
       ["current", entry.current],
       ["other", entry.other],
       ["base", entry.baseVersion],
     ];
     for (const [role, ver] of versions) {
-      if (!ver || ver.inlineBase64 === undefined) continue;
-      let bytes: Bytes;
-      try {
-        bytes = decodeBytesBase64(ver.inlineBase64);
-      } catch {
-        throw Error("拉取物化计划冲突内联字节损坏，已保留现场");
+      if (!ver) continue;
+      const directBytes = plan.batch.conflictInlineBytes?.[entry.id]?.[role];
+      let bytes: Bytes | undefined;
+      if (directBytes !== undefined) {
+        bytes = toBytes(directBytes) ?? undefined;
+        if (!bytes) throw Error("拉取物化计划冲突内联字节损坏，已保留现场");
+      } else if (ver.inlineBase64 !== undefined) {
+        try {
+          bytes = decodeBytesBase64(ver.inlineBase64);
+        } catch {
+          throw Error("拉取物化计划冲突内联字节损坏，已保留现场");
+        }
+      } else {
+        continue;
       }
       if ((await sha256(bytes)) !== ver.plainSha256)
         throw Error("拉取物化计划冲突内联字节哈希不符，已保留现场");
+      entryBytes[role] = bytes;
       emittedRetained = true;
       retained.push({
         path,
         txId: plan.id,
         recordedAtMs: nowMs,
         sourceKind: "pull-write-conflict",
-        inlineBytesBase64: ver.inlineBase64,
+        inlineBytes: bytes,
         unrecovered: false,
         rawEntries: [
           JSON.stringify({
@@ -730,6 +750,8 @@ export async function takeoverPullPlanForJoin(args: {
     }
     const normalizedEntry: ConflictEntry = { ...entry, path, id: resolvedId };
     existingById.set(resolvedId, normalizedEntry);
+    if (Object.keys(entryBytes).length)
+      conflictInlineBytes[resolvedId] = entryBytes;
     conflicts.push(normalizedEntry);
   }
 
@@ -760,7 +782,7 @@ export async function takeoverPullPlanForJoin(args: {
         txId: plan.id,
         recordedAtMs: nowMs,
         sourceKind: "pull-write-merged",
-        inlineBytesBase64: encodeBytesBase64(bytes),
+        inlineBytes: bytes,
         unrecovered: false,
         rawEntries: [
           JSON.stringify({
@@ -820,7 +842,7 @@ export async function takeoverPullPlanForJoin(args: {
       recordedAtMs: nowMs,
       sourceKind: "uncertain-materialization",
       deleted: !ignored && !local,
-      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      ...(local ? { inlineBytes: local.data } : {}),
       unrecovered: false,
       rawEntries: [
         JSON.stringify({
@@ -904,7 +926,7 @@ export async function takeoverPullPlanForJoin(args: {
       recordedAtMs: nowMs,
       sourceKind: "uncertain-materialization",
       deleted: !ignored && !local,
-      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      ...(local ? { inlineBytes: local.data } : {}),
       unrecovered: false,
       rawEntries: [
         JSON.stringify({
@@ -930,7 +952,7 @@ export async function takeoverPullPlanForJoin(args: {
       recordedAtMs: nowMs,
       sourceKind: "uncertain-materialization",
       deleted: !ignored && !local,
-      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      ...(local ? { inlineBytes: local.data } : {}),
       unrecovered: false,
       rawEntries: [
         JSON.stringify({
@@ -956,6 +978,7 @@ export async function takeoverPullPlanForJoin(args: {
   return {
     planId: plan.id,
     conflicts,
+    conflictInlineBytes,
     pending,
     heldPaths,
     retained,

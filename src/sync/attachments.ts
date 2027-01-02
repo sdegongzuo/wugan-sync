@@ -192,8 +192,14 @@ export async function downloadAttachment(
     engine.session.keys,
     engine.session.vaultId,
     row.blob,
-    (hash) =>
-      required(engine.remote, blobKey(hash, engine.session.epochId), signal),
+    (hash, chunk) =>
+      required(
+        engine.remote,
+        blobKey(hash, engine.session.epochId),
+        signal,
+        undefined,
+        chunk
+      ),
     engine.chunkWidth,
     engine.session.epochId,
     (bp) => {
@@ -279,8 +285,14 @@ export async function evictAttachment(
     session.keys,
     session.vaultId,
     row.blob,
-    (hash) =>
-      required(engine.remote, blobKey(hash, session.epochId), opts?.signal),
+    (hash, chunk) =>
+      required(
+        engine.remote,
+        blobKey(hash, session.epochId),
+        opts?.signal,
+        undefined,
+        chunk
+      ),
     engine.chunkWidth,
     session.epochId
   );

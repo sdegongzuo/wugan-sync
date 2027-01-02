@@ -166,6 +166,14 @@ export async function applySurvivors(
     applied.pending.push(...part.pending);
     applied.changes.push(...part.changes);
     applied.conflicts.push(...part.conflicts);
+    if (part.conflictInlineBytes) {
+      applied.conflictInlineBytes ??= {};
+      for (const [id, bytes] of Object.entries(part.conflictInlineBytes))
+        applied.conflictInlineBytes[id] = {
+          ...applied.conflictInlineBytes[id],
+          ...bytes,
+        };
+    }
     applied.removeConflicts.push(...part.removeConflicts);
     applied.merged.push(...part.merged);
     applied.dirtyPaths.push(...part.dirtyPaths);

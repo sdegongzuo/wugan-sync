@@ -1167,6 +1167,13 @@ async function advance(
         if (source.length <= CHUNK_SIZE) return sum + source.length;
         return sum + Math.min(CHUNK_SIZE, source.length - idx * CHUNK_SIZE);
       }, 0);
+      const skipChunks = new Map<number, string>();
+      if (source.length > CHUNK_SIZE) {
+        for (const idx of resumedIndices) {
+          const existing = draft.targetBlobIds[idx];
+          if (existing) skipChunks.set(idx, existing);
+        }
+      }
       let index = 0;
       const blob = await packFile(
         keys,
@@ -1174,11 +1181,11 @@ async function advance(
         source,
         draft,
         async (obj) => {
-          const i = index++;
+          const i = obj.index ?? index++;
           if (i < draft.targetBlobIds.length) {
             if (obj.blobId !== draft.targetBlobIds[i])
               throw new Error("Non-deterministic object");
-          } else draft.targetBlobIds.push(obj.blobId);
+          } else draft.targetBlobIds[i] = obj.blobId;
           if (draft.uploadedIndices.includes(i)) return;
           checkAbort(signal);
           await assertPublishingBeforeNewWrite();
@@ -1232,7 +1239,9 @@ async function advance(
         },
         engine.chunkWidth,
         engine.session.epochId,
-        input.verifiedHashes?.[b]
+        input.verifiedHashes?.[b],
+        undefined,
+        skipChunks.size ? skipChunks : undefined
       );
       refs[b] = blob;
       if (progress) {

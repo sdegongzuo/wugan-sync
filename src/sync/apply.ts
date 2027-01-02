@@ -18,11 +18,7 @@ import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import type { ConflictInlineBytes } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { caseCollision, mergeText } from "./conflict-resolver";
-import {
-  conflictId,
-  encodeBytesBase64,
-  supersededConflicts,
-} from "./conflicts";
+import { conflictId, supersededConflicts } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
 import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
@@ -173,7 +169,14 @@ export async function applyCommit(
       session.keys,
       session.vaultId,
       blob,
-      (hash) => required(remote, blobKey(hash, session.epochId), signal),
+      (hash, chunk) =>
+        required(
+          remote,
+          blobKey(hash, session.epochId),
+          signal,
+          undefined,
+          chunk
+        ),
       engine.chunkWidth,
       session.epochId,
       progress && path
@@ -503,9 +506,6 @@ export async function applyCommit(
         if (!targetCommitted) {
           clearSuperseded(op.to, targetSha);
           const otherVer: ConflictVersion = {
-            ...(staged
-              ? { inlineBase64: encodeBytesBase64(targetActual.data) }
-              : {}),
             deviceId: engine.deviceId,
             createdAtMs: targetActual.mtimeMs,
             plainSha256: targetSha,
@@ -529,11 +529,10 @@ export async function applyCommit(
             other: otherVer,
             detectedAtMs: Date.now(),
           };
-          if (!staged)
-            conflictInlineBytes[entry.id] = {
-              ...conflictInlineBytes[entry.id],
-              other: targetActual.data,
-            };
+          conflictInlineBytes[entry.id] = {
+            ...conflictInlineBytes[entry.id],
+            other: targetActual.data,
+          };
           recordConflict(entry);
           if (!staged)
             await state.commit({
@@ -794,9 +793,6 @@ export async function applyCommit(
             }
           } else {
             const localVer: ConflictVersion = {
-              ...(staged
-                ? { inlineBase64: encodeBytesBase64(targetActual.data) }
-                : {}),
               deviceId: engine.deviceId,
               createdAtMs: targetActual.mtimeMs,
               plainSha256: targetHash,
@@ -812,11 +808,10 @@ export async function applyCommit(
               other: remoteVer,
               detectedAtMs: Date.now(),
             };
-            if (!staged)
-              conflictInlineBytes[entry.id] = {
-                ...conflictInlineBytes[entry.id],
-                current: targetActual.data,
-              };
+            conflictInlineBytes[entry.id] = {
+              ...conflictInlineBytes[entry.id],
+              current: targetActual.data,
+            };
             recordConflict(entry);
             checkAbort(signal);
             if (!staged)

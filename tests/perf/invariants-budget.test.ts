@@ -281,9 +281,7 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     const rawInDb = await state.getMeta<unknown>(stored1!.inlineBytesKey!);
     expect(rawInDb).toBeInstanceOf(Uint8Array);
     expect((rawInDb as Uint8Array).byteLength).toBe(1024);
-    expect(
-      await state.getMeta(RETAINED_UNRECOVERED_META_KEY)
-    ).toBeUndefined();
+    expect(await state.getMeta(RETAINED_UNRECOVERED_META_KEY)).toBeUndefined();
 
     // 20 新增 1 条记录到已有 50 条中：仅写 1 个元数据键与 2 个字节键，其余 50 条零重写
     idb.reset();
@@ -380,9 +378,9 @@ describe("Tier 0 性能与资源确定性不变量", () => {
       await migrated.getMeta(RETAINED_UNRECOVERED_META_KEY)
     ).toBeUndefined();
     expect(migrated.getRetainedUnrecovered()).toHaveLength(1);
-    expect(retainedConfirmationFor(migrated.getRetainedUnrecovered()[0])).toEqual(
-      legConfirm
-    );
+    expect(
+      retainedConfirmationFor(migrated.getRetainedUnrecovered()[0])
+    ).toEqual(legConfirm);
     expect(
       (
         await migrated.readRetainedBytes(
@@ -781,5 +779,38 @@ describe("Tier 0 性能与资源确定性不变量", () => {
       AdmissionCorruptError
     );
     fake.getRange = origGetRange;
+  });
+
+  test("M4: retainedUnrecoveredConflicts 支持直接传 raw Uint8Array，免 base64 往返且保留完整字节", async () => {
+    const prng = mulberry32(DEFAULT_BENCH_SEED + 9);
+    const dbId = `perf-m4-ret-bytes-${crypto.randomUUID()}`;
+    const state = await StateStore.open(dbId);
+    const rawInline = makeIncompressibleBytes(2048, prng);
+    const rawCopy = makeIncompressibleBytes(128, prng);
+    const rec: RetainedUnrecoveredRecord = {
+      path: "docs/raw-bytes.bin",
+      txId: "tx-raw-1",
+      recordedAtMs: 1700000001000,
+      rawEntries: ['{"path":"docs/raw-bytes.bin"}'],
+      inlineBytes: rawInline,
+      copyInlineBytes: rawCopy,
+      copyPath: "docs/raw-bytes-copy.bin",
+      unrecovered: false,
+    };
+    const confirmBefore = retainedConfirmationFor(rec);
+    await state.commit({
+      metaPut: { [RETAINED_UNRECOVERED_META_KEY]: [rec] },
+    });
+    const [stored] = state.getRetainedUnrecovered();
+    expect(stored.inlineBytes).toBeUndefined();
+    expect(stored.copyInlineBytes).toBeUndefined();
+    expect(stored.inlineBytesBase64).toBeUndefined();
+    expect(stored.copyInlineBase64).toBeUndefined();
+    expect(stored.inlineByteLength).toBe(2048);
+    expect(stored.copyByteLength).toBe(128);
+    expect(retainedConfirmationFor(stored)).toEqual(confirmBefore);
+    expect(await state.readRetainedBytes(stored, "inline")).toEqual(rawInline);
+    expect(await state.readRetainedBytes(stored, "copy")).toEqual(rawCopy);
+    state.close();
   });
 });

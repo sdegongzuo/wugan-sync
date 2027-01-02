@@ -376,8 +376,14 @@ export function readVersion(
     engine.session.keys,
     engine.session.vaultId,
     blob,
-    (hash) =>
-      required(engine.remote, blobKey(hash, engine.session.epochId), signal),
+    (hash, chunk) =>
+      required(
+        engine.remote,
+        blobKey(hash, engine.session.epochId),
+        signal,
+        undefined,
+        chunk
+      ),
     engine.chunkWidth,
     engine.session.epochId
   );

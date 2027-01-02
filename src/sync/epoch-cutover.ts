@@ -1379,11 +1379,13 @@ export async function buildEpochCutoverRoot(args: {
           sourceSession.keys,
           draft.vaultId,
           row.blob,
-          (hash) =>
+          (hash, chunk) =>
             required(
               remote,
               blobKey(hash, draft.fromEpochId ?? undefined),
-              signal
+              signal,
+              undefined,
+              chunk
             ),
           4,
           draft.fromEpochId ?? undefined

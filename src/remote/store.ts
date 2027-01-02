@@ -85,7 +85,7 @@ export interface RemoteStore {
   head(key: string, signal?: AbortSignal): Promise<RemoteObject | null>;
   get(
     key: string,
-    options?: Options & { etag?: string }
+    options?: Options & { etag?: string; chunk?: boolean }
   ): Promise<Download | null>;
   put(
     key: string,

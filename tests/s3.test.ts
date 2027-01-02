@@ -416,3 +416,32 @@ test("OSS/S3 get requests accept-encoding identity to prevent gzip-stripped ETag
   expect(seen[0]).toEqual({ acceptEncoding: "identity", ifMatch: null });
   expect(seen[1]).toEqual({ acceptEncoding: "identity", ifMatch: '"abc"' });
 });
+
+test("chunked get and put share the same concurrency lane cap", async () => {
+  for (const [mobile, cap] of [
+    [false, 4],
+    [true, 2],
+  ] as const) {
+    let active = 0;
+    let peak = 0;
+    const remote = new S3Store({ ...config, mobile }, async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 15));
+      active--;
+      return response(200, "x");
+    });
+    const body = new Uint8Array([1]).buffer;
+    await Promise.all([
+      ...Array.from({ length: 4 }, (_, i) =>
+        remote.get(`wugan/blobs/g${i}`, { chunk: true })
+      ),
+      ...Array.from({ length: 4 }, (_, i) =>
+        remote.put(`wugan/blobs/p${i}`, body, "application/octet-stream", {
+          chunk: true,
+        })
+      ),
+    ]);
+    expect(peak).toBe(cap);
+  }
+});

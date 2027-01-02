@@ -5,7 +5,7 @@ import { type Bytes, decode, random, sha256, utf8 } from "./bytes";
 import { aadVaultId, nonce, open, seal } from "./envelope";
 import { base64, from64, type Keys } from "./keys";
 
-export type StoredObject = { blobId: string; bytes: Bytes };
+export type StoredObject = { blobId: string; bytes: Bytes; index?: number };
 export type FileDraft = { fileSeedBase64: string; plainSha256: string };
 export type BlobProgress = {
   chunkDone: number;
@@ -33,7 +33,8 @@ export async function packFile(
   width: 2 | 4 = 4,
   epochId?: string,
   verifiedPlainSha256?: string,
-  onProgress?: (progress: BlobProgress) => void
+  onProgress?: (progress: BlobProgress) => void,
+  skipChunks?: ReadonlyMap<number, string>
 ): Promise<BlobRef> {
   const aid = epochId ? aadVaultId(id, epochId) : id;
   const data = source;
@@ -43,9 +44,9 @@ export async function packFile(
   const plainSha256 = verifiedPlainSha256 ?? (await sha256(data));
   if (base64(seed) !== fileSeedBase64 || plainSha256 !== expected)
     throw new Error("Stale file draft");
-  async function store(bytes: Bytes) {
+  async function store(bytes: Bytes, index: number) {
     const blobId = await sha256(bytes);
-    await emit({ blobId, bytes });
+    await emit({ blobId, bytes, index });
     return blobId;
   }
   if (plainSize <= CHUNK_SIZE) {
@@ -56,7 +57,7 @@ export async function packFile(
       data,
       await nonce(seed, aid, "single")
     );
-    const blobId = await store(bytes);
+    const blobId = await store(bytes, 0);
     onProgress?.({
       chunkDone: 1,
       chunkTotal: 1,
@@ -78,15 +79,30 @@ export async function packFile(
   let completedChunks = 0;
   let completedBytes = 0;
   for (let start = 0; start < total; start += width) {
-    const batch = await runBatch(
-      Array.from(
-        { length: Math.min(width, total - start) },
-        async (_, offset) => {
-          const index = start + offset;
-          const part = data.subarray(
-            index * CHUNK_SIZE,
-            (index + 1) * CHUNK_SIZE
-          );
+    const pending: Promise<{
+      index: number;
+      bytes: Bytes;
+      blobId: string;
+      plainSize: number;
+    }>[] = [];
+    for (let offset = 0; offset < Math.min(width, total - start); offset++) {
+      const index = start + offset;
+      const part = data.subarray(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE);
+      const reusedBlobId = skipChunks?.get(index);
+      if (reusedBlobId) {
+        // 1. 已上传分片沿用登记的 blobId，cipherSize 等于明文 + 18B 信封头 + 16B GCM tag。
+        chunks.push({
+          index,
+          blobId: reusedBlobId,
+          plainSize: part.length,
+          cipherSize: part.length + 34,
+        });
+        completedChunks++;
+        completedBytes += part.length;
+        continue;
+      }
+      pending.push(
+        (async () => {
           const bytes = await seal(
             keys.contentKey,
             aid,
@@ -100,12 +116,14 @@ export async function packFile(
             blobId: await sha256(bytes),
             plainSize: part.length,
           };
-        }
-      )
-    );
+        })()
+      );
+    }
+    if (!pending.length) continue;
+    const batch = await runBatch(pending);
     await runBatch(
-      batch.map(async ({ blobId, bytes, plainSize: partSize }) => {
-        await emit({ blobId, bytes });
+      batch.map(async ({ index, blobId, bytes, plainSize: partSize }) => {
+        await emit({ blobId, bytes, index });
         completedChunks++;
         completedBytes += partSize;
         onProgress?.({
@@ -116,9 +134,15 @@ export async function packFile(
         });
       })
     );
-    for (const { index, blobId, plainSize, bytes } of batch)
-      chunks.push({ index, blobId, plainSize, cipherSize: bytes.length });
+    for (const { index, blobId, plainSize: partSize, bytes } of batch)
+      chunks.push({
+        index,
+        blobId,
+        plainSize: partSize,
+        cipherSize: bytes.length,
+      });
   }
+  chunks.sort((a, b) => a.index - b.index);
   const manifest: ChunkManifest = {
     formatVersion: 1,
     plainSha256,
@@ -134,7 +158,7 @@ export async function packFile(
   );
   return {
     kind: "chunked",
-    manifestBlobId: await store(bytes),
+    manifestBlobId: await store(bytes, total),
     plainSize,
     plainSha256,
     ...(epochId ? { epochId } : {}),
@@ -147,7 +171,7 @@ export async function unpackFile(
   keys: Keys,
   id: string,
   input: BlobRef,
-  read: (hash: string) => Promise<Bytes>,
+  read: (hash: string, chunk?: boolean) => Promise<Bytes>,
   width: 2 | 4 = 4,
   epochId?: string,
   onProgress?: (progress: BlobProgress) => void
@@ -157,8 +181,8 @@ export async function unpackFile(
     throw new Error("Blob epoch mismatch");
   const nsEpoch = epochId ?? ref.epochId;
   const aid = nsEpoch ? aadVaultId(id, nsEpoch) : id;
-  async function checked(hash: string, size?: number) {
-    const bytes = await read(hash);
+  async function checked(hash: string, size?: number, chunk = false) {
+    const bytes = await read(hash, chunk);
     if (
       (size !== undefined && bytes.length !== size) ||
       (await sha256(bytes)) !== hash
@@ -202,14 +226,22 @@ export async function unpackFile(
       bytesDone: 0,
       bytesTotal: ref.plainSize,
     });
-    for (let start = 0; start < manifest.chunks.length; start += width) {
-      await runBatch(
-        manifest.chunks.slice(start, start + width).map(async (c) => {
+    // 2. 滑动窗口并发下载分片，避免单个慢分片阻塞整批。
+    let next = 0;
+    let failed = false;
+    let firstError: unknown;
+    const workerCount = Math.min(width, manifest.chunks.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!failed) {
+        const i = next++;
+        if (i >= manifest.chunks.length) break;
+        const c = manifest.chunks[i];
+        try {
           const part = await open(
             keys.contentKey,
             aid,
             { type: 2, manifestNonce, index: c.index, total: ref.chunkCount },
-            await checked(c.blobId, c.cipherSize)
+            await checked(c.blobId, c.cipherSize, true)
           );
           data.set(part, c.index * CHUNK_SIZE);
           completedChunks++;
@@ -220,9 +252,17 @@ export async function unpackFile(
             bytesDone: completedBytes,
             bytesTotal: ref.plainSize,
           });
-        })
-      );
-    }
+        } catch (err) {
+          if (!failed) {
+            failed = true;
+            firstError = err;
+          }
+          return;
+        }
+      }
+    });
+    await Promise.allSettled(workers);
+    if (failed) throw firstError;
   }
   if (data.length !== ref.plainSize || (await sha256(data)) !== ref.plainSha256)
     throw new Error("Plaintext mismatch");
