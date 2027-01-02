@@ -21,10 +21,12 @@ import {
 } from "../src/sync/admission-io";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import {
+  decideAliasJoinTerminal,
   EpochJoinCorruptBoxError,
   EpochJoinInProgressError,
   joinEpoch,
   readEpochJoinTx,
+  reduceInterruptedAliasPlan,
   resumeEpochJoin,
 } from "../src/sync/engine-join";
 import {
@@ -1865,6 +1867,556 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
         expect(await stC3.readRetainedBytes(rec!, "inline"), sc).toEqual(
           utf8("断电再改-L3")
         );
+      }
+
+      const { Cycle } = await import("../src/sync/cycle");
+      const postCycle = await new Cycle(engC3, diskC).run(
+        new AbortController().signal
+      );
+      expect(postCycle.pushed, sc).toBe(0);
+      expect(decode(diskC.files.get("Shared.md")!.data), sc).toBe("胜方-A");
+
+      v.st.close();
+      stB1.close();
+      stC3.close();
+    }
+  }, 30_000);
+
+  it("R6 P0-1a: reduceInterruptedAliasPlan × decideAliasJoinTerminal 全笛卡尔矩阵闭合（before/target/edited/unknown × 目标存在/删除）", () => {
+    const cases: Array<{
+      beforeSha256: string | null;
+      targetSha256: string | null;
+    }> = [
+      { beforeSha256: "B", targetSha256: null },
+      { beforeSha256: "B", targetSha256: "T" },
+      { beforeSha256: null, targetSha256: "T" },
+    ];
+    const actuals: Array<string | null> = [null, "B", "T", "C"];
+    const remotes: Array<{ present: boolean; sha: string | null }> = [
+      { present: false, sha: null },
+      { present: true, sha: "T" },
+      { present: true, sha: "D" },
+    ];
+
+    let checked = 0;
+    for (const { beforeSha256, targetSha256 } of cases) {
+      for (const applied of [false, true]) {
+        for (const actualSha256 of actuals) {
+          for (const physicalIgnored of [false, true]) {
+            const state = reduceInterruptedAliasPlan({
+              logicalPath: "shared.md",
+              physicalPath: "shared.case-conflict-1.md",
+              beforeSha256,
+              targetSha256,
+              applied,
+              actualSha256: physicalIgnored ? null : actualSha256,
+              physicalIgnored,
+            });
+
+            // Stage 1 不变量校验
+            if (physicalIgnored) {
+              expect(state.kind).toBe("owned");
+            } else if (actualSha256 === targetSha256) {
+              if (targetSha256 === null) {
+                expect(state).toEqual({
+                  kind: "retired",
+                  logicalPath: "shared.md",
+                  localPath: "shared.case-conflict-1.md",
+                  origin: "target",
+                });
+              } else {
+                expect(state).toEqual({
+                  kind: "owned",
+                  logicalPath: "shared.md",
+                  localPath: "shared.case-conflict-1.md",
+                  materializedSha256: targetSha256,
+                  origin: "target",
+                });
+              }
+            } else if (!applied && actualSha256 === beforeSha256) {
+              expect(state).toEqual({
+                kind: "owned",
+                logicalPath: "shared.md",
+                localPath: "shared.case-conflict-1.md",
+                materializedSha256: beforeSha256,
+                origin: "before",
+              });
+            } else {
+              expect(state.kind).toBe("held");
+              if (state.kind === "held") {
+                expect(state.origin).toBe(applied ? "edited" : "unknown");
+                expect(state.missingOnDisk).toBe(actualSha256 === null);
+              }
+            }
+
+            // Stage 2 笛卡尔校验：每种状态 × 远端存在/删除 × 物理路径是否被占用/已 held
+            for (const remote of remotes) {
+              for (const remoteHasLocalPath of [false, true]) {
+                for (const physicalAlreadyHeld of [false, true]) {
+                  const decision = decideAliasJoinTerminal({
+                    state,
+                    remotePresent: remote.present,
+                    remoteSha256: remote.sha,
+                    remoteHasLocalPath,
+                    copyIgnored: physicalIgnored,
+                    copyActualSha256: physicalIgnored ? null : actualSha256,
+                    physicalAlreadyHeld,
+                  });
+                  checked++;
+
+                  if (state.kind === "retired") {
+                    if (!remote.present) {
+                      expect(decision).toEqual({
+                        kind: "retired-consumed",
+                        releaseLocalPathToRemote: remoteHasLocalPath,
+                      });
+                    } else {
+                      expect(decision).toEqual({
+                        kind: "re-owned-materialize",
+                        materializedSha256: null,
+                      });
+                    }
+                    continue;
+                  }
+
+                  if (physicalAlreadyHeld) {
+                    expect(decision.kind).not.toBe("owned-clean-align");
+                    expect(decision.kind).toBe(
+                      remote.present ? "owned-skip" : "retired-consumed"
+                    );
+                    continue;
+                  }
+
+                  if (state.kind === "held") {
+                    if (state.missingOnDisk) {
+                      if (!remote.present) {
+                        expect(decision.kind).toBe("retired-consumed");
+                      } else {
+                        expect(decision).toEqual({
+                          kind: "held",
+                          reason: "missing-copy",
+                          keepNextAlias: true,
+                          nextMaterializedSha256: state.materializedSha256,
+                        });
+                      }
+                    } else if (
+                      remote.present &&
+                      remote.sha !== null &&
+                      actualSha256 === remote.sha
+                    ) {
+                      expect(decision).toEqual({
+                        kind: "owned-skip",
+                        nextMaterializedSha256: remote.sha,
+                      });
+                    } else {
+                      expect(decision).toEqual({
+                        kind: "held",
+                        reason: "edited-copy",
+                        keepNextAlias: remote.present,
+                        nextMaterializedSha256: state.materializedSha256,
+                      });
+                    }
+                    continue;
+                  }
+
+                  // state.kind === "owned"
+                  if (!remote.present) {
+                    expect(decision.kind).not.toBe("re-owned-materialize");
+                    if (
+                      !physicalIgnored &&
+                      actualSha256 !== null &&
+                      state.materializedSha256 !== null &&
+                      actualSha256 === state.materializedSha256 &&
+                      !remoteHasLocalPath
+                    ) {
+                      expect(decision).toEqual({
+                        kind: "owned-clean-align",
+                        expectedLocalSha256: actualSha256,
+                        planDiskSha256: null,
+                        keepNextAlias: false,
+                        nextMaterializedSha256: null,
+                      });
+                    }
+                  } else if (physicalIgnored) {
+                    expect(decision.kind).toBe("owned-skip");
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(3 * 2 * 4 * 2 * 3 * 2 * 2);
+  });
+
+  it("R6 P0-1b: E1→E2 已确认落盘(disk-applied)后断电再切 E3：退役干净/退役后 E3 重创(空闲与占用 Q)/保留后用户删副本全闭环", async () => {
+    function winMemDisk() {
+      const files = new Map<string, { data: Bytes; mtimeMs: number }>();
+      const find = (p: string) =>
+        [...files.keys()].find((k) => k.toLowerCase() === p.toLowerCase());
+      return {
+        files,
+        list: () =>
+          [...files.entries()].map(([path, v]) => ({
+            path,
+            size: v.data.length,
+            mtimeMs: v.mtimeMs,
+          })),
+        async read(p: string) {
+          const k = find(p);
+          return k === undefined ? null : (files.get(k) ?? null);
+        },
+        async size(p: string) {
+          const k = find(p);
+          return k === undefined ? null : (files.get(k)?.data.length ?? null);
+        },
+        async apply(op: Op, content?: Bytes, expected?: string | null) {
+          if (op.kind === "put") {
+            const k = find(op.path);
+            const cur = k === undefined ? null : (files.get(k) ?? null);
+            const curSha = cur ? await sha256(cur.data) : null;
+            if (expected !== undefined && curSha !== expected)
+              throw new Error("Local file changed");
+            if (k !== undefined && k !== op.path) files.delete(k);
+            files.set(op.path, {
+              data: content ?? new Uint8Array(),
+              mtimeMs: op.mtimeMs,
+            });
+          } else if (op.kind === "delete") {
+            const k = find(op.path);
+            const cur = k === undefined ? null : (files.get(k) ?? null);
+            const curSha = cur ? await sha256(cur.data) : null;
+            if (expected !== undefined && curSha !== expected)
+              throw new Error("Local file changed");
+            if (k !== undefined) files.delete(k);
+          } else {
+            const fromKey = find(op.from);
+            const cur =
+              fromKey === undefined ? null : (files.get(fromKey) ?? null);
+            const curSha = cur ? await sha256(cur.data) : null;
+            if (expected !== undefined && curSha !== expected)
+              throw new Error("Local file changed");
+            if (fromKey === undefined || !cur)
+              throw new Error("missing rename source");
+            files.delete(fromKey);
+            const toKey = find(op.to);
+            if (toKey !== undefined) files.delete(toKey);
+            files.set(op.to, cur);
+          }
+        },
+      };
+    }
+
+    async function rotateToE3(args: {
+      remote: FakeRemoteStore;
+      e2CardJson: string;
+      pw2: string;
+      pw3: string;
+      ignoreShared?: boolean;
+      extraWritesBeforeCutover?: Array<{ path: string; text: string }>;
+    }) {
+      const stRot = await StateStore.open(`r6-rot-${crypto.randomUUID()}`);
+      const u2 = await unlockVaultV2({
+        remote: args.remote,
+        state: stRot,
+        password: args.pw2,
+        recoveryCard: args.e2CardJson,
+      });
+      const diskRot = memDisk();
+      if (args.ignoreShared) diskRot.ignored = (p) => p === "shared.md";
+      const engRot = await SyncEngine.open(
+        args.remote,
+        stRot,
+        u2.session,
+        diskRot as unknown as Disk,
+        false
+      );
+      await initFreshEpochDevice({
+        engine: engRot,
+        verifyLocalDiskEmpty: async () => diskRot.files.size === 0,
+      });
+      await engRot.pull();
+      if (args.extraWritesBeforeCutover?.length) {
+        const stWriter = await StateStore.open(`r6-wr-${crypto.randomUUID()}`);
+        const uW = await unlockVaultV2({
+          remote: args.remote,
+          state: stWriter,
+          password: args.pw2,
+          recoveryCard: args.e2CardJson,
+        });
+        const diskW = memDisk();
+        const engW = await SyncEngine.open(
+          args.remote,
+          stWriter,
+          uW.session,
+          diskW as unknown as Disk,
+          false
+        );
+        await initFreshEpochDevice({
+          engine: engW,
+          verifyLocalDiskEmpty: async () => diskW.files.size === 0,
+        });
+        await engW.pull();
+        for (const w of args.extraWritesBeforeCutover) {
+          diskW.files.set(w.path, { data: utf8(w.text), mtimeMs: 4200 });
+          await engW.push(w.path, utf8(w.text), 4200);
+        }
+        stWriter.close();
+        await engRot.pull();
+      }
+      const prep3 = await prepareEpochCutover({
+        remote: args.remote,
+        state: stRot,
+        session: u2.session,
+        newPassword: args.pw3,
+        stage1SecretsConfirmed: true,
+      });
+      await freezeEpochCutover({
+        remote: args.remote,
+        state: stRot,
+        sourceSession: u2.session,
+        password: args.pw3,
+        secretKeyEncoded: prep3.secretKeyEncoded,
+      });
+      const rb3 = await buildEpochCutoverRoot({
+        remote: args.remote,
+        state: stRot,
+        sourceSession: u2.session,
+        password: args.pw3,
+        secretKeyEncoded: prep3.secretKeyEncoded,
+      });
+      await confirmEpochCutoverFinalCard({
+        state: stRot,
+        password: args.pw3,
+        secretKeyEncoded: prep3.secretKeyEncoded,
+        confirmedByUser: true,
+      });
+      await enterEpochCutoverCommitting({
+        remote: args.remote,
+        state: stRot,
+        sourceSession: u2.session,
+        password: args.pw3,
+        secretKeyEncoded: prep3.secretKeyEncoded,
+        confirmFinalCardBackedUp: true,
+      });
+      await sendEpochCutoverActivation({
+        remote: args.remote,
+        state: stRot,
+        sourceSession: u2.session,
+        password: args.pw3,
+        secretKeyEncoded: prep3.secretKeyEncoded,
+      });
+      stRot.close();
+      return { skE3: prep3.secretKeyEncoded, cardE3: rb3.finalCardJson };
+    }
+
+    type R6Scenario =
+      | "retire-after-disk-clean"
+      | "retire-after-disk-clean-e3-recreated"
+      | "retire-after-disk-clean-e3-recreated-q-occupied"
+      | "keep-after-disk-deleted-by-user";
+
+    const scenarios: R6Scenario[] = [
+      "retire-after-disk-clean",
+      "retire-after-disk-clean-e3-recreated",
+      "retire-after-disk-clean-e3-recreated-q-occupied",
+      "keep-after-disk-deleted-by-user",
+    ];
+
+    for (const sc of scenarios) {
+      const isKeep = sc === "keep-after-disk-deleted-by-user";
+      const v = await createE1Vault("pw-r6-e1");
+      const stB1 = await StateStore.open(`r6-b1-${crypto.randomUUID()}`);
+      const diskB1 = memDisk();
+      const engB1 = await SyncEngine.open(
+        v.remote,
+        stB1,
+        v.session,
+        diskB1 as unknown as Disk,
+        false
+      );
+      const cDbId = `r6-c-${crypto.randomUUID()}`;
+      const stC = await StateStore.open(cDbId);
+      const diskC = winMemDisk();
+      const engC = await SyncEngine.open(
+        v.remote,
+        stC,
+        v.session,
+        diskC as unknown as Disk,
+        false
+      );
+
+      let now = 2000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        now = 2000;
+        await pushLocal(v, "Shared.md", "胜方-A", 2000);
+        now = 3000;
+        diskB1.files.set("shared.md", { data: utf8("落败-B1"), mtimeMs: 3000 });
+        await engB1.push("shared.md", utf8("落败-B1"), 3000);
+      } finally {
+        clock.mockRestore();
+      }
+
+      await engC.pull();
+      const copyPath = (await stC.getCaseAliases())["shared.md"]!.localPath;
+
+      if (!isKeep) {
+        diskB1.files.delete("shared.md");
+        await engB1.change({ kind: "delete", path: "shared.md" });
+      } else {
+        diskB1.files.set("shared.md", { data: utf8("落败-B2"), mtimeMs: 3500 });
+        await engB1.push("shared.md", utf8("落败-B2"), 3500);
+        v.disk.ignored = (p) => p === "shared.md";
+      }
+      await v.engine.pull();
+      const { skE: skE2, finalCardJson: cardE2 } = await activateE2(
+        v,
+        "pw-r6-e2"
+      );
+
+      const uC2 = await unlockVaultV2({
+        remote: v.remote,
+        state: stC,
+        password: "pw-r6-e2",
+        recoveryCard: cardE2,
+      });
+      const origWriteBox = stC.writeEpochJoinBoxMarker.bind(stC);
+      let crashed = false;
+      stC.writeEpochJoinBoxMarker = async (a) => {
+        await origWriteBox(a);
+        const idx = a.planIndex as
+          | { paths?: Record<string, { stage?: string }> }
+          | undefined;
+        if (!crashed && idx?.paths?.["shared.md"]?.stage === "disk-applied") {
+          crashed = true;
+          throw new Error("power-cut-after-disk-applied");
+        }
+      };
+      const engC2 = await SyncEngine.open(
+        v.remote,
+        stC,
+        uC2.session,
+        diskC as unknown as Disk,
+        false
+      );
+      await expect(
+        joinEpoch({
+          engine: engC2,
+          password: "pw-r6-e2",
+          secretKeyEncoded: skE2,
+          priorSession: v.session,
+        })
+      ).rejects.toThrow("power-cut-after-disk-applied");
+      stC.writeEpochJoinBoxMarker = origWriteBox;
+      stC.close();
+
+      if (!isKeep) {
+        // E2 已确认删除 Q，且用户无任何新建/编辑动作
+        expect(diskC.files.has(copyPath), sc).toBe(false);
+      } else {
+        // E2 已确认写盘 B2，断电间隙用户手动删除副本 Q
+        expect(decode(diskC.files.get(copyPath)!.data), sc).toBe("落败-B2");
+        diskC.files.delete(copyPath);
+      }
+
+      const extraWritesBeforeCutover =
+        sc === "retire-after-disk-clean-e3-recreated"
+          ? [{ path: "shared.md", text: "重创-D" }]
+          : sc === "retire-after-disk-clean-e3-recreated-q-occupied"
+            ? [
+                { path: "shared.md", text: "重创-D" },
+                { path: copyPath, text: "占用-X" },
+              ]
+            : [];
+
+      const { skE3, cardE3 } = await rotateToE3({
+        remote: v.remote,
+        e2CardJson: cardE2,
+        pw2: "pw-r6-e2",
+        pw3: "pw-r6-e3",
+        ignoreShared:
+          isKeep || sc.startsWith("retire-after-disk-clean-e3-recreated"),
+        extraWritesBeforeCutover,
+      });
+
+      const stC3 = await StateStore.open(cDbId);
+      const uC3 = await unlockVaultV2({
+        remote: v.remote,
+        state: stC3,
+        password: "pw-r6-e3",
+        recoveryCard: cardE3,
+      });
+      const engC3 = await SyncEngine.open(
+        v.remote,
+        stC3,
+        uC3.session,
+        diskC as unknown as Disk,
+        false
+      );
+      const res3 = await joinEpoch({
+        engine: engC3,
+        password: "pw-r6-e3",
+        secretKeyEncoded: skE3,
+        priorSession: uC2.session,
+      });
+      expect(res3.status, sc).toBe("completed");
+
+      const adm3 = await readAdmission(
+        { remote: v.remote, state: stC3, session: uC3.session },
+        { full: true }
+      );
+      expect(adm3.state.admittedSeq[engC3.deviceId] ?? 0, sc).toBe(0);
+      expect(decode(diskC.files.get("Shared.md")!.data), sc).toBe("胜方-A");
+      expect(stC3.files.get("Shared.md")?.blob.plainSha256, sc).toBe(
+        await sha256(utf8("胜方-A"))
+      );
+
+      if (sc === "retire-after-disk-clean") {
+        // R6 P0-1 精确反例：已退役逻辑路径绝不得回流普通三方循环误读胜方并 replay-put 复活
+        expect(stC3.files.has("shared.md"), sc).toBe(false);
+        expect((await stC3.getCaseAliases())["shared.md"], sc).toBeUndefined();
+        expect(diskC.files.has(copyPath), sc).toBe(false);
+      } else if (sc === "retire-after-disk-clean-e3-recreated") {
+        expect(stC3.files.has("shared.md"), sc).toBe(true);
+        expect(await stC3.getCaseAliases(), sc).toEqual({
+          "shared.md": {
+            localPath: copyPath,
+            materializedSha256: await sha256(utf8("重创-D")),
+          },
+        });
+        expect(decode(diskC.files.get(copyPath)!.data), sc).toBe("重创-D");
+      } else if (sc === "retire-after-disk-clean-e3-recreated-q-occupied") {
+        expect(stC3.files.has("shared.md"), sc).toBe(true);
+        expect(stC3.files.has(copyPath), sc).toBe(true);
+        expect(decode(diskC.files.get(copyPath)!.data), sc).toBe("占用-X");
+        const reowned = (await stC3.getCaseAliases())["shared.md"];
+        expect(reowned, sc).toBeDefined();
+        expect(reowned!.localPath, sc).not.toBe(copyPath);
+        expect(reowned!.localPath.toLowerCase(), sc).not.toBe("shared.md");
+        expect(reowned!.materializedSha256, sc).toBe(
+          await sha256(utf8("重创-D"))
+        );
+        expect(decode(diskC.files.get(reowned!.localPath)!.data), sc).toBe(
+          "重创-D"
+        );
+      } else {
+        // keep-after-disk-deleted-by-user：不静默复活用户已删副本，持久 held(deleted: true)
+        expect(diskC.files.has(copyPath), sc).toBe(false);
+        expect(stC3.files.has("shared.md"), sc).toBe(true);
+        expect((await stC3.getCaseAliases())["shared.md"]?.localPath, sc).toBe(
+          copyPath
+        );
+        const rec = stC3
+          .getRetainedUnrecovered()
+          .find(
+            (r) =>
+              r.path === copyPath &&
+              r.sourceKind === "case-alias-join-missing-copy"
+          );
+        expect(rec, sc).toBeDefined();
+        expect(rec!.deleted, sc).toBe(true);
       }
 
       const { Cycle } = await import("../src/sync/cycle");
