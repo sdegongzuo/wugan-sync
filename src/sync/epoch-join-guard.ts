@@ -2,7 +2,11 @@ import { normalizeSyncPath } from "../core/path";
 import type { BlobRef } from "../core/schema";
 import type { Seen } from "../core/vector";
 import type { Bytes } from "../crypto/bytes";
-import type { EpochReadyForSync, StateStore } from "../local/state-store";
+import type {
+  CaseAliases,
+  EpochReadyForSync,
+  StateStore,
+} from "../local/state-store";
 import type { RemoteStore } from "../remote/store";
 
 export const EPOCH_JOIN_BOX_META_KEY = "epochJoinTxBox";
@@ -474,6 +478,51 @@ export function assertDurableHeldPaths(args: {
       throw new Error(
         `${args.context ?? "终态不变量校验"}，held 路径缺少生效的持久保全或 local-held 冲突记录: ${norm}`
       );
+  }
+}
+
+// 27-4 全局物理路径唯一所有权不变量：任意已激活或挂起的大小写别名所占物理路径（按 fold 规范化），
+// 严禁与任何其他认证逻辑路径的物化路径或其他别名的物理路径重叠。
+export function physicalPathForLogical(
+  logicalPath: string,
+  caseAliases: CaseAliases
+): string {
+  return caseAliases[logicalPath]?.localPath ?? logicalPath;
+}
+
+export function assertUniqueAliasPhysicalOwnership(
+  logicalPaths: Iterable<string>,
+  caseAliases: CaseAliases,
+  context = "物理路径所有权唯一性校验"
+): void {
+  const aliasEntries = Object.entries(caseAliases);
+  if (!aliasEntries.length) return;
+  const aliasByFold = new Map<
+    string,
+    { logicalPath: string; localPath: string }
+  >();
+  for (const [lp, entry] of aliasEntries) {
+    const normLp = normalizeSyncPath(lp).path;
+    const normLocal = normalizeSyncPath(entry.localPath).path;
+    const localFold = normalizeSyncPath(normLocal).foldPath;
+    const prev = aliasByFold.get(localFold);
+    if (prev && prev.logicalPath !== normLp) {
+      throw new Error(
+        `${context}失败：物理路径 ${normLocal}（fold=${localFold}）被多个别名共同占用（${prev.logicalPath} 与 ${normLp}）`
+      );
+    }
+    aliasByFold.set(localFold, { logicalPath: normLp, localPath: normLocal });
+  }
+  for (const lp of logicalPaths) {
+    const normLp = normalizeSyncPath(lp).path;
+    const phys = physicalPathForLogical(normLp, caseAliases);
+    const physFold = normalizeSyncPath(phys).foldPath;
+    const aliasOwner = aliasByFold.get(physFold);
+    if (aliasOwner && aliasOwner.logicalPath !== normLp) {
+      throw new Error(
+        `${context}失败：物理路径 ${phys}（fold=${physFold}）同时归属独立逻辑路径 ${normLp} 与别名 ${aliasOwner.logicalPath} -> ${aliasOwner.localPath}`
+      );
+    }
   }
 }
 

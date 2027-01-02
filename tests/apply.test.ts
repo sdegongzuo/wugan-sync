@@ -1580,6 +1580,99 @@ test("R3 P0-1 Counterexample A: ignoring conflict copy path before flushPending 
   c.state.close();
 });
 
+test("R7 P0-1: independent remote file landing on an active alias physical path never shares it; deleting either side leaves the other intact", async () => {
+  for (const sameDigest of [true, false]) {
+    for (const delSide of ["logical", "independent"] as const) {
+      const label = `${sameDigest ? "same" : "diff"}-del-${delSide}`;
+      const remote = new FakeRemoteStore();
+      const keys = await createEnvelopeKeysOnly();
+      const session = { keys, vaultId: crypto.randomUUID() };
+      const a = await winDevice(remote, session);
+      const b = await winDevice(remote, session);
+      const c = await winDevice(remote, session);
+      const d = await device(remote, session);
+
+      let now = 2000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        a.files.set("Shared.md", "内容-A");
+        await a.engine.push("Shared.md", utf8("内容-A"), 2000);
+        now = 3000;
+        b.files.set("shared.md", "内容-B");
+        await b.engine.push("shared.md", utf8("内容-B"), 3000);
+      } finally {
+        clock.mockRestore();
+      }
+
+      await c.engine.pull();
+      const copyPath = (await c.state.getCaseAliases())["shared.md"]!.localPath;
+      c.disk.ignored = (p) => p === copyPath;
+      await new Cycle(c.engine, c.disk).run(new AbortController().signal);
+      expect((await c.state.getCaseAliases())["shared.md"]?.localPath).toBe(
+        copyPath
+      );
+      c.disk.ignored = undefined;
+
+      // 另一设备合法新增与别名物理路径 Q 同名的独立文件（同/异摘要）
+      const independentText = sameDigest ? "内容-B" : "独立-X";
+      await d.engine.pull();
+      d.files.set(copyPath, independentText);
+      await d.engine.push(copyPath, utf8(independentText), 4000);
+
+      const s1 = await new Cycle(c.engine, c.disk).run(
+        new AbortController().signal
+      );
+      expect(s1.pushed, label).toBe(0);
+      const aliases = await c.state.getCaseAliases();
+      expect(aliases["shared.md"]?.localPath, label).toBe(copyPath);
+      const moved = aliases[copyPath];
+      expect(moved, label).toBeDefined();
+      expect(moved!.localPath.toLowerCase(), label).not.toBe(
+        copyPath.toLowerCase()
+      );
+      expect(c.files.get(copyPath), label).toBe("内容-B");
+      expect(c.files.get(moved!.localPath), label).toBe(independentText);
+      expect(c.state.files.has(copyPath), label).toBe(true);
+      expect(c.state.files.has("shared.md"), label).toBe(true);
+
+      if (delSide === "logical") {
+        b.files.delete("shared.md");
+        await b.engine.change({ kind: "delete", path: "shared.md" });
+      } else {
+        d.files.delete(copyPath);
+        await d.engine.change({ kind: "delete", path: copyPath });
+      }
+      const s2 = await new Cycle(c.engine, c.disk).run(
+        new AbortController().signal
+      );
+      expect(s2.pushed, label).toBe(0);
+      if (delSide === "logical") {
+        expect((await c.state.getCaseAliases())["shared.md"], label).toBe(
+          undefined
+        );
+        expect(c.state.files.has("shared.md"), label).toBe(false);
+        expect(c.state.files.has(copyPath), label).toBe(true);
+        expect(c.files.get(moved!.localPath), label).toBe(independentText);
+      } else {
+        expect((await c.state.getCaseAliases())[copyPath], label).toBe(
+          undefined
+        );
+        expect(c.state.files.has(copyPath), label).toBe(false);
+        expect(c.files.has(moved!.localPath), label).toBe(false);
+        expect(c.state.files.has("shared.md"), label).toBe(true);
+        expect(c.files.get(copyPath), label).toBe("内容-B");
+      }
+      expect(c.files.get("Shared.md"), label).toBe("内容-A");
+      expect(d.files.has(moved!.localPath), label).toBe(false);
+
+      a.state.close();
+      b.state.close();
+      c.state.close();
+      d.state.close();
+    }
+  }
+}, 30_000);
+
 test("R3 P0-1 Counterexample B: remote rename of case-aliased loser into ignored or oversized target never deletes winner even with identical content and protects edited copy", async () => {
   const remote = new FakeRemoteStore();
   const keys = await createEnvelopeKeysOnly();

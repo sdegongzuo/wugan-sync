@@ -58,6 +58,7 @@ import {
 } from "./epoch-cutover";
 import {
   assertDurableHeldPaths as assertDurableHeldPathsShared,
+  assertUniqueAliasPhysicalOwnership,
   EPOCH_FRESH_INIT_MARKER_META_KEY,
   EPOCH_JOIN_BOX_META_KEY,
   EPOCH_JOIN_MARKER_META_KEY,
@@ -1083,6 +1084,11 @@ export type AliasJoinTerminalDecision =
   | {
       kind: "re-owned-materialize";
       materializedSha256: null;
+      oldPhysicalDisposition:
+        | "none"
+        | "release-clean"
+        | "hold-edited"
+        | "hold-missing-on-new";
     }
   | {
       kind: "owned-skip";
@@ -1176,6 +1182,7 @@ export function decideAliasJoinTerminal(args: {
   remotePresent: boolean;
   remoteSha256: string | null;
   remoteHasLocalPath: boolean;
+  localPathOccupiedByOther?: boolean;
   copyIgnored: boolean;
   copyActualSha256: string | null;
   physicalAlreadyHeld: boolean;
@@ -1189,17 +1196,75 @@ export function decideAliasJoinTerminal(args: {
     copyActualSha256,
     physicalAlreadyHeld,
   } = args;
+  const occupiedByOther = args.localPathOccupiedByOther ?? remoteHasLocalPath;
 
   if (state.kind === "retired") {
     if (!remotePresent) {
       return {
         kind: "retired-consumed",
-        releaseLocalPathToRemote: remoteHasLocalPath,
+        releaseLocalPathToRemote: occupiedByOther,
       };
     }
     return {
       kind: "re-owned-materialize",
       materializedSha256: null,
+      oldPhysicalDisposition: "none",
+    };
+  }
+
+  // 16-11 全局物理路径唯一所有权：当原物理副本路径 Q（按 fold 规范化）已被另一独立认证逻辑路径或其他别名占用，
+  // 且本逻辑路径在新纪元仍存在时，严禁任何状态（owned/held/ignored/same-digest）复用 Q；
+  // 必须将本逻辑路径迁往全局唯一的新物理路径，同时无损处理原 Q 上的干净旧副本或用户编辑。
+  if (remotePresent && occupiedByOther) {
+    if (physicalAlreadyHeld) {
+      return {
+        kind: "re-owned-materialize",
+        materializedSha256: null,
+        oldPhysicalDisposition: "none",
+      };
+    }
+    if (state.kind === "held") {
+      if (state.missingOnDisk || copyActualSha256 === null) {
+        return {
+          kind: "re-owned-materialize",
+          materializedSha256: null,
+          oldPhysicalDisposition: "hold-missing-on-new",
+        };
+      }
+      return {
+        kind: "re-owned-materialize",
+        materializedSha256: null,
+        oldPhysicalDisposition: "hold-edited",
+      };
+    }
+    const expectedMatSha = state.materializedSha256;
+    const copyEdited =
+      !copyIgnored &&
+      copyActualSha256 !== null &&
+      (expectedMatSha === null || copyActualSha256 !== expectedMatSha);
+    const copyClean =
+      !copyIgnored &&
+      copyActualSha256 !== null &&
+      expectedMatSha !== null &&
+      copyActualSha256 === expectedMatSha;
+    if (copyEdited) {
+      return {
+        kind: "re-owned-materialize",
+        materializedSha256: null,
+        oldPhysicalDisposition: "hold-edited",
+      };
+    }
+    if (copyClean) {
+      return {
+        kind: "re-owned-materialize",
+        materializedSha256: null,
+        oldPhysicalDisposition: "release-clean",
+      };
+    }
+    return {
+      kind: "re-owned-materialize",
+      materializedSha256: null,
+      oldPhysicalDisposition: "none",
     };
   }
 
@@ -1221,7 +1286,7 @@ export function decideAliasJoinTerminal(args: {
       if (!remotePresent) {
         return {
           kind: "retired-consumed",
-          releaseLocalPathToRemote: remoteHasLocalPath,
+          releaseLocalPathToRemote: occupiedByOther,
         };
       }
       return {
@@ -1264,7 +1329,7 @@ export function decideAliasJoinTerminal(args: {
     if (copyIgnored || copyActualSha256 === null) {
       return {
         kind: "retired-consumed",
-        releaseLocalPathToRemote: remoteHasLocalPath,
+        releaseLocalPathToRemote: occupiedByOther,
       };
     }
     if (copyEdited) {
@@ -1275,7 +1340,7 @@ export function decideAliasJoinTerminal(args: {
         nextMaterializedSha256: null,
       };
     }
-    if (copyClean && remoteHasLocalPath) {
+    if (copyClean && occupiedByOther) {
       return {
         kind: "retired-consumed",
         releaseLocalPathToRemote: true,
@@ -1292,7 +1357,7 @@ export function decideAliasJoinTerminal(args: {
     }
     return {
       kind: "retired-consumed",
-      releaseLocalPathToRemote: remoteHasLocalPath,
+      releaseLocalPathToRemote: occupiedByOther,
     };
   }
 
@@ -3900,12 +3965,20 @@ async function runEpochJoin(
         pl.plannedBytesInlineBase64 = capE.localBytesBase64;
     };
     const attachmentState = await state.getAttachmentState();
-    // 16-6 跨纪元接管大小写别名所有权：严格按互斥终态裁决每个别名（继续拥有 / 已完成退役 / 退役后重建物化 / 持久 held），
-    // 严禁按逻辑路径 p 读/删磁盘误伤同 fold 胜方；别名仅在转为已认证新纪元映射、持久 held 或确认退役后才在同一事务更新。
+    // 16-6 跨纪元接管大小写别名所有权：先按 fold 建立全局物理路径占用表，严格按互斥终态裁决每个别名，
+    // 保证任意物理路径（按 fold）至多归属一个逻辑版本，严禁按逻辑路径 p 读/删磁盘误伤同 fold 胜方。
+    const remoteFoldOwners = new Map<string, string[]>();
+    for (const rp of Object.keys(rRows)) {
+      const f = normalizeSyncPath(rp).foldPath;
+      const list = remoteFoldOwners.get(f) ?? [];
+      list.push(rp);
+      remoteFoldOwners.set(f, list);
+    }
     const nextCaseAliases: CaseAliases = {};
     const aliasLocalToLogical = new Map<string, string>();
     const consumedAliasLogicalPaths = new Set<string>();
     const usedAliasLocalPaths = new Set<string>();
+    const usedAliasLocalFolds = new Set<string>();
     for (const [logicalPath, aliasState] of aliasStates) {
       checkAbort(signal);
       consumedAliasLogicalPaths.add(logicalPath);
@@ -3927,26 +4000,32 @@ async function runEpochJoin(
       const physicalAlreadyHeld =
         deps.heldPathSet.has(aliasState.localPath) ||
         tx.heldConflictPaths.includes(aliasState.localPath);
+      const qFold = normalizeSyncPath(aliasState.localPath).foldPath;
+      const independentRemoteOwnersAtQ = (
+        remoteFoldOwners.get(qFold) ?? []
+      ).filter((rp) => rp !== logicalPath && !aliasStates.has(rp));
+      const localPathOccupiedByOther =
+        independentRemoteOwnersAtQ.length > 0 || usedAliasLocalFolds.has(qFold);
 
-      const holdEditedCopy = () => {
+      const holdEditedCopy = (targetPath = aliasState.localPath) => {
         if (!copyActual || !copySha) return;
         const alreadyHeld = (tx.retainedExtra ?? []).some(
           (r) =>
-            r.path === aliasState.localPath &&
+            r.path === targetPath &&
             r.sourceKind === "case-alias-join-edited-copy"
         );
         if (!alreadyHeld) {
           tx.retainedExtra = [
             ...(tx.retainedExtra ?? []),
             {
-              path: aliasState.localPath,
+              path: targetPath,
               txId: tx.txId,
               recordedAtMs: Date.now(),
               sourceKind: "case-alias-join-edited-copy",
               rawEntries: [
                 JSON.stringify({
                   logicalPath,
-                  physicalPath: aliasState.localPath,
+                  physicalPath: targetPath,
                   expectedMatSha,
                   actualSha: copySha,
                   remotePresent: !!baseR,
@@ -3958,29 +4037,29 @@ async function runEpochJoin(
             },
           ];
         }
-        deps.heldPathSet.add(aliasState.localPath);
-        if (!tx.heldConflictPaths.includes(aliasState.localPath))
-          tx.heldConflictPaths.push(aliasState.localPath);
+        deps.heldPathSet.add(targetPath);
+        if (!tx.heldConflictPaths.includes(targetPath))
+          tx.heldConflictPaths.push(targetPath);
       };
 
-      const holdMissingCopy = () => {
+      const holdMissingCopy = (targetPath = aliasState.localPath) => {
         const alreadyHeld = (tx.retainedExtra ?? []).some(
           (r) =>
-            r.path === aliasState.localPath &&
+            r.path === targetPath &&
             r.sourceKind === "case-alias-join-missing-copy"
         );
         if (!alreadyHeld) {
           tx.retainedExtra = [
             ...(tx.retainedExtra ?? []),
             {
-              path: aliasState.localPath,
+              path: targetPath,
               txId: tx.txId,
               recordedAtMs: Date.now(),
               sourceKind: "case-alias-join-missing-copy",
               rawEntries: [
                 JSON.stringify({
                   logicalPath,
-                  physicalPath: aliasState.localPath,
+                  physicalPath: targetPath,
                   expectedMatSha,
                   actualSha: null,
                   remotePresent: !!baseR,
@@ -3992,9 +4071,9 @@ async function runEpochJoin(
             },
           ];
         }
-        deps.heldPathSet.add(aliasState.localPath);
-        if (!tx.heldConflictPaths.includes(aliasState.localPath))
-          tx.heldConflictPaths.push(aliasState.localPath);
+        deps.heldPathSet.add(targetPath);
+        if (!tx.heldConflictPaths.includes(targetPath))
+          tx.heldConflictPaths.push(targetPath);
       };
 
       const decision = decideAliasJoinTerminal({
@@ -4002,6 +4081,7 @@ async function runEpochJoin(
         remotePresent: !!baseR,
         remoteSha256: baseR?.blob.plainSha256 ?? null,
         remoteHasLocalPath: aliasState.localPath in rRows,
+        localPathOccupiedByOther,
         copyIgnored,
         copyActualSha256: copySha,
         physicalAlreadyHeld,
@@ -4009,6 +4089,20 @@ async function runEpochJoin(
 
       if (decision.kind === "retired-consumed") {
         aliasLocalToLogical.set(aliasState.localPath, logicalPath);
+        if (
+          decision.releaseLocalPathToRemote &&
+          copyActual &&
+          copySha &&
+          effectiveState.kind === "owned" &&
+          expectedMatSha !== null &&
+          copySha === expectedMatSha
+        ) {
+          for (const remoteOwner of independentRemoteOwnersAtQ) {
+            if (rRows[remoteOwner]?.blob.plainSha256 !== copySha) {
+              crossCleanExpected.set(remoteOwner, copySha);
+            }
+          }
+        }
         tx.paths[logicalPath] = {
           baseR: null,
           rFrontierRef: tx.txId,
@@ -4021,8 +4115,26 @@ async function runEpochJoin(
       }
 
       if (decision.kind === "re-owned-materialize" && baseR) {
+        if (decision.oldPhysicalDisposition === "hold-edited") {
+          holdEditedCopy(aliasState.localPath);
+          for (const remoteOwner of independentRemoteOwnersAtQ) {
+            if (remoteOwner !== aliasState.localPath) {
+              holdEditedCopy(remoteOwner);
+            }
+          }
+        } else if (
+          decision.oldPhysicalDisposition === "release-clean" &&
+          copyActual &&
+          copySha
+        ) {
+          for (const remoteOwner of independentRemoteOwnersAtQ) {
+            if (rRows[remoteOwner]?.blob.plainSha256 !== copySha) {
+              crossCleanExpected.set(remoteOwner, copySha);
+            }
+          }
+        }
         const canReuseOldLocalPath =
-          !(aliasState.localPath in rRows) &&
+          !localPathOccupiedByOther &&
           !physicalAlreadyHeld &&
           !usedAliasLocalPaths.has(aliasState.localPath) &&
           (copyIgnored || !copyActual);
@@ -4045,7 +4157,25 @@ async function runEpochJoin(
               takenPaths
             );
         usedAliasLocalPaths.add(targetLocalPath);
+        usedAliasLocalFolds.add(normalizeSyncPath(targetLocalPath).foldPath);
         aliasLocalToLogical.set(targetLocalPath, logicalPath);
+        if (!allPaths.includes(targetLocalPath)) allPaths.push(targetLocalPath);
+        if (decision.oldPhysicalDisposition === "hold-missing-on-new") {
+          holdMissingCopy(targetLocalPath);
+          nextCaseAliases[logicalPath] = {
+            localPath: targetLocalPath,
+            materializedSha256: expectedMatSha,
+          };
+          tx.paths[logicalPath] = {
+            baseR,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+          continue;
+        }
         const targetIgnored = disk.ignored?.(targetLocalPath) === true;
         nextCaseAliases[logicalPath] = {
           localPath: targetLocalPath,
@@ -4076,6 +4206,7 @@ async function runEpochJoin(
       }
 
       usedAliasLocalPaths.add(aliasState.localPath);
+      usedAliasLocalFolds.add(qFold);
       aliasLocalToLogical.set(aliasState.localPath, logicalPath);
 
       if (decision.kind === "owned-skip") {
@@ -4142,6 +4273,7 @@ async function runEpochJoin(
       }
     }
     tx.nextCaseAliases = nextCaseAliases;
+    allPaths.sort();
 
     for (const p of allPaths) {
       checkAbort(signal);
@@ -4321,6 +4453,11 @@ async function runEpochJoin(
         };
       }
     }
+    assertUniqueAliasPhysicalOwnership(
+      Object.keys(rRows),
+      commitCaseAliases,
+      "commitEpochJoin 物理路径所有权唯一性校验"
+    );
     await state.commitEpochJoin({
       boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
       boxVal: rec,
@@ -4603,6 +4740,12 @@ async function runEpochJoin(
       finalCaseAliases[lp] = { ...entry };
     }
   }
+
+  assertUniqueAliasPhysicalOwnership(
+    state.files.keys(),
+    finalCaseAliases,
+    "completeEpochJoin 物理路径所有权唯一性校验"
+  );
 
   await state.completeEpochJoin({
     boxMetaKey: EPOCH_JOIN_BOX_META_KEY,

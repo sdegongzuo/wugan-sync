@@ -1974,8 +1974,32 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
                       expect(decision).toEqual({
                         kind: "re-owned-materialize",
                         materializedSha256: null,
+                        oldPhysicalDisposition: "none",
                       });
                     }
+                    continue;
+                  }
+
+                  // R7 P0-1 全局物理路径唯一所有权：远端仍存在且 Q 被另一认证逻辑路径占用时，任何状态都绝不复用 Q
+                  if (remote.present && remoteHasLocalPath) {
+                    expect(decision.kind).toBe("re-owned-materialize");
+                    if (decision.kind !== "re-owned-materialize") continue;
+                    const copySha = physicalIgnored ? null : actualSha256;
+                    const expectedDisposition = physicalAlreadyHeld
+                      ? "none"
+                      : state.kind === "held"
+                        ? state.missingOnDisk || copySha === null
+                          ? "hold-missing-on-new"
+                          : "hold-edited"
+                        : physicalIgnored || copySha === null
+                          ? "none"
+                          : state.materializedSha256 !== null &&
+                              copySha === state.materializedSha256
+                            ? "release-clean"
+                            : "hold-edited";
+                    expect(decision.oldPhysicalDisposition).toBe(
+                      expectedDisposition
+                    );
                     continue;
                   }
 
@@ -2215,17 +2239,28 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
       | "retire-after-disk-clean"
       | "retire-after-disk-clean-e3-recreated"
       | "retire-after-disk-clean-e3-recreated-q-occupied"
-      | "keep-after-disk-deleted-by-user";
+      | "keep-after-disk-deleted-by-user"
+      | "r7-q-independent-same-del-logical"
+      | "r7-q-independent-same-del-q"
+      | "r7-q-independent-diff-del-logical"
+      | "r7-q-independent-diff-del-q";
 
     const scenarios: R6Scenario[] = [
       "retire-after-disk-clean",
       "retire-after-disk-clean-e3-recreated",
       "retire-after-disk-clean-e3-recreated-q-occupied",
       "keep-after-disk-deleted-by-user",
+      "r7-q-independent-same-del-logical",
+      "r7-q-independent-same-del-q",
+      "r7-q-independent-diff-del-logical",
+      "r7-q-independent-diff-del-q",
     ];
 
     for (const sc of scenarios) {
-      const isKeep = sc === "keep-after-disk-deleted-by-user";
+      // R7 P0-1：E2 已更新副本 Q=B2 后断电，E3 同时保留 shared.md=B2 并合法新增独立文件 Q（同/异摘要）
+      const isR7 = sc.startsWith("r7-");
+      const r7IndependentText = sc.includes("-same-") ? "落败-B2" : "独立-X";
+      const isKeep = sc === "keep-after-disk-deleted-by-user" || isR7;
       const v = await createE1Vault("pw-r6-e1");
       const stB1 = await StateStore.open(`r6-b1-${crypto.randomUUID()}`);
       const diskB1 = memDisk();
@@ -2316,9 +2351,9 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
         // E2 已确认删除 Q，且用户无任何新建/编辑动作
         expect(diskC.files.has(copyPath), sc).toBe(false);
       } else {
-        // E2 已确认写盘 B2，断电间隙用户手动删除副本 Q
+        // E2 已确认写盘 B2，断电间隙用户手动删除副本 Q（R7 场景用户无任何动作）
         expect(decode(diskC.files.get(copyPath)!.data), sc).toBe("落败-B2");
-        diskC.files.delete(copyPath);
+        if (!isR7) diskC.files.delete(copyPath);
       }
 
       const extraWritesBeforeCutover =
@@ -2329,7 +2364,9 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
                 { path: "shared.md", text: "重创-D" },
                 { path: copyPath, text: "占用-X" },
               ]
-            : [];
+            : isR7
+              ? [{ path: copyPath, text: r7IndependentText }]
+              : [];
 
       const { skE3, cardE3 } = await rotateToE3({
         remote: v.remote,
@@ -2401,6 +2438,85 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
         expect(decode(diskC.files.get(reowned!.localPath)!.data), sc).toBe(
           "重创-D"
         );
+      } else if (isR7) {
+        // R7 P0-1 精确反例：Q 已被独立认证逻辑路径占用时，别名绝不复用 Q，迁往全局唯一新物理路径
+        expect(stC3.files.has("shared.md"), sc).toBe(true);
+        expect(stC3.files.has(copyPath), sc).toBe(true);
+        expect(decode(diskC.files.get(copyPath)!.data), sc).toBe(
+          r7IndependentText
+        );
+        const moved = (await stC3.getCaseAliases())["shared.md"];
+        expect(moved, sc).toBeDefined();
+        const movedFold = moved!.localPath.toLowerCase();
+        expect(movedFold, sc).not.toBe(copyPath.toLowerCase());
+        expect(movedFold, sc).not.toBe("shared.md");
+        expect(moved!.materializedSha256, sc).toBe(
+          await sha256(utf8("落败-B2"))
+        );
+        expect(decode(diskC.files.get(moved!.localPath)!.data), sc).toBe(
+          "落败-B2"
+        );
+        expect(
+          stC3.getRetainedUnrecovered().filter((r) => r.path === copyPath),
+          sc
+        ).toEqual([]);
+
+        // 随后另一设备在 E3 删除任一侧，另一侧的磁盘、认证树与 admit 均不受波及
+        const stW3 = await StateStore.open(`r7-w3-${crypto.randomUUID()}`);
+        const uW3 = await unlockVaultV2({
+          remote: v.remote,
+          state: stW3,
+          password: "pw-r6-e3",
+          recoveryCard: cardE3,
+        });
+        const diskW3 = memDisk();
+        const engW3 = await SyncEngine.open(
+          v.remote,
+          stW3,
+          uW3.session,
+          diskW3 as unknown as Disk,
+          false
+        );
+        await initFreshEpochDevice({
+          engine: engW3,
+          verifyLocalDiskEmpty: async () => diskW3.files.size === 0,
+        });
+        await engW3.pull();
+        const delTarget = sc.endsWith("-del-logical") ? "shared.md" : copyPath;
+        diskW3.files.delete(delTarget);
+        await engW3.change({ kind: "delete", path: delTarget });
+        stW3.close();
+
+        const { Cycle: CycleR7 } = await import("../src/sync/cycle");
+        const delCycle = await new CycleR7(engC3, diskC).run(
+          new AbortController().signal
+        );
+        expect(delCycle.pushed, sc).toBe(0);
+        if (delTarget === "shared.md") {
+          expect(stC3.files.has("shared.md"), sc).toBe(false);
+          expect(
+            (await stC3.getCaseAliases())["shared.md"],
+            sc
+          ).toBeUndefined();
+          expect(diskC.files.has(moved!.localPath), sc).toBe(false);
+          expect(stC3.files.has(copyPath), sc).toBe(true);
+          expect(decode(diskC.files.get(copyPath)!.data), sc).toBe(
+            r7IndependentText
+          );
+        } else {
+          expect(stC3.files.has(copyPath), sc).toBe(false);
+          expect(diskC.files.has(copyPath), sc).toBe(false);
+          expect(stC3.files.has("shared.md"), sc).toBe(true);
+          expect((await stC3.getCaseAliases())["shared.md"], sc).toEqual(moved);
+          expect(decode(diskC.files.get(moved!.localPath)!.data), sc).toBe(
+            "落败-B2"
+          );
+        }
+        const admDel = await readAdmission(
+          { remote: v.remote, state: stC3, session: uC3.session },
+          { full: true }
+        );
+        expect(admDel.state.admittedSeq[engC3.deviceId] ?? 0, sc).toBe(0);
       } else {
         // keep-after-disk-deleted-by-user：不静默复活用户已删副本，持久 held(deleted: true)
         expect(diskC.files.has(copyPath), sc).toBe(false);

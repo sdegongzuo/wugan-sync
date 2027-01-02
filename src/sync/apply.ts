@@ -4,6 +4,7 @@ import {
   cloneAttachmentState,
 } from "../core/attachments";
 import { runBatch } from "../core/concurrency";
+import { normalizeSyncPath } from "../core/path";
 import type { SpeedMeter, SyncProgress } from "../core/progress";
 import type {
   BlobRef,
@@ -17,10 +18,17 @@ import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import type { CaseAliasEntry, ConflictInlineBytes } from "../local/state-store";
 import { checkAbort } from "../remote/store";
-import { caseCollision, mergeText } from "./conflict-resolver";
+import {
+  caseCollision,
+  mergeText,
+  shortConflictPath,
+} from "./conflict-resolver";
 import { conflictId, supersededConflicts } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
-import { getRetainedUnrecoveredPaths } from "./epoch-join-guard";
+import {
+  assertUniqueAliasPhysicalOwnership,
+  getRetainedUnrecoveredPaths,
+} from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
 import { deleteApplies } from "./logical-reduce";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
@@ -147,6 +155,19 @@ export async function applyCommit(
   };
   const getCaseAlias = (p: string): CaseAliasEntry | null =>
     caseAliases.get(p) ?? null;
+  const findAliasOwnerByLocalFold = (
+    targetPath: string,
+    excludeLogicalPath?: string
+  ): { logicalPath: string; entry: CaseAliasEntry } | null => {
+    const targetFold = normalizeSyncPath(targetPath).foldPath;
+    for (const [lp, entry] of caseAliases) {
+      if (lp === excludeLogicalPath) continue;
+      if (normalizeSyncPath(entry.localPath).foldPath === targetFold) {
+        return { logicalPath: lp, entry };
+      }
+    }
+    return null;
+  };
   const clearSkipped = (path: string) => {
     if (skipped.delete(path)) skippedDirty = true;
   };
@@ -351,6 +372,7 @@ export async function applyCommit(
           candidate.blob.plainSize > remaining ||
           candidate.path.startsWith(".") ||
           caseAliases.has(candidate.path) ||
+          findAliasOwnerByLocalFold(candidate.path, candidate.path) !== null ||
           retainedPaths.has(candidate.path) ||
           scopeIgnored(candidate.path) ||
           attachmentState.entries[candidate.path]?.status === "evicted" ||
@@ -670,6 +692,72 @@ export async function applyCommit(
       const localModified =
         copyActual != null &&
         (expectedMatSha === null || copyDigest !== expectedMatSha);
+      const targetAliasOccupied =
+        normalizeSyncPath(op.to).foldPath !==
+          normalizeSyncPath(alias.localPath).foldPath &&
+        findAliasOwnerByLocalFold(op.to, op.from) !== null;
+      if (targetAliasOccupied) {
+        let nextMatSha = expectedMatSha;
+        if (localModified && copyActual && copyDigest) {
+          await recordLocalHeldCaseCopy(
+            alias.localPath,
+            "rename-source",
+            copyActual,
+            copyDigest,
+            remoteVer,
+            base ?? prior?.blob
+          );
+        } else if (copyActual && base && base.plainSha256 !== expectedMatSha) {
+          const bytes = await load(base, op.to);
+          finishDownloadProgress(base, op.to);
+          checkAbort(signal);
+          await disk.apply(
+            {
+              kind: "put",
+              path: alias.localPath,
+              blob: base,
+              mtimeMs: c.createdAtMs,
+            },
+            bytes,
+            expectedMatSha
+          );
+          await cacheMd(engine, op.to, base, bytes);
+          changes.push({
+            direction: "pull",
+            action: "update",
+            path: alias.localPath,
+          });
+          nextMatSha = base.plainSha256;
+        } else if (!copyActual && base && base.plainSha256 !== expectedMatSha) {
+          const bytes = await load(base, op.to);
+          finishDownloadProgress(base, op.to);
+          checkAbort(signal);
+          await disk.apply(
+            {
+              kind: "put",
+              path: alias.localPath,
+              blob: base,
+              mtimeMs: c.createdAtMs,
+            },
+            bytes,
+            null
+          );
+          await cacheMd(engine, op.to, base, bytes);
+          changes.push({
+            direction: "pull",
+            action: "create",
+            path: alias.localPath,
+          });
+          nextMatSha = base.plainSha256;
+        }
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(alias.localPath);
+        clearAttachmentEntry(op.to);
+        clearCaseAlias(op.from);
+        setCaseAlias(op.to, alias.localPath, nextMatSha);
+        acceptApplied(op);
+        continue;
+      }
       if (localModified && copyActual) {
         if (base && copyDigest === base.plainSha256) {
           if (alias.localPath !== op.to) {
@@ -915,6 +1003,164 @@ export async function applyCommit(
       clearAttachmentEntry(alias.localPath);
       clearAttachmentEntry(op.to);
       clearCaseAlias(op.from);
+      acceptApplied(op);
+      continue;
+    }
+    // 16-12 全局物理路径唯一所有权：当新到独立 put/rename 的目标路径与现有别名占用的物理路径 fold 重叠时，
+    // 绝不读/写原物理副本，而是为独立逻辑路径分配独立物理别名，与 epoch-join 共用同一唯一所有权不变量。
+    if (op.kind === "put" && findAliasOwnerByLocalFold(path, path) !== null) {
+      if (scopeIgnored(path)) {
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "put"
+        );
+        accepted.push(op);
+        continue;
+      }
+      if (attachmentState.entries[path]?.status === "evicted") {
+        setAttachmentEntry(path, "evicted", op.blob);
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "put"
+        );
+        accepted.push(op);
+        continue;
+      }
+      if (scopeExceeds(op.blob.plainSize, path)) {
+        setAttachmentEntry(path, "cloud-only", op.blob);
+        recordSkip(
+          path,
+          skipped.get(path)?.materializedSha256 ??
+            prior?.blob.plainSha256 ??
+            null,
+          "put"
+        );
+        accepted.push(op);
+        continue;
+      }
+      if (retainedPaths.has(path)) {
+        acceptApplied(op);
+        continue;
+      }
+      const conflictPath = await available(
+        shortConflictPath(path, c.createdAtMs)
+      );
+      const incoming = prefetched.get(op) ?? (await load(op.blob, path));
+      finishDownloadProgress(op.blob, path);
+      checkAbort(signal);
+      await disk.apply(
+        { kind: "put", path: conflictPath, blob: op.blob, mtimeMs: op.mtimeMs },
+        incoming,
+        null
+      );
+      await cacheMd(engine, path, op.blob, incoming);
+      clearAttachmentEntry(path);
+      clearSuperseded(path, op.blob.plainSha256);
+      changes.push({
+        direction: "pull",
+        action: "create",
+        path: conflictPath,
+      });
+      setCaseAlias(path, conflictPath, op.blob.plainSha256);
+      acceptApplied(op);
+      continue;
+    }
+    if (
+      op.kind === "rename" &&
+      findAliasOwnerByLocalFold(op.to, op.from) !== null
+    ) {
+      const base = op.baseBlob ?? prior?.blob;
+      const conflictPath = await available(
+        shortConflictPath(op.to, c.createdAtMs)
+      );
+      const fromSkipped =
+        scopeIgnored(op.to) ||
+        (!!base && scopeExceeds(base.plainSize, op.to)) ||
+        retainedPaths.has(op.to) ||
+        attachmentState.entries[op.from]?.status === "evicted";
+      const srcProtected = findAliasOwnerByLocalFold(op.from, op.from) !== null;
+      const srcActual =
+        scopeIgnored(op.from) || retainedPaths.has(op.from) || srcProtected
+          ? null
+          : await readDisk(op.from);
+      const srcDigest = srcActual ? await sha256(srcActual.data) : null;
+      if (fromSkipped) {
+        if (!scopeIgnored(op.to) && base) {
+          setAttachmentEntry(
+            op.to,
+            attachmentState.entries[op.from]?.status === "evicted"
+              ? "evicted"
+              : "cloud-only",
+            base
+          );
+        }
+        clearAttachmentEntry(op.from);
+        if (
+          srcActual &&
+          srcDigest !== null &&
+          (!prior || srcDigest === prior.blob.plainSha256)
+        ) {
+          await disk.apply(
+            { kind: "delete", path: op.from, baseBlob: prior?.blob },
+            undefined,
+            srcDigest
+          );
+          changes.push({ direction: "pull", action: "delete", path: op.from });
+        }
+        recordSkip(
+          op.to,
+          skipped.get(op.to)?.materializedSha256 ?? base?.plainSha256 ?? null,
+          "rename-target"
+        );
+        clearSkipped(op.from);
+        accepted.push(op);
+        continue;
+      }
+      let nextMatSha: string | null = null;
+      if (srcActual) {
+        await disk.apply(
+          { kind: "rename", from: op.from, to: conflictPath, baseBlob: base },
+          undefined,
+          srcDigest
+        );
+        nextMatSha = srcDigest;
+        changes.push({
+          direction: "pull",
+          action: "rename",
+          from: op.from,
+          path: conflictPath,
+        });
+      } else if (base) {
+        const bytes = await load(base, conflictPath);
+        finishDownloadProgress(base, conflictPath);
+        checkAbort(signal);
+        await disk.apply(
+          {
+            kind: "put",
+            path: conflictPath,
+            blob: base,
+            mtimeMs: c.createdAtMs,
+          },
+          bytes,
+          null
+        );
+        await cacheMd(engine, op.to, base, bytes);
+        nextMatSha = base.plainSha256;
+        changes.push({
+          direction: "pull",
+          action: "create",
+          path: conflictPath,
+        });
+      }
+      clearAttachmentEntry(op.from);
+      clearAttachmentEntry(conflictPath);
+      setCaseAlias(op.to, conflictPath, nextMatSha);
       acceptApplied(op);
       continue;
     }
@@ -1746,6 +1992,28 @@ export async function applyCommit(
     }
     acceptApplied(op);
   }
+  const projectedFilePaths = new Set(state.files.keys());
+  for (const op of accepted) {
+    if (op.kind === "put") projectedFilePaths.add(op.path);
+    else if (op.kind === "delete") projectedFilePaths.delete(op.path);
+    else {
+      projectedFilePaths.delete(op.from);
+      projectedFilePaths.add(op.to);
+    }
+  }
+  const materializedLogicalPaths = [...projectedFilePaths].filter(
+    (p) =>
+      !skipped.has(p) &&
+      !scopeIgnored(p) &&
+      !retainedPaths.has(p) &&
+      attachmentState.entries[p]?.status !== "evicted" &&
+      attachmentState.entries[p]?.status !== "cloud-only"
+  );
+  assertUniqueAliasPhysicalOwnership(
+    materializedLogicalPaths,
+    Object.fromEntries(caseAliases),
+    "applyCommit 物理路径所有权唯一性校验"
+  );
   return {
     ...updates(state, { ...c, ops: accepted }),
     changes,
