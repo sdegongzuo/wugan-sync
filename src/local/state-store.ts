@@ -513,8 +513,19 @@ export type PendingResolution = {
     targetSha256: string | null;
   };
 };
-export const PULL_PLAN = "admissionPullPlanV1";
-export const PULL_CURSOR = "admissionPullCursorV1";
+
+import {
+  metaClearBlockReason,
+  PULL_CURSOR,
+  PULL_PLAN,
+  resetBlockExactKeys,
+  resetKeepMetaKeys,
+  shouldPreserveMetaKey,
+  unbindBlockExactKeys,
+  unbindKeepMetaKeys,
+} from "./meta-registry";
+
+export { PULL_CURSOR, PULL_PLAN };
 export type ConflictRole = "current" | "other" | "base";
 export type ConflictInlineBytes = Partial<Record<ConflictRole, Bytes>>;
 export const CONFLICT_KEY_PREFIX = "conflict:";
@@ -1170,33 +1181,11 @@ function legacyCredentialFieldIds(appId: string): [string, string] {
   return [`wugan-${key}-access-key-id`, `wugan-${key}-secret-access-key`];
 }
 function clearBlockReason(key: string, value: unknown): string | undefined {
-  if ((key === PULL_PLAN || key === PULL_CURSOR) && value != null)
-    return "存在未完成的拉取物化计划，请先恢复未完成的拉取物化后再重置或解绑";
-  if (key === "epochJoinMarker" && value != null)
-    return "存在未完成的纪元加入事务，必须先完成迁移或按其恢复流程处理后再重置或解绑";
-  if (key === "epochFreshInitMarker" && value != null)
-    return "存在未完成的新纪元空库初始化事务，必须先完成恢复后再重置或解绑";
-  if (key === "epochCutoverGuard" && value != null)
-    return "密钥撤销处于不可逆提交阶段，禁止清除本地状态";
-  if ((key === "resolution" || key === "salvage") && value != null)
-    return "存在未完成的冲突解决或数据恢复事务，请先完成同步恢复后再重置或解绑";
-  if (
-    key === "bulkRestore" &&
-    bulkRestorePaths(value as BulkRestoreState | null | undefined).length > 0
-  )
-    return "存在未完成的批量恢复，请先完成恢复后再重置或解绑";
-  if (
-    (key === "conflicts" && Array.isArray(value) && value.length) ||
-    key.startsWith(CONFLICT_KEY_PREFIX) ||
-    key.startsWith(CONFLICT_BYTES_PREFIX)
-  )
-    return "存在未解决的冲突记录，可能保存着未上传的唯一版本；请先在冲突收件箱处理后再重置或解绑";
-  if (
-    (key === RETAINED_META_KEY && Array.isArray(value) && value.length) ||
-    key.startsWith(RETAINED_KEY_PREFIX) ||
-    key.startsWith(RETAINED_BYTES_PREFIX)
-  )
-    return "存在未处理的跨纪元保全材料，可能保存着未上传的唯一版本；请先在状态面板导出备份并确认处理后再解绑";
+  return metaClearBlockReason(
+    key,
+    value,
+    (v) => bulkRestorePaths(v as BulkRestoreState | null | undefined).length
+  );
 }
 async function secretId(appId: string) {
   return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-creds`;
@@ -2165,11 +2154,7 @@ export class StateStore {
           const current = cursor.result;
           if (!current) return;
           const key = String(current.key);
-          const keepRetainedShard =
-            keepMeta.has(RETAINED_META_KEY) &&
-            (key.startsWith(RETAINED_KEY_PREFIX) ||
-              key.startsWith(RETAINED_BYTES_PREFIX));
-          if (!keepMeta.has(key) && !keepRetainedShard) {
+          if (!shouldPreserveMetaKey(key, keepMeta)) {
             const reason = clearBlockReason(key, current.value);
             if (reason) {
               failure = new Error(reason);
@@ -2225,46 +2210,23 @@ export class StateStore {
             .objectStore("meta")
             .count(conflictKeyRange(RETAINED_BYTES_PREFIX))
         );
-    const entries: [string, unknown][] = [
-      [PULL_PLAN, await this.getMeta(PULL_PLAN)],
-      [PULL_CURSOR, await this.getMeta(PULL_CURSOR)],
-      ["epochJoinMarker", await this.getMeta("epochJoinMarker")],
-      ["epochFreshInitMarker", await this.getMeta("epochFreshInitMarker")],
-      ["epochCutoverGuard", await this.getMeta("epochCutoverGuard")],
-      ["resolution", await this.getResolution()],
-      ["salvage", await this.getSalvage()],
-      ["bulkRestore", await this.getBulkRestore()],
-      ["conflicts", await this.meta<unknown>("conflicts")],
-      ...(conflictEntryCount > 0
-        ? ([[`${CONFLICT_KEY_PREFIX}count`, conflictEntryCount]] as [
-            string,
-            unknown,
-          ][])
-        : []),
-      ...(conflictBytesCount > 0
-        ? ([[`${CONFLICT_BYTES_PREFIX}count`, conflictBytesCount]] as [
-            string,
-            unknown,
-          ][])
-        : []),
-      ...(!options?.allowRetained
-        ? ([
-            [RETAINED_META_KEY, await this.meta<unknown>(RETAINED_META_KEY)],
-            ...(retainedEntryCount > 0
-              ? ([[`${RETAINED_KEY_PREFIX}count`, retainedEntryCount]] as [
-                  string,
-                  unknown,
-                ][])
-              : []),
-            ...(retainedBytesCount > 0
-              ? ([[`${RETAINED_BYTES_PREFIX}count`, retainedBytesCount]] as [
-                  string,
-                  unknown,
-                ][])
-              : []),
-          ] as [string, unknown][])
-        : []),
-    ];
+    const entries: [string, unknown][] = [];
+    for (const key of resetBlockExactKeys()) {
+      entries.push([key, await this.getMeta(key)]);
+    }
+    if (conflictEntryCount > 0)
+      entries.push([`${CONFLICT_KEY_PREFIX}count`, conflictEntryCount]);
+    if (conflictBytesCount > 0)
+      entries.push([`${CONFLICT_BYTES_PREFIX}count`, conflictBytesCount]);
+    if (!options?.allowRetained) {
+      for (const key of unbindBlockExactKeys()) {
+        entries.push([key, await this.getMeta(key)]);
+      }
+      if (retainedEntryCount > 0)
+        entries.push([`${RETAINED_KEY_PREFIX}count`, retainedEntryCount]);
+      if (retainedBytesCount > 0)
+        entries.push([`${RETAINED_BYTES_PREFIX}count`, retainedBytesCount]);
+    }
     for (const [key, value] of entries) {
       const reason = clearBlockReason(key, value);
       if (reason) throw new Error(reason);
@@ -2843,43 +2805,13 @@ export class StateStore {
   async resetSyncIndex() {
     if (await this.getMeta(PULL_PLAN))
       throw Error("请先恢复未完成的拉取物化，再重置索引");
-    await this.clearLocalState(
-      new Set([
-        "schemaVersion",
-        "storageFormat",
-        "snapshotGuard",
-        "vaultId",
-        "keys",
-        "credentials",
-        "credKey",
-        "isolations",
-        "syncLease",
-        "activityLog",
-        "diagnosticLog",
-        "ossRiskAck",
-        "ossUnknownVersioningAck",
-        "protocolVersion",
-        "v2VaultPin",
-        "attachmentState",
-        "epochJoinSupersededBox",
-        "retainedUnrecoveredConflicts",
-        "admissionCursors",
-        "admissionCursor",
-        "v2SecretKeyBox",
-        "v2SkKey",
-        "pendingV2InitBox",
-        "v2AuthKey",
-      ])
-    );
+    await this.clearLocalState(resetKeepMetaKeys());
   }
   async unbindRemote() {
     const v2Pin = await this.currentV2SecretPin();
-    await this.clearLocalState(
-      new Set(["schemaVersion", "storageFormat", "snapshotGuard"]),
-      {
-        requireEmptyOutbox: true,
-      }
-    );
+    await this.clearLocalState(unbindKeepMetaKeys(), {
+      requireEmptyOutbox: true,
+    });
     this.attachmentStateCache = emptyAttachmentState();
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;

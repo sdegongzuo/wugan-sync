@@ -309,31 +309,73 @@ export async function assertStrictVersioningDisabled(
   }
 }
 
+// 2. Explicit decorator implementing every RemoteStore method so future write methods fail closed by default.
+export class StrictWriteRemote implements RemoteStore {
+  readonly appendObject?: RemoteStore["appendObject"];
+  readonly getRange?: RemoteStore["getRange"];
+  readonly bucketVersioning?: RemoteStore["bucketVersioning"];
+  readonly probeBucketVersioning?: RemoteStore["probeBucketVersioning"];
+
+  constructor(private readonly inner: RemoteStore) {
+    if (typeof inner.appendObject === "function") {
+      const fn = inner.appendObject.bind(inner);
+      this.appendObject = async (key, position, body, contentType, options) => {
+        await assertStrictVersioningDisabled(this.inner);
+        return fn(key, position, body, contentType, options);
+      };
+    }
+    if (typeof inner.getRange === "function") {
+      this.getRange = inner.getRange.bind(inner);
+    }
+    if (typeof inner.bucketVersioning === "function") {
+      this.bucketVersioning = inner.bucketVersioning.bind(inner);
+    }
+    if (typeof inner.probeBucketVersioning === "function") {
+      this.probeBucketVersioning = inner.probeBucketVersioning.bind(inner);
+    }
+  }
+  get supportsPutIfMatch(): boolean | undefined {
+    return this.inner.supportsPutIfMatch;
+  }
+  get supportsAppendObject(): boolean | undefined {
+    return this.inner.supportsAppendObject;
+  }
+  list(prefix: string, options?: Parameters<RemoteStore["list"]>[1]) {
+    return this.inner.list(prefix, options);
+  }
+  head(key: string, signal?: AbortSignal) {
+    return this.inner.head(key, signal);
+  }
+  get(key: string, options?: Parameters<RemoteStore["get"]>[1]) {
+    return this.inner.get(key, options);
+  }
+  async put(
+    key: string,
+    body: ArrayBuffer,
+    contentType: string,
+    options?: Parameters<RemoteStore["put"]>[3]
+  ) {
+    await assertStrictVersioningDisabled(this.inner);
+    return this.inner.put(key, body, contentType, options);
+  }
+  async delete(key: string, signal?: AbortSignal, etag?: string) {
+    await assertStrictVersioningDisabled(this.inner);
+    return this.inner.delete(key, signal, etag);
+  }
+  async deleteMany(keys: string[], signal?: AbortSignal) {
+    await assertStrictVersioningDisabled(this.inner);
+    if (this.inner.deleteMany) {
+      return this.inner.deleteMany(keys, signal);
+    }
+    for (const key of keys) {
+      await this.inner.delete(key, signal);
+    }
+  }
+}
+
 // 版控与 AppendObject 门禁包裹 RemoteStore 的全部真实写方法，每次写请求前实时校验
 export function strictWriteRemote(remote: RemoteStore): RemoteStore {
-  return new Proxy(remote, {
-    get(target, prop) {
-      if (prop === "put") {
-        const fn = target.put.bind(target);
-        return (...a: Parameters<typeof target.put>) =>
-          assertStrictVersioningDisabled(remote).then(() => fn(...a));
-      }
-      if (prop === "appendObject") {
-        const fn = target.appendObject;
-        if (!fn) return undefined;
-        const bound = fn.bind(target);
-        return (...a: Parameters<NonNullable<RemoteStore["appendObject"]>>) =>
-          assertStrictVersioningDisabled(remote).then(() => bound(...a));
-      }
-      if (prop === "delete") {
-        const fn = target.delete.bind(target);
-        return (...a: Parameters<typeof target.delete>) =>
-          assertStrictVersioningDisabled(remote).then(() => fn(...a));
-      }
-      const val = Reflect.get(target, prop, target);
-      return typeof val === "function" ? val.bind(target) : val;
-    },
-  });
+  return new StrictWriteRemote(remote);
 }
 
 export const CAPACITY_C7_PRESERVE_META_KEY =

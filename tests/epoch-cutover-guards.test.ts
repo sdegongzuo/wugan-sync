@@ -837,7 +837,12 @@ describe("切钥门禁与中止恢复（原 round2-cutover）", () => {
       } catch (e) {
         errs.push(e instanceof Error ? e.name : "");
       }
-      expect(errs).toHaveLength(3);
+      try {
+        await sRemote.deleteMany!(["wugan/z1", "wugan/z2"]);
+      } catch (e) {
+        errs.push(e instanceof Error ? e.name : "");
+      }
+      expect(errs).toHaveLength(4);
       expect(errs.every((n) => n === "EpochCutoverGateError")).toBe(true);
       expect(underlyingPut).toBe(0);
       expect(underlyingAppend).toBe(0);

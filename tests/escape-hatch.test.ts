@@ -25,7 +25,7 @@ async function unlockable() {
   return { contentKey: pair, metaKey: pair };
 }
 
-test("reset sync index keeps keys, credentials, vault identity and isolation, clears queues and rotates device", async () => {
+test("reset sync index keeps keys, credentials, vault identity, isolation and deviceId, clears queues", async () => {
   const id = "escape-reset";
   const store = await StateStore.open(id);
   const keys = await unlockable();
@@ -67,7 +67,7 @@ test("reset sync index keeps keys, credentials, vault identity and isolation, cl
     secretAccessKey: "secret",
   });
   expect(await store.getIsolations()).toEqual({ "old (冲突隔离)": "old" });
-  expect(await store.deviceId()).not.toBe("old-device");
+  expect(await store.deviceId()).toBe("old-device");
   store.close();
   const reopened = await StateStore.open(id);
   expect(await reopened.getVaultId()).toBe("vault");

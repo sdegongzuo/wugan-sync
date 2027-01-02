@@ -222,6 +222,10 @@ import {
 import { RecycleModal } from "./recycle-modal";
 import { sameTarget } from "./same-target";
 import {
+  deriveWriteBlockReason,
+  v2IfMatchReadOnlyReasonForRemote,
+} from "./session-write-policy";
+import {
   type Actions,
   type Credentials,
   type EpochSweepStatusInfo,
@@ -366,10 +370,7 @@ function v2IfMatchReadOnlyReason(
   st: { updateMode: string },
   remote: RemoteStore
 ): string | undefined {
-  return st.updateMode === "if-match-object" &&
-    remote.supportsPutIfMatch !== true
-    ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读，已禁止远端写入"
-    : undefined;
+  return v2IfMatchReadOnlyReasonForRemote(st, remote);
 }
 
 export class Controller implements Actions {
@@ -405,7 +406,8 @@ export class Controller implements Actions {
       new RecoveryCardModal(this.plugin.app, info, resolve).open();
     });
   isLocked = () => this.locked;
-  private writeBlockReason?: string;
+  private ossVersioningState?: BucketVersioning;
+  private v2UpdateMode?: string;
   private ossPending?: "unknown";
   private loggedWriteBlock?: string;
   private syncingText?: string;
@@ -824,11 +826,30 @@ export class Controller implements Actions {
     new Notice(userMessage, 10000);
     this.renderStatus();
   }
+  private computeWriteBlockReason(
+    remote: RemoteStore,
+    overrides?: {
+      ossVersioning?: BucketVersioning;
+      v2Effective?: { updateMode: string };
+      epochReadyBlockedReason?: string;
+    }
+  ): string | undefined {
+    const v2Mode = overrides?.v2Effective?.updateMode ?? this.v2UpdateMode;
+    return deriveWriteBlockReason({
+      provider: this.settings.provider,
+      ossVersioning: overrides?.ossVersioning ?? this.ossVersioningState,
+      ...(v2Mode ? { v2Effective: { updateMode: v2Mode } } : {}),
+      remoteSupportsPutIfMatch: remote.supportsPutIfMatch,
+      sessionIntegrityError: this.sessionIntegrityError,
+      epochReadyBlockedReason: overrides?.epochReadyBlockedReason,
+    });
+  }
   private async restore() {
     const keys = await this.state.getKeys();
     const vaultId = await this.state.getVaultId();
     if (!keys || !vaultId || !this.settings.endpoint || this.disposed) return;
-    this.writeBlockReason = undefined;
+    this.ossVersioningState = undefined;
+    this.v2UpdateMode = undefined;
     this.ossPending = undefined;
     if (!this.credentials.accessKeyId || !this.credentials.secretAccessKey) {
       this.lockForVersioningFailure(
@@ -843,19 +864,18 @@ export class Controller implements Actions {
     if (!pin && proto !== 2) {
       this.locked = true;
       this.explicitUserLock = false;
-      this.writeBlockReason =
+      const msg =
         "检测到经典单口令 v1 仓库：当前版本已停止 v1 常规同步。请点击「保存连接并解锁」输入原口令并原地升级到 2SKD（v2）后继续同步（升级前不会修改远端数据）。";
       this.renderStatus();
-      new Notice(this.writeBlockReason, 10000);
+      new Notice(msg, 10000);
       return;
     }
     const remote: RemoteStore = this.store();
     if (this.settings.provider === "oss") {
       const probe = await this.probeOssVersioning(remote, this.credentials);
       const versioning = probe?.state ?? "unknown";
-      if (versioning === "enabled" || versioning === "suspended")
-        this.writeBlockReason = ossReadOnlyReason(versioning);
-      else if (versioning === "unknown") {
+      this.ossVersioningState = versioning;
+      if (versioning === "unknown") {
         if (probe?.failure && probe.failure !== "permission-denied") {
           this.lockForVersioningFailure(
             `oss-versioning-${probe.failure}`,
@@ -887,9 +907,8 @@ export class Controller implements Actions {
         keys,
       });
       if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
+      this.v2UpdateMode = st.updateMode;
       const authKey = await this.state.getV2AuthKey();
-      const block =
-        this.writeBlockReason ?? v2IfMatchReadOnlyReason(st, remote);
       const restoreSession: VaultSession = {
         keys,
         vaultId,
@@ -918,14 +937,15 @@ export class Controller implements Actions {
           this.explicitUserLock = false;
           this.unreadyEpochSession = restoreSession;
           this.unreadyEpochRemote = remote;
-          this.writeBlockReason =
+          // 1. Keep unready hint strictly local to locked state; never leak into future start().
+          const unreadyMsg =
             "本机新纪元尚未完成加入对账或空库初始化（存在未完成事务或 ready 屏障未就绪），请点击「纪元加入对账」或导入恢复卡完成恢复后再同步";
           this.renderStatus();
-          new Notice(this.writeBlockReason, 10000);
+          new Notice(unreadyMsg, 10000);
           return;
         }
       }
-      await this.start(remote, restoreSession, undefined, block, () => {
+      await this.start(remote, restoreSession, undefined, () => {
         if (this.disposed || this.lockGeneration !== restoreGen)
           throw new Error("恢复启动已被锁定操作取代");
       });
@@ -949,8 +969,12 @@ export class Controller implements Actions {
     remote: RemoteStore,
     initialSession: VaultSession,
     signal?: AbortSignal,
-    writeBlockReason = this.writeBlockReason,
-    ownerGuard?: () => void
+    ownerGuard?: () => void,
+    policyOverrides?: {
+      ossVersioning?: BucketVersioning;
+      v2Effective?: { updateMode: string };
+      epochReadyBlockedReason?: string;
+    }
   ) {
     const session: VaultSession = {
       ...initialSession,
@@ -965,9 +989,12 @@ export class Controller implements Actions {
       this.disk,
       Platform.isMobile
     );
+    const writeBlockReason = this.computeWriteBlockReason(
+      engine.remote,
+      policyOverrides
+    );
     engine.writeBlockedReason = writeBlockReason;
     engine.recordLineBlame = this.settings.recordLineBlame !== false;
-    this.sessionIntegrityError = undefined;
     engine.guardWrite = (signal, recoveryPermit) =>
       this.verifySessionIntegrity(
         signal,
@@ -1457,10 +1484,9 @@ export class Controller implements Actions {
     if (opts?.paused ? this.engine !== undefined : this.engine !== engine)
       throw new Error("当前会话已切换、解绑或正在执行其他操作，拒绝密钥更新");
     engine.assertWritable();
-    if (this.writeBlockReason)
-      throw new Error(
-        `当前处于只读保护状态，拒绝密钥写入：${this.writeBlockReason}`
-      );
+    const currentBlock = this.computeWriteBlockReason(engine.remote);
+    if (currentBlock)
+      throw new Error(`当前处于只读保护状态，拒绝密钥写入：${currentBlock}`);
     if (ossTargetKey(this.settings) !== targetKey)
       throw new Error("远端目标在密钥操作期间已变更，拒绝写入");
     const bound = await this.state.getVaultId();
@@ -1479,10 +1505,9 @@ export class Controller implements Actions {
   ): Promise<V2OssWriteAuth> {
     checkAbort(signal);
     if (this.disposed) throw new Error("插件已关闭，拒绝口令恢复写入");
-    if (this.writeBlockReason)
-      throw new Error(
-        `当前处于只读保护状态，拒绝密钥写入：${this.writeBlockReason}`
-      );
+    const currentBlock = this.computeWriteBlockReason(remote);
+    if (currentBlock)
+      throw new Error(`当前处于只读保护状态，拒绝密钥写入：${currentBlock}`);
     if (ossTargetKey(this.settings) !== targetKey)
       throw new Error("远端目标在口令恢复期间已变更，拒绝写入");
     const bound = await this.state.getVaultId();
@@ -2957,6 +2982,8 @@ export class Controller implements Actions {
       this.renderStatus();
       const remote: RemoteStore = this.store(settings, credentials);
       let unlocked: VaultSession | undefined;
+      let unlockedVersioning: BucketVersioning | undefined;
+      let unlockedV2UpdateMode: string | undefined;
       let writeBlock: string | undefined;
       await this.exclusive(async (signal) => {
         checkAbort(signal);
@@ -3010,6 +3037,7 @@ export class Controller implements Actions {
             signal,
           });
           session = out.session;
+          unlockedV2UpdateMode = out.effective.updateMode;
           writeBlock = v2IfMatchReadOnlyReason(out.effective, remote);
         } else if (v1Exists) {
           const v1Meta = await readEffectiveVaultMetaOptional(remote, signal);
@@ -3069,6 +3097,7 @@ export class Controller implements Actions {
             signal,
           });
           session = out.session;
+          unlockedV2UpdateMode = out.effective.updateMode;
           writeBlock = v2IfMatchReadOnlyReason(out.effective, remote);
         } else {
           if (existing)
@@ -3120,6 +3149,7 @@ export class Controller implements Actions {
             signal,
           });
           session = out.session;
+          unlockedV2UpdateMode = updateMode;
         }
         checkAbort(signal);
         if (existing && session.vaultId !== existing)
@@ -3151,6 +3181,7 @@ export class Controller implements Actions {
           (versioning === "enabled" || versioning === "suspended")
         )
           writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
+        unlockedVersioning = versioning;
         const enablePatch: SettingsCommitPatch = {};
         for (const key of connectionOnlyKeys) {
           (enablePatch as Record<string, unknown>)[key] = settings[key];
@@ -3190,7 +3221,9 @@ export class Controller implements Actions {
         unlocked = session;
       }, owner);
       checkAbort(owner.signal);
-      this.writeBlockReason = writeBlock;
+      this.sessionIntegrityError = undefined;
+      this.ossVersioningState = unlockedVersioning;
+      this.v2UpdateMode = unlockedV2UpdateMode;
       this.ossPending = undefined;
       if (unlocked) {
         this.assertEpochOwnerLive(
@@ -3210,7 +3243,7 @@ export class Controller implements Actions {
             ...(writeBlock ? { writeBlockReason: writeBlock } : {}),
           });
         else
-          await this.start(remote, unlocked, owner.signal, writeBlock, () =>
+          await this.start(remote, unlocked, owner.signal, () =>
             this.assertEpochOwnerLive(owner, enableGen)
           );
       }
@@ -3250,7 +3283,9 @@ export class Controller implements Actions {
     const clearingSecrets = this.state.lock();
     await this.pause();
     await clearingSecrets;
-    this.writeBlockReason = undefined;
+    this.ossVersioningState = undefined;
+    this.v2UpdateMode = undefined;
+    this.sessionIntegrityError = undefined;
     this.loggedWriteBlock = undefined;
     this.unreadyEpochSession = undefined;
     this.unreadyEpochRemote = undefined;
@@ -3290,9 +3325,45 @@ export class Controller implements Actions {
       this.locked = true;
       this.renderStatus();
       await this.exclusive(async (signal) => {
+        // 2. Verify using the real full VaultSession (including E2+ epoch fields), never a stripped stub.
+        let verifySession: VaultSession = prevSession ?? {
+          vaultId,
+          keys,
+          protocolVersion,
+        };
+        if (protocolVersion === 2 && !prevSession?.epochId) {
+          const st = await verifyV2WithCachedKeys({
+            remote,
+            state: this.state,
+            keys,
+            signal,
+          });
+          if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
+          const authKey = await this.state.getV2AuthKey();
+          this.v2UpdateMode = st.updateMode;
+          verifySession = {
+            vaultId,
+            keys,
+            protocolVersion: 2,
+            ...(authKey ? { authKey } : {}),
+            keyVersion: st.keyVersion,
+            epoch: st.epoch ?? 1,
+            ...(st.epochId !== undefined
+              ? {
+                  epochId: st.epochId,
+                  ...(st.rootRecordKey
+                    ? { rootRecordKey: st.rootRecordKey }
+                    : {}),
+                  ...(st.rootRecordSha256
+                    ? { rootRecordSha256: st.rootRecordSha256 }
+                    : {}),
+                }
+              : {}),
+          };
+        }
         await this.verifySessionIntegrity(signal, {
           remote,
-          session: { vaultId, keys, protocolVersion },
+          session: verifySession,
         });
         await this.state.resetSyncIndex();
       });
@@ -3301,12 +3372,54 @@ export class Controller implements Actions {
       this.lastSync = undefined;
       this.lastProfileAt = 0;
       this.issue = undefined;
-      await this.start(
-        remote,
-        { vaultId, keys },
-        undefined,
-        this.writeBlockReason
-      );
+      let restartSession: VaultSession = { vaultId, keys, protocolVersion };
+      if (protocolVersion === 2) {
+        const st = await verifyV2WithCachedKeys({
+          remote,
+          state: this.state,
+          keys,
+        });
+        if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
+        const authKey = await this.state.getV2AuthKey();
+        this.v2UpdateMode = st.updateMode;
+        restartSession = {
+          keys,
+          vaultId,
+          protocolVersion: 2,
+          ...(authKey ? { authKey } : {}),
+          keyVersion: st.keyVersion,
+          epoch: st.epoch ?? 1,
+          ...(st.epochId !== undefined
+            ? {
+                epochId: st.epochId,
+                ...(st.rootRecordKey
+                  ? { rootRecordKey: st.rootRecordKey }
+                  : {}),
+                ...(st.rootRecordSha256
+                  ? { rootRecordSha256: st.rootRecordSha256 }
+                  : {}),
+              }
+            : {}),
+        };
+        if (restartSession.epochId !== undefined) {
+          const ready = await getEpochReadyForSync(this.state);
+          const joinM = await getEpochJoinMarker(this.state);
+          const freshM = await getEpochFreshInitMarker(this.state);
+          if (!isReadyForSession(ready, restartSession) || joinM || freshM) {
+            this.locked = true;
+            this.explicitUserLock = false;
+            this.unreadyEpochSession = restartSession;
+            this.unreadyEpochRemote = remote;
+            this.renderStatus();
+            new Notice(
+              "本机新纪元尚未完成加入对账或空库初始化，请完成恢复后再同步",
+              10000
+            );
+            return;
+          }
+        }
+      }
+      await this.start(remote, restartSession);
       this.recordLog({
         level: "warn",
         summary: "已重置本机同步索引并重新对齐远端",
@@ -3348,7 +3461,9 @@ export class Controller implements Actions {
       this.lastSync = undefined;
       this.lastProfileAt = 0;
       this.issue = undefined;
-      this.writeBlockReason = undefined;
+      this.ossVersioningState = undefined;
+      this.v2UpdateMode = undefined;
+      this.sessionIntegrityError = undefined;
       this.ossPending = undefined;
       this.loggedWriteBlock = undefined;
       this.renderStatus();
@@ -3612,9 +3727,7 @@ export class Controller implements Actions {
             });
             upgraded = true;
             nextSession = out.session;
-            nextBlock =
-              this.writeBlockReason ??
-              v2IfMatchReadOnlyReason(out.effective, remote);
+            this.v2UpdateMode = out.effective.updateMode;
             await this.state.setKeys(out.session.keys);
             await this.state.setProtocolVersion(2);
           }, owner);
@@ -3624,7 +3737,7 @@ export class Controller implements Actions {
             !this.disposed &&
             this.lockGeneration === upgradeGen
           ) {
-            await this.start(remote, nextSession, owner.signal, nextBlock, () =>
+            await this.start(remote, nextSession, owner.signal, () =>
               this.assertEpochOwnerLive(owner, upgradeGen)
             );
             this.recordLog({
@@ -3746,13 +3859,9 @@ export class Controller implements Actions {
           if (owner.signal.aborted || this.disposed || this.manual !== owner)
             throw new Error(cancelledMsg);
           if (!nextSession) throw new Error("恢复会话未生成");
-          let writeBlock =
-            nextEffectiveUpdateMode === "if-match-object" &&
-            remote.supportsPutIfMatch !== true
-              ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读"
-              : this.writeBlockReason;
           let holdLockedForUnknown = false;
           let holdLockedVersioningFailure: string | undefined;
+          let recoveredVersioning: BucketVersioning | undefined;
           if (settings.provider === "oss") {
             const probe = await this.probeOssVersioning(
               remote,
@@ -3760,9 +3869,8 @@ export class Controller implements Actions {
               owner.signal
             );
             const versioning: BucketVersioning = probe?.state ?? "unknown";
-            if (versioning === "enabled" || versioning === "suspended")
-              writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
-            else if (versioning === "unknown") {
+            recoveredVersioning = versioning;
+            if (versioning === "unknown") {
               if (probe?.failure && probe.failure !== "permission-denied")
                 holdLockedVersioningFailure = bucketVersioningFailureMessage(
                   probe.failure,
@@ -3794,12 +3902,14 @@ export class Controller implements Actions {
               "口令已在远端重置（新口令已生效），但桶版本控制无法核实（unknown）且本目标无既有风险授权，已保持锁定、未启动任何云端写入；请核对版本控制或授权风险后用新口令解锁"
             );
           }
-          this.writeBlockReason = writeBlock;
+          this.sessionIntegrityError = undefined;
+          this.ossVersioningState = recoveredVersioning;
+          this.v2UpdateMode = nextEffectiveUpdateMode;
           this.recordLog({
             level: "info",
             summary: "已通过 Recovery Key 重置同步口令",
           });
-          await this.start(remote, nextSession, owner.signal, writeBlock);
+          await this.start(remote, nextSession, owner.signal);
           new Notice("已重置同步口令并开始同步");
         } catch (err) {
           const text = remoteCommitted
@@ -3934,21 +4044,15 @@ export class Controller implements Actions {
             !this.scheduler &&
             s
           ) {
-            await this.start(
-              args.remote,
-              s,
-              owner.signal,
-              this.writeBlockReason,
-              () => {
-                if (
-                  this.disposed ||
-                  owner.signal.aborted ||
-                  this.lockGeneration !== taskLockGen ||
-                  this.manual !== owner
-                )
-                  throw new Error("自动恢复同步启动已被锁定或新操作取代");
-              }
-            ).catch((err) => {
+            await this.start(args.remote, s, owner.signal, () => {
+              if (
+                this.disposed ||
+                owner.signal.aborted ||
+                this.lockGeneration !== taskLockGen ||
+                this.manual !== owner
+              )
+                throw new Error("自动恢复同步启动已被锁定或新操作取代");
+            }).catch((err) => {
               if (!this.disposed)
                 new Notice(`恢复同步调度失败：${message(err)}`, 8000);
             });
@@ -4008,13 +4112,7 @@ export class Controller implements Actions {
       assertLive();
       await assertEpochReadyForSession(this.state, session);
       assertLive();
-      await this.start(
-        remote,
-        session,
-        owner.signal,
-        this.writeBlockReason,
-        assertLive
-      );
+      await this.start(remote, session, owner.signal, assertLive);
     }, existingOwner);
   }
 
@@ -4190,13 +4288,7 @@ export class Controller implements Actions {
         await this.state.setKeys(session.keys);
         await this.state.commit({ vaultId: session.vaultId });
         assertLive();
-        await this.start(
-          remote,
-          session,
-          owner.signal,
-          args.writeBlockReason ?? this.writeBlockReason,
-          assertLive
-        );
+        await this.start(remote, session, owner.signal, assertLive);
         return;
       }
       const pinNow = await this.state.getV2VaultPin();
@@ -4234,13 +4326,7 @@ export class Controller implements Actions {
       }
       if (!freshMarker && isReadyForSession(ready, session)) {
         assertLive();
-        await this.start(
-          remote,
-          session,
-          owner.signal,
-          args.writeBlockReason ?? this.writeBlockReason,
-          assertLive
-        );
+        await this.start(remote, session, owner.signal, assertLive);
         this.unreadyEpochSession = undefined;
         this.unreadyEpochRemote = undefined;
         return;
@@ -4270,8 +4356,9 @@ export class Controller implements Actions {
           this.disk,
           Platform.isMobile
         );
-        freshEngine.writeBlockedReason =
-          args.writeBlockReason ?? this.writeBlockReason;
+        freshEngine.writeBlockedReason = this.computeWriteBlockReason(
+          freshEngine.remote
+        );
         assertLive();
         await initFreshEpochDevice({
           engine: freshEngine,
@@ -4282,13 +4369,7 @@ export class Controller implements Actions {
           },
         });
         assertLive();
-        await this.start(
-          remote,
-          session,
-          owner.signal,
-          args.writeBlockReason ?? this.writeBlockReason,
-          assertLive
-        );
+        await this.start(remote, session, owner.signal, assertLive);
         new Notice("空库初始化已完成根装载与磁盘核对，开始新纪元同步");
       } catch (err) {
         if (err instanceof EpochFreshInitRefusedError) {
@@ -4373,12 +4454,9 @@ export class Controller implements Actions {
         !this.manual &&
         currentSession
       )
-        void this.start(
-          remote,
-          currentSession,
-          undefined,
-          this.writeBlockReason
-        ).catch((err) => new Notice(message(err)));
+        void this.start(remote, currentSession).catch(
+          (err) => new Notice(message(err))
+        );
     };
     modal.open();
   };

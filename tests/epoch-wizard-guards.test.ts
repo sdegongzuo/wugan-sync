@@ -766,7 +766,7 @@ describe("第 4 轮向导守卫（原 round4-ui）", () => {
     c.manual = undefined;
     c.scheduler = undefined;
     c.ready = false;
-    c.writeBlockReason = undefined;
+    c.settings = { provider: "oss" };
     c.pause = async () => {};
     c.renderStatus = () => {};
     if (engine !== undefined) c.engine = engine;
@@ -1086,7 +1086,6 @@ describe("第 4 轮向导守卫（原 round4-ui）", () => {
         _remote: unknown,
         _session: unknown,
         _signal: unknown,
-        _reason: unknown,
         ownerGuard?: () => void
       ) => {
         startCalls++;
@@ -1370,7 +1369,7 @@ describe("第 8 轮归档导出与 UI（原 round8-ui）", () => {
     c.manual = undefined;
     c.scheduler = undefined;
     c.ready = false;
-    c.writeBlockReason = undefined;
+    c.settings = { provider: "oss" };
     c.pause = async () => {};
     c.renderStatus = () => {};
     return c;
