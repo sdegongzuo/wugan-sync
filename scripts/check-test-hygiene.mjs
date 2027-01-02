@@ -24,8 +24,12 @@ const TIMEOUT_ALLOWLIST = new Map([
   ["e2e-http.test.ts", 45_000],
 ]);
 const MAX_DEFAULT_TIMEOUT_MS = 30_000;
-const SOFT_TOTAL_BUDGET_MS = 45_000;
-const SOFT_FILE_BUDGET_MS = 15_000;
+const SOFT_TOTAL_BUDGET_MS = Number(
+  process.env.WUGAN_SOFT_TOTAL_BUDGET_MS || 45_000
+);
+const SOFT_FILE_BUDGET_MS = Number(
+  process.env.WUGAN_SOFT_FILE_BUDGET_MS || 15_000
+);
 
 function walkTestFiles(dir) {
   const out = [];

@@ -44,6 +44,9 @@ jobs:
         run: pnpm test --reporter=default --reporter=json --outputFile.json="${{ runner.temp }}/vitest-l1.json"
 
       - name: Check L1 timing soft budget
+        env:
+          WUGAN_SOFT_TOTAL_BUDGET_MS: "120000"
+          WUGAN_SOFT_FILE_BUDGET_MS: "20000"
         run: node scripts/check-test-hygiene.mjs --report "${{ runner.temp }}/vitest-l1.json"
 
       - name: Build

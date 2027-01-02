@@ -82,7 +82,7 @@ afterAll(() => {
 5. 启用 `fast-kdf` 必须含 `afterAll` + `.calls).toBeGreaterThan(0)` 探针；且以下 **11 个强制真 600k 文件严禁 mock `src/crypto/pbkdf2`**：
    - `crypto.test.ts`、`two-secret.test.ts`、`vault-v2.test.ts`、`vault-v2-s3-adapter.test.ts`、`v1-to-v2-upgrade.test.ts`、`change-password.test.ts`、`qr-pairing.test.ts`、`config.test.ts`、`e2e-http.test.ts`、`webdav.test.ts`、`epoch-cutover-real-kdf.test.ts`。
 
-**CI 耗时软预算**：全量 L1 `<= 45s`、单文件 `<= 15s`（当前实测基线：`~25s` / 86 文件）。CI 通过 `--report` 自动打印最慢 Top 5 并对超预算项发 warning；本地需要硬拦截时运行 `node scripts/check-test-hygiene.mjs --report <json> --strict-timing`。
+**CI 耗时软预算**：本地全量 L1 `<= 45s`、单文件 `<= 15s`（当前实测基线：`~25s` / 86 文件）；GitHub Actions 2-vCPU runner 实测约本地 3.5 倍，CI 步骤通过 `WUGAN_SOFT_TOTAL_BUDGET_MS=120000` / `WUGAN_SOFT_FILE_BUDGET_MS=20000` 覆盖预算（实测 `87.3s`，最慢单文件 `12.3s`）。CI 通过 `--report` 自动打印最慢 Top 5 并对超预算项发 warning；本地需要硬拦截时运行 `node scripts/check-test-hygiene.mjs --report <json> --strict-timing`。
 
 ## 4. 常见陷阱（Gotchas）
 
