@@ -593,7 +593,7 @@ describe("P1-1 三种密钥更新共享写前门禁", () => {
     await assertZeroAppendSince(s0);
     expect(f.internal.locked).toBe(true);
     f.st.close();
-  }, 60000);
+  }, 30_000);
 
   test("恢复提交后查询版控期间再次锁定：不自动启动会话，可用新口令再解锁", async () => {
     const f = await setupOssController();
@@ -1643,7 +1643,7 @@ describe("本轮 P1-3 批量用云端覆盖冲突前置完整性门禁", () => {
       );
       c.st.close();
     }
-  }, 60000);
+  }, 30_000);
 });
 
 describe("本轮 P1-4 网络临时错误非 sticky 与真篡改持久阻断区分", () => {

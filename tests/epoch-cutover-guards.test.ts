@@ -407,7 +407,7 @@ describe("切钥门禁与中止恢复（原 round2-cutover）", () => {
       expect(st.lastOffset).toBe(built.bytes.byteLength);
       expect(st.bootstrapLineSha256).toBe(physical[0].lineSha256);
       v.st.close();
-    }, 120000);
+    }, 30_000);
 
     it("freeze 响应丢失（服务端已落盘）与落盘前失败：journal 原字节幂等，位置仍空绝不换位置", async () => {
       const v = await setupE1Vault("pw-frz");
@@ -788,7 +788,7 @@ describe("切钥门禁与中止恢复（原 round2-cutover）", () => {
       ).toHaveLength(1);
       expect(loaded!.draft.committingRevision).toBe(1);
       v.st.close();
-    }, 120000);
+    }, 30_000);
 
     it("strictWriteRemote 非 disabled 在底层写之前拦截；C7 verifyLocalClean=false 拒绝 prepare/freeze", async () => {
       const v = await setupE1Vault("pw-strict");
@@ -1266,7 +1266,7 @@ describe("跨纪元对账与保全（原 round2-epoch）", () => {
       expect(exportRejectedAfterE3).toBe(true);
       e2Dev.st.close();
       v.st.close();
-    }, 180000);
+    }, 30_000);
 
     it("清扫：认证根快照内被 T_now 覆盖文件的旧分片缺失 → runEpochSweep 零 DELETE；完成前版控非 disabled 拦截", async () => {
       const v = await setupE1Vault("pw-sw-root");
@@ -1399,7 +1399,7 @@ describe("跨纪元对账与保全（原 round2-epoch）", () => {
       d2.st.close();
       v.st.close();
       v2.st.close();
-    }, 240000);
+    }, 30_000);
 
     it("join 按来源保全：oldPending/oldResolution 真实字节入 retainedUnrecovered 与 held，R 并发冲突自包含，已 admit Outbox 不重推", async () => {
       const v = await setupE1Vault("pw-join");
@@ -1569,6 +1569,6 @@ describe("跨纪元对账与保全（原 round2-epoch）", () => {
       v.st.close();
       rb1.st.close();
       rb2.st.close();
-    }, 240000);
+    }, 30_000);
   });
 });

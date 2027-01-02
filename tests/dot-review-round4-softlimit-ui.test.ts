@@ -490,7 +490,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       password: v.password,
     };
     v.st.close();
-  }, 60_000);
+  }, 30_000);
 
   beforeEach(() => {
     h.controls.length = 0;

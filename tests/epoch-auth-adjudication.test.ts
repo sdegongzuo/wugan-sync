@@ -388,7 +388,7 @@ describe("第 12 轮授权前像与并发收敛（原 round12）", () => {
       expect(h.st.conflicts.has(entry!.id)).toBe(true);
       expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(true);
       expect(decode((await h.disk.read(P))!.data)).toBe("B");
-    }, 180000);
+    }, 30_000);
 
     it.each([
       ["both-once", ["D", "E"], 1],
@@ -465,7 +465,7 @@ describe("第 12 轮授权前像与并发收敛（原 round12）", () => {
         expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(true);
         expect(decode((await h.disk.read(P))!.data)).toBe("C");
       },
-      180000
+      30_000
     );
 
     it("P0-2 真实 Controller 入口与普通 resolver、批量入口、Outbox 均拒绝 held", async () => {
@@ -574,7 +574,7 @@ describe("第 12 轮授权前像与并发收敛（原 round12）", () => {
         expect(await count(held.engine)).toBe(before);
       }
       await held.st.commit({ resolution: null });
-    }, 180000);
+    }, 30_000);
 
     it("P0-2 断电后改选相反动作：拒绝且不清 pending、不发布", async () => {
       const pw: Pw = (n) => `r12-p02-reverse-${n}`;
@@ -649,7 +649,7 @@ describe("第 12 轮授权前像与并发收敛（原 round12）", () => {
         retainedAction: "take-remote",
       });
       expect(await count(h2.engine)).toBe(afterTake);
-    }, 180000);
+    }, 30_000);
 
     it("P1-1 take-remote/keep-local 物化后断电均可恢复成功，done 后用户编辑或删除保留 held 与用户内容", async () => {
       const pw: Pw = (n) => `r12-p11-${n}`;
@@ -808,7 +808,7 @@ describe("第 12 轮授权前像与并发收敛（原 round12）", () => {
       );
       expect((await getRetainedUnrecoveredPaths(delSt)).has(P)).toBe(true);
       expect(await delSt.getResolution()).toBeUndefined();
-    }, 180000);
+    }, 30_000);
   });
 });
 
@@ -1052,7 +1052,7 @@ describe("第 13 轮认证裁决（原 round13）", () => {
           else expect(await t.disk.read(P)).toBeNull();
         }
       }
-    }, 300000);
+    }, 30_000);
 
     it("P0-1 旧计划重建间隙：无新编辑按新目标物化，用户新编辑保留并以旧前像拒绝重建", async () => {
       const pw: Pw = (n) => `r13-p01-gap-${n}`;
@@ -1150,7 +1150,7 @@ describe("第 13 轮认证裁决（原 round13）", () => {
         )
       ).toBe(true);
       expect(await st2.getResolution()).toBeUndefined();
-    }, 240000);
+    }, 30_000);
 
     it("P0-2 普通 local-held 冲突后远端合法删除：笔记菜单覆盖不复活、零新 admit", async () => {
       const pw: Pw = (n) => `r13-p02-menu-${n}`;
@@ -1231,7 +1231,7 @@ describe("第 13 轮认证裁决（原 round13）", () => {
       expect(A.st.files.has(BIN)).toBe(false);
       expect(await A.disk.read(BIN)).toBeNull();
       expect(await count(A.engine)).toBe(before);
-    }, 240000);
+    }, 30_000);
 
     it("P1-1 已消费前沿后注入无关提交 F：held canonical 仍为 E 且 marker 清除", async () => {
       const pw: Pw = (n) => `r13-p11-f-${n}`;
@@ -1275,7 +1275,7 @@ describe("第 13 轮认证裁决（原 round13）", () => {
       expect(h.st.files.get("other.md")?.blob.plainSha256).toBe(
         await sha256(utf8("F"))
       );
-    }, 240000);
+    }, 30_000);
 
     it("P1-1 规范化提交前断电：marker 保留，重启再拉取恢复 canonical E 并清 marker", async () => {
       const pw: Pw = (n) => `r13-p11-crash-${n}`;
@@ -1315,7 +1315,7 @@ describe("第 13 轮认证裁决（原 round13）", () => {
       expect(await st.getMeta(HELD_CANONICAL_PENDING_META_KEY)).toBeUndefined();
       expect((await getRetainedUnrecoveredPaths(st)).has(P)).toBe(true);
       expect(decode((await h.disk.read(P))!.data)).toBe("C");
-    }, 240000);
+    }, 30_000);
   });
   it("第16轮认证裁决 retained 采用远端先收敛并发版本", async () => {
     const pw: Pw = (n) => "r16-held-" + n;
@@ -1344,7 +1344,7 @@ describe("第 13 轮认证裁决（原 round13）", () => {
         })
       ).unresolvedConcurrentPaths
     ).toEqual([]);
-  }, 240000);
+  }, 30_000);
 });
 
 describe("第 14 轮终态认证裁决（原 round14）", () => {
@@ -1523,7 +1523,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect(R.st.files.has(BIN)).toBe(false);
       expect(await R.disk.read(BIN)).toBeNull();
       expect(await count(R.engine)).toBe(before);
-    }, 240000);
+    }, 30_000);
 
     it("P0-2 历史 pending 遇远端删除：状态面板采用最新被明确拒绝且零新 admit/不清 pending", async () => {
       const pw: Pw = (n) => `r14-p02-hist-${n}`;
@@ -1588,7 +1588,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect(A.st.files.has(BIN)).toBe(false);
       expect(await A.disk.read(BIN)).toBeNull();
       expect(await count(A.engine)).toBe(before);
-    }, 240000);
+    }, 30_000);
 
     it("P1-1 规范化前断电后另一设备冻结纪元：重启 pull 从冻结前缀恢复 canonical 并清 marker", async () => {
       const pw: Pw = (n) => `r14-p11-freeze-${n}`;
@@ -1681,7 +1681,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       ).toBeUndefined();
       expect((await getRetainedUnrecoveredPaths(st2)).has(P)).toBe(true);
       expect(decode((await v.disk.read(P))!.data)).toBe("C");
-    }, 300000);
+    }, 30_000);
 
     it("P1-2 两设备并发二进制 put D/E：采用最新发布覆盖裁决提交后才清冲突，随后再次切钥成功", async () => {
       const pw: Pw = (n) => `r14-p12-tips-${n}`;
@@ -1799,7 +1799,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect(act.activated).toBe(true);
       expect(act.session.epoch).toBe(3);
       expect(cleanDevice.remote).toBe(v.remote);
-    }, 300000);
+    }, 30_000);
 
     it("P1-2 并发 tips 为删除与重命名时采用最新拒绝并保留冲突", async () => {
       const pw: Pw = (n) => `r14-p12-del-${n}`;
@@ -1840,7 +1840,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect(await B.st.getResolution()).toBeUndefined();
       expect(B.st.conflicts.has(currentConflict!.id)).toBe(true);
       expect(decode((await B.disk.read(BIN))!.data)).toBe("C");
-    }, 300000);
+    }, 30_000);
   });
   describe("第16轮认证裁决", () => {
     it("无冲突远端删除不能用旧行覆盖本地或生成陈旧快照", async () => {
@@ -1908,7 +1908,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       );
       expect(fresh.st.files.has(BIN)).toBe(false);
       expect(await fresh.disk.read(BIN)).toBeNull();
-    }, 240000);
+    }, 30_000);
     async function concurrent() {
       const pw: Pw = (n) => "r16-tips-" + n;
       const { v, cut } = await setupCleanAlign("r16", pw);
@@ -1973,7 +1973,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect(await count(b.engine)).toBe(before + 1);
       expect(await b.st.getResolution()).toBeUndefined();
       expect(await b.st.outbox()).toEqual([]);
-    }, 240000);
+    }, 30_000);
     it.each([
       "after",
       "before-power",
@@ -2076,7 +2076,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
         else expect(decode(z.disk.files.get(BIN)!.data)).toBe("A");
         expect(await count(z.engine)).toBe(before + (keep ? 1 : 0));
       },
-      180000
+      30_000
     );
     it.each([true, false])(
       "第23轮 混合前缀只见 B，迟到 A 与 B 删除同批，aFirst=%s",
@@ -2179,7 +2179,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
         await fresh.engine.pull();
         expect(decode(fresh.disk.files.get(BIN)!.data)).toBe("A-local");
       },
-      180000
+      30_000
     );
     it("第22轮 所有并发写入都已被各自删除，无存活冲突", async () => {
       const v = await setupE1Vault();
@@ -2210,7 +2210,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       const { createSnapshot } = await import("../src/sync/snapshot-manager");
       await createSnapshot(z.engine);
       expect(await count(z.engine)).toBe(before);
-    }, 120000);
+    }, 30_000);
     it.each([false, true])(
       "第22轮 三写两删，同批/分批/断电 reverse=%s",
       async (reverse) => {
@@ -2301,7 +2301,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
           reverse ? a.engine.deviceId : "V1"
         );
       },
-      180000
+      30_000
     );
     it.each(["A-B", "B-A", "different-A-B", "different-B-A"])(
       "第21轮 并发两次写入仅删除 B %s",
@@ -2395,7 +2395,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
         );
         expect(decode(fresh.disk.files.get(BIN)!.data)).toBe(winner);
       },
-      180000
+      30_000
     );
     it.each(["put-first", "delete-first"])(
       "第20轮 同摘要重新发布仍是独立版本 %s",
@@ -2474,7 +2474,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
         );
         expect(decode(fresh.disk.files.get(BIN)!.data)).toBe("V1");
       },
-      180000
+      30_000
     );
     it.each(["split", "put-first", "delete-first"])(
       "第19轮 释放后并发修改胜过删除 %s",
@@ -2526,7 +2526,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
         await downloadAttachment(c.engine, BIN);
         expect(decode(c.disk.files.get(BIN)!.data)).toBe("V2");
       },
-      120000
+      30_000
     );
     it("第19轮 fresh 落账后放宽上限并取消忽略，物化再断电", async () => {
       const v = await setupE1Vault();
@@ -2583,7 +2583,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect(await st.getScopeSkipped()).toEqual({});
       expect((await st.getAttachmentState()).entries).toEqual({});
       expect(await count(engine)).toBe(before);
-    }, 120000);
+    }, 30_000);
     it("第18轮 fresh 超限及忽略目标 rename 落账断电恢复", async () => {
       const v = await setupE1Vault();
       const data = new Uint8Array(6 * 1024 * 1024);
@@ -2699,7 +2699,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       expect((await st.getAttachmentState()).entries["b.pdf"]).toBeUndefined();
       expect(st.files.get("b.pdf")?.blob.plainSha256).toBe(await sha256(local));
       expect(disk.files.get("b.pdf")?.data).toEqual(local);
-    }, 240000);
+    }, 30_000);
     it("第17轮 E2 手机根与增量超限，根落账断电恢复后按需下载", async () => {
       const v = await setupE1Vault();
       const data = new Uint8Array(6 * 1024 * 1024);
@@ -2792,7 +2792,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       }
       await joined.pull();
       expect(await count(joined)).toBe(countBefore);
-    }, 240000);
+    }, 30_000);
     it("converged 胜者与认证树顺序相反仍可选择最新", async () => {
       const { a } = await concurrent();
       await a.engine.pull();
@@ -2802,7 +2802,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
       await a.engine.pull();
       expect(decode((await a.disk.read(BIN))!.data)).toBe("E");
       expect(a.st.conflicts.size).toBe(0);
-    }, 240000);
+    }, 30_000);
     it.each(["pending", "frozen", "admit", "accounted"])(
       "中断于 %s 后编辑或删除不授权新提交",
       async (stage) => {
@@ -2839,7 +2839,7 @@ describe("第 14 轮终态认证裁决（原 round14）", () => {
         expect(b.disk.files.has(BIN)).toBe(edit);
         if (edit) expect(decode((await b.disk.read(BIN))!.data)).toBe("X");
       },
-      240000
+      30_000
     );
   });
 });

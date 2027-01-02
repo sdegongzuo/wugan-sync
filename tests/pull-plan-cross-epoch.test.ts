@@ -332,7 +332,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       ).toBe(true);
       st.close();
     },
-    240000
+    30_000
   );
 
   it("held 源重命名目标碰撞未上传 L 跨纪元完整可恢复", async () => {
@@ -388,7 +388,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     ).toBe(true);
     expect(await conflictsContainExactBytes(st, "q.dat", L)).toBe(true);
     st.close();
-  }, 240000);
+  }, 30_000);
 
   it("重命名双端均含未上传字节（源 A、目标 L）跨纪元双份完整可恢复", async () => {
     const { v, x, yId, ySt, yUnlock, yDisk, yEngine } = await setupE2Pair();
@@ -437,7 +437,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     expect(bytesEqual(yDisk.files.get("p.dat")!.data, A)).toBe(true);
     expect(await conflictsContainExactBytes(st, "q.dat", L)).toBe(true);
     st.close();
-  }, 240000);
+  }, 30_000);
 
   it.each([
     ["before", "none"],
@@ -525,7 +525,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       }
       st.close();
     },
-    240000
+    30_000
   );
 
   it("写盘后用户删除文件再跨纪元加入，不静默复活且保留删除意图", async () => {
@@ -567,7 +567,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     await engine.pull();
     expect(yDisk.files.has("f.dat")).toBe(false);
     st.close();
-  }, 240000);
+  }, 30_000);
 
   it("大小写碰撞待办 rename（plan.batch.pending）跨纪元保全双方版本", async () => {
     const { v, x, yId, ySt, yUnlock, yDisk, yEngine } = await setupE2Pair();
@@ -607,7 +607,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       note2 || (await retainedContainsExactBytes(st, retained, "note.md", V2))
     ).toBe(true);
     st.close();
-  }, 240000);
+  }, 30_000);
 
   it.each(["put", "delete", "rename"] as const)(
     "干净 %s 写盘后 IDB 提交前断电跨纪元收敛，无空壳 pull-write-v1 残留",
@@ -660,7 +660,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       }
       st.close();
     },
-    240000
+    30_000
   );
 
   it("同纪元文本合并写盘后用户编辑，恢复保留 third 与完整 M", async () => {
@@ -718,7 +718,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       )
     ).toBe(true);
     reopened.close();
-  }, 240000);
+  }, 30_000);
 
   it("损坏的 PULL_PLAN 冲突内联字节或缺失游标时 fail-closed 且不清除旧计划", async () => {
     const { v, x, yId, ySt, yUnlock, yDisk, yEngine } = await setupE2Pair();
@@ -792,7 +792,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     ).rejects.toThrow("缺一");
     expect(await reopened.getMeta(PULL_PLAN)).toBeDefined();
     reopened.close();
-  }, 240000);
+  }, 30_000);
 
   it.each([
     ["same", "before", "none"],
@@ -1126,6 +1126,6 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       activeSt.close();
       x3St.close();
     },
-    240000
+    30_000
   );
 });

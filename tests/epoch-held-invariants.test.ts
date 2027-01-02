@@ -342,7 +342,7 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
         ).toBe("C");
       }
     },
-    180000
+    30_000
   );
 
   it.each(["before", "after"])(
@@ -384,7 +384,7 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
       expect(disk.files.has(path)).toBe(false);
       expect(decode(disk.files.get(to)!.data)).toBe("B");
     },
-    180000
+    30_000
   );
 
   it.each([
@@ -453,7 +453,6 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
       await joinEpoch({ ...e3, priorSession: e2.engine.session });
       const result = disk.files.get(path)?.data;
       const delta = (await count(e3.engine)) - before;
-      console.log(action, result && decode(result), delta);
       const editFirst = action === "edit" && stage === "first";
       expect(result && decode(result)).toBe(
         action === "edit" ? "C" : action === "modify" ? "D" : undefined
@@ -474,7 +473,7 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
       }
       expect(delta).toBe(editFirst ? 0 : action === "edit" ? 1 : 0);
     },
-    180000
+    30_000
   );
 
   it("two supersessions", async () => {
@@ -545,14 +544,9 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
       await sha256(utf8("B"))
     );
     const archive = await st.getMeta(EPOCH_SUPERSEDED_JOIN_BOX_META_KEY);
-    console.log(
-      "archive",
-      original,
-      JSON.stringify(archive).includes(original)
-    );
     expect(JSON.stringify(archive)).toContain(original);
     expect(decode(v.disk.files.get(path)!.data)).toBe("C");
-  }, 240000);
+  }, 30_000);
 
   async function pending(admitted: boolean) {
     const v = await setupE1Vault();
@@ -638,12 +632,11 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
       const error = await joinEpoch({ ...e2, priorSession: v.session }).catch(
         (e) => e
       );
-      console.log("alternate", error, (await count(e2.engine)) - before);
       expect(error).toBeInstanceOf(Error);
       expect(await count(e2.engine)).toBe(before);
       expect(await v.st.outbox()).toEqual([oldRow]);
     },
-    180000
+    30_000
   );
   it.each(["valid", "missing", "wrong-root"])(
     "E1 to E3 direct successor %s",
@@ -675,7 +668,7 @@ describe("第 8 轮持久 held 不变量（原 round8）", () => {
       }
       expect(await count(target.engine)).toBe(before);
     },
-    180000
+    30_000
   );
 });
 
@@ -1118,7 +1111,7 @@ describe("第 9 轮持久 held 与物化未知（原 round9）", () => {
           before,
         });
       },
-      180000
+      30_000
     );
 
     it.each(matrix)(
@@ -1178,7 +1171,7 @@ describe("第 9 轮持久 held 与物化未知（原 round9）", () => {
           before,
         });
       },
-      180000
+      30_000
     );
 
     it("fresh unknown 保全后跨 E3→E4→E5（远端删除→重建→修改）", async () => {
@@ -1246,7 +1239,7 @@ describe("第 9 轮持久 held 与物化未知（原 round9）", () => {
       );
       await t5.engine.pull();
       expect(decode(h.disk.files.get(P)!.data)).toBe("C");
-    }, 180000);
+    }, 30_000);
 
     it("fresh unknown 保全后跨 E3→E4→E5（远端修改→修改→删除）", async () => {
       const pw: Pw = (n) => `r9-persist-b-${n}`;
@@ -1314,7 +1307,7 @@ describe("第 9 轮持久 held 与物化未知（原 round9）", () => {
       );
       await t5.engine.pull();
       expect(decode(h.disk.files.get(P)!.data)).toBe("C");
-    }, 180000);
+    }, 30_000);
 
     it.each([
       ["keep-local", "edit", "remote"],
@@ -1407,7 +1400,7 @@ describe("第 9 轮持久 held 与物化未知（原 round9）", () => {
           await sha256(utf8("X"))
         );
       },
-      180000
+      30_000
     );
   });
 });
@@ -1655,7 +1648,7 @@ describe("第 10 轮保留记录与 UI（原 round10）", () => {
         false
       );
       expect(await st3.getResolution()).toBeUndefined();
-    }, 180000);
+    }, 30_000);
 
     it("P0-2 held 期间远端修改：pull 更新逻辑基线但不动物化，take-remote 采用最新版本", async () => {
       const pw: Pw = (n) => `r10-p02-mod-${n}`;
@@ -1687,7 +1680,7 @@ describe("第 10 轮保留记录与 UI（原 round10）", () => {
         pw(2)
       );
       expect(decode(verify.disk.files.get(P)!.data)).toBe("D");
-    }, 180000);
+    }, 30_000);
 
     it("P0-2 held 删除意图遇到远端删除后重建：keep-local 真正删除远端 D", async () => {
       const pw: Pw = (n) => `r10-p02-del-${n}`;
@@ -1728,7 +1721,7 @@ describe("第 10 轮保留记录与 UI（原 round10）", () => {
         pw(2)
       );
       expect(await verify.disk.read(P)).toBeNull();
-    }, 180000);
+    }, 30_000);
 
     it("P0-2 held 期间同纪元远端新增与重命名：基线推进后 keep-local 不破坏新路径", async () => {
       const pw: Pw = (n) => `r10-p02-rn-${n}`;
@@ -1772,7 +1765,7 @@ describe("第 10 轮保留记录与 UI（原 round10）", () => {
       expect(decode(verify.disk.files.get(P)!.data)).toBe("C");
       expect(decode(verify.disk.files.get(Q)!.data)).toBe("B");
       expect(decode(verify.disk.files.get(N)!.data)).toBe("N");
-    }, 180000);
+    }, 30_000);
 
     it("P1-1 多条同路径保全必须显式确认；真实 controller 入口与 UI 按钮链贯通", async () => {
       const pw: Pw = (n) => `r10-ui-${n}`;
@@ -1968,7 +1961,7 @@ describe("第 10 轮保留记录与 UI（原 round10）", () => {
         "take-remote",
         [retainedConfirmationFor(record), retainedConfirmationFor(deleted)]
       );
-    }, 180000);
+    }, 30_000);
   });
 
   beforeEach(() => {
@@ -2156,7 +2149,7 @@ describe("第 11 轮 held 门禁与 UI（原 round11）", () => {
         pw(2)
       );
       expect(decode(verify.disk.files.get(P)!.data)).toBe("D");
-    }, 180000);
+    }, 30_000);
 
     it("P0-1 Cycle 自动清除绝不使用过期 ConflictEntry.other 回退已推进的逻辑基线", async () => {
       const pw: Pw = (n) => `r11-p01-cycle-${n}`;
@@ -2186,7 +2179,7 @@ describe("第 11 轮 held 门禁与 UI（原 round11）", () => {
       expect(h.st.conflicts.has(entry!.id)).toBe(true);
       expect((await getRetainedUnrecoveredPaths(h.st)).has(P)).toBe(true);
       expect(decode((await h.disk.read(P))!.data)).toBe("B");
-    }, 180000);
+    }, 30_000);
 
     it("P0-2 裁决删除已准入且落账后断电：远端因果重建 E 后恢复物化 E 且不再执行旧删除", async () => {
       const pw: Pw = (n) => `r11-p02-resume-${n}`;
@@ -2259,7 +2252,7 @@ describe("第 11 轮 held 门禁与 UI（原 round11）", () => {
         pw(2)
       );
       expect(decode(verify.disk.files.get(P)!.data)).toBe("E");
-    }, 180000);
+    }, 30_000);
 
     it("P1-1 归档与 held 分离：不阻塞快照、不显示待裁决、完整查看导出、确认绑定身份摘要", async () => {
       const pw: Pw = (n) => `r11-p11-${n}`;
@@ -2449,6 +2442,6 @@ describe("第 11 轮 held 门禁与 UI（原 round11）", () => {
         "keep-local",
         heldConfirm
       );
-    }, 180000);
+    }, 30_000);
   });
 });

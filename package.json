@@ -6,6 +6,7 @@
   "scripts": {
     "test": "vitest run",
     "test:e2e:http": "pnpm build:export && vitest run --config vitest.e2e.config.mts",
+    "test:e2e:http:nobuild": "vitest run --config vitest.e2e.config.mts",
     "test:all": "pnpm test && pnpm test:e2e:http",
     "test:e2e:visual": "node scripts/e2e/visual-e2e.mjs",
     "test:e2e:obsidian": "node scripts/e2e/obsidian-e2e.mjs",
@@ -14,6 +15,7 @@
     "bench:tier2": "node scripts/bench/run-tier2-obsidian.mjs",
     "dev": "node esbuild.config.mjs --watch",
     "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
+    "build:only": "node esbuild.config.mjs production",
     "build:export": "esbuild tools/export-cli.mjs --platform=node --format=esm --bundle --target=node22 --outfile=dist/export.mjs",
     "typecheck": "tsc --noEmit --skipLibCheck",
     "check": "biome check .",

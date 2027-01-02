@@ -114,7 +114,7 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
       password: v.password,
     };
     v.st.close();
-  }, 60_000);
+  }, 30_000);
 
   it("接近软限时新 push 在 Outbox 落盘前抛 AdmissionSoftLimitReservedError 且 Outbox 保持 0", async () => {
     const v = await cloneSeededVault();
