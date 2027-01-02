@@ -25,6 +25,7 @@ export type PutOptions = Options & {
   createOnly?: boolean;
   ifMatch?: string;
   chunk?: boolean;
+  retryHint?: "frozen-idempotent";
 };
 export type AppendResult = {
   etag: string;
@@ -257,12 +258,19 @@ export function delay(ms: number, signal?: AbortSignal) {
   });
 }
 export type RetryPolicy =
-  "read" | "content" | "write" | "unsafe-write" | "append" | "legacy";
+  | "read"
+  | "content"
+  | "write"
+  | "unsafe-write"
+  | "frozen-idempotent"
+  | "append"
+  | "legacy";
 export function requestRetryPolicy(
   method: string,
   key: string,
   unsafeWrite = false,
-  append = false
+  append = false,
+  retryHint?: "frozen-idempotent"
 ): RetryPolicy {
   if (["GET", "HEAD", "PROPFIND"].includes(method)) return "read";
   if (
@@ -274,6 +282,8 @@ export function requestRetryPolicy(
   )
     return "content";
   if (append) return "append";
+  if (method === "PUT" && retryHint === "frozen-idempotent")
+    return "frozen-idempotent";
   if (unsafeWrite) return "unsafe-write";
   if (
     method === "PUT" &&
@@ -282,6 +292,23 @@ export function requestRetryPolicy(
   )
     return "unsafe-write";
   return "write";
+}
+function parseRetryAfterMs(err: RemoteError): number | undefined {
+  const raw = err.headers["retry-after"];
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(secs * 1000, 10_000);
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? Math.min(delta, 10_000) : 0;
+  }
+  return undefined;
 }
 const TRANSIENT_NETWORK_RE =
   /^(?:Failed to fetch|fetch failed|NetworkError(?:\s+when attempting to fetch resource\.?)?|Load failed|net::ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_CHANGED|INTERNET_DISCONNECTED|TIMED_OUT|CONNECTION_REFUSED|NAME_NOT_RESOLVED)|Request Failed\.\s*(?:[a-zA-Z0-9_$.]*\.)?(?:IOException|SocketException|SocketTimeoutException|EOFException|UnknownHostException|ConnectException|SSLHandshakeException|SSLException|ProtocolException|InterruptedIOException|HttpRetryException)\b|(?:java\.(?:io|net)\.|javax\.net\.ssl\.)?(?:IOException|SocketException|SocketTimeoutException|EOFException|UnknownHostException|ConnectException|SSLHandshakeException|SSLException|ProtocolException|InterruptedIOException)\b|Unexpected end of stream|Stream closed|Broken pipe|Connection reset(?: by peer)?|Software caused connection abort)/i;
@@ -304,7 +331,7 @@ export async function retry<T>(
       checkAbort(signal);
       const transient =
         e instanceof RemoteError
-          ? policy === "append"
+          ? policy === "append" || policy === "frozen-idempotent"
             ? [429, 503].includes(e.status)
             : (policy !== "write" &&
                 policy !== "unsafe-write" &&
@@ -315,7 +342,13 @@ export async function retry<T>(
             e instanceof Error &&
             isTransientNetworkMessage(e.message);
       if (attempt >= 3 || !transient) throw e;
-      await delay(base * 2 ** attempt * (0.5 + Math.random()), signal);
+      const retryAfter =
+        e instanceof RemoteError ? parseRetryAfterMs(e) : undefined;
+      const waitMs =
+        retryAfter !== undefined
+          ? retryAfter
+          : base * 2 ** attempt * (0.5 + Math.random());
+      await delay(waitMs, signal);
     }
   }
 }

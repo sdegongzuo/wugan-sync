@@ -171,6 +171,30 @@ export class SyncEngine {
   recordLineBlame = true;
   guardWrite?: (signal?: AbortSignal, recoveryPermit?: symbol) => Promise<void>;
   guardPull?: (signal?: AbortSignal, recoveryPermit?: symbol) => Promise<void>;
+  leaseGuard?: () => void;
+  assertWriteLeaseActive(signal?: AbortSignal): void {
+    checkAbort(signal);
+    this.leaseGuard?.();
+  }
+  // 18. Single-write-domain preflight deduplication: when guardWrite is wired (Controller), it performs
+  // one fresh remote check + pin verify + local epoch-ready check instead of duplicating remote reads.
+  private async runWritePreflight(
+    signal?: AbortSignal,
+    recoveryPermit?: symbol
+  ): Promise<void> {
+    this.assertWriteLeaseActive(signal);
+    this.assertWritable();
+    if (this.guardWrite) {
+      await this.guardWrite(signal, recoveryPermit);
+      await assertEpochReadyForSession(this.state, this.session);
+    } else {
+      await assertEpochReadyForSession(this.state, this.session, {
+        remote: this.remote,
+        ...(signal ? { signal } : {}),
+      });
+    }
+    this.assertWriteLeaseActive(signal);
+  }
   private busy = false;
   private checkedEmptyHeads = false;
   private lastHeadKeys?: Set<string>;
@@ -250,12 +274,7 @@ export class SyncEngine {
   }
   push(path: string, data: Bytes, mtimeMs: number, signal?: AbortSignal) {
     return this.exclusive(async () => {
-      this.assertWritable();
-      await assertEpochReadyForSession(this.state, this.session, {
-        remote: this.remote,
-        ...(signal ? { signal } : {}),
-      });
-      await this.guardWrite?.(signal);
+      await this.runWritePreflight(signal);
       await this.requireNoResolution();
       return publish(
         this,
@@ -272,12 +291,7 @@ export class SyncEngine {
     recoveryPermit?: symbol
   ) {
     return this.exclusive(async () => {
-      this.assertWritable();
-      await assertEpochReadyForSession(this.state, this.session, {
-        remote: this.remote,
-        ...(signal ? { signal } : {}),
-      });
-      await this.guardWrite?.(signal, recoveryPermit);
+      await this.runWritePreflight(signal, recoveryPermit);
       return publish(
         this,
         { path: normalizeSyncPath(path).path, data, mtimeMs },
@@ -293,12 +307,7 @@ export class SyncEngine {
     recoveryPermit?: symbol
   ) {
     return this.exclusive(async () => {
-      this.assertWritable();
-      await assertEpochReadyForSession(this.state, this.session, {
-        remote: this.remote,
-        ...(signal ? { signal } : {}),
-      });
-      await this.guardWrite?.(signal, recoveryPermit);
+      await this.runWritePreflight(signal, recoveryPermit);
       return publish(
         this,
         { kind: "delete", path: normalizeSyncPath(path).path },
@@ -313,12 +322,7 @@ export class SyncEngine {
     expectedBaseBlob?: BlobRef
   ) {
     return this.exclusive(async () => {
-      this.assertWritable();
-      await assertEpochReadyForSession(this.state, this.session, {
-        remote: this.remote,
-        ...(signal ? { signal } : {}),
-      });
-      await this.guardWrite?.(signal);
+      await this.runWritePreflight(signal);
       await this.requireNoResolution();
       if (expectedBaseBlob) {
         const targetPath = op.kind === "rename" ? op.from : op.path;
@@ -341,12 +345,7 @@ export class SyncEngine {
     onProgress?: (progress: SyncProgress) => void
   ) {
     return this.exclusive(async () => {
-      this.assertWritable();
-      await assertEpochReadyForSession(this.state, this.session, {
-        remote: this.remote,
-        ...(signal ? { signal } : {}),
-      });
-      await this.guardWrite?.(signal);
+      await this.runWritePreflight(signal);
       await this.requireNoResolution();
       const approved = await reviewBatch(this, changes, false, signal);
       return publishMany(this, approved, signal, false, onFileDone, onProgress);
@@ -358,12 +357,7 @@ export class SyncEngine {
     recoveryPermit?: symbol
   ) {
     return this.exclusive(async () => {
-      this.assertWritable();
-      await assertEpochReadyForSession(this.state, this.session, {
-        remote: this.remote,
-        ...(signal ? { signal } : {}),
-      });
-      await this.guardWrite?.(signal, recoveryPermit);
+      await this.runWritePreflight(signal, recoveryPermit);
       if (!resolutionRecovery) await this.requireNoResolution();
       await this.ensureOssMigrated(signal);
       const precheckedHeads = await this.precheckHeadRollbacks(signal);

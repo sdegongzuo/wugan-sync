@@ -167,7 +167,7 @@ test("lease excludes other instances, expiry and stale release", async () => {
   }
 });
 
-test("fast debounce, blur flush, focus zero-cooldown, active 10s poll and mobile hidden abort", async () => {
+test("fast debounce, blur flush, desktop focus 10s cooldown, active 10s poll and mobile hidden abort", async () => {
   const state = await StateStore.open("scheduler");
   vi.useFakeTimers();
   vi.stubGlobal("navigator", {});
@@ -204,9 +204,11 @@ test("fast debounce, blur flush, focus zero-cooldown, active 10s poll and mobile
     await vi.advanceTimersByTimeAsync(0);
     expect(signals).toHaveLength(3);
 
-    // 3. Returning focus after blur probes immediately with zero cooldown.
+    // 3. Returning focus after blur without pending edits respects 10s desktop cooldown.
     scheduler.focus();
     await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(10000);
     expect(signals).toHaveLength(4);
 
     // 4. File-open probe respects 2s cooldown.

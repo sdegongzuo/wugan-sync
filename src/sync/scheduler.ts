@@ -51,6 +51,8 @@ export async function withLock(
     await state.lease(owner, 0).catch(() => undefined);
   }
 }
+const FOCUS_IDLE_COOLDOWN_MS = 10_000;
+
 export class Scheduler {
   private controller?: AbortController;
   private timer?: ReturnType<typeof setTimeout>;
@@ -129,11 +131,21 @@ export class Scheduler {
       this.visible(true);
       return;
     }
-    if (
-      this.pending ||
-      this.blurredSinceFocus ||
-      Date.now() - this.last >= 500
-    ) {
+    const elapsed = Date.now() - this.last;
+    // 1. Desktop focus without pending local edits respects a 10s idle cooldown to avoid Alt+Tab polling.
+    if (this.pending) {
+      this.blurredSinceFocus = false;
+      this.schedule(0);
+      return;
+    }
+    if (this.mobile) {
+      if (this.blurredSinceFocus || elapsed >= 500) {
+        this.blurredSinceFocus = false;
+        this.schedule(0);
+      } else this.idle();
+      return;
+    }
+    if (elapsed >= FOCUS_IDLE_COOLDOWN_MS) {
       this.blurredSinceFocus = false;
       this.schedule(0);
     } else this.idle();

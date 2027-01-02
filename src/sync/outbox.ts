@@ -1417,6 +1417,7 @@ async function advance(
         {
           signal,
           createOnly: true,
+          retryHint: "frozen-idempotent",
         }
       );
     } catch (e) {

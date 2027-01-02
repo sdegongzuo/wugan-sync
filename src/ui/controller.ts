@@ -155,6 +155,7 @@ import {
 import {
   assertNoMixedGenesis,
   changeVaultPasswordV2,
+  clearV2ReadCache,
   commitPreparedV1ToV2Upgrade,
   commitPreparedVaultV2,
   derivePriorSessionForJoin,
@@ -995,6 +996,12 @@ export class Controller implements Actions {
     );
     engine.writeBlockedReason = writeBlockReason;
     engine.recordLineBlame = this.settings.recordLineBlame !== false;
+    const startGen = this.lockGeneration;
+    engine.leaseGuard = () => {
+      if (this.disposed || this.locked || this.lockGeneration !== startGen) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+    };
     engine.guardWrite = (signal, recoveryPermit) =>
       this.verifySessionIntegrity(
         signal,
@@ -1358,7 +1365,12 @@ export class Controller implements Actions {
       checkAbort(signal);
       if (session.protocolVersion === 2) {
         await assertNoMixedGenesis(remote, signal);
-        st = await readEffectiveV2(remote, signal);
+        const existingPin = await this.state.getV2VaultPin();
+        const useCache =
+          !retriedPinRace &&
+          existingPin !== undefined &&
+          existingPin.vaultId === session.vaultId;
+        st = await readEffectiveV2(remote, signal, { useCache });
       } else {
         v1HasV2 = await hasV2Genesis(remote, signal);
         if (v1HasV2) {
@@ -1427,6 +1439,7 @@ export class Controller implements Actions {
   ): never {
     const msg = `会话完整性/钉扎校验未通过，已阻断本机远端写入：${message(err)}`;
     this.sessionIntegrityError = msg;
+    clearV2ReadCache(writeTarget?.remote ?? this.engine?.remote);
     const eng = writeTarget ?? this.engine;
     if (eng) eng.writeBlockedReason = msg;
     this.recordLog({ level: "error", summary: msg, detail: message(err) });
@@ -3279,6 +3292,7 @@ export class Controller implements Actions {
     this.settingsGeneration = (this.settingsGeneration ?? 0) + 1;
     this.locked = true;
     this.explicitUserLock = true;
+    clearV2ReadCache(this.engine?.remote);
     this.manual?.abort();
     const clearingSecrets = this.state.lock();
     await this.pause();
@@ -3443,6 +3457,7 @@ export class Controller implements Actions {
       this.locked = true;
       this.settingsGeneration++;
       this.explicitUserLock = true;
+      clearV2ReadCache(this.engine?.remote);
       this.renderStatus();
       await this.exclusive(async () => {
         await this.state.unbindRemote();
@@ -3717,7 +3732,6 @@ export class Controller implements Actions {
           paused = true;
           checkAbort(owner.signal);
           let nextSession: VaultSession | undefined;
-          let nextBlock: string | undefined;
           await this.exclusive(async (signal) => {
             const out = await commitPreparedV1ToV2Upgrade({
               remote,

@@ -55,6 +55,7 @@ import {
   bucketVersioningFailureMessage,
   checkAbort,
   isAppendPositionConflict,
+  isStrongEtag,
   probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
@@ -154,9 +155,41 @@ function isUnsupportedConditionalWrite(err: unknown) {
   );
 }
 
-async function readGenesisObject(remote: RemoteStore, signal?: AbortSignal) {
+// 14. Per-RemoteStore volatile cache for immutable genesis and strong-ETag incremental key-wrap-v2.ndjson.
+// Never caches cross-cycle `verified` booleans (docs/design.md §15.7/§16.2).
+type V2GenesisCacheEntry = {
+  genesis: VaultV2Genesis;
+  bytes: Bytes;
+  genesisSha256: string;
+};
+type WrapLogCacheEntry = {
+  raw: Bytes;
+  etag: string;
+};
+const genesisCache = new WeakMap<RemoteStore, V2GenesisCacheEntry>();
+const wrapLogCache = new WeakMap<RemoteStore, WrapLogCacheEntry>();
+
+export function clearV2ReadCache(remote?: RemoteStore): void {
+  if (remote) {
+    genesisCache.delete(remote);
+    wrapLogCache.delete(remote);
+  }
+}
+
+async function readGenesisObject(
+  remote: RemoteStore,
+  signal?: AbortSignal,
+  useCache = false
+) {
+  if (useCache) {
+    const hit = genesisCache.get(remote);
+    if (hit) return hit;
+  }
   const obj = await remote.get(vaultV2GenesisPath, { signal });
-  if (!obj) return null;
+  if (!obj) {
+    genesisCache.delete(remote);
+    return null;
+  }
   const bytes = new Uint8Array(obj.body) as Bytes;
   if (!bytes.byteLength || bytes.byteLength > MAX_GENESIS_BYTES)
     throw new Error("v2 创世对象大小异常");
@@ -166,7 +199,65 @@ async function readGenesisObject(remote: RemoteStore, signal?: AbortSignal) {
   } catch {
     throw new Error("v2 创世对象 schema 无效");
   }
-  return { genesis, bytes, genesisSha256: await sha256(bytes) };
+  const entry = { genesis, bytes, genesisSha256: await sha256(bytes) };
+  if (useCache) genesisCache.set(remote, entry);
+  return entry;
+}
+
+async function readWrapLogConditional(
+  remote: RemoteStore,
+  signal?: AbortSignal,
+  useCache = false
+): Promise<{ raw: Bytes; etag?: string } | null> {
+  const cached = useCache ? wrapLogCache.get(remote) : undefined;
+  if (
+    cached &&
+    isStrongEtag(cached.etag) &&
+    typeof remote.getRange === "function"
+  ) {
+    try {
+      const range = await remote.getRange(
+        keyWrapV2LogPath,
+        cached.raw.byteLength,
+        { signal, ifNoneMatch: cached.etag }
+      );
+      if (range?.status === 304 && range.etag === cached.etag) {
+        return { raw: cached.raw, etag: cached.etag };
+      }
+      if (
+        range?.status === 206 &&
+        range.rangeStart === cached.raw.byteLength &&
+        isStrongEtag(range.etag) &&
+        range.bytes.byteLength > 0 &&
+        cached.raw.byteLength + range.bytes.byteLength <= MAX_WRAP_LOG_BYTES
+      ) {
+        const merged = new Uint8Array(
+          cached.raw.byteLength + range.bytes.byteLength
+        ) as Bytes;
+        merged.set(cached.raw, 0);
+        merged.set(range.bytes, cached.raw.byteLength);
+        wrapLogCache.set(remote, { raw: merged, etag: range.etag });
+        return { raw: merged, etag: range.etag };
+      }
+      // Weak ETag, regression, 200, or unexpected range: fail closed to full GET.
+      wrapLogCache.delete(remote);
+    } catch {
+      checkAbort(signal);
+      wrapLogCache.delete(remote);
+    }
+  }
+  const log = await remote.get(keyWrapV2LogPath, { signal });
+  if (!log) {
+    wrapLogCache.delete(remote);
+    return null;
+  }
+  const raw = new Uint8Array(log.body) as Bytes;
+  if (useCache && isStrongEtag(log.etag)) {
+    wrapLogCache.set(remote, { raw, etag: log.etag });
+  } else if (!isStrongEtag(log.etag)) {
+    wrapLogCache.delete(remote);
+  }
+  return { raw, etag: log.etag };
 }
 
 export async function hasV1Genesis(remote: RemoteStore, signal?: AbortSignal) {
@@ -179,9 +270,11 @@ export async function hasV2Genesis(remote: RemoteStore, signal?: AbortSignal) {
 
 export async function readEffectiveV2(
   remote: RemoteStore,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opts?: { useCache?: boolean }
 ): Promise<V2Effective | null> {
-  const g = await readGenesisObject(remote, signal);
+  const useCache = opts?.useCache === true;
+  const g = await readGenesisObject(remote, signal, useCache);
   if (!g) return null;
   const { genesis, genesisSha256 } = g;
   if (genesis.updateMode === "oss-append-log") {
@@ -196,9 +289,9 @@ export async function readEffectiveV2(
     let curEpochId: string | undefined;
     let lastRotate: KeyWrapV2Entry | undefined;
     const usedEpochIds = new Set<string>();
-    const log = await remote.get(keyWrapV2LogPath, { signal });
+    const log = await readWrapLogConditional(remote, signal, useCache);
     if (log) {
-      const raw = new Uint8Array(log.body) as Bytes;
+      const raw = log.raw;
       rawLog = raw;
       if (!raw.byteLength || raw.byteLength > MAX_WRAP_LOG_BYTES)
         throw new V2LogCorruptError("v2 密钥日志为空或超出大小上限");

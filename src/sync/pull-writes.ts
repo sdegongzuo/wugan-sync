@@ -157,6 +157,7 @@ export class PullWrites {
   }
   async commit(batch: Batch, signal?: AbortSignal) {
     const { state, session } = this.engine;
+    this.engine.assertWriteLeaseActive?.(signal);
     if (!this.steps.length) return state.commit(batch);
     if (await state.getMeta(PULL_PLAN)) throw Error("未完成的拉取物化尚未恢复");
     const plan: Plan = {
@@ -445,6 +446,7 @@ async function execute(
     context: "拉取物化提交违反终态不变量",
   });
   checkAbort(signal);
+  engine.assertWriteLeaseActive?.(signal);
   await state.commit({
     ...batch,
     metaPut: { ...batch.metaPut, [RETAINED]: records },

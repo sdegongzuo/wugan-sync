@@ -3669,12 +3669,16 @@ export class StateStore {
     }
     if (retainedPlan) this.setRetainedEntries(retainedPlan.nextEntries);
   }
-  private touch(fn: (cache: IDBObjectStore, used: number) => void) {
+  private pendingTextTouches = new Set<string>();
+  private lastTextTouchAtMs = 0;
+  private blameStagedCount?: number;
+  private touch(fn: (cache: IDBObjectStore, used: number) => void, step = 1) {
     return write(this.db, ["textBaseCache", "meta"], (tx) => {
       const meta = tx.objectStore("meta");
       const counter = meta.get("cacheAccess") as IDBRequest<number | undefined>;
       counter.onsuccess = () => {
-        const used = (counter.result ?? 0) + 1;
+        const base = counter.result ?? 0;
+        const used = base + step;
         meta.put(used, "cacheAccess");
         fn(tx.objectStore("textBaseCache"), used);
       };
@@ -3684,18 +3688,43 @@ export class StateStore {
     if (!normalizeSyncPath(path).foldPath.endsWith(".md")) return;
     const bytes = await gzip(utf8(text));
     if (bytes.length > this.limit) return;
+    const pendingTouches =
+      this.pendingTextTouches.size > 0
+        ? [...this.pendingTextTouches]
+        : undefined;
+    if (pendingTouches) {
+      this.pendingTextTouches.clear();
+      this.lastTextTouchAtMs = Date.now();
+    }
+    const bump = pendingTouches?.length ? 2 : 1;
     await this.touch((cache, used) => {
-      cache.put({ blobId, bytes, used, size: bytes.length });
-      let total = 0;
-      const r = cache.index("used").openKeyCursor(null, "prev");
-      r.onsuccess = () => {
-        const cursor = r.result;
-        if (!cursor) return;
-        total += (cursor.key as number[])[1];
-        if (total > this.limit) cache.delete(cursor.primaryKey);
-        cursor.continue();
+      const writeAndTrim = () => {
+        cache.put({ blobId, bytes, used, size: bytes.length });
+        let total = 0;
+        const r = cache.index("used").openKeyCursor(null, "prev");
+        r.onsuccess = () => {
+          const cursor = r.result;
+          if (!cursor) return;
+          total += (cursor.key as number[])[1];
+          if (total > this.limit) cache.delete(cursor.primaryKey);
+          cursor.continue();
+        };
       };
-    });
+      if (!pendingTouches?.length) {
+        writeAndTrim();
+        return;
+      }
+      const touchUsed = used - 1;
+      let remaining = pendingTouches.length;
+      for (const id of pendingTouches) {
+        const req = cache.get(id) as IDBRequest<Cached | undefined>;
+        req.onsuccess = () => {
+          if (req.result) cache.put({ ...req.result, used: touchUsed });
+          remaining--;
+          if (remaining === 0) writeAndTrim();
+        };
+      }
+    }, bump);
   }
   async readText(blobId: string) {
     const row = await request<Cached | undefined>(
@@ -3705,7 +3734,27 @@ export class StateStore {
         .get(blobId)
     );
     if (!row) return;
-    await this.touch((cache, used) => cache.put({ ...row, used }));
+    // 17. Throttle approximate LRU touch writes (flush every >=50 hits or >=60s) to cut IDB write amplification.
+    this.pendingTextTouches.add(blobId);
+    const now = Date.now();
+    if (
+      this.pendingTextTouches.size >= 50 ||
+      (this.lastTextTouchAtMs > 0 && now - this.lastTextTouchAtMs >= 60_000)
+    ) {
+      const batch = [...this.pendingTextTouches];
+      this.pendingTextTouches.clear();
+      this.lastTextTouchAtMs = now;
+      void this.touch((cache, used) => {
+        for (const id of batch) {
+          const req = cache.get(id) as IDBRequest<Cached | undefined>;
+          req.onsuccess = () => {
+            if (req.result) cache.put({ ...req.result, used });
+          };
+        }
+      }).catch(() => undefined);
+    } else if (this.lastTextTouchAtMs === 0) {
+      this.lastTextTouchAtMs = now;
+    }
     return decode(await gunzip(row.bytes));
   }
   // 15. Blame table operations are strictly keyed on-demand; StateStore.open() never calls getAll() on blame.
@@ -3742,13 +3791,24 @@ export class StateStore {
             updatedAtMs: record.updatedAtMs,
           }
         : record;
+    const range = IDBKeyRange.bound(
+      BLAME_STAGED_PREFIX,
+      `${BLAME_STAGED_PREFIX}\uffff`
+    );
+    if (this.blameStagedCount === undefined) {
+      this.blameStagedCount = await request<number>(
+        this.db.transaction("blame").objectStore("blame").count(range)
+      );
+    }
+    const existing = await this.getBlameStaged(path);
+    const predictedCount = this.blameStagedCount + (existing ? 0 : 1);
+    const shouldTrim = predictedCount > BLAME_STAGED_MAX_ENTRIES + 16;
     await write(this.db, ["blame"], (tx) => {
       const store = tx.objectStore("blame");
       store.put(trimmed, key);
+      if (!shouldTrim) return;
       const entries: Array<{ key: string; updatedAtMs: number }> = [];
-      const cursorReq = store.openCursor(
-        IDBKeyRange.bound(BLAME_STAGED_PREFIX, `${BLAME_STAGED_PREFIX}\uffff`)
-      );
+      const cursorReq = store.openCursor(range);
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (cursor) {
@@ -3761,19 +3821,32 @@ export class StateStore {
           cursor.continue();
           return;
         }
-        if (entries.length <= BLAME_STAGED_MAX_ENTRIES) return;
+        if (entries.length <= BLAME_STAGED_MAX_ENTRIES) {
+          this.blameStagedCount = entries.length;
+          return;
+        }
         entries.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
         const dropCount = entries.length - BLAME_STAGED_MAX_ENTRIES;
         for (let i = 0; i < dropCount; i++) {
           if (entries[i].key !== key) store.delete(entries[i].key);
         }
+        this.blameStagedCount = BLAME_STAGED_MAX_ENTRIES;
       };
     });
+    if (!shouldTrim) this.blameStagedCount = predictedCount;
   }
   async deleteBlameStaged(path: string): Promise<void> {
+    const existing = await this.getBlameStaged(path);
     await write(this.db, ["blame"], (tx) => {
       tx.objectStore("blame").delete(blameStagedKey(path));
     });
+    if (
+      existing &&
+      this.blameStagedCount !== undefined &&
+      this.blameStagedCount > 0
+    ) {
+      this.blameStagedCount--;
+    }
   }
   async getBlameHist(
     epochKey: string,
@@ -3786,7 +3859,10 @@ export class StateStore {
       this.db.transaction("blame").objectStore("blame").get(key)
     );
     if (!row) return undefined;
-    const updated: BlameHistRecord = { ...row, usedAtMs: Date.now() };
+    const now = Date.now();
+    // 18. Throttle blameHist usedAtMs write-back (10 min window) to avoid IDB writes on hot reads.
+    if (now - row.usedAtMs < 10 * 60_000) return row;
+    const updated: BlameHistRecord = { ...row, usedAtMs: now };
     void write(this.db, ["blame"], (tx) => {
       tx.objectStore("blame").put(updated, key);
     }).catch(() => undefined);

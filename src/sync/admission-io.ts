@@ -1225,6 +1225,31 @@ export async function commitIntentAdmission(
   return after;
 }
 
+const VERIFIED_EPOCH_BINDINGS_META_KEY = "verifiedEpochBindings";
+const VERIFIED_EPOCH_BINDINGS_LIMIT = 64;
+const verifiedEpochBindingMemCache = new Map<string, EffectiveIntent>();
+
+export function clearVerifiedEpochBindingCache(): void {
+  verifiedEpochBindingMemCache.clear();
+}
+
+async function computeEpochRotateProofKey(args: {
+  vaultId: string;
+  genesisSha256: string;
+  sourceEpoch: number;
+  sourceEpochId?: string;
+  row: KeyWrapV2Entry;
+  positionInWrap: number;
+  sourcePrefixSha256: string;
+  candidateLineSha256: string;
+}): Promise<string> {
+  return sha256(
+    utf8(
+      `${args.vaultId}|${args.genesisSha256}|${args.sourceEpoch}|${args.sourceEpochId ?? "root"}|${args.row.epoch}|${args.row.epochId}|${args.positionInWrap}|${args.sourcePrefixSha256}|${args.candidateLineSha256}|${args.row.rootRecordSha256}`
+    )
+  );
+}
+
 export async function verifyEpochRotateAdmissionBinding(args: {
   remote: RemoteStore;
   sourceAuthKey?: CryptoKey;
@@ -1236,7 +1261,57 @@ export async function verifyEpochRotateAdmissionBinding(args: {
   sourceWrapPrefixBytes: Bytes;
   signal?: AbortSignal;
   state?: StateStore;
+  bypassProofCache?: boolean;
 }): Promise<EffectiveIntent> {
+  // 12. Cryptographically pinned proof cache for immutable historical epoch-rotate bindings.
+  // Strong verification callers (join/cutover) pass bypassProofCache: true.
+  let proofKey: string | undefined;
+  let genesisForCache: string | undefined;
+  if (args.state && args.row.rootRecordSha256 && args.row.epochId) {
+    const pin = await args.state.getV2VaultPin();
+    if (pin?.genesisSha256) {
+      genesisForCache = pin.genesisSha256;
+      const sourcePrefixSha256 = await sha256(args.sourceWrapPrefixBytes);
+      const candidateLineSha256 = await sha256(args.rawCandidateLineWithNl);
+      proofKey = await computeEpochRotateProofKey({
+        vaultId: args.row.vaultId,
+        genesisSha256: pin.genesisSha256,
+        sourceEpoch: args.sourceEpoch,
+        ...(args.sourceEpochId !== undefined
+          ? { sourceEpochId: args.sourceEpochId }
+          : {}),
+        row: args.row,
+        positionInWrap: args.positionInWrap,
+        sourcePrefixSha256,
+        candidateLineSha256,
+      });
+      if (!args.bypassProofCache) {
+        const memHit = verifiedEpochBindingMemCache.get(proofKey);
+        if (memHit) return memHit;
+        const stored = await args.state.getMeta<
+          Record<string, EffectiveIntent>
+        >(VERIFIED_EPOCH_BINDINGS_META_KEY);
+        const persisted =
+          stored && typeof stored === "object" && !Array.isArray(stored)
+            ? stored[proofKey]
+            : undefined;
+        if (
+          persisted &&
+          persisted.targetEpochId === args.row.epochId &&
+          persisted.targetEpoch === args.row.epoch &&
+          persisted.rootRecordSha256 === args.row.rootRecordSha256 &&
+          persisted.rootRecordKey === args.row.rootRecordKey &&
+          persisted.candidateLineSha256 === candidateLineSha256 &&
+          persisted.expectedKeyWrapPosition === args.positionInWrap &&
+          persisted.sourceKeyWrapByteLength === args.positionInWrap &&
+          persisted.sourceKeyWrapLogSha256 === sourcePrefixSha256
+        ) {
+          verifiedEpochBindingMemCache.set(proofKey, persisted);
+          return persisted;
+        }
+      }
+    }
+  }
   const lines = await readFullAdmissionDirect(
     args.remote,
     admissionKeyFor(args.sourceEpochId),
@@ -1252,7 +1327,35 @@ export async function verifyEpochRotateAdmissionBinding(args: {
     const saved = (await args.state.getAdmissionCursors())[mapKey];
     if (saved) assertCursorPinnedOn(lines, computeAdmissionState(lines), saved);
   }
-  return matchIntentBinding(lines, args);
+  const matched = await matchIntentBinding(lines, args);
+  if (args.state && proofKey && genesisForCache) {
+    verifiedEpochBindingMemCache.set(proofKey, matched);
+    if (verifiedEpochBindingMemCache.size > VERIFIED_EPOCH_BINDINGS_LIMIT) {
+      const oldest = verifiedEpochBindingMemCache.keys().next().value;
+      if (oldest !== undefined) verifiedEpochBindingMemCache.delete(oldest);
+    }
+    const existing =
+      (await args.state.getMeta<Record<string, EffectiveIntent>>(
+        VERIFIED_EPOCH_BINDINGS_META_KEY
+      )) ?? {};
+    const next: Record<string, EffectiveIntent> = {
+      ...existing,
+      [proofKey]: matched,
+    };
+    const keys = Object.keys(next);
+    if (keys.length > VERIFIED_EPOCH_BINDINGS_LIMIT) {
+      for (const oldKey of keys.slice(
+        0,
+        keys.length - VERIFIED_EPOCH_BINDINGS_LIMIT
+      )) {
+        delete next[oldKey];
+      }
+    }
+    await args.state.commit({
+      metaPut: { [VERIFIED_EPOCH_BINDINGS_META_KEY]: next },
+    });
+  }
+  return matched;
 }
 
 async function readFullAdmissionDirect(

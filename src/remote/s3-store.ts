@@ -40,7 +40,10 @@ type Request = Options & {
   body?: ArrayBuffer;
   append?: boolean;
   allowNotModified?: boolean;
+  retryHint?: "frozen-idempotent";
 };
+const CONTROL_KEY_RE =
+  /^wugan\/(e\/[a-zA-Z0-9_-]{1,128}\/)?(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|devices\/|admission\.ndjson$|root\.json$)|^wugan\/(vault\.json$|vault-meta\.ndjson$|vault-v2\.json$|key-wrap-v2\.json$|key-wrap-v2\.ndjson$|admission\.ndjson$|admission-bootstrap\.lock$)/;
 function xml(response: Response): Record<string, unknown> {
   const text = decode(new Uint8Array(response.arrayBuffer));
   const parsed = parseXml(text, {
@@ -159,7 +162,9 @@ export class S3Store implements RemoteStore {
   get supportsAppendObject() {
     return this.config.provider === "oss";
   }
-  private readonly small = new Lane(16);
+  // 3. Three-lane separation: control (8), non-chunk data (12), and 4 MiB chunks (mobile 2 / desktop 4).
+  private readonly control = new Lane(8);
+  private readonly data = new Lane(12);
   private readonly chunks: Lane;
   private readonly prefix: string;
   private unsigned: boolean;
@@ -177,9 +182,7 @@ export class S3Store implements RemoteStore {
     if ((body?.byteLength ?? 0) > CHUNK_SIZE + 34)
       throw new RangeError("Payload too large");
     if (
-      /^wugan\/(e\/[a-zA-Z0-9_-]{1,128}\/)?(heads\/|heads-log\/|snapshots\/|gc\/|retired\/|devices\/|admission\.ndjson$)|^wugan\/(vault\.json$|vault-meta\.ndjson$|vault-v2\.json$|key-wrap-v2\.json$|key-wrap-v2\.ndjson$|admission\.ndjson$|admission-bootstrap\.lock$)/.test(
-        key
-      ) ||
+      CONTROL_KEY_RE.test(key) ||
       query.prefix?.startsWith(`${this.prefix}wugan/`)
     )
       headers["cache-control"] = "no-cache";
@@ -251,7 +254,8 @@ export class S3Store implements RemoteStore {
         method,
         key,
         this.config.provider === "oss",
-        options.append === true
+        options.append === true,
+        options.retryHint
       )
     );
   }
@@ -280,11 +284,15 @@ export class S3Store implements RemoteStore {
     const tokens = new Set<string>();
     for (;;) {
       const page = xml(
-        await this.request("GET", "", {
-          query,
-          headers: { "accept-encoding": "identity" },
-          signal,
-        })
+        await this.control.run(
+          () =>
+            this.request("GET", "", {
+              query,
+              headers: { "accept-encoding": "identity" },
+              signal,
+            }),
+          signal
+        )
       ).ListBucketResult;
       if (!isRecord(page)) throw new Error("Invalid list response");
       const truncated = xmlText(page.IsTruncated);
@@ -359,9 +367,13 @@ export class S3Store implements RemoteStore {
     if (!key) throw new Error("Empty object key");
     // 1. Android WebView/Obsidian 1.16.2 实测缺少对象的 HEAD 404 仍 100% 触发 Stream closed（4 次重试约 2.2s），移动端维持 List 探测。
     if (this.config.mobile) return this.lookupViaList(key, signal);
+    const run = () =>
+      this.control.run(async () => {
+        const r = await this.lookup("HEAD", key, { signal });
+        return r && info(key, r);
+      }, signal);
     try {
-      const r = await this.lookup("HEAD", key, { signal });
-      return r && info(key, r);
+      return await run();
     } catch (e) {
       if (isStreamClosedError(e)) return this.lookupViaList(key, signal);
       throw e;
@@ -384,7 +396,12 @@ export class S3Store implements RemoteStore {
       if (etag && obj.etag !== etag) throw new RemoteError(412);
       return { ...obj, body: r.arrayBuffer };
     };
-    return chunk ? this.chunks.run(run, signal) : run();
+    const lane = chunk
+      ? this.chunks
+      : CONTROL_KEY_RE.test(key)
+        ? this.control
+        : this.data;
+    return lane.run(run, signal);
   }
   async getRange(
     key: string,
@@ -397,15 +414,19 @@ export class S3Store implements RemoteStore {
     const ifNoneMatch = isStrongEtag(options.ifNoneMatch)
       ? options.ifNoneMatch
       : undefined;
-    const r = await this.lookup("GET", key, {
-      signal: options.signal,
-      allowNotModified: ifNoneMatch !== undefined,
-      headers: {
-        range: `bytes=${startByte}-`,
-        "accept-encoding": "identity",
-        ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
-      },
-    });
+    const r = await this.control.run(
+      () =>
+        this.lookup("GET", key, {
+          signal: options.signal,
+          allowNotModified: ifNoneMatch !== undefined,
+          headers: {
+            range: `bytes=${startByte}-`,
+            "accept-encoding": "identity",
+            ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
+          },
+        }),
+      options.signal
+    );
     if (!r) return null;
     if (r.status === 304) {
       if (!ifNoneMatch) throw new Error("Invalid range response");
@@ -530,11 +551,17 @@ export class S3Store implements RemoteStore {
       else headers["if-none-match"] = "*";
     }
     if (options.ifMatch) headers["if-match"] = options.ifMatch;
-    return (options.chunk ? this.chunks : this.small).run(async () => {
+    const lane = options.chunk
+      ? this.chunks
+      : CONTROL_KEY_RE.test(key)
+        ? this.control
+        : this.data;
+    return lane.run(async () => {
       const r = await this.request("PUT", key, {
         signal: options.signal,
         body,
         headers,
+        retryHint: options.retryHint,
       });
       return info(key, r, body.byteLength);
     }, options.signal);
