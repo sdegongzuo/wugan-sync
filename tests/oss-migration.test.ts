@@ -1,5 +1,15 @@
 import { parse } from "valibot";
-import { expect, test, vi } from "vitest";
+import { afterAll, expect, test, vi } from "vitest";
+
+const kdfMock = vi.hoisted(() => ({ calls: 0 }));
+vi.mock("../src/crypto/pbkdf2", async () => {
+  const { createFastPbkdf2Mock } = await import("./helpers/fast-kdf");
+  return createFastPbkdf2Mock(kdfMock);
+});
+afterAll(() => {
+  expect(kdfMock.calls).toBeGreaterThan(0);
+});
+
 import { DeviceHead } from "../src/core/schema";
 import { decode, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
