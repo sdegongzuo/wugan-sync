@@ -22,8 +22,61 @@ const CHUNK_SIZE = 4 * 1024 * 1024;
 const VAULT_A_ID = "a1b2c3d4e5f60001";
 const VAULT_B_ID = "a1b2c3d4e5f60002";
 
+export const EXIT_CODES = {
+  PASS: 0,
+  PRODUCT_FAIL: 2,
+  HARNESS_ERROR: 3,
+  ENV_BLOCKED: 4,
+};
+
+export class ProductFailError extends Error {
+  exitCode = EXIT_CODES.PRODUCT_FAIL;
+  kind = "PRODUCT_FAIL";
+  constructor(message) {
+    super(message);
+    this.name = "ProductFailError";
+  }
+}
+
+export class EnvBlockedError extends Error {
+  exitCode = EXIT_CODES.ENV_BLOCKED;
+  kind = "ENV_BLOCKED";
+  constructor(message) {
+    super(message);
+    this.name = "EnvBlockedError";
+  }
+}
+
+function parseOnlyArg(argv = process.argv.slice(2)) {
+  const idx = argv.indexOf("--only");
+  if (idx === -1) return null;
+  const raw = argv[idx + 1];
+  if (!raw || raw.startsWith("--")) {
+    throw new EnvBlockedError(
+      "--only requires a comma-separated step number or title substring (e.g. --only 1,2 or --only WebDAV)"
+    );
+  }
+  const tokens = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    throw new EnvBlockedError("--only value cannot be empty");
+  }
+  return tokens;
+}
+
+function matchesOnly(onlyTokens, index, title) {
+  if (!onlyTokens) return true;
+  const lower = title.toLowerCase();
+  return onlyTokens.some((tok) => {
+    if (/^\d+$/.test(tok)) return Number(tok) === index;
+    return lower.includes(tok.toLowerCase());
+  });
+}
+
 function assert(condition, message) {
-  if (!condition) throw new Error(`Assertion failed: ${message}`);
+  if (!condition) throw new ProductFailError(`Assertion failed: ${message}`);
 }
 
 function sha256Buf(buf) {
@@ -62,7 +115,7 @@ async function resolveObsidianBin() {
   for (const candidate of candidates) {
     if (await exists(candidate)) return candidate;
   }
-  throw new Error(
+  throw new EnvBlockedError(
     "未找到 Obsidian 可执行文件，请通过环境变量 OBSIDIAN_BIN 指定 Obsidian 路径。"
   );
 }
@@ -81,7 +134,9 @@ async function ensureBuilt(scenario) {
             stdio: "inherit",
           });
     if (res.status !== 0) {
-      throw new Error(`pnpm run ${script} failed with exit code ${res.status}`);
+      throw new EnvBlockedError(
+        `pnpm run ${script} failed with exit code ${res.status}`
+      );
     }
   }
 }
@@ -702,7 +757,15 @@ async function waitSyncSettled(page, timeoutMs = 25_000) {
   );
 }
 
+let activeOnlyTokens = null;
+let matchedStepCount = 0;
+
 async function step(index, total, title, fn) {
+  if (!matchesOnly(activeOnlyTokens, index, title)) {
+    console.log(`[${index}/${total}] ${title} ... SKIP (--only)`);
+    return;
+  }
+  matchedStepCount += 1;
   const start = Date.now();
   process.stdout.write(`[${index}/${total}] ${title} ... `);
   await fn();
@@ -712,7 +775,9 @@ async function step(index, total, title, fn) {
 
 export { clearNotices, closeAllModals, syncAndWait };
 
-export async function runObsidian({ scenario, settings = {} } = {}) {
+export async function runObsidian({ scenario, settings = {}, only } = {}) {
+  activeOnlyTokens = only ?? parseOnlyArg();
+  matchedStepCount = 0;
   const totalSteps = scenario ? 2 : 12;
   const startedAt = Date.now();
   const obsidianBin = await resolveObsidianBin();
@@ -1898,9 +1963,17 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
       }
     );
 
+    if (activeOnlyTokens && matchedStepCount === 0) {
+      throw new EnvBlockedError(
+        `--only ${activeOnlyTokens.join(",")} did not match any step`
+      );
+    }
     const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const label = activeOnlyTokens
+      ? `${matchedStepCount}/${totalSteps} (filtered by --only)`
+      : `${totalSteps}/${totalSteps}`;
     console.log(
-      `\nALL ${totalSteps}/${totalSteps} OBSIDIAN REAL E2E CHECKS PASSED in ${totalSec}s`
+      `\nALL ${label} OBSIDIAN REAL E2E CHECKS PASSED in ${totalSec}s`
     );
   } finally {
     for (const p of pages) p.close();
@@ -1915,9 +1988,14 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
 
 if (resolve(process.argv[1]) === fileURLToPath(import.meta.url))
   runObsidian().catch((err) => {
+    const code =
+      typeof err?.exitCode === "number"
+        ? err.exitCode
+        : EXIT_CODES.HARNESS_ERROR;
+    const kind = err?.kind ?? "HARNESS_ERROR";
     console.error(
-      "\nOBSIDIAN E2E FAILED:",
+      `\nOBSIDIAN E2E FAILED [${kind}, exit=${code}]:`,
       err instanceof Error ? err.stack : err
     );
-    process.exitCode = 1;
+    process.exitCode = code;
   });
