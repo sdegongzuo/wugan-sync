@@ -58,6 +58,137 @@ export function configSelection(settings: ScopeSettings) {
   };
 }
 
+export type ConfigSelection = {
+  configGroups: PlatformLists<ConfigGroup>;
+  pluginIds: PlatformLists<string>;
+};
+
+export type ConfigScopeConsent = {
+  platform: "desktop" | "mobile";
+  desktop: { configGroups: ConfigGroup[]; pluginIds: string[] };
+  mobile: { configGroups: ConfigGroup[]; pluginIds: string[] };
+};
+
+export function cloneConfigSelection(
+  selection: ConfigSelection
+): ConfigSelection {
+  return {
+    configGroups: {
+      desktop: [...selection.configGroups.desktop],
+      mobile: [...selection.configGroups.mobile],
+    },
+    pluginIds: {
+      desktop: [...selection.pluginIds.desktop],
+      mobile: [...selection.pluginIds.mobile],
+    },
+  };
+}
+
+export function freezeConfigSelection(
+  selection: ConfigSelection
+): ConfigSelection {
+  return Object.freeze({
+    configGroups: Object.freeze({
+      desktop: Object.freeze([
+        ...selection.configGroups.desktop,
+      ]) as ConfigGroup[],
+      mobile: Object.freeze([
+        ...selection.configGroups.mobile,
+      ]) as ConfigGroup[],
+    }),
+    pluginIds: Object.freeze({
+      desktop: Object.freeze([...selection.pluginIds.desktop]) as string[],
+      mobile: Object.freeze([...selection.pluginIds.mobile]) as string[],
+    }),
+  });
+}
+
+function normalizeConsentGroups(values: unknown): ConfigGroup[] | null {
+  if (!Array.isArray(values)) return null;
+  const set = new Set<ConfigGroup>();
+  for (const v of values) {
+    if (
+      typeof v !== "string" ||
+      !(configGroups as readonly string[]).includes(v)
+    )
+      return null;
+    set.add(v as ConfigGroup);
+  }
+  return configGroups.filter((key) => set.has(key));
+}
+
+function normalizeConsentPlugins(values: unknown): string[] | null {
+  if (!Array.isArray(values)) return null;
+  const out: string[] = [];
+  for (const v of values) {
+    if (typeof v !== "string" || !validPluginId(v)) return null;
+    out.push(v.toLowerCase());
+  }
+  return [...new Set(out)].sort();
+}
+
+export function parseConfigScopeConsent(
+  raw: unknown
+): ConfigScopeConsent | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (rec.platform !== "desktop" && rec.platform !== "mobile") return undefined;
+  const parseSide = (side: unknown) => {
+    if (!side || typeof side !== "object" || Array.isArray(side)) return null;
+    const s = side as Record<string, unknown>;
+    const groups = normalizeConsentGroups(s.configGroups);
+    const plugins = normalizeConsentPlugins(s.pluginIds);
+    if (!groups || !plugins) return null;
+    return { configGroups: groups, pluginIds: plugins };
+  };
+  const desktop = parseSide(rec.desktop);
+  const mobile = parseSide(rec.mobile);
+  if (!desktop || !mobile) return undefined;
+  return { platform: rec.platform, desktop, mobile };
+}
+
+export function buildConfigScopeConsent(
+  selection: ConfigSelection,
+  platform: "desktop" | "mobile"
+): ConfigScopeConsent {
+  const normalized = configSelection(selection);
+  return {
+    platform,
+    desktop: {
+      configGroups: [...normalized.configGroups.desktop],
+      pluginIds: [...normalized.pluginIds.desktop],
+    },
+    mobile: {
+      configGroups: [...normalized.configGroups.mobile],
+      pluginIds: [...normalized.pluginIds.mobile],
+    },
+  };
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export function isConfigScopeConfirmed(
+  settings: ScopeSettings & { configScopeConsent?: ConfigScopeConsent },
+  platform: "desktop" | "mobile"
+): boolean {
+  const consent = parseConfigScopeConsent(settings.configScopeConsent);
+  if (!consent || consent.platform !== platform) return false;
+  const current = configSelection(settings);
+  return (
+    sameStringArray(
+      consent.desktop.configGroups,
+      current.configGroups.desktop
+    ) &&
+    sameStringArray(consent.desktop.pluginIds, current.pluginIds.desktop) &&
+    sameStringArray(consent.mobile.configGroups, current.configGroups.mobile) &&
+    sameStringArray(consent.mobile.pluginIds, current.pluginIds.mobile)
+  );
+}
+
 export type ScopeSettings = {
   configGroups?: PlatformLists<ConfigGroup>;
   pluginIds?: PlatformLists<string>;

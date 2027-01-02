@@ -7,8 +7,10 @@ import {
 } from "obsidian";
 import {
   type ConfigGroup,
+  cloneConfigSelection,
   configGroups,
   configSelection,
+  freezeConfigSelection,
   type ScopeSettings,
   validPluginId,
 } from "../core/scope";
@@ -50,49 +52,88 @@ export function countSelectionChanges(before: Selection, after: Selection) {
   return total;
 }
 
+export type ConfigSelectionSubmitMeta = {
+  target: Target;
+  enableSync: boolean;
+};
+
+export type ConfigSelectionModalOptions = {
+  confirmToEnable?: boolean;
+  allowUnchangedConfirm?: boolean;
+  onCancel?: () => void;
+};
+
 export class ConfigSelectionModal extends Modal {
   private scopeDraft: Selection;
   private target: Target;
   private installed = new Map<string, string>();
   private status = "正在读取插件列表…";
   private saving = false;
+  private submitted = false;
   private searchQuery = "";
   private footerEl?: HTMLDivElement;
   private readonly initialDraft: Selection;
   private footerDescEl?: HTMLElement;
   private footerSaveBtn?: ButtonComponent;
+  private readonly confirmToEnable: boolean;
+  private readonly allowUnchangedConfirm: boolean;
+  private readonly onCancel?: () => void;
 
   constructor(
     app: App,
     settings: ScopeSettings,
     private current: Target,
-    private submit: (selection: Selection) => void | Promise<void>,
-    private syncEnabled = true
+    private submit: (
+      selection: Selection,
+      meta: ConfigSelectionSubmitMeta
+    ) => void | Promise<void>,
+    private syncEnabled = true,
+    options?: ConfigSelectionModalOptions
   ) {
     super(app);
     this.target = current;
-    this.scopeDraft = configSelection(settings);
-    this.initialDraft = configSelection(settings);
+    this.scopeDraft = cloneConfigSelection(configSelection(settings));
+    this.initialDraft = cloneConfigSelection(configSelection(settings));
+    this.confirmToEnable = options?.confirmToEnable === true;
+    this.allowUnchangedConfirm =
+      this.confirmToEnable || options?.allowUnchangedConfirm === true;
+    this.onCancel = options?.onCancel;
+  }
+  private canSubmit(changes: number) {
+    if (this.saving) return false;
+    return changes > 0 || this.allowUnchangedConfirm;
+  }
+  private submitButtonLabel(changes: number) {
+    if (this.saving) return "保存中…";
+    if (this.confirmToEnable) return "确认并开启同步";
+    if (changes === 0 && this.allowUnchangedConfirm) return "确认当前范围";
+    return "保存选择";
   }
   private updateFooterStatus() {
     const changes = countSelectionChanges(this.initialDraft, this.scopeDraft);
     if (this.footerDescEl) {
       const base = this.saving
         ? "正在保存配置选择…"
-        : changes > 0
-          ? `有 ${changes} 项未保存的修改，${this.syncEnabled ? "保存后立即生效" : "保存后先落盘"}`
-          : this.syncEnabled
-            ? "暂无未保存的修改"
-            : "暂无未保存的修改（开启配置同步后保存才会同步）";
+        : this.confirmToEnable
+          ? changes > 0
+            ? `已调整 ${changes} 项，确认后将一次性保存范围并开启 .obsidian 配置同步`
+            : "请核对当前平台的同步范围，确认后将一次性开启 .obsidian 配置同步"
+          : changes > 0
+            ? `有 ${changes} 项未保存的修改，${this.syncEnabled ? "保存后立即生效" : "保存后先落盘"}`
+            : this.allowUnchangedConfirm
+              ? "尚未确认当前平台同步范围，可直接确认保存（不会自动开启同步）"
+              : this.syncEnabled
+                ? "暂无未保存的修改"
+                : "暂无未保存的修改（开启配置同步后保存才会同步）";
       this.footerDescEl.textContent = base;
       this.footerDescEl.toggleClass(
         "wugan-dirty-desc",
-        changes > 0 && !this.saving
+        (changes > 0 || this.confirmToEnable) && !this.saving
       );
     }
     if (this.footerSaveBtn) {
-      this.footerSaveBtn.setDisabled(this.saving || changes === 0);
-      this.footerSaveBtn.setButtonText(this.saving ? "保存中…" : "保存选择");
+      this.footerSaveBtn.setDisabled(!this.canSubmit(changes));
+      this.footerSaveBtn.setButtonText(this.submitButtonLabel(changes));
     }
   }
   private syncRowDirtyUi(row: Setting, before: boolean, after: boolean) {
@@ -106,10 +147,15 @@ export class ConfigSelectionModal extends Modal {
     }
   }
   onOpen() {
-    this.setTitle("选择同步配置");
+    this.setTitle(
+      this.confirmToEnable ? "确认 .obsidian 同步范围" : "选择同步配置"
+    );
     this.contentEl.addClass("wugan-config-picker");
     this.render();
     void this.loadPlugins();
+  }
+  onClose() {
+    if (!this.submitted) this.onCancel?.();
   }
   private async loadPlugins() {
     const { adapter, configDir } = this.app.vault;
@@ -183,6 +229,7 @@ export class ConfigSelectionModal extends Modal {
     const search = el.createEl("input", {
       type: "search",
       placeholder: "按插件 ID 搜索",
+      attr: { "aria-label": "按插件 ID 搜索" },
     });
     search.value = this.searchQuery;
     search.hidden = ids.length === 0;
@@ -246,16 +293,26 @@ export class ConfigSelectionModal extends Modal {
           .setCta()
           .onClick(() => {
             if (this.saving) return;
-            if (
-              countSelectionChanges(this.initialDraft, this.scopeDraft) === 0
-            ) {
+            const changes = countSelectionChanges(
+              this.initialDraft,
+              this.scopeDraft
+            );
+            if (!this.canSubmit(changes)) {
               this.close();
               return;
             }
+            const snapshot = freezeConfigSelection(
+              cloneConfigSelection(configSelection(this.scopeDraft))
+            );
+            const meta: ConfigSelectionSubmitMeta = {
+              target: this.target,
+              enableSync: this.confirmToEnable,
+            };
             this.saving = true;
             this.updateFooterStatus();
-            void Promise.resolve(this.submit(this.scopeDraft))
+            void Promise.resolve(this.submit(snapshot, meta))
               .then(() => {
+                this.submitted = true;
                 this.close();
               })
               .catch((err: unknown) => {

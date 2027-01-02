@@ -35,8 +35,10 @@ import {
   sendEpochCutoverActivation,
 } from "../sync/epoch-cutover";
 import {
+  authorizeEpochSweep,
   EpochSweepResidualError,
   type EpochSweepTx,
+  effectiveSweepStatus,
   getEpochSweepTx,
   prepareEpochSweepPlan,
   runEpochSweep,
@@ -1162,8 +1164,9 @@ export class EpochSweepWizardModal extends Modal {
   private status = "";
   private selectedEpoch = 1;
   private planChecked = false;
+  private confirmedIdentity: { sweepId: string; planSha256: string } | null =
+    null;
   private showPrepareNew = false;
-  private reviewingNewPlan = false;
   private options: {
     retiredEpoch: number;
     retiredEpochId?: string;
@@ -1178,6 +1181,7 @@ export class EpochSweepWizardModal extends Modal {
       getSession: () => VaultSession | null;
       runTask: RunExclusiveTask;
       onClose?: () => void;
+      onStatusChange?: () => void;
     }
   ) {
     super(app);
@@ -1187,12 +1191,39 @@ export class EpochSweepWizardModal extends Modal {
     void this.refresh();
   }
   onClose() {
+    this.confirmedIdentity = null;
+    this.planChecked = false;
     this.contentEl.empty();
     this.deps.onClose?.();
   }
 
+  private identityOf(tx: EpochSweepTx | null): {
+    sweepId: string;
+    planSha256: string;
+  } | null {
+    if (!tx) return null;
+    return { sweepId: tx.sweepId ?? "", planSha256: tx.planSha256 };
+  }
+
+  private syncConfirmationForTx(next: EpochSweepTx | null) {
+    if (
+      !next ||
+      !this.confirmedIdentity ||
+      this.confirmedIdentity.sweepId !== (next.sweepId ?? "") ||
+      this.confirmedIdentity.planSha256 !== next.planSha256
+    ) {
+      this.confirmedIdentity = null;
+      this.planChecked = false;
+    }
+  }
+
+  private setTx(next: EpochSweepTx | null) {
+    this.tx = next;
+    this.syncConfirmationForTx(next);
+  }
+
   private async refresh() {
-    this.tx = await getEpochSweepTx(this.deps.state);
+    this.setTx(await getEpochSweepTx(this.deps.state));
     const session = this.deps.getSession();
     if (session?.epochId) {
       const st = await readEffectiveV2(this.deps.remote).catch(() => null);
@@ -1231,15 +1262,12 @@ export class EpochSweepWizardModal extends Modal {
           this.selectedEpoch = last.retiredEpoch;
       }
     }
-    this.render();
+    if (this.contentEl.isConnected) this.render();
   }
 
   private copyForCurrent(): string {
-    if (
-      this.tx?.status === "active" &&
-      !this.reviewingNewPlan &&
-      !this.showPrepareNew
-    )
+    const eff = effectiveSweepStatus(this.tx);
+    if (eff === "active" && this.tx && !this.showPrepareNew)
       return epochSweepStatusText({
         kind: "active",
         retiredEpoch: this.tx.retiredEpoch,
@@ -1247,7 +1275,15 @@ export class EpochSweepWizardModal extends Modal {
         totalCount: this.tx.candidateKeys.length,
         planSha256: this.tx.planSha256,
       });
-    if (this.tx?.status === "completed" && !this.showPrepareNew)
+    if (eff === "prepared" && this.tx && !this.showPrepareNew)
+      return epochSweepStatusText({
+        kind: "prepared",
+        retiredEpoch: this.tx.retiredEpoch,
+        deletedCount: this.tx.deletedCount,
+        totalCount: this.tx.candidateKeys.length,
+        planSha256: this.tx.planSha256,
+      });
+    if (eff === "completed" && this.tx && !this.showPrepareNew)
       return epochSweepStatusText({
         kind: "completed",
         retiredEpoch: this.tx.retiredEpoch,
@@ -1260,6 +1296,7 @@ export class EpochSweepWizardModal extends Modal {
   private render() {
     const { contentEl } = this;
     const tx = this.tx;
+    const eff = effectiveSweepStatus(tx);
     contentEl.empty();
     this.setTitle("旧纪元数据手动清扫（PreSweepRecheck）");
     contentEl.createEl("p", {
@@ -1270,11 +1307,7 @@ export class EpochSweepWizardModal extends Modal {
     if (this.status)
       contentEl.createEl("p", { text: this.status, cls: "wugan-log-detail" });
 
-    if (
-      tx?.status === "active" &&
-      !this.reviewingNewPlan &&
-      !this.showPrepareNew
-    ) {
+    if (eff === "active" && tx && !this.showPrepareNew) {
       new Setting(contentEl)
         .addButton((b) =>
           b
@@ -1286,19 +1319,88 @@ export class EpochSweepWizardModal extends Modal {
             .setCta()
             .setDisabled(this.busy)
             .onClick(() => {
-              void this.executePlan(tx.planSha256);
+              void this.executePlan(tx.sweepId, tx.planSha256, false);
             })
         )
         .addButton((b) =>
-          b.setButtonText("生成新计划").onClick(() => {
-            this.showPrepareNew = true;
-            this.render();
-          })
+          b
+            .setButtonText("生成新计划")
+            .setDisabled(this.busy)
+            .onClick(() => {
+              this.confirmedIdentity = null;
+              this.planChecked = false;
+              this.showPrepareNew = true;
+              this.render();
+            })
         );
       return;
     }
 
-    if (tx?.status === "completed" && !this.showPrepareNew) {
+    if (eff === "prepared" && tx && !this.showPrepareNew) {
+      const legacyPartial = tx.deletedCount > 0;
+      const isConfirmed =
+        this.planChecked &&
+        this.confirmedIdentity?.sweepId === (tx.sweepId ?? "") &&
+        this.confirmedIdentity?.planSha256 === tx.planSha256;
+      contentEl.createEl("p", {
+        text: legacyPartial
+          ? `待重新确认原计划：退役第 ${tx.retiredEpoch} 纪元，原候选 ${tx.candidateKeys.length} 个（已删 ${tx.deletedCount} 个，将保留原清单与删除哈希链继续剩余项）。`
+          : `待确认计划：退役第 ${tx.retiredEpoch} 纪元，候选对象 ${tx.candidateKeys.length} 个。`,
+      });
+      contentEl.createEl("p", {
+        text: `完整计划指纹（planSha256）：${tx.planSha256}`,
+        cls: "wugan-log-detail",
+      });
+      contentEl.createEl("p", {
+        text: `sweepId：${tx.sweepId || "（旧版记录待授权时分配）"}`,
+        cls: "wugan-log-detail",
+      });
+      contentEl.createEl("p", {
+        text: `前缀白名单：${Array.isArray(tx.retiredPrefixWhitelist) ? tx.retiredPrefixWhitelist.join("、") : "（缺失）"}`,
+        cls: "wugan-log-detail",
+      });
+      new Setting(contentEl)
+        .setName("我已确认不可恢复删除范围与承诺边界")
+        .addToggle((tg) => {
+          tg.setValue(isConfirmed);
+          tg.onChange((v) => {
+            this.planChecked = v;
+            this.confirmedIdentity = v ? this.identityOf(tx) : null;
+          });
+        });
+      new Setting(contentEl)
+        .addButton((b) =>
+          b
+            .setButtonText(this.busy ? "清扫中…" : "确认 planSha256 并执行删除")
+            .setWarning()
+            .setDisabled(this.busy)
+            .onClick(() => {
+              if (
+                !this.planChecked ||
+                this.confirmedIdentity?.sweepId !== (tx.sweepId ?? "") ||
+                this.confirmedIdentity?.planSha256 !== tx.planSha256
+              ) {
+                new Notice("请先勾选确认当前计划的删除范围");
+                return;
+              }
+              void this.executePlan(tx.sweepId ?? "", tx.planSha256, true);
+            })
+        )
+        .addButton((b) =>
+          b
+            .setButtonText("生成新计划")
+            .setDisabled(this.busy)
+            .onClick(() => {
+              this.confirmedIdentity = null;
+              this.planChecked = false;
+              this.showPrepareNew = true;
+              this.render();
+            })
+        );
+      return;
+    }
+
+    if (eff === "completed" && !this.showPrepareNew) {
       new Setting(contentEl).addButton((b) =>
         b.setButtonText("清扫其他已退役旧纪元").onClick(() => {
           this.showPrepareNew = true;
@@ -1338,6 +1440,8 @@ export class EpochSweepWizardModal extends Modal {
           );
           if (!opt) return;
           this.busy = true;
+          this.confirmedIdentity = null;
+          this.planChecked = false;
           this.status =
             "正在执行全量 PreSweepRecheck（下载校验所有分片与全部现存 commit）…";
           this.render();
@@ -1345,7 +1449,7 @@ export class EpochSweepWizardModal extends Modal {
             try {
               const session = this.deps.getSession();
               if (!session) throw new Error("当前会话已锁定");
-              this.tx = await this.deps.runTask((sig) =>
+              const prepared = await this.deps.runTask((sig) =>
                 prepareEpochSweepPlan({
                   remote: this.deps.remote,
                   state: this.deps.state,
@@ -1357,88 +1461,85 @@ export class EpochSweepWizardModal extends Modal {
                   signal: sig,
                 })
               );
+              this.setTx(prepared);
               this.showPrepareNew = false;
-              this.reviewingNewPlan = true;
               this.status =
-                "清扫计划已生成，请核对计划指纹与白名单后显式确认 planSha256。";
+                "清扫计划已生成（尚未授权删除），请核对完整 planSha256、sweepId 与白名单后显式确认。";
             } catch (err) {
               this.status = `生成计划已中止：${message(err)}`;
               new Notice(this.status, 10000);
             } finally {
               this.busy = false;
+              this.deps.onStatusChange?.();
               if (this.contentEl.isConnected) this.render();
             }
           })();
         })
     );
-
-    if (this.reviewingNewPlan && tx && tx.status === "active") {
-      contentEl.createEl("p", {
-        text: `待确认计划：退役第 ${tx.retiredEpoch} 纪元，候选对象 ${tx.candidateKeys.length} 个，计划指纹 ${tx.planSha256.slice(0, 16)}`,
-      });
-      contentEl.createEl("p", {
-        text: `前缀白名单：${tx.retiredPrefixWhitelist.join("、")}`,
-        cls: "wugan-log-detail",
-      });
-      new Setting(contentEl)
-        .setName("我已确认不可恢复删除范围与承诺边界")
-        .addToggle((tg) => {
-          tg.onChange((v) => {
-            this.planChecked = v;
-          });
-        });
-      new Setting(contentEl).addButton((b) =>
-        b
-          .setButtonText("确认 planSha256 并执行删除")
-          .setWarning()
-          .setDisabled(this.busy)
-          .onClick(() => {
-            if (!this.planChecked) {
-              new Notice("请先勾选确认删除范围");
-              return;
-            }
-            void this.executePlan(tx.planSha256);
-          })
-      );
-    }
   }
 
-  private async executePlan(planSha256: string) {
+  private async executePlan(
+    sweepId: string,
+    planSha256: string,
+    authorizeFirst: boolean
+  ) {
     const session = this.deps.getSession();
     if (!session) {
       new Notice("当前会话已锁定，请解锁后重试");
       return;
     }
     this.busy = true;
-    this.status = "正在分批删除并逐批复查桶版本控制状态…";
+    this.status = authorizeFirst
+      ? "正在校验授权并分批删除，逐批复查桶版本控制状态…"
+      : "正在分批删除并逐批复查桶版本控制状态…";
     this.render();
     try {
-      await this.deps.runTask(async (sig) => {
-        this.tx = await runEpochSweep({
+      const done = await this.deps.runTask(async (sig) => {
+        let activeSweepId = sweepId;
+        let activePlanSha256 = planSha256;
+        if (authorizeFirst) {
+          const authTx = await authorizeEpochSweep({
+            state: this.deps.state,
+            sweepId,
+            planSha256,
+          });
+          activeSweepId = authTx.sweepId;
+          activePlanSha256 = authTx.planSha256;
+          this.deps.onStatusChange?.();
+        }
+        return runEpochSweep({
           remote: this.deps.remote,
           state: this.deps.state,
           session,
-          planSha256,
+          sweepId: activeSweepId,
+          planSha256: activePlanSha256,
+          onProgress: () => {
+            this.deps.onStatusChange?.();
+          },
           signal: sig,
         });
       });
+      this.setTx(done);
       this.showPrepareNew = false;
-      this.reviewingNewPlan = false;
       this.status = "清扫已完成最终全量复核。";
     } catch (err) {
-      this.reviewingNewPlan = false;
+      this.confirmedIdentity = null;
+      this.planChecked = false;
       if (err instanceof EpochSweepResidualError) {
         this.showPrepareNew = true;
         this.status = `清扫中止：发现 ${err.extraKeys.length} 个计划外新增残留对象，未删除它们。请重新生成新计划确认新 planSha256。`;
       } else {
         this.showPrepareNew = false;
-        this.status = `清扫已暂停（可恢复）：${message(err)}`;
+        this.status = authorizeFirst
+          ? `清扫未能执行或已暂停：${message(err)}`
+          : `清扫已暂停（可恢复）：${message(err)}`;
       }
       new Notice(this.status, 10000);
     } finally {
       this.busy = false;
+      this.deps.onStatusChange?.();
       if (this.contentEl.isConnected) {
-        this.tx = await getEpochSweepTx(this.deps.state);
+        this.setTx(await getEpochSweepTx(this.deps.state));
         this.render();
       }
     }

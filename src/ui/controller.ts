@@ -25,7 +25,7 @@ import {
 } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
 import { EpochRecoveryCard as EpochRecoveryCardSchema } from "../core/schema-v2";
-import { createScopePolicy } from "../core/scope";
+import { createScopePolicy, parseConfigScopeConsent } from "../core/scope";
 import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
 import { formatRecoveryKey } from "../crypto/secret-key";
@@ -106,7 +106,7 @@ import {
   retainedRecordKind,
 } from "../sync/epoch-join-guard";
 import { rootRecordKeyFor } from "../sync/epoch-ns";
-import { getEpochSweepTx } from "../sync/epoch-sweep";
+import { effectiveSweepStatus, getEpochSweepTx } from "../sync/epoch-sweep";
 import { manualGC } from "../sync/gc-manager";
 import {
   deletedHistory,
@@ -198,8 +198,62 @@ import {
   Prompt,
   publicSettings,
   type Settings,
+  type SettingsCommitOptions,
+  type SettingsCommitPatch,
   scopeSettings,
 } from "./settings";
+
+export class SettingsCommitError extends Error {
+  constructor(
+    message: string,
+    readonly committed: boolean,
+    readonly cause?: unknown
+  ) {
+    super(message);
+    this.name = "SettingsCommitError";
+  }
+}
+
+function deepCloneSettingsPatch(
+  patch: SettingsCommitPatch
+): SettingsCommitPatch {
+  const out: SettingsCommitPatch = { ...patch };
+  if (patch.ignorePrefixes) out.ignorePrefixes = [...patch.ignorePrefixes];
+  if (patch.ignoreSuffixes) out.ignoreSuffixes = [...patch.ignoreSuffixes];
+  if (patch.allowPaths) out.allowPaths = [...patch.allowPaths];
+  if (patch.configGroups)
+    out.configGroups = {
+      desktop: [...patch.configGroups.desktop],
+      mobile: [...patch.configGroups.mobile],
+    };
+  if (patch.pluginIds)
+    out.pluginIds = {
+      desktop: [...patch.pluginIds.desktop],
+      mobile: [...patch.pluginIds.mobile],
+    };
+  if ("configScopeConsent" in patch) {
+    const parsed = parseConfigScopeConsent(patch.configScopeConsent);
+    if (parsed) out.configScopeConsent = parsed;
+    else out.configScopeConsent = undefined;
+  }
+  return out;
+}
+
+function canonicalSettingsString(s: Settings): string {
+  const norm = publicSettings(s);
+  return JSON.stringify(norm);
+}
+
+const connectionOnlyKeys = [
+  "provider",
+  "endpoint",
+  "region",
+  "bucket",
+  "root",
+  "virtualHost",
+  "vaultMode",
+] as const;
+
 import {
   ConfirmOverwriteModal,
   type RetainedHeldGroup,
@@ -295,6 +349,13 @@ export class Controller implements Actions {
   private locked = true;
   private explicitUserLock = true;
   private lockGeneration = 0;
+  private settingsGeneration = 0;
+  private settingsCommitChain: Promise<void> = Promise.resolve();
+  private settingsPersistenceUnknown = false;
+  private enabling = false;
+  private epochSweepListeners = new Set<
+    (status: EpochSweepStatusInfo) => void
+  >();
   private unreadyEpochSession?: VaultSession;
   private unreadyEpochRemote?: RemoteStore;
   confirmV2RecoveryCard = (info: RecoveryCardInfo) =>
@@ -1550,26 +1611,31 @@ export class Controller implements Actions {
   }
   async changeFileRule(path: string, allow: boolean) {
     try {
-      const policy = this.scopePolicy();
-      if (
-        policy.protectedPath(path) ||
-        (!policy.ignored(path) && this.disk.ignored(path))
-      )
-        throw new Error("受保护的文件不能更改规则");
       const key = normalizeSyncPath(path).foldPath;
-      const prefs = scopeSettings(this.settings);
-      const ignorePrefixes = prefs.ignorePrefixes.filter((p) => p !== key);
-      const allowPaths = prefs.allowPaths.filter((p) => p !== key);
-      if (!allow) ignorePrefixes.push(key);
-      else if (
-        this.scopePolicy({
-          ...this.settings,
-          ignorePrefixes,
-          allowPaths,
-        }).ignored(path)
-      )
-        allowPaths.push(key);
-      await this.applyScope({ ...this.settings, ignorePrefixes, allowPaths });
+      await this.commitSettingsPatchWithUpdater(
+        (current) => {
+          const policy = this.scopePolicy(current);
+          if (
+            policy.protectedPath(path) ||
+            (!policy.ignored(path) && this.disk.ignored(path))
+          )
+            throw new Error("受保护的文件不能更改规则");
+          const prefs = scopeSettings(current);
+          const ignorePrefixes = prefs.ignorePrefixes.filter((p) => p !== key);
+          const allowPaths = prefs.allowPaths.filter((p) => p !== key);
+          if (!allow) ignorePrefixes.push(key);
+          else if (
+            this.scopePolicy({
+              ...current,
+              ignorePrefixes,
+              allowPaths,
+            }).ignored(path)
+          )
+            allowPaths.push(key);
+          return { ignorePrefixes, allowPaths };
+        },
+        { notify: true }
+      );
       if (allow) {
         this.cycle?.notify(path);
         this.scheduler?.edit(true);
@@ -2389,16 +2455,23 @@ export class Controller implements Actions {
     settings: Settings,
     credentials: Credentials,
     password: string,
-    options?: { secretKeyText?: string }
+    options?: {
+      secretKeyText?: string;
+      importedFields?: Array<keyof Settings>;
+    }
   ) {
     const skOpt = options?.secretKeyText?.trim()
       ? { secretKeyText: options.secretKeyText.trim() }
       : {};
-    if (this.manual || this.disposed) throw new Error("操作进行中");
+    if (this.manual || this.disposed || this.enabling)
+      throw new Error("操作进行中");
+    this.enabling = true;
     this.lockGeneration++;
+    this.settingsGeneration++;
     const owner = new AbortController();
     const enableGen = this.lockGeneration;
     this.manual = owner;
+    await this.settingsCommitChain.catch(() => undefined);
     const enablePrePin = await this.state.getV2VaultPin();
     const enablePreEvidence = await hasLocalEpochStateEvidence(this.state);
     try {
@@ -2549,10 +2622,23 @@ export class Controller implements Actions {
           (versioning === "enabled" || versioning === "suspended")
         )
           writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
-        this.settings = publicSettings(settings);
-        this.credentials = { ...credentials };
-        this.applyDiskScope();
-        await this.plugin.saveData(this.settings);
+        const enablePatch: SettingsCommitPatch = {};
+        for (const key of connectionOnlyKeys) {
+          (enablePatch as Record<string, unknown>)[key] = settings[key];
+        }
+        if (options?.importedFields) {
+          for (const key of options.importedFields) {
+            if (key === "configScopeConsent") continue;
+            (enablePatch as Record<string, unknown>)[key] = settings[key];
+          }
+        }
+        await this.commitSettingsPatchLocked({
+          patch: enablePatch,
+          credentials,
+          skipVerify: true,
+          applyScopeEffects: true,
+          signal,
+        });
         checkAbort(signal);
         await this.state.setCredentials(credentials);
         checkAbort(signal);
@@ -2611,11 +2697,14 @@ export class Controller implements Actions {
       }
       throw err;
     } finally {
+      this.enabling = false;
       if (this.manual === owner) this.manual = undefined;
+      this.notifyEpochSweepStatus();
     }
   }
   async lock() {
     this.lockGeneration++;
+    this.settingsGeneration = (this.settingsGeneration ?? 0) + 1;
     this.locked = true;
     this.explicitUserLock = true;
     this.manual?.abort();
@@ -2628,6 +2717,7 @@ export class Controller implements Actions {
     this.unreadyEpochRemote = undefined;
     this.syncingText = undefined;
     this.currentProgress = undefined;
+    this.notifyEpochSweepStatus();
     this.lastTransferProgress = undefined;
     this.pausedByUser = false;
     this.waiting = false;
@@ -2699,16 +2789,19 @@ export class Controller implements Actions {
         );
       await this.pause();
       this.locked = true;
+      this.settingsGeneration++;
       this.explicitUserLock = true;
       this.renderStatus();
       await this.exclusive(async () => {
         await this.state.unbindRemote();
         await this.state.setCredentials(null);
       });
-      this.credentials = { accessKeyId: "", secretAccessKey: "" };
-      this.settings = publicSettings({});
-      this.applyDiskScope();
-      await this.plugin.saveData(this.settings);
+      await this.commitSettingsPatchLocked({
+        replaceAll: publicSettings({}),
+        credentials: { accessKeyId: "", secretAccessKey: "" },
+        skipVerify: true,
+        applyScopeEffects: true,
+      });
       await this.disk.load();
       this.log.clear();
       this.diagLog.clear();
@@ -2728,10 +2821,12 @@ export class Controller implements Actions {
   };
   async dispose() {
     this.lockGeneration++;
+    this.settingsGeneration++;
     this.locked = true;
     this.explicitUserLock = true;
     this.disposed = true;
     this.statusListeners.clear();
+    this.epochSweepListeners.clear();
     this.manual?.abort();
     await this.pause();
     await this.logPersist;
@@ -3954,7 +4049,13 @@ export class Controller implements Actions {
       state: this.state,
       getSession: () => session,
       runTask,
-      onClose,
+      onClose: () => {
+        this.notifyEpochSweepStatus();
+        onClose?.();
+      },
+      onStatusChange: () => {
+        this.notifyEpochSweepStatus();
+      },
     }).open();
   };
 
@@ -3970,15 +4071,47 @@ export class Controller implements Actions {
     Boolean(this.engine?.session.epochId) &&
     (this.engine?.session.epoch ?? 1) >= 2;
 
+  subscribeEpochSweepStatus = (
+    listener: (status: EpochSweepStatusInfo) => void
+  ) => {
+    this.epochSweepListeners.add(listener);
+    return () => {
+      this.epochSweepListeners.delete(listener);
+    };
+  };
+
+  private notifyEpochSweepStatus() {
+    if (!this.epochSweepListeners?.size || this.disposed) return;
+    void this.getEpochSweepStatus().then((status) => {
+      for (const listener of this.epochSweepListeners) {
+        try {
+          listener(status);
+        } catch {}
+      }
+    });
+  }
+
   getEpochSweepStatus = async (): Promise<EpochSweepStatusInfo> => {
     try {
       const tx = await getEpochSweepTx(this.state);
-      if (!tx)
+      const eff = effectiveSweepStatus(tx);
+      if (!tx || eff === "none")
         return {
           kind: "preparing",
           text: epochSweepStatusText({ kind: "preparing" }),
         };
-      if (tx.status === "active")
+      if (eff === "prepared")
+        return {
+          kind: "prepared",
+          text: epochSweepStatusText({
+            kind: "prepared",
+            retiredEpoch: tx.retiredEpoch,
+            deletedCount: tx.deletedCount,
+            totalCount: tx.candidateKeys.length,
+            planSha256: tx.planSha256,
+          }),
+        };
+      if (eff === "active")
         return {
           kind: "active",
           text: epochSweepStatusText({
@@ -4129,49 +4262,264 @@ export class Controller implements Actions {
       ];
       return `Dry-run 完成（未删除任何远端对象）：${lines.join("；")}`;
     });
-  applyScope = async (input: Settings) => {
-    const previous = scopeSettings(this.settings);
-    const next = publicSettings({
-      ...this.settings,
+  private targetIdentity(s = this.settings, c = this.credentials): string {
+    return JSON.stringify([
+      s.provider,
+      (s.endpoint ?? "").trim(),
+      (s.region ?? "").trim(),
+      (s.bucket ?? "").trim(),
+      (s.root ?? "").trim(),
+      Boolean(s.virtualHost),
+      c.accessKeyId,
+      c.secretAccessKey,
+    ]);
+  }
+
+  private assertSettingsCommitTargetLive(
+    expectedGeneration?: number,
+    expectedTargetKey?: string
+  ) {
+    if (this.disposed)
+      throw new SettingsCommitError("插件已卸载，设置未保存", false);
+    if (this.settingsPersistenceUnknown)
+      throw new SettingsCommitError(
+        "无法确认上次设置是否已保存，已暂停后续写入；请重新加载插件核对 data.json",
+        false
+      );
+    if (
+      expectedGeneration !== undefined &&
+      expectedGeneration !== this.settingsGeneration
+    )
+      throw new SettingsCommitError(
+        "同步会话或目标已变更，本次设置未保存",
+        false
+      );
+    if (
+      expectedTargetKey !== undefined &&
+      expectedTargetKey !== this.targetIdentity()
+    )
+      throw new SettingsCommitError("同步目标已变更，本次设置未保存", false);
+  }
+
+  // Must only be called when caller already owns the exclusive lock (e.g. enable / unbindRemote / queued commit).
+  private async commitSettingsPatchLocked(args: {
+    patch?: SettingsCommitPatch;
+    updater?: (current: Settings) => SettingsCommitPatch;
+    credentials?: Credentials;
+    replaceAll?: Settings;
+    skipVerify?: boolean;
+    applyScopeEffects?: boolean;
+    expectedGeneration?: number;
+    expectedTargetKey?: string;
+    signal?: AbortSignal;
+  }): Promise<{ committed: boolean; restored: number; changed: boolean }> {
+    this.assertSettingsCommitTargetLive(
+      args.expectedGeneration,
+      args.expectedTargetKey
+    );
+    const base = publicSettings(this.settings);
+    const baseCanonical = canonicalSettingsString(base);
+    const previousScope = scopeSettings(base);
+    const patch = args.replaceAll
+      ? undefined
+      : deepCloneSettingsPatch(
+          args.updater ? args.updater(base) : (args.patch ?? {})
+        );
+    const next = args.replaceAll
+      ? publicSettings(args.replaceAll)
+      : publicSettings({
+          ...base,
+          ...patch,
+          ...(patch && "configScopeConsent" in patch
+            ? { configScopeConsent: patch.configScopeConsent }
+            : {}),
+        });
+    const nextCanonical = canonicalSettingsString(next);
+    const updatedScope = scopeSettings(next);
+    const changed =
+      JSON.stringify(previousScope) !== JSON.stringify(updatedScope);
+    const engine = this.engine;
+    const scheduler = this.scheduler;
+    if (!args.skipVerify && changed && engine) {
+      await this.verifySessionIntegrity(
+        args.signal,
+        { remote: engine.remote, session: engine.session },
+        engine
+      );
+      this.assertSettingsCommitTargetLive(
+        args.expectedGeneration,
+        args.expectedTargetKey
+      );
+    }
+    let saveConfirmed = false;
+    try {
+      await this.plugin.saveData(next);
+      saveConfirmed = true;
+    } catch (saveErr) {
+      // saveData throwing does not prove the write failed; read back to confirm.
+      let readbackRaw: unknown;
+      try {
+        readbackRaw = await this.plugin.loadData();
+      } catch (readErr) {
+        this.settingsPersistenceUnknown = true;
+        throw new SettingsCommitError(
+          `设置保存异常且回读失败，无法确认状态，已暂停后续写入：${message(readErr)}`,
+          false,
+          saveErr
+        );
+      }
+      if (readbackRaw === null || readbackRaw === undefined) {
+        // Only treat empty readback as "definitely not saved" if we had no prior saved file;
+        // otherwise persistence state is ambiguous.
+        if (baseCanonical === canonicalSettingsString(publicSettings({}))) {
+          throw new SettingsCommitError(message(saveErr), false, saveErr);
+        }
+        this.settingsPersistenceUnknown = true;
+        throw new SettingsCommitError(
+          `设置保存异常且回读为空，无法确认状态，已暂停后续写入：${message(saveErr)}`,
+          false,
+          saveErr
+        );
+      }
+      const readbackCanonical = canonicalSettingsString(
+        publicSettings(readbackRaw as Partial<Settings>)
+      );
+      if (readbackCanonical === nextCanonical) {
+        saveConfirmed = true;
+      } else if (readbackCanonical === baseCanonical) {
+        throw new SettingsCommitError(message(saveErr), false, saveErr);
+      } else {
+        this.settingsPersistenceUnknown = true;
+        throw new SettingsCommitError(
+          `设置保存异常且回读内容与新旧版本均不一致，已暂停后续写入：${message(saveErr)}`,
+          false,
+          saveErr
+        );
+      }
+    }
+    if (!saveConfirmed) {
+      throw new SettingsCommitError("设置未保存", false);
+    }
+    // Committed: update in-memory state first and NEVER roll back if post-commit recovery fails.
+    this.settings = next;
+    if (args.credentials) this.credentials = { ...args.credentials };
+    let restored = 0;
+    try {
+      if (args.applyScopeEffects !== false) {
+        scheduler?.setBackground(next.background);
+        if (changed) this.applyDiskScope(next);
+        if (changed) this.cycle?.rescan();
+        this.renderStatus();
+        if (
+          !args.skipVerify &&
+          changed &&
+          engine &&
+          !engine.writeBlockedReason
+        ) {
+          restored = await engine.reconcileScope(args.signal);
+        }
+        if (restored > 0) {
+          this.recordLog({
+            level: "info",
+            summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
+          });
+          this.renderStatus();
+        }
+        if (
+          !args.skipVerify &&
+          changed &&
+          scheduler &&
+          engine &&
+          !engine.writeBlockedReason
+        ) {
+          scheduler.edit(true);
+        }
+      }
+    } catch (recoveryErr) {
+      throw new SettingsCommitError(
+        `设置已保存，但运行时应用/恢复失败：${message(recoveryErr)}`,
+        true,
+        recoveryErr
+      );
+    }
+    return { committed: true, restored, changed };
+  }
+
+  private commitSettingsPatchWithUpdater(
+    updater: (current: Settings) => SettingsCommitPatch,
+    options?: SettingsCommitOptions & { notify?: boolean }
+  ): Promise<void> {
+    if (this.enabling)
+      return Promise.reject(
+        new SettingsCommitError(
+          "正在验证并切换仓库连接，请稍后再保存设置",
+          false
+        )
+      );
+    const expectedGeneration =
+      options?.expectedGeneration ?? this.settingsGeneration;
+    const expectedTargetKey =
+      options?.expectedTargetKey ?? this.targetIdentity();
+    const run = this.settingsCommitChain.then(async () => {
+      if (this.enabling)
+        throw new SettingsCommitError(
+          "正在验证并切换仓库连接，请稍后再保存设置",
+          false
+        );
+      this.assertSettingsCommitTargetLive(
+        expectedGeneration,
+        expectedTargetKey
+      );
+      const engine = this.engine;
+      const scheduler = this.scheduler;
+      if (engine && scheduler) {
+        await scheduler.task((signal) =>
+          this.commitSettingsPatchLocked({
+            updater,
+            expectedGeneration,
+            expectedTargetKey,
+            signal,
+          })
+        );
+      } else {
+        await this.commitSettingsPatchLocked({
+          updater,
+          expectedGeneration,
+          expectedTargetKey,
+        });
+      }
+      if (options?.notify) new Notice("同步范围设置已保存");
+    });
+    this.settingsCommitChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private doCommitSettingsPatch(
+    patch: SettingsCommitPatch,
+    options?: SettingsCommitOptions
+  ): Promise<void> {
+    const snapshot = deepCloneSettingsPatch(patch);
+    return this.commitSettingsPatchWithUpdater(() => snapshot, {
+      ...options,
+      notify: true,
+    });
+  }
+
+  commitSettingsPatch = (
+    patch: SettingsCommitPatch,
+    options?: SettingsCommitOptions
+  ): Promise<void> => this.doCommitSettingsPatch(patch, options);
+
+  applyScope = (input: Settings): Promise<void> => {
+    const patch: SettingsCommitPatch = {
       ...scopeSettings(input),
       confirmIncomingDeletes: input.confirmIncomingDeletes !== false,
       background: input.background,
-    });
-    const updated = scopeSettings(next);
-    const changed = JSON.stringify(previous) !== JSON.stringify(updated);
-    const engine = this.engine;
-    const scheduler = this.scheduler;
-    const apply = async (signal?: AbortSignal) => {
-      if (changed && engine)
-        await this.verifySessionIntegrity(
-          signal,
-          { remote: engine.remote, session: engine.session },
-          engine
-        );
-      this.settings = next;
-      await this.plugin.saveData(this.settings);
-      scheduler?.setBackground(next.background);
-      if (changed) this.applyDiskScope(next);
-      if (changed) this.cycle?.rescan();
-      this.renderStatus();
-      return changed && engine && !engine.writeBlockedReason
-        ? engine.reconcileScope(signal)
-        : 0;
+      ...("configScopeConsent" in input
+        ? { configScopeConsent: input.configScopeConsent }
+        : {}),
     };
-    const restored =
-      changed && engine && scheduler
-        ? await scheduler.task((signal) => apply(signal))
-        : await apply();
-    if (restored > 0) {
-      this.recordLog({
-        level: "info",
-        summary: `已将 ${restored} 篇重新放行的云端文件恢复到本机`,
-      });
-      this.renderStatus();
-    }
-    if (changed && scheduler && engine && !engine.writeBlockedReason)
-      scheduler.edit(true);
-    new Notice("同步范围设置已保存");
+    return this.doCommitSettingsPatch(patch);
   };
   private async runAction(
     fn: (engine: SyncEngine, signal: AbortSignal) => Promise<void>

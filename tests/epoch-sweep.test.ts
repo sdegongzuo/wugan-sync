@@ -18,6 +18,7 @@ import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
 import { EPOCH_JOIN_MARKER_META_KEY } from "../src/sync/epoch-join-guard";
 import { blobKeyFor } from "../src/sync/epoch-ns";
 import {
+  authorizeEpochSweep,
   EpochSweepGateError,
   EpochSweepResidualError,
   getEpochSweepTx,
@@ -361,17 +362,24 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       session: s2,
       retiredEpoch: 1,
     });
+    expect(plan.status).toBe("prepared");
     expect(plan.candidateKeys.length).toBeGreaterThan(65);
     expect(
       plan.candidateKeys.every((k) =>
         isSweepKeyAllowed(k, 1, undefined, s2.epochId)
       )
     ).toBe(true);
+    await authorizeEpochSweep({
+      state: dev2.st,
+      sweepId: plan.sweepId,
+      planSha256: plan.planSha256,
+    });
 
     const done = await runEpochSweep({
       remote: v.remote,
       state: dev2.st,
       session: s2,
+      sweepId: plan.sweepId,
       planSha256: plan.planSha256,
     });
     expect(done.status).toBe("completed");
@@ -455,10 +463,16 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       isSweepKeyAllowed(`wugan/e/other-id/blobs/x`, 2, e2id, s3.epochId)
     ).toBe(false);
 
+    await authorizeEpochSweep({
+      state: dev3.st,
+      sweepId: plan.sweepId,
+      planSha256: plan.planSha256,
+    });
     const done = await runEpochSweep({
       remote: v.remote,
       state: dev3.st,
       session: s3,
+      sweepId: plan.sweepId,
       planSha256: plan.planSha256,
     });
     expect(done.status).toBe("completed");
@@ -508,12 +522,18 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       session: s2,
       retiredEpoch: 1,
     });
+    await authorizeEpochSweep({
+      state: v.st,
+      sweepId: plan.sweepId,
+      planSha256: plan.planSha256,
+    });
     mode = "null";
     await expect(
       runEpochSweep({
         remote: v.remote,
         state: v.st,
         session: s2,
+        sweepId: plan.sweepId,
         planSha256: plan.planSha256,
       })
     ).rejects.toBeInstanceOf(EpochSweepGateError);
@@ -542,6 +562,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
         remote: v.remote,
         state: v.st,
         session: s2,
+        sweepId: plan.sweepId,
         planSha256: plan.planSha256,
       })
     ).rejects.toBeInstanceOf(EpochSweepGateError);
@@ -563,6 +584,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       remote: v.remote,
       state: v.st,
       session: s2,
+      sweepId: plan.sweepId,
       planSha256: plan.planSha256,
     });
     expect(resumed.status).toBe("completed");
@@ -637,6 +659,11 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
       session: s2,
       retiredEpoch: 1,
     });
+    await authorizeEpochSweep({
+      state: stE2,
+      sweepId: plan.sweepId,
+      planSha256: plan.planSha256,
+    });
     const origDelete = v.remote.delete.bind(v.remote);
     let delCount = 0;
     v.remote.delete = async (
@@ -653,6 +680,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
         remote: v.remote,
         state: stE2,
         session: s2,
+        sweepId: plan.sweepId,
         planSha256: plan.planSha256,
       })
     ).rejects.toThrow("simulated power loss");
@@ -670,6 +698,7 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
         remote: v.remote,
         state: stE2,
         session: s2,
+        sweepId: plan.sweepId,
         planSha256: plan.planSha256,
       })
     ).rejects.toBeInstanceOf(EpochSweepResidualError);
@@ -683,10 +712,25 @@ describe("PreSweepRecheck 手动清扫旧纪元固定前缀", () => {
     });
     expect(plan2.planSha256).not.toBe(plan.planSha256);
     expect(plan2.candidateKeys).toContain(extraKey);
+    await expect(
+      runEpochSweep({
+        remote: v.remote,
+        state: stE2,
+        session: s2,
+        sweepId: plan2.sweepId,
+        planSha256: plan2.planSha256,
+      })
+    ).rejects.toBeInstanceOf(EpochSweepGateError);
+    await authorizeEpochSweep({
+      state: stE2,
+      sweepId: plan2.sweepId,
+      planSha256: plan2.planSha256,
+    });
     const done = await runEpochSweep({
       remote: v.remote,
       state: stE2,
       session: s2,
+      sweepId: plan2.sweepId,
       planSha256: plan2.planSha256,
     });
     expect(done.status).toBe("completed");

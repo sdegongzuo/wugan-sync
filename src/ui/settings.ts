@@ -10,14 +10,22 @@ import {
   type SettingGroupItem,
 } from "obsidian";
 import {
+  buildConfigScopeConsent,
+  type ConfigScopeConsent,
+  cloneConfigSelection,
   configSelection,
+  isConfigScopeConfirmed,
   normalizeIgnoreList,
   normalizeIgnorePrefix,
   normalizeIgnoreSuffix,
+  parseConfigScopeConsent,
   type ScopeSettings,
 } from "../core/scope";
 import type { Config } from "../remote/sign";
-import { ConfigSelectionModal } from "./config-selection";
+import {
+  ConfigSelectionModal,
+  type ConfigSelectionSubmitMeta,
+} from "./config-selection";
 import { type ConfigBundle, exportConfig } from "./config-transfer";
 import {
   type Credentials,
@@ -61,6 +69,7 @@ export type Settings = Omit<
     mobileMaxTextKb?: number;
     mobileMaxAttachmentMb?: number;
     syncObsidianConfig?: boolean;
+    configScopeConsent?: ConfigScopeConsent;
     vaultMode?: "2skd" | "password-only";
   };
 
@@ -128,6 +137,7 @@ export function scopeRulesSummary(settings: Partial<Settings>) {
 }
 
 export function publicSettings(c: Partial<Settings>): Settings {
+  const consent = parseConfigScopeConsent(c.configScopeConsent);
   return {
     provider:
       c.provider === "oss" || c.provider === "r2" || c.provider === "webdav"
@@ -141,14 +151,22 @@ export function publicSettings(c: Partial<Settings>): Settings {
     confirmIncomingDeletes: c.confirmIncomingDeletes !== false,
     virtualHost: c.virtualHost === true,
     ...scopeSettings(c),
+    ...(consent ? { configScopeConsent: consent } : {}),
     vaultMode: c.vaultMode === "password-only" ? "password-only" : "2skd",
   };
 }
 
 export interface EpochSweepStatusInfo {
-  kind: "preparing" | "active" | "completed" | "error";
+  kind: "preparing" | "prepared" | "active" | "completed" | "error";
   text: string;
 }
+
+export type SettingsCommitPatch = Partial<Settings>;
+
+export type SettingsCommitOptions = {
+  expectedGeneration?: number;
+  expectedTargetKey?: string;
+};
 
 export interface Actions {
   isLocked: () => boolean;
@@ -158,7 +176,10 @@ export interface Actions {
     settings: Settings,
     credentials: Credentials,
     password: string,
-    options?: { secretKeyText?: string }
+    options?: {
+      secretKeyText?: string;
+      importedFields?: Array<keyof Settings>;
+    }
   ) => Promise<void>;
   testConnection: (
     settings: Settings,
@@ -181,8 +202,15 @@ export interface Actions {
   epochSecurityBadge?: () => string | null;
   isEpochMulti?: () => boolean;
   getEpochSweepStatus?: () => Promise<EpochSweepStatusInfo>;
+  subscribeEpochSweepStatus?: (
+    listener: (status: EpochSweepStatusInfo) => void
+  ) => () => void;
   clean: () => void;
   applyScope: (settings: Settings) => Promise<void>;
+  commitSettingsPatch?: (
+    patch: SettingsCommitPatch,
+    options?: SettingsCommitOptions
+  ) => Promise<void>;
   clearIsolationBlock: () => Promise<void>;
   resetLocalIndex: () => Promise<void>;
   exportDiagnostics?: () => string;
@@ -265,6 +293,58 @@ function keychain(app: App): Keychain | undefined {
     return candidate as Keychain;
 }
 
+function cloneSettingsPatch(patch: Partial<Settings>): Partial<Settings> {
+  const out: Partial<Settings> = { ...patch };
+  if (patch.ignorePrefixes) out.ignorePrefixes = [...patch.ignorePrefixes];
+  if (patch.ignoreSuffixes) out.ignoreSuffixes = [...patch.ignoreSuffixes];
+  if (patch.allowPaths) out.allowPaths = [...patch.allowPaths];
+  if (patch.configGroups)
+    out.configGroups = {
+      desktop: [...patch.configGroups.desktop],
+      mobile: [...patch.configGroups.mobile],
+    };
+  if (patch.pluginIds)
+    out.pluginIds = {
+      desktop: [...patch.pluginIds.desktop],
+      mobile: [...patch.pluginIds.mobile],
+    };
+  if (patch.configScopeConsent) {
+    const parsed = parseConfigScopeConsent(patch.configScopeConsent);
+    if (parsed) out.configScopeConsent = parsed;
+    else delete out.configScopeConsent;
+  }
+  return out;
+}
+
+const ruleKeys = [
+  "allowPaths",
+  "ignorePrefixes",
+  "ignoreSuffixes",
+  "maxFileSizeMb",
+  "mobileMaxTextKb",
+  "mobileMaxAttachmentMb",
+] as const;
+
+const connectionPatchKeys = [
+  "provider",
+  "endpoint",
+  "region",
+  "bucket",
+  "root",
+  "virtualHost",
+  "vaultMode",
+] as const;
+
+function isElementActuallyVisible(el: HTMLElement | undefined): boolean {
+  if (!el?.isConnected) return false;
+  if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+  if (typeof el.getClientRects === "function") {
+    const rects = el.getClientRects();
+    return rects.length > 0;
+  }
+  return true;
+}
+
 export class SettingsTab extends PluginSettingTab {
   private draft: Settings;
   private credentials: Credentials;
@@ -284,16 +364,32 @@ export class SettingsTab extends PluginSettingTab {
   private epochSweepLoadedInSession = false;
   private epochSweepLoadToken = 0;
   private epochSweepState?: EpochSweepStatusInfo;
+  private epochSweepUnsubscribe?: () => void;
+  private epochSweepVisibilityObserver?: IntersectionObserver;
+  private epochSweepMutationObserver?: MutationObserver;
+  private epochSweepObservedEl?: HTMLElement;
+  private epochSweepSessionActive = false;
   private credentialsDirty = false;
   private quickSaveChain: Promise<void> = Promise.resolve();
+  private fieldDraftSeq = new Map<string, number>();
+  private fieldCommitSeq = new Map<string, number>();
+  private nextFieldSeq = 0;
+  private importedExplicitFields: Array<keyof Settings> | null = null;
   private scopeSummaryEl?: HTMLElement;
   private connectionSummaryEl?: HTMLElement;
   private scopeSaveDescEl?: HTMLElement;
   private scopeSaveBtn?: ButtonComponent;
   private scopeDiscardBtn?: ButtonComponent;
+  private syncObsidianConfigToggle?: { setValue: (value: boolean) => unknown };
+  private suppressingConfigToggle = false;
   private connectionDescEl?: HTMLElement;
   private epochSecurityDescEl?: HTMLElement;
   private epochSweepStatusEl?: HTMLElement;
+  private readonly cardIds: {
+    connection: string;
+    scopeRules: string;
+    epochSecurity: string;
+  };
 
   constructor(
     app: App,
@@ -301,7 +397,10 @@ export class SettingsTab extends PluginSettingTab {
     private actions: Actions
   ) {
     super(app, plugin);
-    this.draft = { ...actions.settings };
+    this.draft = {
+      ...actions.settings,
+      ...cloneSettingsPatch(actions.settings),
+    };
     this.credentials = { ...actions.credentials };
     this.rawRules = {
       ignorePrefixes: (this.draft.ignorePrefixes ?? []).join("\n"),
@@ -317,6 +416,11 @@ export class SettingsTab extends PluginSettingTab {
     this.fixedRefs = {
       accessKeyId: `wugan-${key}-access-key-id`,
       secretAccessKey: `wugan-${key}-secret-access-key`,
+    };
+    this.cardIds = {
+      connection: `wugan-${key}-connection-card`,
+      scopeRules: `wugan-${key}-scope-rules-card`,
+      epochSecurity: `wugan-${key}-epoch-security-card`,
     };
     this.refs = { ...this.fixedRefs };
     this.syncSecrets();
@@ -356,13 +460,34 @@ export class SettingsTab extends PluginSettingTab {
   }
 
   private resetDraft() {
-    this.draft = { ...this.actions.settings };
+    this.draft = {
+      ...this.actions.settings,
+      ...cloneSettingsPatch(this.actions.settings),
+    };
     this.credentials = { ...this.actions.credentials };
     this.refs = { ...this.fixedRefs };
     this.credentialsDirty = false;
+    this.importedExplicitFields = null;
+    this.fieldDraftSeq.clear();
+    this.fieldCommitSeq.clear();
     this.syncRawRulesFromDraft();
     this.syncSecrets();
     this.credentials = this.resolvedCredentials();
+  }
+
+  private bumpDraftSeq(keys: readonly string[]) {
+    const seq = ++this.nextFieldSeq;
+    for (const key of keys) this.fieldDraftSeq.set(key, seq);
+    return seq;
+  }
+
+  private markCommitSeq(keys: readonly string[]) {
+    const seq = ++this.nextFieldSeq;
+    for (const key of keys) {
+      this.fieldDraftSeq.set(key, seq);
+      this.fieldCommitSeq.set(key, seq);
+    }
+    return seq;
   }
 
   private isRulesDirty() {
@@ -381,7 +506,8 @@ export class SettingsTab extends PluginSettingTab {
       (d.region ?? "").trim() !== (a.region ?? "").trim() ||
       (d.bucket ?? "").trim() !== (a.bucket ?? "").trim() ||
       (d.root ?? "").trim() !== (a.root ?? "").trim() ||
-      Boolean(d.virtualHost) !== Boolean(a.virtualHost);
+      Boolean(d.virtualHost) !== Boolean(a.virtualHost) ||
+      (d.vaultMode ?? "2skd") !== (a.vaultMode ?? "2skd");
     const refsDirty =
       this.refs.accessKeyId !== this.fixedRefs.accessKeyId ||
       this.refs.secretAccessKey !== this.fixedRefs.secretAccessKey;
@@ -393,6 +519,7 @@ export class SettingsTab extends PluginSettingTab {
     this.scopeSaveDescEl = undefined;
     this.scopeSaveBtn = undefined;
     this.scopeDiscardBtn = undefined;
+    this.syncObsidianConfigToggle = undefined;
     this.connectionDescEl = undefined;
     this.connectionSummaryEl = undefined;
     this.epochSecurityDescEl = undefined;
@@ -447,21 +574,73 @@ export class SettingsTab extends PluginSettingTab {
     this.refresh();
   }
 
-  // 2. Serialize immediate saves and commit only the targeted keys without flushing unsaved rule drafts.
+  // 2. Serialize immediate saves and commit only targeted keys without clobbering newer edits or committed values.
+  private commitPatch(patch: Partial<Settings>) {
+    const frozen = cloneSettingsPatch(patch);
+    if (this.actions.commitSettingsPatch)
+      return this.actions.commitSettingsPatch(frozen);
+    return this.actions.applyScope({
+      ...this.actions.settings,
+      ...frozen,
+    });
+  }
+
+  private applyPatchValueToDraft(
+    key: keyof Settings,
+    source: Partial<Settings>
+  ) {
+    if (key in source && source[key] !== undefined) {
+      const cloned = cloneSettingsPatch({
+        [key]: source[key],
+      } as Partial<Settings>);
+      (this.draft as Record<string, unknown>)[key] = cloned[key];
+    } else {
+      delete (this.draft as Record<string, unknown>)[key];
+    }
+  }
+
   private saveQuickScope(
     patch: Partial<Settings>,
-    rollback: Partial<Settings>,
+    _rollback?: Partial<Settings>,
     options?: { refresh?: boolean; rethrow?: boolean }
   ) {
-    Object.assign(this.draft, patch);
+    const snapshot = cloneSettingsPatch(patch);
+    const keys = Object.keys(snapshot) as Array<keyof Settings>;
+    const seq = this.markCommitSeq(keys);
+    Object.assign(this.draft, cloneSettingsPatch(snapshot));
     if (options?.refresh) this.refresh();
     const run = this.quickSaveChain.then(async () => {
       try {
-        await this.actions.applyScope({ ...this.actions.settings, ...patch });
-        if (options?.refresh) this.refresh();
+        await this.commitPatch(snapshot);
+        let synced = false;
+        for (const key of keys) {
+          if (
+            this.fieldCommitSeq.get(key) === seq &&
+            this.fieldDraftSeq.get(key) === seq
+          ) {
+            this.applyPatchValueToDraft(key, this.actions.settings);
+            synced = true;
+          }
+        }
+        if (options?.refresh && synced) this.refresh();
       } catch (err: unknown) {
-        Object.assign(this.draft, rollback);
-        this.refresh();
+        const committed =
+          typeof err === "object" &&
+          err !== null &&
+          (err as { committed?: unknown }).committed === true;
+        if (!committed) {
+          let rolledBack = false;
+          for (const key of keys) {
+            if (
+              this.fieldCommitSeq.get(key) === seq &&
+              this.fieldDraftSeq.get(key) === seq
+            ) {
+              this.applyPatchValueToDraft(key, this.actions.settings);
+              rolledBack = true;
+            }
+          }
+          if (rolledBack) this.refresh();
+        }
         if (options?.rethrow) throw err;
         new Notice(message(err));
       }
@@ -485,6 +664,16 @@ export class SettingsTab extends PluginSettingTab {
       progress.fail(connectionError(err), 8000);
     } finally {
       this.testing = false;
+    }
+  }
+
+  private setConfigToggleVisual(enabled: boolean) {
+    if (!this.syncObsidianConfigToggle) return;
+    this.suppressingConfigToggle = true;
+    try {
+      this.syncObsidianConfigToggle.setValue(enabled);
+    } finally {
+      this.suppressingConfigToggle = false;
     }
   }
 
@@ -540,36 +729,56 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "vaultMode") {
       this.draft.vaultMode =
         value === "password-only" ? "password-only" : "2skd";
+      this.syncConnectionDirtyUi();
       return;
     }
     if (key === "background") {
-      const prev = this.draft.background;
-      void this.saveQuickScope(
-        { background: value === true },
-        { background: prev }
-      );
+      void this.saveQuickScope({ background: value === true });
       return;
     }
     if (key === "confirmIncomingDeletes") {
-      const prev = this.draft.confirmIncomingDeletes;
-      void this.saveQuickScope(
-        { confirmIncomingDeletes: value === true },
-        { confirmIncomingDeletes: prev }
-      );
+      void this.saveQuickScope({ confirmIncomingDeletes: value === true });
       return;
     }
     if (key === "syncObsidianConfig") {
-      const prev = this.draft.syncObsidianConfig;
-      void this.saveQuickScope(
-        { syncObsidianConfig: value === true },
-        { syncObsidianConfig: prev },
-        { refresh: true }
-      );
+      if (this.suppressingConfigToggle) return;
+      const enabled = value === true;
+      if (!enabled) {
+        void this.saveQuickScope({ syncObsidianConfig: false }, undefined, {
+          refresh: true,
+        });
+        return;
+      }
+      const target = this.actions.desktop ? "desktop" : "mobile";
+      if (!isConfigScopeConfirmed(this.draft, target)) {
+        // Keep toggle false until user explicitly confirms the scope.
+        this.draft.syncObsidianConfig = false;
+        this.setConfigToggleVisual(false);
+        this.refresh();
+        if (typeof window !== "undefined") {
+          window.setTimeout(() => {
+            this.setConfigToggleVisual(this.draft.syncObsidianConfig !== false);
+          }, 0);
+        }
+        this.openConfigPicker({
+          confirmToEnable: true,
+          onCancel: () => {
+            this.draft.syncObsidianConfig = false;
+            this.setConfigToggleVisual(false);
+            this.refresh();
+          },
+        });
+        return;
+      }
+      void this.saveQuickScope({ syncObsidianConfig: true }, undefined, {
+        refresh: true,
+      });
       return;
     }
     if (key === "allowPaths") {
       const raw = String(value ?? "");
       this.rawRules.allowPaths = raw;
+      this.bumpDraftSeq(["allowPaths"]);
       this.draft.allowPaths = normalizeIgnoreList(
         raw.split(/\r?\n/),
         normalizeIgnorePrefix
@@ -580,6 +789,7 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "ignorePrefixes") {
       const raw = String(value ?? "");
       this.rawRules.ignorePrefixes = raw;
+      this.bumpDraftSeq(["ignorePrefixes"]);
       this.draft.ignorePrefixes = normalizeIgnoreList(
         raw.split(/\r?\n/),
         normalizeIgnorePrefix
@@ -590,6 +800,7 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "ignoreSuffixes") {
       const raw = String(value ?? "");
       this.rawRules.ignoreSuffixes = raw;
+      this.bumpDraftSeq(["ignoreSuffixes"]);
       this.draft.ignoreSuffixes = normalizeIgnoreList(
         raw.split(/\r?\n/),
         normalizeIgnoreSuffix
@@ -599,6 +810,7 @@ export class SettingsTab extends PluginSettingTab {
     }
     const numeric = typeof value === "number" ? value : Number(value);
     if (key === "maxFileSizeMb") {
+      this.bumpDraftSeq(["maxFileSizeMb"]);
       this.draft.maxFileSizeMb = clamped(
         numeric,
         1,
@@ -609,6 +821,7 @@ export class SettingsTab extends PluginSettingTab {
       return;
     }
     if (key === "mobileMaxTextKb") {
+      this.bumpDraftSeq(["mobileMaxTextKb"]);
       this.draft.mobileMaxTextKb = clamped(
         numeric,
         16,
@@ -619,6 +832,7 @@ export class SettingsTab extends PluginSettingTab {
       return;
     }
     if (key === "mobileMaxAttachmentMb") {
+      this.bumpDraftSeq(["mobileMaxAttachmentMb"]);
       this.draft.mobileMaxAttachmentMb = clamped(
         numeric,
         1,
@@ -652,14 +866,27 @@ export class SettingsTab extends PluginSettingTab {
       async ([password, secretKey]) => {
         const progress = new ProgressNotice("正在验证连接与口令…");
         try {
-          await a.enable(
-            { ...this.draft },
-            this.resolvedCredentials(),
-            password,
-            {
-              ...(secretKey?.trim() ? { secretKeyText: secretKey.trim() } : {}),
+          const payload: Settings = {
+            ...a.settings,
+            ...cloneSettingsPatch(
+              Object.fromEntries(
+                connectionPatchKeys.map((k) => [k, this.draft[k]])
+              ) as Partial<Settings>
+            ),
+          };
+          const importedFields = this.importedExplicitFields
+            ? [...this.importedExplicitFields]
+            : undefined;
+          if (importedFields) {
+            for (const key of importedFields) {
+              if (key === "configScopeConsent") continue;
+              this.assignCopiedField(payload, key, this.draft);
             }
-          );
+          }
+          await a.enable(payload, this.resolvedCredentials(), password, {
+            ...(secretKey?.trim() ? { secretKeyText: secretKey.trim() } : {}),
+            ...(importedFields?.length ? { importedFields } : {}),
+          });
           progress.done("已解锁并开始同步");
           this.resetDraft();
           this.refresh();
@@ -673,15 +900,35 @@ export class SettingsTab extends PluginSettingTab {
     ).open();
   }
 
+  private assignCopiedField(
+    target: Settings,
+    key: keyof Settings,
+    source: Partial<Settings>
+  ) {
+    if (key in source && source[key] !== undefined) {
+      const cloned = cloneSettingsPatch({
+        [key]: source[key],
+      } as Partial<Settings>);
+      (target as Record<string, unknown>)[key] = cloned[key];
+    }
+  }
+
   private openEnable() {
     this.promptEnable();
   }
 
   private applyImportedBundle(bundle: ConfigBundle) {
+    const importedKeys = Object.keys(bundle.settings).filter(
+      (k): k is keyof Settings =>
+        bundle.settings[k as keyof Settings] !== undefined &&
+        k !== "configScopeConsent"
+    );
+    this.importedExplicitFields = importedKeys;
     this.draft = {
+      ...this.actions.settings,
       ...scopePrefs(this.actions.settings),
       confirmIncomingDeletes: this.actions.settings.confirmIncomingDeletes,
-      ...bundle.settings,
+      ...cloneSettingsPatch(bundle.settings),
     };
     this.syncRawRulesFromDraft();
     this.credentials = bundle.credentials;
@@ -721,30 +968,57 @@ export class SettingsTab extends PluginSettingTab {
     this.refresh();
   }
 
+  private openConfigPicker(options?: {
+    confirmToEnable?: boolean;
+    onCancel?: () => void;
+  }) {
+    const target = this.actions.desktop ? "desktop" : "mobile";
+    const confirmed = isConfigScopeConfirmed(this.draft, target);
+    new ConfigSelectionModal(
+      this.app,
+      this.draft,
+      target,
+      (selected, meta: ConfigSelectionSubmitMeta) => {
+        const normalized = cloneConfigSelection(configSelection(selected));
+        const patch: Partial<Settings> = {
+          ...normalized,
+          configScopeConsent: buildConfigScopeConsent(normalized, meta.target),
+          ...(meta.enableSync ? { syncObsidianConfig: true } : {}),
+        };
+        return this.saveQuickScope(patch, undefined, {
+          refresh: true,
+          rethrow: true,
+        });
+      },
+      this.draft.syncObsidianConfig !== false,
+      {
+        confirmToEnable: options?.confirmToEnable === true,
+        allowUnchangedConfirm: !confirmed,
+        ...(options?.onCancel ? { onCancel: options.onCancel } : {}),
+      }
+    ).open();
+  }
+
   private configPicker(setting: Setting) {
     const target = this.actions.desktop ? "desktop" : "mobile";
     const selection = configSelection(this.draft);
     const pluginSummary = selection.configGroups[target].includes("plugins")
       ? "全部其他插件（本体与 data.json，按端隔离）"
       : `${selection.pluginIds[target].length} 个插件 data.json`;
+    const enabled = this.draft.syncObsidianConfig !== false;
+    const confirmedText =
+      !enabled && !isConfigScopeConfirmed(this.draft, target)
+        ? "（尚未确认范围，开启前会先确认）"
+        : !enabled
+          ? "（当前已关闭，保存仅落盘不执行同步）"
+          : "";
     setting
       .setDesc(
-        `${this.actions.desktop ? "桌面端" : "移动端"}已选 ${selection.configGroups[target].length} 项配置分组；插件范围：${pluginSummary}。`
+        `${this.actions.desktop ? "桌面端" : "移动端"}已选 ${selection.configGroups[target].length} 项配置分组；插件范围：${pluginSummary}。${confirmedText}`
       )
       .addButton((b) =>
         b.setButtonText("选择同步配置").onClick(() => {
-          const prevSelection = configSelection(this.draft);
-          new ConfigSelectionModal(
-            this.app,
-            this.draft,
-            target,
-            (selected) =>
-              this.saveQuickScope(selected, prevSelection, {
-                refresh: true,
-                rethrow: true,
-              }),
-            this.draft.syncObsidianConfig !== false
-          ).open();
+          this.openConfigPicker();
         })
       );
   }
@@ -778,23 +1052,30 @@ export class SettingsTab extends PluginSettingTab {
   private epochSecuritySummaryText() {
     if (this.epochSweepState?.kind === "active")
       return "存在进行中的旧纪元清扫任务 · 点击展开查看进度或继续";
+    if (this.epochSweepState?.kind === "prepared")
+      return "存在待确认的旧纪元清扫计划 · 点击展开核对并确认";
     const badge = this.actions.epochSecurityBadge?.();
     return badge ? `${badge} · 点击展开继续处理` : epochSectionSummary;
   }
 
   private syncEpochSweepStatusUi() {
-    if (this.epochSecurityDescEl?.isConnected) {
-      this.epochSecurityDescEl.textContent = this.epochSecuritySummaryText();
+    if (isElementActuallyVisible(this.epochSecurityDescEl)) {
+      this.epochSecurityDescEl!.textContent = this.epochSecuritySummaryText();
       const alert =
         this.epochSweepState?.kind === "active" ||
+        this.epochSweepState?.kind === "prepared" ||
         Boolean(this.actions.epochSecurityBadge?.());
-      this.epochSecurityDescEl.toggleClass?.("wugan-dirty-desc", alert);
+      this.epochSecurityDescEl!.toggleClass?.("wugan-dirty-desc", alert);
     }
-    if (this.epochSweepStatusEl?.isConnected && this.epochSweepState) {
-      this.epochSweepStatusEl.textContent = this.epochSweepState.text;
-      this.epochSweepStatusEl.toggleClass?.(
+    if (
+      isElementActuallyVisible(this.epochSweepStatusEl) &&
+      this.epochSweepState
+    ) {
+      this.epochSweepStatusEl!.textContent = this.epochSweepState.text;
+      this.epochSweepStatusEl!.toggleClass?.(
         "wugan-sweep-status-active",
-        this.epochSweepState.kind === "active"
+        this.epochSweepState.kind === "active" ||
+          this.epochSweepState.kind === "prepared"
       );
     }
   }
@@ -810,6 +1091,94 @@ export class SettingsTab extends PluginSettingTab {
       this.actions.shouldSurfaceEpochSecurity?.()
     ) {
       this.epochSecurityOpen = true;
+    }
+  }
+
+  private disconnectVisibilityObservers() {
+    this.epochSweepVisibilityObserver?.disconnect();
+    this.epochSweepVisibilityObserver = undefined;
+    this.epochSweepMutationObserver?.disconnect();
+    this.epochSweepMutationObserver = undefined;
+    this.epochSweepObservedEl = undefined;
+  }
+
+  private applyEpochSweepStatus(res: EpochSweepStatusInfo) {
+    this.epochSweepState = res;
+    if (
+      res.kind === "active" &&
+      !this.epochSecurityUserToggled &&
+      !this.epochSecurityOpen
+    ) {
+      this.epochSecurityOpen = true;
+      this.refresh();
+      return;
+    }
+    this.syncEpochSweepStatusUi();
+  }
+
+  private activateSweepStatusSession() {
+    if (!this.epochSweepSessionActive) {
+      this.epochSweepSessionActive = true;
+      this.epochSweepUnsubscribe = this.actions.subscribeEpochSweepStatus?.(
+        (status) => {
+          if (!this.epochSweepSessionActive) return;
+          this.epochSweepLoadToken += 1;
+          this.epochSweepLoadedInSession = true;
+          this.applyEpochSweepStatus(status);
+        }
+      );
+    }
+    this.ensureEpochSweepStatusLoaded();
+  }
+
+  private deactivateSweepStatusSession() {
+    this.epochSweepSessionActive = false;
+    this.epochSweepLoadedInSession = false;
+    this.epochSweepLoadToken += 1;
+    this.epochSweepState = undefined;
+    this.epochSweepUnsubscribe?.();
+    this.epochSweepUnsubscribe = undefined;
+    this.disconnectVisibilityObservers();
+  }
+
+  private observeNativeVisibility(el: HTMLElement | undefined) {
+    if (!el || this.epochSweepSessionActive) return;
+    if (isElementActuallyVisible(el)) {
+      this.disconnectVisibilityObservers();
+      this.activateSweepStatusSession();
+      return;
+    }
+    if (this.epochSweepObservedEl === el) return;
+    this.disconnectVisibilityObservers();
+    this.epochSweepObservedEl = el;
+    const check = () => {
+      if (isElementActuallyVisible(el)) {
+        this.disconnectVisibilityObservers();
+        this.activateSweepStatusSession();
+      }
+    };
+    if (typeof IntersectionObserver !== "undefined") {
+      this.epochSweepVisibilityObserver = new IntersectionObserver(
+        (entries) => {
+          if (
+            entries.some((e) => e.isIntersecting) ||
+            isElementActuallyVisible(el)
+          )
+            check();
+        }
+      );
+      this.epochSweepVisibilityObserver.observe(el);
+    }
+    if (typeof MutationObserver !== "undefined") {
+      const root = el.ownerDocument?.body;
+      if (root) {
+        this.epochSweepMutationObserver = new MutationObserver(check);
+        this.epochSweepMutationObserver.observe(root, {
+          attributes: true,
+          childList: true,
+          subtree: true,
+        });
+      }
     }
   }
 
@@ -831,17 +1200,7 @@ export class SettingsTab extends PluginSettingTab {
     void promise.then(
       (res) => {
         if (token !== this.epochSweepLoadToken) return;
-        this.epochSweepState = res;
-        if (
-          res.kind === "active" &&
-          !this.epochSecurityUserToggled &&
-          !this.epochSecurityOpen
-        ) {
-          this.epochSecurityOpen = true;
-          this.refresh();
-          return;
-        }
-        this.syncEpochSweepStatusUi();
+        this.applyEpochSweepStatus(res);
       },
       () => {
         if (token !== this.epochSweepLoadToken) return;
@@ -852,23 +1211,66 @@ export class SettingsTab extends PluginSettingTab {
   }
 
   private saveScope() {
-    this.actions
-      .applyScope({ ...this.actions.settings, ...scopeRulesOnly(this.draft) })
+    const snapshot = cloneSettingsPatch(scopeRulesOnly(this.draft));
+    const seq = this.markCommitSeq(ruleKeys);
+    this.commitPatch(snapshot)
       .then(() => {
-        Object.assign(this.draft, scopeRulesOnly(this.actions.settings));
-        this.syncRawRulesFromDraft();
-        this.refresh();
+        let changedAny = false;
+        for (const key of ruleKeys) {
+          if (
+            this.fieldCommitSeq.get(key) === seq &&
+            this.fieldDraftSeq.get(key) === seq
+          ) {
+            this.applyPatchValueToDraft(key, this.actions.settings);
+            changedAny = true;
+          }
+        }
+        if (changedAny) {
+          this.syncRawRulesFromDraft();
+          this.refresh();
+        }
       })
       .catch((err: unknown) => {
+        const committed =
+          typeof err === "object" &&
+          err !== null &&
+          (err as { committed?: unknown }).committed === true;
+        if (committed) {
+          let changedAny = false;
+          for (const key of ruleKeys) {
+            if (
+              this.fieldCommitSeq.get(key) === seq &&
+              this.fieldDraftSeq.get(key) === seq
+            ) {
+              this.applyPatchValueToDraft(key, this.actions.settings);
+              changedAny = true;
+            }
+          }
+          if (changedAny) {
+            this.syncRawRulesFromDraft();
+            this.refresh();
+          }
+        }
         new Notice(message(err));
       });
   }
 
+  private setCollapseA11y(
+    button: ButtonComponent,
+    expanded: boolean,
+    controlsId: string,
+    label: string
+  ) {
+    button.buttonEl?.setAttribute?.("aria-expanded", String(expanded));
+    button.buttonEl?.setAttribute?.("aria-controls", controlsId);
+    button.buttonEl?.setAttribute?.("aria-label", label);
+  }
+
   // 3. Single source of truth: both Obsidian 1.13+ native UI and legacy renderer consume these groups.
+  // Zero async I/O or sweep-status loading here so settings search indexing never hits IndexedDB.
   getSettingDefinitions(): SettingDefinitionItem[] {
     const a = this.actions;
     this.prepareOpenState();
-    this.ensureEpochSweepStatusLoaded();
     const hasSecurityActions = true;
     const groups: SettingDefinitionGroup[] = [
       {
@@ -903,9 +1305,11 @@ export class SettingsTab extends PluginSettingTab {
               this.connectionSummaryEl = setting.descEl;
               setting.settingEl?.addClass?.("wugan-wrap-controls");
               setting.settingEl?.addClass?.("wugan-connection-header");
-              setting.settingEl
-                ?.closest?.(".wugan-connection-card")
-                ?.toggleClass?.("is-open", this.connectionOpen);
+              const cardEl = setting.settingEl?.closest?.(
+                ".wugan-connection-card"
+              );
+              cardEl?.toggleClass?.("is-open", this.connectionOpen);
+              cardEl?.setAttribute?.("id", this.cardIds.connection);
               setting.addButton((b) => {
                 b.setButtonText("测试连接").onClick(() => {
                   void this.testConnection();
@@ -919,6 +1323,12 @@ export class SettingsTab extends PluginSettingTab {
                     this.connectionOpen = !this.connectionOpen;
                     this.refresh();
                   });
+                this.setCollapseA11y(
+                  b,
+                  this.connectionOpen,
+                  this.cardIds.connection,
+                  `${this.connectionOpen ? "收起" : "展开"}连接与加密设置`
+                );
               });
             },
           },
@@ -1039,14 +1449,23 @@ export class SettingsTab extends PluginSettingTab {
         heading: "同步范围",
         items: [
           {
+            id: "sync-obsidian-config",
             name: "同步 .obsidian 配置与插件",
             desc: obsidianConfigDesc,
-            control: { type: "toggle", key: "syncObsidianConfig" },
+            render: (setting) => {
+              setting.addToggle((t) => {
+                this.syncObsidianConfigToggle = t;
+                t.setValue(this.draft.syncObsidianConfig !== false).onChange(
+                  (v) => {
+                    this.setControlValue("syncObsidianConfig", v);
+                  }
+                );
+              });
+            },
           },
           {
             id: "config-picker",
             name: "配置分组与社区插件",
-            visible: () => this.draft.syncObsidianConfig !== false,
             render: (setting) => this.configPicker(setting),
           },
         ],
@@ -1065,9 +1484,11 @@ export class SettingsTab extends PluginSettingTab {
               this.scopeSummaryEl = setting.descEl;
               const open = this.scopeRulesOpen || this.isRulesDirty();
               setting.settingEl?.addClass?.("wugan-scope-rules-header");
-              setting.settingEl
-                ?.closest?.(".wugan-scope-rules-card")
-                ?.toggleClass?.("is-open", open);
+              const cardEl = setting.settingEl?.closest?.(
+                ".wugan-scope-rules-card"
+              );
+              cardEl?.toggleClass?.("is-open", open);
+              cardEl?.setAttribute?.("id", this.cardIds.scopeRules);
               setting.addButton((b) => {
                 b.setButtonText(this.scopeRulesOpen ? "收起" : "展开")
                   .setClass("wugan-collapse-btn")
@@ -1075,6 +1496,12 @@ export class SettingsTab extends PluginSettingTab {
                     this.scopeRulesOpen = !this.scopeRulesOpen;
                     this.refresh();
                   });
+                this.setCollapseA11y(
+                  b,
+                  this.scopeRulesOpen,
+                  this.cardIds.scopeRules,
+                  `${this.scopeRulesOpen ? "收起" : "展开"}忽略规则与体积上限`
+                );
               });
             },
           },
@@ -1258,12 +1685,15 @@ export class SettingsTab extends PluginSettingTab {
             render: (setting) => {
               setting.settingEl?.addClass?.("wugan-epoch-security-header");
               setting.settingEl?.addClass?.("wugan-btn-row");
-              setting.settingEl
-                ?.closest?.(".wugan-epoch-security-card")
-                ?.toggleClass?.("is-open", this.epochSecurityOpen);
+              const cardEl = setting.settingEl?.closest?.(
+                ".wugan-epoch-security-card"
+              );
+              cardEl?.toggleClass?.("is-open", this.epochSecurityOpen);
+              cardEl?.setAttribute?.("id", this.cardIds.epochSecurity);
               this.epochSecurityDescEl = setting.descEl;
               if (
                 this.epochSweepState?.kind === "active" ||
+                this.epochSweepState?.kind === "prepared" ||
                 a.epochSecurityBadge?.()
               ) {
                 setting.descEl?.toggleClass?.("wugan-dirty-desc", true);
@@ -1274,16 +1704,22 @@ export class SettingsTab extends PluginSettingTab {
                   b.setButtonText("导入纪元恢复卡").onClick(() => importCard())
                 );
               }
-              setting.addButton((b) =>
-                b
-                  .setButtonText(this.epochSecurityOpen ? "收起" : "展开")
+              setting.addButton((b) => {
+                b.setButtonText(this.epochSecurityOpen ? "收起" : "展开")
                   .setClass("wugan-collapse-btn")
                   .onClick(() => {
                     this.epochSecurityUserToggled = true;
                     this.epochSecurityOpen = !this.epochSecurityOpen;
                     this.refresh();
-                  })
-              );
+                  });
+                this.setCollapseA11y(
+                  b,
+                  this.epochSecurityOpen,
+                  this.cardIds.epochSecurity,
+                  `${this.epochSecurityOpen ? "收起" : "展开"}密钥纪元安全与旧纪元清扫`
+                );
+              });
+              this.observeNativeVisibility(setting.settingEl);
             },
           },
           {
@@ -1402,7 +1838,10 @@ export class SettingsTab extends PluginSettingTab {
                   cls: "wugan-sweep-status",
                   text: this.epochSweepState.text,
                 });
-                if (this.epochSweepState.kind === "active")
+                if (
+                  this.epochSweepState.kind === "active" ||
+                  this.epochSweepState.kind === "prepared"
+                )
                   statusEl.addClass?.("wugan-sweep-status-active");
                 this.epochSweepStatusEl = statusEl;
               }
@@ -1488,11 +1927,9 @@ export class SettingsTab extends PluginSettingTab {
     this.connectionOpen = false;
     this.epochSecurityUserToggled = false;
     this.epochSecurityOpen = false;
-    this.epochSweepLoadedInSession = false;
-    this.epochSweepLoadToken += 1;
-    this.epochSweepState = undefined;
+    this.deactivateSweepStatusSession();
     this.prepareOpenState();
-    this.ensureEpochSweepStatusLoaded();
+    this.activateSweepStatusSession();
     this.renderLegacy();
   }
 
@@ -1501,9 +1938,7 @@ export class SettingsTab extends PluginSettingTab {
     this.connectionOpen = false;
     this.epochSecurityOpen = false;
     this.epochSecurityUserToggled = false;
-    this.epochSweepLoadedInSession = false;
-    this.epochSweepLoadToken += 1;
-    this.epochSweepState = undefined;
+    this.deactivateSweepStatusSession();
     this.reopen = true;
     this.clearLiveRefs();
     super.hide();

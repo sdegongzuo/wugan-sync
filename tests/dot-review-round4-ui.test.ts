@@ -538,11 +538,18 @@ describe("dot 第 4 轮复审：真实 modal/controller 调用链（UI 层）", 
     await stB.commit({
       metaPut: {
         [EPOCH_SWEEP_META_KEY]: {
+          sweepId: "sweep-p13s",
           status: "active",
           retiredEpoch: 1,
+          retiredPrefixWhitelist: ["wugan/e/old/"],
           deletedCount: 0,
           candidateKeys: ["wugan/e/old/probe"],
           planSha256: "a".repeat(64),
+          authorization: {
+            sweepId: "sweep-p13s",
+            planSha256: "a".repeat(64),
+            authorizedAtMs: Date.now(),
+          },
         },
       },
     });

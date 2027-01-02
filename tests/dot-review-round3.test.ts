@@ -50,6 +50,7 @@ import {
   foldTreeFromCommits,
 } from "../src/sync/epoch-root";
 import {
+  authorizeEpochSweep,
   EpochSweepGateError,
   prepareEpochSweepPlan,
   preSweepRecheck,
@@ -1064,6 +1065,11 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
       retiredEpoch: 1,
     });
     expect(plan.candidateKeys.length).toBeGreaterThan(0);
+    await authorizeEpochSweep({
+      state: e2Fresh.st,
+      sweepId: plan.sweepId,
+      planSha256: plan.planSha256,
+    });
 
     let genesisReadsInSweep = 0;
     let flippedInBatchRecheck = false;
@@ -1091,6 +1097,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
         remote: v.remote,
         state: e2Fresh.st,
         session: e2Fresh.session,
+        sweepId: plan.sweepId,
         planSha256: plan.planSha256,
       })
     ).rejects.toBeInstanceOf(EpochSweepGateError);

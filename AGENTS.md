@@ -46,3 +46,4 @@
 9. 仅在必要时写注释，并为注释编号。
 10. 使用 Node.js 22+ 和 pnpm，插件兼容 Obsidian 1.7.2 及以上版本。交付前须通过 `pnpm typecheck && pnpm check && pnpm test && pnpm build`。
 11. UI 严禁直接赋值 `el.style.*`（社区审核 `obsidianmd/no-static-styles-assignment` 报 Error），统一改用 CSS 类、`setCssProps` 或 `setCssStyles`。若 `pnpm check` 退出码非 0 却被输出过滤隐藏详情，用 `rtk bypass pnpm exec biome check --diagnostic-level=error .` 定位。改动默认建库或核心弹窗流程时，发版前需跑 `pnpm test:e2e:obsidian`（WebDAV 默认不声明 `supportsPutIfMatch`，新建测试库需显式选 `password-only`）。
+12. **完成任务后自动提交并推送**：每个独立任务通过必要门禁后，自动执行 `git commit` 与 `git push`（仅暂存本任务相关改动，不得混入工作区无关或并发会话的未验证修改、构建产物外的临时文件）。

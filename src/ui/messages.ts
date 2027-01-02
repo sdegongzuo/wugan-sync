@@ -97,6 +97,13 @@ export const EPOCH_SWEEP_TRUST_BOUNDARY =
 export type EpochSweepCopyStatus =
   | { kind: "preparing" }
   | {
+      kind: "prepared";
+      retiredEpoch: number;
+      deletedCount: number;
+      totalCount: number;
+      planSha256: string;
+    }
+  | {
       kind: "active";
       retiredEpoch: number;
       deletedCount: number;
@@ -113,6 +120,13 @@ export type EpochSweepCopyStatus =
 export function epochSweepStatusText(s: EpochSweepCopyStatus): string {
   if (s.kind === "preparing")
     return "状态：准备中。尚未开始删除；仅可清扫已被后续认证纪元取代的已激活退役旧纪元固定前缀，绝不删除任何未激活候选前缀。删除前将进行全量分片与全部现存 commit 复核，并在每批删除前强制核对桶版本控制为 disabled。";
+  if (s.kind === "prepared") {
+    const progress =
+      s.deletedCount > 0
+        ? `（原计划已删除 ${s.deletedCount}/${s.totalCount} 项，剩余项须重新确认后继续）`
+        : `（共 ${s.totalCount} 个候选对象，待确认后才开始删除）`;
+    return `状态：待确认（未授权删除）。退役第 ${s.retiredEpoch} 纪元${progress}，计划指纹 ${s.planSha256.slice(0, 16)}。请核对白名单与计划指纹并显式确认后才会执行删除。`;
+  }
   if (s.kind === "active")
     return `状态：已激活（清扫计划进行中，可中断恢复）。退役第 ${s.retiredEpoch} 纪元，已删除 ${s.deletedCount}/${s.totalCount} 个候选对象，计划指纹 ${s.planSha256.slice(0, 16)}。恢复时会重新全量复核且只删除原计划清单内项目。`;
   return `已完成本次计划对第 ${s.retiredEpoch} 旧纪元固定前缀的清扫：已删除本计划核验的 ${s.deletedCount} 个对象（计划指纹 ${s.planSha256.slice(0, 16)}，限桶 disabled 版控范围）。这不代表外部旧客户端后续迟到写入已被清除；若检出迟到新增残留，须重新生成并确认新的 planSha256 后再清扫。${EPOCH_SWEEP_KEPT_SUMMARY}${EPOCH_SWEEP_TRUST_BOUNDARY}`;

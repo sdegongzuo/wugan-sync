@@ -654,6 +654,43 @@ export class StateStore {
   async getMeta<T>(key: string): Promise<T | undefined> {
     return this.meta<T>(key);
   }
+  async compareAndSwapMeta<T, R>(
+    key: string,
+    mutate: (current: T | undefined) => {
+      put?: T;
+      delete?: boolean;
+      result: R;
+    }
+  ): Promise<R> {
+    let outcome!: R;
+    let decided = false;
+    await new Promise<void>((resolve, reject) => {
+      const tx = this.db.transaction("meta", "readwrite");
+      const store = tx.objectStore("meta");
+      const req = store.get(key);
+      let mutateErr: unknown;
+      req.onsuccess = () => {
+        try {
+          const decision = mutate(req.result as T | undefined);
+          outcome = decision.result;
+          decided = true;
+          if (decision.delete) store.delete(key);
+          else if ("put" in decision && decision.put !== undefined)
+            store.put(decision.put, key);
+        } catch (err) {
+          mutateErr = err;
+          tx.abort();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () =>
+        reject(mutateErr ?? tx.error ?? new Error("Transaction aborted"));
+      tx.onerror = () =>
+        reject(mutateErr ?? tx.error ?? new Error("IndexedDB write failed"));
+    });
+    if (!decided) throw new Error("IndexedDB CAS transaction did not complete");
+    return outcome;
+  }
   async getAdmissionCursors(): Promise<Record<string, AdmissionCursorMeta>> {
     const raw = await this.meta<unknown>("admissionCursors");
     return raw && typeof raw === "object" && !Array.isArray(raw)

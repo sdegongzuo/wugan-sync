@@ -30,6 +30,7 @@ import {
 import { admissionKeyFor, blobKeyFor } from "../src/sync/epoch-ns";
 import { verifyAndDecodeEpochRoot } from "../src/sync/epoch-root";
 import {
+  authorizeEpochSweep,
   EpochSweepGateError,
   getEpochSweepTx,
   prepareEpochSweepPlan,
@@ -398,6 +399,11 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
       retiredEpoch: 1,
     });
     expect(plan.candidateKeys.length).toBeGreaterThan(0);
+    await authorizeEpochSweep({
+      state: e2Dev.st,
+      sweepId: plan.sweepId,
+      planSha256: plan.planSha256,
+    });
 
     const vrRoot = await verifyAndDecodeEpochRoot({
       remote: v.remote,
@@ -430,6 +436,7 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
         remote: v.remote,
         state: e2Dev.st,
         session: e2Dev.session,
+        sweepId: plan.sweepId,
         planSha256: plan.planSha256,
       });
     } catch {
@@ -454,6 +461,11 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
       session: d2.session,
       retiredEpoch: 1,
     });
+    await authorizeEpochSweep({
+      state: d2.st,
+      sweepId: plan2.sweepId,
+      planSha256: plan2.planSha256,
+    });
     let flippedToSuspendedAfterDeletes = false;
     let remainingPlanned = plan2.candidateKeys.length;
     const v2DeleteOrig = v2.remote.delete.bind(v2.remote);
@@ -471,6 +483,7 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
         remote: v2.remote,
         state: d2.st,
         session: d2.session,
+        sweepId: plan2.sweepId,
         planSha256: plan2.planSha256,
       });
     } catch (e) {

@@ -86,6 +86,12 @@ export type EpochSweepCertificate = {
   commitListSha256: string;
 };
 
+export type EpochSweepAuthorization = {
+  sweepId: string;
+  planSha256: string;
+  authorizedAtMs: number;
+};
+
 export type EpochSweepTx = {
   v: 1;
   sweepId: string;
@@ -97,11 +103,37 @@ export type EpochSweepTx = {
   cursorIndex: number;
   deletedCount: number;
   deletedKeysHashChain: string;
-  status: "active" | "completed";
+  status: "prepared" | "active" | "completed";
+  authorization?: EpochSweepAuthorization;
   createdAtMs: number;
   updatedAtMs: number;
   certificate: EpochSweepCertificate;
 };
+
+export function isSweepTxAuthorized(
+  tx: EpochSweepTx | null | undefined
+): boolean {
+  return Boolean(
+    tx &&
+      tx.status === "active" &&
+      typeof tx.sweepId === "string" &&
+      tx.sweepId.length > 0 &&
+      typeof tx.planSha256 === "string" &&
+      tx.planSha256.length === 64 &&
+      tx.authorization &&
+      tx.authorization.sweepId === tx.sweepId &&
+      tx.authorization.planSha256 === tx.planSha256
+  );
+}
+
+export function effectiveSweepStatus(
+  tx: EpochSweepTx | null | undefined
+): "none" | "prepared" | "active" | "completed" {
+  if (!tx) return "none";
+  if (tx.status === "completed") return "completed";
+  if (isSweepTxAuthorized(tx)) return "active";
+  return "prepared";
+}
 
 export function epoch1SweepWhitelist(): string[] {
   return [
@@ -575,8 +607,19 @@ async function recheckBatchLight(args: {
   checkAbort(signal);
   if (!isReadyForSession(await getEpochReadyForSync(state), session))
     throw new EpochSweepGateError("全量复核后本机 ready 状态已变化，停止删除");
-  if (tx.status !== "active")
-    throw new EpochSweepGateError("清扫事务不再是 active，停止删除");
+  if (!isSweepTxAuthorized(tx))
+    throw new EpochSweepGateError(
+      "清扫事务未授权或授权与当前计划不符，停止删除"
+    );
+  const persisted = await getEpochSweepTx(state);
+  if (
+    !isSweepTxAuthorized(persisted) ||
+    !persisted ||
+    persisted.sweepId !== tx.sweepId ||
+    persisted.planSha256 !== tx.planSha256 ||
+    !sameStringList(persisted.candidateKeys, tx.candidateKeys)
+  )
+    throw new EpochSweepGateError("清扫事务已被替换或授权失效，停止删除");
   const postSt = await readEffectiveV2(remote, signal);
   if (
     !postSt ||
@@ -592,6 +635,52 @@ async function recheckBatchLight(args: {
   await assertBucketDisabled(remote, signal);
 }
 
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+const activeSweepOwners = new WeakSet<StateStore>();
+
+export function isEpochSweepRunning(state: StateStore): boolean {
+  return activeSweepOwners.has(state);
+}
+
+function assertTxIdentityMatch(
+  tx: EpochSweepTx,
+  expected: { sweepId: string; planSha256: string }
+): void {
+  if (!expected.planSha256 || expected.planSha256.length !== 64)
+    throw new EpochSweepGateError("清扫授权须提供完整的 64 位 planSha256");
+  if (!expected.sweepId || tx.sweepId !== expected.sweepId)
+    throw new EpochSweepGateError(
+      "清扫计划身份（sweepId）已变化，旧确认已失效，请重新核对并确认"
+    );
+  if (tx.planSha256 !== expected.planSha256)
+    throw new EpochSweepGateError(
+      "清扫计划指纹（planSha256）与持久化计划不符，请重新核对并确认"
+    );
+}
+
+function assertSamePlanPayload(a: EpochSweepTx, b: EpochSweepTx): void {
+  if (
+    a.sweepId !== b.sweepId ||
+    a.planSha256 !== b.planSha256 ||
+    a.retiredEpoch !== b.retiredEpoch ||
+    (a.retiredEpochId ?? undefined) !== (b.retiredEpochId ?? undefined) ||
+    !sameStringList(a.retiredPrefixWhitelist, b.retiredPrefixWhitelist) ||
+    !sameStringList(a.candidateKeys, b.candidateKeys) ||
+    a.cursorIndex !== b.cursorIndex ||
+    a.deletedCount !== b.deletedCount ||
+    a.deletedKeysHashChain !== b.deletedKeysHashChain ||
+    a.status !== b.status
+  )
+    throw new EpochSweepGateError(
+      "清扫计划在授权前已被其他操作修改或替换，请重新核对并确认"
+    );
+}
+
 export async function prepareEpochSweepPlan(args: {
   remote: RemoteStore;
   state: StateStore;
@@ -601,6 +690,8 @@ export async function prepareEpochSweepPlan(args: {
   signal?: AbortSignal;
 }): Promise<EpochSweepTx> {
   const { remote, state, session, signal } = args;
+  if (activeSweepOwners.has(state))
+    throw new EpochSweepGateError("当前有清扫任务正在执行，不能替换为新计划");
   const whitelist = sweepWhitelistFor(args.retiredEpoch, args.retiredEpochId);
   const certificate = await preSweepRecheck({
     remote,
@@ -635,112 +726,250 @@ export async function prepareEpochSweepPlan(args: {
     cursorIndex: 0,
     deletedCount: 0,
     deletedKeysHashChain: await sha256(utf8("wugan-sweep-chain-v1")),
-    status: "active",
+    status: "prepared",
     createdAtMs: now,
     updatedAtMs: now,
     certificate,
   };
-  await state.commit({ metaPut: { [EPOCH_SWEEP_META_KEY]: tx } });
+  await state.compareAndSwapMeta<EpochSweepTx, void>(
+    EPOCH_SWEEP_META_KEY,
+    () => {
+      if (activeSweepOwners.has(state))
+        throw new EpochSweepGateError(
+          "当前有清扫任务正在执行，不能替换为新计划"
+        );
+      return { put: tx, result: undefined };
+    }
+  );
   return tx;
+}
+
+export async function authorizeEpochSweep(args: {
+  state: StateStore;
+  sweepId: string;
+  planSha256: string;
+}): Promise<EpochSweepTx> {
+  const { state, sweepId, planSha256 } = args;
+  if (activeSweepOwners.has(state))
+    throw new EpochSweepGateError("当前有清扫任务正在执行，请稍后再试");
+  const snapshot = await getEpochSweepTx(state);
+  if (!snapshot)
+    throw new EpochSweepGateError("清扫计划不存在，请先生成清扫计划");
+  if (snapshot.status === "completed")
+    throw new EpochSweepGateError("该清扫计划已完成，无法再次授权");
+  // Legacy active records missing sweepId must be checked strictly: allow explicit match on existing sweepId only,
+  // or explicit legacy migration when caller passes the persisted sweepId (empty string only when missing).
+  const expectedSweepId = snapshot.sweepId ?? "";
+  if (snapshot.sweepId) {
+    assertTxIdentityMatch(snapshot, { sweepId, planSha256 });
+  } else {
+    if (
+      !planSha256 ||
+      planSha256.length !== 64 ||
+      snapshot.planSha256 !== planSha256
+    )
+      throw new EpochSweepGateError(
+        "清扫计划指纹（planSha256）与持久化计划不符，请重新核对并确认"
+      );
+    if (sweepId !== expectedSweepId)
+      throw new EpochSweepGateError(
+        "清扫计划身份（sweepId）已变化，旧确认已失效，请重新核对并确认"
+      );
+  }
+  if (
+    !Array.isArray(snapshot.retiredPrefixWhitelist) ||
+    !Array.isArray(snapshot.candidateKeys)
+  )
+    throw new EpochSweepGateError("清扫计划结构不完整，请重新生成计划");
+  const recomputed = await computePlanSha256(
+    snapshot.retiredEpoch,
+    snapshot.retiredEpochId,
+    snapshot.retiredPrefixWhitelist,
+    snapshot.candidateKeys
+  );
+  if (recomputed !== snapshot.planSha256)
+    throw new EpochSweepGateError("清扫计划摘要与候选清单不匹配，拒绝授权");
+  const authorizedAtMs = Date.now();
+  return state.compareAndSwapMeta<EpochSweepTx, EpochSweepTx>(
+    EPOCH_SWEEP_META_KEY,
+    (current) => {
+      if (!current)
+        throw new EpochSweepGateError("清扫计划已被移除，请重新生成计划");
+      if (current.status === "completed")
+        throw new EpochSweepGateError("该清扫计划已完成，无法再次授权");
+      if (isSweepTxAuthorized(current)) {
+        assertTxIdentityMatch(current, { sweepId, planSha256 });
+        return { result: current };
+      }
+      if (activeSweepOwners.has(state))
+        throw new EpochSweepGateError("当前有清扫任务正在执行，请稍后再试");
+      assertSamePlanPayload(current, snapshot);
+      const assignedSweepId = current.sweepId || crypto.randomUUID();
+      const next: EpochSweepTx = {
+        ...current,
+        sweepId: assignedSweepId,
+        status: "active",
+        authorization: {
+          sweepId: assignedSweepId,
+          planSha256: current.planSha256,
+          authorizedAtMs,
+        },
+        updatedAtMs: authorizedAtMs,
+      };
+      return { put: next, result: next };
+    }
+  );
 }
 
 export async function runEpochSweep(args: {
   remote: RemoteStore;
   state: StateStore;
   session: VaultSession;
+  sweepId?: string;
   planSha256: string;
+  onProgress?: (tx: EpochSweepTx) => void;
   signal?: AbortSignal;
 }): Promise<EpochSweepTx> {
-  const { remote, state, session, planSha256, signal } = args;
+  const { remote, state, session, sweepId, planSha256, onProgress, signal } =
+    args;
+  if (activeSweepOwners.has(state))
+    throw new EpochSweepGateError("已有清扫任务正在执行，请勿并发执行");
   const existing = await getEpochSweepTx(state);
-  if (existing?.status !== "active" || existing.planSha256 !== planSha256)
+  if (!existing || existing.status !== "active")
     throw new EpochSweepGateError(
-      "清扫计划不存在、已完成或 planSha256 与持久化计划不符"
+      "清扫计划尚未授权执行或已完成，请先核对并确认计划"
     );
-  const tx = existing;
-  const cert = await preSweepRecheck({
-    remote,
-    state,
-    session,
-    retiredEpoch: tx.retiredEpoch,
-    ...(tx.retiredEpochId ? { retiredEpochId: tx.retiredEpochId } : {}),
-    ...(signal ? { signal } : {}),
-  });
-  const live = await collectCandidateKeys(
-    remote,
-    tx.retiredEpoch,
-    tx.retiredEpochId,
-    cert.currentEpochId,
-    signal
+  if (!isSweepTxAuthorized(existing))
+    throw new EpochSweepGateError(
+      "清扫计划缺少有效授权（需重新核对并显式确认后执行）"
+    );
+  if (typeof sweepId !== "string" || !sweepId)
+    throw new EpochSweepGateError("清扫执行缺少 sweepId 身份绑定，拒绝执行");
+  assertTxIdentityMatch(existing, { sweepId, planSha256 });
+  const recomputed = await computePlanSha256(
+    existing.retiredEpoch,
+    existing.retiredEpochId,
+    existing.retiredPrefixWhitelist,
+    existing.candidateKeys
   );
-  const liveSet = new Set(live);
-  const plannedSet = new Set(tx.candidateKeys);
-  const extra = live.filter((k) => !plannedSet.has(k));
-  if (extra.length) throw new EpochSweepResidualError(extra);
-  tx.certificate = cert;
-  const remaining = tx.candidateKeys.filter((k) => liveSet.has(k));
-  const done = new Set<string>();
-  for (const k of tx.candidateKeys) if (!liveSet.has(k)) done.add(k);
+  if (recomputed !== existing.planSha256)
+    throw new EpochSweepGateError("清扫计划摘要校验失败，拒绝执行");
 
-  for (
-    let offset = 0;
-    offset < remaining.length;
-    offset += SWEEP_BATCH_MAX_KEYS
-  ) {
-    checkAbort(signal);
-    const batch = remaining.slice(offset, offset + SWEEP_BATCH_MAX_KEYS);
-    await recheckBatchLight({
+  activeSweepOwners.add(state);
+  try {
+    const tx: EpochSweepTx = {
+      ...existing,
+      retiredPrefixWhitelist: [...existing.retiredPrefixWhitelist],
+      candidateKeys: [...existing.candidateKeys],
+      authorization: { ...existing.authorization! },
+    };
+    const cert = await preSweepRecheck({
       remote,
       state,
       session,
-      tx,
-      batchKeys: batch,
-      signal,
+      retiredEpoch: tx.retiredEpoch,
+      ...(tx.retiredEpochId ? { retiredEpochId: tx.retiredEpochId } : {}),
+      ...(signal ? { signal } : {}),
     });
-    for (const key of batch) {
-      checkAbort(signal);
-      if (
-        !isSweepKeyAllowed(
-          key,
-          tx.retiredEpoch,
-          tx.retiredEpochId,
-          cert.currentEpochId
-        )
-      )
-        throw new EpochSweepGateError(`拒绝删除非白名单 key: ${key}`);
-      await remote.delete(key, signal);
-      done.add(key);
-    }
-    tx.deletedKeysHashChain = await hashChainStep(
-      tx.deletedKeysHashChain,
-      batch
+    const live = await collectCandidateKeys(
+      remote,
+      tx.retiredEpoch,
+      tx.retiredEpochId,
+      cert.currentEpochId,
+      signal
     );
-    tx.deletedCount = done.size;
-    tx.cursorIndex = tx.candidateKeys.filter((k) => done.has(k)).length;
-    tx.updatedAtMs = Date.now();
-    await state.commit({ metaPut: { [EPOCH_SWEEP_META_KEY]: tx } });
-  }
+    const liveSet = new Set(live);
+    const plannedSet = new Set(tx.candidateKeys);
+    const extra = live.filter((k) => !plannedSet.has(k));
+    if (extra.length) throw new EpochSweepResidualError(extra);
+    tx.certificate = cert;
+    const remaining = tx.candidateKeys.filter((k) => liveSet.has(k));
+    const done = new Set<string>();
+    for (const k of tx.candidateKeys) if (!liveSet.has(k)) done.add(k);
 
-  tx.certificate = await preSweepRecheck({
-    remote,
-    state,
-    session,
-    retiredEpoch: tx.retiredEpoch,
-    ...(tx.retiredEpochId ? { retiredEpochId: tx.retiredEpochId } : {}),
-    ...(signal ? { signal } : {}),
-  });
-  const afterLive = await collectCandidateKeys(
-    remote,
-    tx.retiredEpoch,
-    tx.retiredEpochId,
-    tx.certificate.currentEpochId,
-    signal
-  );
-  if (afterLive.length) throw new EpochSweepResidualError(afterLive);
-  tx.status = "completed";
-  tx.cursorIndex = tx.candidateKeys.length;
-  tx.deletedCount = tx.candidateKeys.length;
-  tx.updatedAtMs = Date.now();
-  await state.commit({ metaPut: { [EPOCH_SWEEP_META_KEY]: tx } });
-  return tx;
+    const persistIfAuthorized = async (next: EpochSweepTx) => {
+      await state.compareAndSwapMeta<EpochSweepTx, void>(
+        EPOCH_SWEEP_META_KEY,
+        (current) => {
+          if (
+            !isSweepTxAuthorized(current) ||
+            !current ||
+            current.sweepId !== tx.sweepId ||
+            current.planSha256 !== tx.planSha256 ||
+            !sameStringList(current.candidateKeys, tx.candidateKeys)
+          )
+            throw new EpochSweepGateError(
+              "清扫事务已被修改或授权失效，停止更新"
+            );
+          return { put: next, result: undefined };
+        }
+      );
+    };
+
+    for (
+      let offset = 0;
+      offset < remaining.length;
+      offset += SWEEP_BATCH_MAX_KEYS
+    ) {
+      checkAbort(signal);
+      const batch = remaining.slice(offset, offset + SWEEP_BATCH_MAX_KEYS);
+      await recheckBatchLight({
+        remote,
+        state,
+        session,
+        tx,
+        batchKeys: batch,
+        signal,
+      });
+      for (const key of batch) {
+        checkAbort(signal);
+        if (
+          !isSweepKeyAllowed(
+            key,
+            tx.retiredEpoch,
+            tx.retiredEpochId,
+            cert.currentEpochId
+          )
+        )
+          throw new EpochSweepGateError(`拒绝删除非白名单 key: ${key}`);
+        await remote.delete(key, signal);
+        done.add(key);
+      }
+      tx.deletedKeysHashChain = await hashChainStep(
+        tx.deletedKeysHashChain,
+        batch
+      );
+      tx.deletedCount = done.size;
+      tx.cursorIndex = tx.candidateKeys.filter((k) => done.has(k)).length;
+      tx.updatedAtMs = Date.now();
+      await persistIfAuthorized({ ...tx });
+      onProgress?.({ ...tx });
+    }
+
+    tx.certificate = await preSweepRecheck({
+      remote,
+      state,
+      session,
+      retiredEpoch: tx.retiredEpoch,
+      ...(tx.retiredEpochId ? { retiredEpochId: tx.retiredEpochId } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    const afterLive = await collectCandidateKeys(
+      remote,
+      tx.retiredEpoch,
+      tx.retiredEpochId,
+      tx.certificate.currentEpochId,
+      signal
+    );
+    if (afterLive.length) throw new EpochSweepResidualError(afterLive);
+    tx.status = "completed";
+    tx.cursorIndex = tx.candidateKeys.length;
+    tx.deletedCount = tx.candidateKeys.length;
+    tx.updatedAtMs = Date.now();
+    await persistIfAuthorized({ ...tx });
+    onProgress?.({ ...tx });
+    return tx;
+  } finally {
+    activeSweepOwners.delete(state);
+  }
 }

@@ -461,7 +461,13 @@ describe("SettingsTab grouped single-source schema", () => {
     for (const key of collapsibleKeys) {
       expect(visible(initial.byKey.get(key))).toBe(false);
     }
-    expect(visible(initial.byKey.get("syncObsidianConfig"))).toBe(true);
+    expect(
+      visible(
+        flatten(tab.getSettingDefinitions()).find(
+          (item) => item.id === "sync-obsidian-config"
+        )
+      )
+    ).toBe(true);
     expect(visible(initial.toggle)).toBe(true);
     expect(visible(initial.saveRow)).toBe(false);
     expect(initial.toggle?.desc).toBe(
@@ -594,7 +600,7 @@ describe("SettingsTab grouped single-source schema", () => {
     const pickerDef = flatten(tab.getSettingDefinitions()).find(
       (item) => item.id === "config-picker"
     );
-    expect(visible(pickerDef)).toBe(false);
+    expect(visible(pickerDef)).toBe(true);
     expect(update).toHaveBeenCalled();
 
     expect(tab.getControlValue("ignorePrefixes")).toBe("archive/\n\ntmp/");

@@ -178,6 +178,29 @@ async function trustAndWaitPlugin(page, expectedAppId) {
   );
 }
 
+async function expandConnectionCard(page) {
+  await page.call(() => {
+    const container = window.app?.setting?.activeTab?.containerEl ?? document;
+    const header = container.querySelector(".wugan-connection-header");
+    if (!header) throw new Error("connection card header missing");
+    const btn = Array.from(header.querySelectorAll("button")).find((b) =>
+      /^(展开|收起)$/.test((b.textContent ?? "").trim())
+    );
+    if (!btn) throw new Error("connection collapse button missing");
+    if ((btn.textContent ?? "").trim() === "展开") btn.click();
+  });
+  await page.waitFor(
+    () => {
+      const container = window.app?.setting?.activeTab?.containerEl ?? document;
+      return Array.from(container.querySelectorAll("button")).some(
+        (b) => (b.textContent ?? "").trim() === "保存连接并解锁"
+      );
+    },
+    [],
+    { timeoutMs: 5_000, label: "connection card expanded" }
+  );
+}
+
 async function openSettingsTab(page) {
   await page.call(() => {
     window.app.setting.open();
@@ -370,30 +393,47 @@ async function clearNotices(page) {
 }
 
 async function completeRecoveryCardIfPresent(page, timeoutMs = 20_000) {
-  const result = await page.waitFor(
-    () => {
-      const docs = new Set([document]);
-      for (const d of [
-        window.app?.setting?.containerEl?.ownerDocument,
-        window.app?.setting?.activeTab?.containerEl?.ownerDocument,
-        window.activeDocument,
-      ]) {
-        if (d) docs.add(d);
-      }
-      const titles = [...docs].flatMap((d) =>
-        Array.from(d.querySelectorAll(".modal-title")).map((el) =>
-          (el.textContent ?? "").trim()
-        )
-      );
-      if (titles.some((t) => t.includes("备份 2SKD 恢复卡")))
-        return "recovery-card";
-      if (!titles.some((t) => t.includes("解锁或创建仓库")))
-        return "unlock-closed";
-      return "";
-    },
-    [],
-    { timeoutMs, label: "unlock or 2SKD recovery card" }
-  );
+  const result = await page
+    .waitFor(
+      () => {
+        const docs = new Set([document]);
+        for (const d of [
+          window.app?.setting?.containerEl?.ownerDocument,
+          window.app?.setting?.activeTab?.containerEl?.ownerDocument,
+          window.activeDocument,
+        ]) {
+          if (d) docs.add(d);
+        }
+        const titles = [...docs].flatMap((d) =>
+          Array.from(d.querySelectorAll(".modal-title")).map((el) =>
+            (el.textContent ?? "").trim()
+          )
+        );
+        if (titles.some((t) => t.includes("备份 2SKD 恢复卡")))
+          return "recovery-card";
+        if (!titles.some((t) => t.includes("解锁或创建仓库")))
+          return "unlock-closed";
+        return "";
+      },
+      [],
+      { timeoutMs, label: "unlock or 2SKD recovery card" }
+    )
+    .catch(async (err) => {
+      const detail = await page.call(() => {
+        const m = Array.from(document.querySelectorAll(".modal")).find((el) =>
+          (el.querySelector(".modal-title")?.textContent ?? "").includes(
+            "解锁或创建仓库"
+          )
+        );
+        const tab = window.app?.setting?.activeTab;
+        return {
+          modalText: m?.textContent ?? "",
+          draftVaultMode: tab?.draft?.vaultMode,
+          draftProvider: tab?.draft?.provider,
+        };
+      });
+      throw new Error(`${err.message} | detail=${JSON.stringify(detail)}`);
+    });
   if (result !== "recovery-card") return null;
 
   const secretKey = await page.call(() => {
@@ -781,7 +821,8 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
         await clearNotices(pageA);
         await clickButton(pageA, "测试连接");
         await waitNoticeContains(pageA, "连接成功", 15_000);
-        await clickButton(pageA, "保存并解锁");
+        await expandConnectionCard(pageA);
+        await clickButton(pageA, "保存连接并解锁");
         await submitPromptModal(pageA, "解锁或创建仓库", ["pw-e2e-v1"]);
         s3SecretKey = await completeRecoveryCardIfPresent(pageA, 25_000);
         await waitStatusContains(pageA, "✓ 已同步", 25_000);
@@ -880,7 +921,8 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
       async () => {
         await openSettingsTab(pageA);
         await clearNotices(pageA);
-        await clickButton(pageA, "保存并解锁");
+        await expandConnectionCard(pageA);
+        await clickButton(pageA, "保存连接并解锁");
         await submitPromptModal(pageA, "解锁或创建仓库", ["incorrect-e2e"]);
         await waitNoticeAny(pageA, [
           "同步口令不正确",
@@ -1585,7 +1627,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
     await step(
       11,
       totalSteps,
-      "社区插件设置按本机勾选同步，仅传 data.json",
+      "配置同步首次开启确认与社区插件仅传 data.json",
       async () => {
         const dir = ".obsidian/plugins/example-sync";
         const value = '{"color":"teal"}';
@@ -1593,36 +1635,94 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
           await mkdir(join(vault, dir), { recursive: true });
         await writeFile(join(vaultADir, dir, "data.json"), value);
         await writeFile(join(vaultADir, dir, "styles.css"), "body {}");
-        for (const page of [pageA, pageB]) {
-          await openSettingsTab(page);
+
+        const findPickerIndex = (page) =>
+          page.waitFor(
+            () =>
+              [
+                document,
+                window.app.setting.activeTab.containerEl.ownerDocument,
+                window.activeDocument,
+              ].findIndex((doc) =>
+                doc
+                  ?.querySelector(".wugan-config-picker")
+                  ?.textContent.includes("example-sync")
+              ) + 1,
+            [],
+            { timeoutMs: 5000, label: "plugin selection" }
+          );
+
+        const toggleObsidianConfig = async (page) => {
           await page.call(() => {
             const el = window.app.setting.activeTab.containerEl;
             const row = [...el.querySelectorAll(".setting-item")].find((item) =>
-              item.textContent.includes("白名单同步")
+              item.textContent.includes("同步 .obsidian 配置与插件")
             );
+            if (!row) throw new Error("syncObsidianConfig row missing");
             row.querySelector(".checkbox-container").click();
           });
-          await clickButton(page, "选择同步配置");
-          const findPicker = () =>
+        };
+
+        const isObsidianConfigOn = (page) =>
+          page.call(() => {
+            const el = window.app.setting.activeTab.containerEl;
+            const row = [...el.querySelectorAll(".setting-item")].find((item) =>
+              item.textContent.includes("同步 .obsidian 配置与插件")
+            );
+            return Boolean(
+              row?.querySelector(".checkbox-container.is-enabled")
+            );
+          });
+
+        // Verify disabled state keeps picker editable, unconfirmed enable prompts & cancel stays false.
+        await openSettingsTab(pageA);
+        await clearNotices(pageA);
+        if (await isObsidianConfigOn(pageA)) {
+          await toggleObsidianConfig(pageA);
+          await waitNoticeContains(pageA, "同步范围设置已保存", 10000);
+        }
+        assert(
+          !(await isObsidianConfigOn(pageA)),
+          "syncObsidianConfig should be off"
+        );
+        await toggleObsidianConfig(pageA);
+        await pageA.waitFor(
+          () =>
             [
               document,
               window.app.setting.activeTab.containerEl.ownerDocument,
               window.activeDocument,
-            ].findIndex((doc) =>
-              doc
-                ?.querySelector(".wugan-config-picker")
-                ?.textContent.includes("example-sync")
-            ) + 1;
-          const index = await page.waitFor(findPicker, [], {
-            timeoutMs: 5000,
-            label: "plugin selection",
-          });
-          await page.call((index) => {
+            ].some((d) =>
+              Array.from(d?.querySelectorAll(".modal-title") ?? []).some((el) =>
+                (el.textContent ?? "").includes("确认 .obsidian 同步范围")
+              )
+            ),
+          [],
+          { timeoutMs: 5000, label: "confirm config scope modal" }
+        );
+        await clickButton(pageA, "取消");
+        await sleep(150);
+        assert(
+          !(await isObsidianConfigOn(pageA)),
+          "cancel confirm modal must keep syncObsidianConfig false"
+        );
+
+        for (const page of [pageA, pageB]) {
+          await openSettingsTab(page);
+          await clearNotices(page);
+          if (await isObsidianConfigOn(page)) {
+            await toggleObsidianConfig(page);
+            await waitNoticeContains(page, "同步范围设置已保存", 10000);
+          }
+          await clearNotices(page);
+          await clickButton(page, "选择同步配置");
+          const index = await findPickerIndex(page);
+          await page.call((idx) => {
             const modal = [
               document,
               window.app.setting.activeTab.containerEl.ownerDocument,
               window.activeDocument,
-            ][index - 1].querySelector(".wugan-config-picker");
+            ][idx - 1].querySelector(".wugan-config-picker");
             if (!modal.textContent.includes("可能含服务凭据"))
               throw Error("missing warning");
             for (const row of modal.querySelectorAll(".setting-item")) {
@@ -1635,20 +1735,24 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
                 toggle.click();
             }
           }, index);
-          await clickButton(page, "应用选择");
-          await clearNotices(page);
-          await clickButton(page, "保存范围设置");
+          await clickButton(page, "保存选择");
           await waitNoticeContains(page, "同步范围设置已保存", 10000);
+          assert(
+            !(await isObsidianConfigOn(page)),
+            "saving picker while off must keep syncObsidianConfig false"
+          );
+          await clearNotices(page);
+          // Confirmed unchanged selection enables directly without re-prompting.
+          await toggleObsidianConfig(page);
+          await waitNoticeContains(page, "同步范围设置已保存", 10000);
+          assert(
+            await isObsidianConfigOn(page),
+            "confirmed scope should enable syncObsidianConfig directly"
+          );
           await closeAllModals(page);
           await syncAndWait(page);
-          if (page === pageA) {
-            await syncAndWait(pageB);
-            assert(
-              !(await exists(join(vaultBDir, dir, "data.json"))),
-              "unselected plugin received"
-            );
-          }
         }
+        await syncAndWait(pageB);
         assert(
           (await readFile(join(vaultBDir, dir, "data.json"), "utf8")) === value,
           "plugin data mismatch"
@@ -1745,7 +1849,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
         });
         // 2SKD requires explicit supportsPutIfMatch; WebDAV intentionally defaults read-only for v2, so create a classic v1 WebDAV vault.
         await importConfigViaUI(dPageA, davBundle, "", null);
-        await openSettingsTab(dPageA);
+        await expandConnectionCard(dPageA);
         await dPageA.call(() => {
           const container =
             window.app?.setting?.activeTab?.containerEl ?? document;
@@ -1761,7 +1865,7 @@ export async function runObsidian({ scenario, settings = {} } = {}) {
           select.value = "password-only";
           select.dispatchEvent(new Event("change", { bubbles: true }));
         });
-        await clickButton(dPageA, "保存并解锁");
+        await clickButton(dPageA, "保存连接并解锁");
         await submitPromptModal(dPageA, "解锁或创建仓库", ["dav-pw-1"]);
         await completeRecoveryCardIfPresent(dPageA, 25_000);
         await closeAllModals(dPageA);
