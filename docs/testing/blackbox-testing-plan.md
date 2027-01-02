@@ -40,9 +40,9 @@
 
 | 层级                    | 入口命令                                          | 运行环境                                           | 当前仓库现状（`f36659c`）                                                                                                   | 职责边界                                                |
 | :---------------------- | :------------------------------------------------ | :------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------ |
-| **L1 单元与协议仿真**   | `pnpm test`                                       | 内存盘 + `fake-indexeddb`                          | `vitest.config.ts:4` 用 `tests/**/*.test.ts`，目前混含 `e2e-http` 与 `webdav`；CI 每次必跑（`.github/workflows/ci.yml:41`） | 加密、因果向量、合并、状态机、边界不变量                |
-| **L2 本地 HTTP E2E**    | `pnpm test:e2e:http`                              | 本地 Mock S3 / WebDAV（`scripts/e2e/servers.mjs`） | `package.json:8` 已独立脚本，但 `ci.yml` 尚未单独调用（拆分方案见 `docs/testing/test-suite-slimming-plan.md:48-50`）        | 真实 HTTP 签名、条件写、WebDAV、导出 CLI                |
-| **L3 本地桌面 UI E2E**  | `pnpm test:e2e:obsidian` / `pnpm test:e2e:visual` | 真实 Obsidian + 本地 Mock                          | 本地手动/发版前执行（`AGENTS.md:48`）；`scripts/e2e/obsidian-e2e.mjs:1922` 当前仅返回 `0/1` 退出码                          | UI 弹窗、建库流程、编辑器/IME、多 Vault、视觉回归       |
+| **L1 单元与协议仿真**   | `pnpm test`                                       | 内存盘 + `fake-indexeddb`                          | `vitest.config.mts` 已排除 `e2e-http` 与 `webdav`（仅跑 L1）；CI 每次必跑（`.github/workflows/ci.yml`） | 加密、因果向量、合并、状态机、边界不变量                |
+| **L2 本地 HTTP E2E**    | `pnpm test:e2e:http`                              | 本地 Mock S3 / WebDAV（`scripts/e2e/servers.mjs`） | `package.json` 经 `vitest.e2e.config.mts` 运行 `e2e-http`/`webdav` 并消费预构建 `dist/export.mjs`；已纳入 `.github/workflows/ci.yml` | 真实 HTTP 签名、条件写、WebDAV、导出 CLI                |
+| **L3 本地桌面 UI E2E**  | `pnpm test:e2e:obsidian` / `pnpm test:e2e:visual` | 真实 Obsidian + 本地 Mock                          | 本地手动/发版前执行（`AGENTS.md:48`）；`scripts/e2e/obsidian-e2e.mjs` 已支持 `--only <step>` 与 `0/2/3/4` 分类退出码 | UI 弹窗、建库流程、编辑器/IME、多 Vault、视觉回归       |
 | **L4 真实环境黑盒验收** | 本方案（手工 + 受控脚本）                         | 真实客户端 + 真实存储                              | **永不进入默认 `pnpm test` 或 CI**                                                                                          | 真实文件系统、真实云存储语义、冷启动/强退、发版最终兜底 |
 
 > **联动原则**：L4 发现的每一个真实产品缺陷，修复后都必须在 L1/L2 补齐毫秒级自动化回归；但 L1/L2 全绿不能替代 L4 对真实宿主与真实云后端的兜底验收。
@@ -54,8 +54,8 @@
 - **`docs/oss-blackbox/`**：冻结为 2027-01-02 首轮 v1/OSS 验收（基线 `68e1cbb`）的只读历史证据归档，不再追加新版本的其他后端测试批次。
 - **与 `tests/`、`scripts/e2e/`、CI 的边界及最小配合改动**：
   1. **门禁隔离（现状已满足）**：`.gitignore:6-7` 已忽略 `.wugan-oss-test.local.env` 与 `*.local.env`；L4 黑盒永不接入 `pnpm test` 或 `.github/workflows/ci.yml`。
-  2. **L1/L2 拆分配套**（同 `docs/testing/test-suite-slimming-plan.md:48-50`）：后续实施瘦身方案时，在 `vitest.config.ts` 排除 `tests/e2e-http.test.ts` 与 `tests/webdav.test.ts`，并在 `.github/workflows/ci.yml` 增加 `pnpm test:e2e:http` 步骤，届时更新 `§1.3` 现状列。
-  3. **桌面脚本统一退出码与分步能力**：`scripts/e2e/obsidian-e2e.mjs:1922` 当前仅区分 `0/1` 且无 `--only` 分步参数；建议后续补充 `--only <step>` 与统一 `0/2/3/4` 退出码。
+  2. **L1/L2 拆分配套（已完成）**：已在 `vitest.config.mts` 排除 `tests/e2e-http.test.ts` 与 `tests/webdav.test.ts`，并在 `.github/workflows/ci.yml` 增加 `pnpm test:e2e:http` 步骤（经 `vitest.e2e.config.mts` 独立运行）。
+  3. **桌面脚本统一退出码与分步能力（已完成）**：`scripts/e2e/obsidian-e2e.mjs` 已支持 `--only <step>` 与 `0/2/3/4`（`PASS / PRODUCT_FAIL / HARNESS_ERROR / ENV_BLOCKED`）分类退出码。
 
 ### 1.5 策略前置依赖与门禁要求（v1 停止常规同步、强制升级 v2）
 
