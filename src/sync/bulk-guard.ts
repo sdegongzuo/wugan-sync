@@ -14,6 +14,7 @@ import {
 import { materializationOrigin } from "./epoch-materialization";
 import { readVersion } from "./history";
 import type { Change } from "./outbox";
+import { blobId } from "./protocol";
 
 export type BulkReview = {
   inbound: boolean;
@@ -246,7 +247,10 @@ export async function recoverPendingBulkRestore(
       ignored || oversized ? null : ((await disk.read?.(entry.path)) ?? null);
     const actualSha = actual ? await sha256(actual.data) : null;
     const targetSha = entry.targetBlob.plainSha256;
-    const baselineMismatch = !!row && row.blob.plainSha256 !== targetSha;
+    const baselineMismatch =
+      !row ||
+      row.blob.plainSha256 !== targetSha ||
+      blobId(row.blob) !== blobId(entry.targetBlob);
     const origin = materializationOrigin(
       entry.beforeSha256,
       targetSha,

@@ -2818,6 +2818,40 @@ describe("R2 P1-1 自定义配置目录升级受控恢复出口", () => {
       utf8("baseline-legacy-done.md")
     );
 
+    // 4. 远端基线已被删除（state.files 缺行）时，即使磁盘仍等于原前像也绝不允许恢复写入，必须转入 held
+    const deletedRow = must(st.files.get("before-clean.md"));
+    localFiles.delete("before-clean.md");
+    await st.commit({
+      removeFiles: ["before-clean.md"],
+      bulkRestore: {
+        version: 2,
+        txId: "tx-deleted-baseline",
+        entries: [
+          {
+            path: "before-clean.md",
+            beforeSha256: null,
+            targetBlob: deletedRow.blob,
+            targetMtimeMs: deletedRow.mtimeMs,
+            done: false,
+          },
+        ],
+      },
+    });
+    await recoverPendingBulkRestore(engine);
+    expect(await st.getBulkRestore()).toBeUndefined();
+    expect(localFiles.has("before-clean.md")).toBe(false);
+    expect(
+      st
+        .getRetainedUnrecovered()
+        .some(
+          (r) =>
+            r.path === "before-clean.md" &&
+            r.txId === "bulk-restore:tx-deleted-baseline" &&
+            r.sourceKind === "bulk-restore-diverged" &&
+            r.deleted === true
+        )
+    ).toBe(true);
+
     st.close();
   }, 30_000);
 });

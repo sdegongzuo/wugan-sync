@@ -117,6 +117,8 @@ type JoinPlanIndexRecord = {
   rRows: Record<string, JoinBaseR>;
   heldConflictPaths?: string[];
   retainedExtra?: RetainedUnrecoveredRecord[];
+  oldCaseAliases?: CaseAliases;
+  nextCaseAliases?: CaseAliases;
 };
 
 // 10-1 全局保全记录按内容键去重：同一 txId 整体替换，跨事务相同材料不重复
@@ -189,6 +191,20 @@ function planIndexRecordFor(
     retainedExtra: JSON.parse(
       JSON.stringify(tx.retainedExtra ?? [])
     ) as RetainedUnrecoveredRecord[],
+    ...(tx.oldCaseAliases && Object.keys(tx.oldCaseAliases).length
+      ? {
+          oldCaseAliases: JSON.parse(
+            JSON.stringify(tx.oldCaseAliases)
+          ) as CaseAliases,
+        }
+      : {}),
+    ...(tx.nextCaseAliases && Object.keys(tx.nextCaseAliases).length
+      ? {
+          nextCaseAliases: JSON.parse(
+            JSON.stringify(tx.nextCaseAliases)
+          ) as CaseAliases,
+        }
+      : {}),
   };
 }
 
@@ -3437,6 +3453,25 @@ async function runEpochJoin(
       }
     }
     if (crossEpochPlanIdx) {
+      // 16-8 连续跨纪元接管：先归约上轮未完成的物理别名物化计划，保持别名持续所有权直至核实达成或转持久 held。
+      for (const [lp, entry] of Object.entries(
+        crossEpochPlanIdx.nextCaseAliases ?? {}
+      )) {
+        if (!(lp in oldCaseAliases)) oldCaseAliases[lp] = { ...entry };
+      }
+      for (const [lp, entry] of Object.entries(
+        crossEpochPlanIdx.oldCaseAliases ?? {}
+      )) {
+        const pi = crossEpochPlanIdx.paths[lp];
+        if (
+          !(lp in oldCaseAliases) &&
+          pi?.intent === "clean-align" &&
+          pi.physicalPath === entry.localPath &&
+          pi.stage !== "done"
+        ) {
+          oldCaseAliases[lp] = { ...entry };
+        }
+      }
       for (const [p, pi] of Object.entries(crossEpochPlanIdx.paths)) {
         if (effectivePrevRetainedPaths.has(p)) continue;
         if (pi.intent !== "clean-align") continue;
@@ -3450,11 +3485,47 @@ async function runEpochJoin(
           curSha,
           pi.stage !== "decided"
         );
+        if (pi.physicalPath) {
+          if (origin === "target") {
+            if (pi.planDiskSha256 === null) {
+              delete oldCaseAliases[p];
+            } else {
+              oldCaseAliases[p] = {
+                localPath: diskPath,
+                materializedSha256: pi.planDiskSha256,
+              };
+            }
+          } else if (origin === "before") {
+            oldCaseAliases[p] = {
+              localPath: diskPath,
+              materializedSha256: pi.expectedLocalSha256,
+            };
+          } else {
+            // edited 或 unknown：交由别名保全通道以原始/目标前像持久化本地独有内容，严禁退化为未跟踪新文件
+            oldCaseAliases[p] = {
+              localPath: diskPath,
+              materializedSha256:
+                pi.stage !== "decided"
+                  ? pi.planDiskSha256
+                  : pi.expectedLocalSha256,
+            };
+            if (!rd) uncertainPaths.add(diskPath);
+          }
+          continue;
+        }
         if (origin === "unknown") uncertainPaths.add(diskPath);
-        else if (origin === "before" && !pi.physicalPath)
-          crossCleanExpected.set(p, curSha);
-        else if (!pi.physicalPath) advancePriorToPlanTarget(deps, p, pi);
+        else if (origin === "before") crossCleanExpected.set(p, curSha);
+        else advancePriorToPlanTarget(deps, p, pi);
       }
+      tx.oldCaseAliases = JSON.parse(
+        JSON.stringify(oldCaseAliases)
+      ) as CaseAliases;
+      for (const lp of Object.keys(oldCaseAliases)) {
+        if (!allPaths.includes(lp)) allPaths.push(lp);
+        const local = oldCaseAliases[lp].localPath;
+        if (!allPaths.includes(local)) allPaths.push(local);
+      }
+      allPaths.sort();
     }
     const attachCapacityBytes = (p: string) => {
       const capE = capacityEntries.get(p);
@@ -3828,6 +3899,23 @@ async function runEpochJoin(
       mtimeMs: r.mtimeMs,
       lastCommit: r.lastCommit,
     }));
+    // 16-9 state-installed 阶段不得提前丢弃未完成物化清理的退役别名所有权，
+    // 仅在 completeEpochJoin 核实目标达成或持久 held 接管完成后才最终退役。
+    const commitCaseAliases: CaseAliases = { ...(tx.nextCaseAliases ?? {}) };
+    for (const [lp, alias] of Object.entries(oldCaseAliases)) {
+      const pl = tx.paths[lp];
+      if (
+        pl?.intent === "clean-align" &&
+        pl.physicalPath === alias.localPath &&
+        pl.stage !== "done" &&
+        !(lp in commitCaseAliases)
+      ) {
+        commitCaseAliases[lp] = {
+          localPath: alias.localPath,
+          materializedSha256: pl.expectedLocalSha256,
+        };
+      }
+    }
     await state.commitEpochJoin({
       boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
       boxVal: rec,
@@ -3848,7 +3936,7 @@ async function runEpochJoin(
       attachmentState,
       scopeSkipped:
         tx.oldScopeSkipped as import("../local/state-store").ScopeSkipped,
-      caseAliases: tx.nextCaseAliases ?? {},
+      caseAliases: commitCaseAliases,
       admissionCursorPut: {
         mapKey: await admissionCursorMapKey(state, session),
         cursor: admissionCursorOf(adm.state),
