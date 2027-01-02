@@ -180,6 +180,7 @@ import {
   dispatchBlameData,
   dispatchBlameGutterVisible,
   dispatchBlameInlineEnabled,
+  getBlameDocRev,
 } from "./blame-cm-extension";
 import { BlameModal } from "./blame-renderer";
 import { confirmBulk } from "./bulk-modal";
@@ -2650,6 +2651,9 @@ export class Controller implements Actions {
     }
   }
   private async pause() {
+    this.blameRefreshToken++;
+    const cm = this.activeEditorCm();
+    if (cm) dispatchBlameData(cm, null);
     const scheduler = this.scheduler;
     this.scheduler = undefined;
     this.engine = undefined;
@@ -3235,6 +3239,9 @@ export class Controller implements Actions {
     }
   }
   async lock() {
+    this.blameRefreshToken++;
+    const cm = this.activeEditorCm();
+    if (cm) dispatchBlameData(cm, null);
     this.lockGeneration++;
     this.settingsGeneration = (this.settingsGeneration ?? 0) + 1;
     this.locked = true;
@@ -3353,6 +3360,9 @@ export class Controller implements Actions {
   };
   async dispose() {
     closeBlamePopover();
+    this.blameRefreshToken++;
+    const cm = this.activeEditorCm();
+    if (cm) dispatchBlameData(cm, null);
     this.lockGeneration++;
     this.settingsGeneration++;
     this.locked = true;
@@ -5116,15 +5126,15 @@ export class Controller implements Actions {
     }
   }
   private activeEditorCm(): EditorView | undefined {
-    const editor = this.plugin.app?.workspace?.activeEditor?.editor;
+    const editor = this.plugin?.app?.workspace?.activeEditor?.editor;
     if (!editor || typeof editor !== "object") return undefined;
     const cm: unknown = Reflect.get(editor, "cm");
     return cm && typeof cm === "object" && "dispatch" in cm
       ? (cm as EditorView)
       : undefined;
   }
-  async refreshActiveEditorBlame(): Promise<void> {
-    if (this.disposed) return;
+  async refreshActiveEditorBlame(retryDepth = 0): Promise<void> {
+    if (this.disposed || this.locked) return;
     const cm = this.activeEditorCm();
     const file = this.plugin.app?.workspace?.getActiveFile?.();
     const engine = this.engine;
@@ -5133,6 +5143,9 @@ export class Controller implements Actions {
       return;
     }
     const token = ++this.blameRefreshToken;
+    const capturedEpochId = engine.session.epochId;
+    const capturedDocRev = getBlameDocRev(cm);
+    const capturedDocText = cm.state?.doc?.toString?.();
     let normalizedPath: string;
     try {
       normalizedPath = normalizeSyncPath(file.path).path;
@@ -5140,24 +5153,42 @@ export class Controller implements Actions {
       dispatchBlameData(cm, null);
       return;
     }
-    const diskText = cm.state?.doc?.toString?.();
     const resolved = await readCurrentBlame(engine, normalizedPath, {
-      diskText,
+      diskText: capturedDocText,
       offlineOnly: !this.blameGutterVisible,
     }).catch(() => undefined);
-    if (token !== this.blameRefreshToken || this.disposed) return;
+    if (
+      token !== this.blameRefreshToken ||
+      this.disposed ||
+      this.locked ||
+      this.engine !== engine ||
+      engine.session.epochId !== capturedEpochId
+    )
+      return;
     const currentCm = this.activeEditorCm();
     const currentFile = this.plugin.app?.workspace?.getActiveFile?.();
-    if (!currentCm || currentFile?.path !== file.path) return;
-    if (!resolved) {
-      dispatchBlameData(currentCm, null);
+    if (currentCm !== cm || currentFile?.path !== file.path) return;
+    const currentDocRev = getBlameDocRev(cm);
+    const currentDocText = cm.state?.doc?.toString?.();
+    if (
+      currentDocRev !== capturedDocRev ||
+      currentDocText !== capturedDocText
+    ) {
+      if (retryDepth < 2) {
+        void this.refreshActiveEditorBlame(retryDepth + 1);
+      }
       return;
     }
-    dispatchBlameData(currentCm, {
+    if (!resolved) {
+      dispatchBlameData(cm, null);
+      return;
+    }
+    dispatchBlameData(cm, {
       path: normalizedPath,
       deviceId: engine.deviceId,
       origins: resolved.origins,
       estimated: resolved.estimated,
+      expectedDocRev: capturedDocRev,
     });
   }
   toggleLineBlameGutter = () => {
@@ -5305,7 +5336,10 @@ export class Controller implements Actions {
           },
           label,
           blame: (version) =>
-            readVersionBlame(engine, version, { versions }).then((res) =>
+            readVersionBlame(engine, version, {
+              versions,
+              allowEstimated: true,
+            }).then((res) =>
               res
                 ? { origins: res.origins, estimated: res.estimated }
                 : undefined

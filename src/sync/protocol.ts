@@ -1,6 +1,11 @@
-import { parse } from "valibot";
 import { assertEpochRefs } from "../core/epoch-refs";
-import { type BlobRef, Commit, type DeviceHead, type Op } from "../core/schema";
+import {
+  type BlobRef,
+  type Commit,
+  type DeviceHead,
+  type Op,
+  parseCommitWithGracefulBlame,
+} from "../core/schema";
 import { type Bytes, utf8 } from "../crypto/bytes";
 import { decodeMetadata } from "../crypto/envelope";
 import type { StateStore } from "../local/state-store";
@@ -48,8 +53,7 @@ export async function readCommit(
   deviceId: string,
   seq: number
 ) {
-  const commit = parse(
-    Commit,
+  const { commit, blameWarning } = parseCommitWithGracefulBlame(
     await decodeMetadata(
       session.keys.metaKey,
       session.vaultId,
@@ -58,6 +62,11 @@ export async function readCommit(
       session.epochId
     )
   );
+  if (blameWarning) {
+    console.warn(
+      `[wugan-sync] Ignored invalid commit blame (${deviceId}#${seq}): ${blameWarning}`
+    );
+  }
   if (
     commit.deviceId !== deviceId ||
     commit.seq !== seq ||

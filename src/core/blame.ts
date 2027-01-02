@@ -8,6 +8,8 @@ export const BLAME_FLAG_UNKNOWN = 4;
 
 export type BlameFlag = 0 | 1 | 2 | 3 | 4;
 
+export type BlameEvidence = "exact" | "estimated" | "unknown";
+
 export const BLAME_MAX_PLAIN_SIZE = 1024 * 1024;
 export const BLAME_MAX_LINES = 10000;
 export const BLAME_MAX_ORIGINS = 1024;
@@ -220,6 +222,52 @@ export function blamePathsMatchPutOps(
     if (!putPaths.has(path)) return false;
   }
   return true;
+}
+
+// 5. Shared read/write budget validation for both Commit.blame and Snapshot.blame payloads.
+export function validateBlamePayload(
+  raw: unknown,
+  allowedPutPaths: ReadonlySet<string> | readonly string[],
+  opts?: { maxJsonBytes?: number; maxOrigins?: number }
+): { blame?: CommitBlame; warning?: string } {
+  const parsed = v.safeParse(CommitBlameSchema, raw);
+  if (!parsed.success) {
+    return { warning: "Invalid blame schema or run invariants" };
+  }
+  const blame = parsed.output;
+  const maxBytes = opts?.maxJsonBytes ?? BLAME_MAX_JSON_BYTES;
+  const maxOrigins = opts?.maxOrigins ?? BLAME_MAX_ORIGINS;
+  const allowed =
+    allowedPutPaths instanceof Set ? allowedPutPaths : new Set(allowedPutPaths);
+  for (const [path, entry] of Object.entries(blame.files)) {
+    if (!allowed.has(path)) {
+      return { warning: `Blame path not in allowed put paths: ${path}` };
+    }
+    const referenced = new Set<number>();
+    for (let i = 1; i < entry.runs.length; i += 2) {
+      referenced.add(entry.runs[i]);
+    }
+    if (referenced.size > maxOrigins) {
+      return {
+        warning: `Blame file exceeds max distinct origins (${referenced.size} > ${maxOrigins}): ${path}`,
+      };
+    }
+  }
+  const byteLen = utf8ByteLength(JSON.stringify(blame));
+  if (byteLen > maxBytes) {
+    return {
+      warning: `Blame payload exceeds JSON byte budget (${byteLen} > ${maxBytes})`,
+    };
+  }
+  return { blame };
+}
+
+export function isValidBlamePayload(
+  raw: unknown,
+  allowedPutPaths: ReadonlySet<string> | readonly string[],
+  opts?: { maxJsonBytes?: number; maxOrigins?: number }
+): boolean {
+  return validateBlamePayload(raw, allowedPutPaths, opts).blame !== undefined;
 }
 
 export function sameOrigin(a: LineOrigin, b: LineOrigin): boolean {

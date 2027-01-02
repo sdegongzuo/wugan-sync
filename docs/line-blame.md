@@ -246,7 +246,10 @@ export type MergedLineSource =
 - **历史恢复（`restoreVersion`，`src/sync/history.ts`）**：
   - **`overwrite` 与 `copy` 模式统一支持**：恢复前尽力获取目标版本 V 所在 commit 的归属（先查本地缓存，未命中则读该 commit，最多 1 次 GET 且带短超时；缺失或失败**绝不阻塞恢复**）。
   - 命中后将 V 的归属 + `textGz` 写入 `staged:<targetPath>`；紧随其后的 `engine.push`（或用户二次编辑后的 push）自动保留原版作者，仅将二次手改行归本机。
-- **跨纪元 Join（`src/sync/engine-join.ts`）**：
+- **跨纪元 Join（`src/sync/engine-join.ts`）与切钥认证根快照（`src/sync/epoch-cutover.ts`）**：
+  - 切钥构建新纪元认证根快照时，在旧纪元上下文中逐篇校验 `.md` 精确归属（严格拒用 `estimated` 推算，核验 `plainSha256` 与 `lineCount`），转换为完全自包含、不依赖任何退役密钥或旧 `BlobRef` 的跨纪元条目：`flag = 3` + 原纪元标识 `epoch`（纪元 1 为 `"1"`，纪元 2+ 为 `fromEpochId`；已有 `flag = 3` 保留原 `epoch`，`flag = 4` 保留 `flag = 4`）。
+  - 认证根快照顶层可选字段 `Snapshot.blame` 复用 `Commit.blame` 紧凑格式与共享预算校验（`JSON ≤ 64 KiB`、单篇引用去重 origin `≤ 1024`、key 均属于 `snapshot.files`，不改变 `filesManifestSha256`）；超出预算的按碎度裁剪，未纳入文件诚实降级未知。读端校验与合法正文解耦，异常 `blame` 安全丢弃不阻塞快照加载或正文同步。
+  - 切钥本机、`ensureEpochRootApplied`（fresh 新设备）与 `commitEpochJoin`（干净 join）在清除旧 `blame` 表后，同一事务将 `snapshot.blame` 中校验匹配的条目写入新纪元 `cur:<path>`（保留 `flag = 3` + 原纪元标识），确保彻底清除旧纪元远端对象后三条路线均可准确还原归属。
   - 合并分支同样调用 `mergeTextWithProvenance`；
   - 来自新纪元 R 的行继承 R 归属；来自本地 L / 旧纪元基线 P 且可读到原归属的行保留原 `deviceId` 与旧 `seq`，标 `flag = 3` 并在 `epochs` 中记录原纪元（`"1"` 表示纪元 1）；
   - 旧纪元归属不可读的行标 `flag = 4`（早期/未知），**绝不伪造成执行 join 的本机原创**。

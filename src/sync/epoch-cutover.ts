@@ -1,4 +1,12 @@
 import { parse } from "valibot";
+import {
+  buildCommitBlame,
+  decodeFileBlame,
+  extractFileBlame,
+  isBlameTextPath,
+  type LineOrigin,
+  splitLines,
+} from "../core/blame";
 import { DeviceHead } from "../core/schema";
 import {
   type EpochRecoveryCard,
@@ -53,6 +61,7 @@ import {
   readAdmission,
 } from "./admission-io";
 import { expandAdmissionLines } from "./admission-manifest";
+import { resolveBlameFromCommit, toCrossEpochOrigin } from "./blame";
 import {
   deleteEpochBox,
   EpochBoxError,
@@ -82,8 +91,13 @@ import {
   verifyFullRemoteTree,
 } from "./epoch-root";
 import { appendHeadLog, listHeadRefs } from "./head-store";
+import {
+  applyCommitMeta,
+  applyLogicalOps,
+  deleteApplies,
+} from "./logical-reduce";
 import { blobKey, readCommit, required } from "./protocol";
-import { snapshotObjectKey } from "./snapshot-manager";
+import { SnapshotSchema, snapshotObjectKey } from "./snapshot-manager";
 import type { VaultSession } from "./vault";
 import {
   assertWrapLogAppendCapacity,
@@ -1174,18 +1188,27 @@ async function finishFreezeDraft(
   return cutoverPublicInfo(draft);
 }
 
+type SourceBlameEntry = {
+  blobSha256: string;
+  origins: LineOrigin[];
+};
+
 async function computeSourceBaseAndTree(args: {
   remote: RemoteStore;
   state: StateStore;
   sourceSession: VaultSession;
   draft: EpochCutoverDraft;
   signal?: AbortSignal;
-}): Promise<Map<string, EpochTreeFile>> {
+}): Promise<{
+  files: Map<string, EpochTreeFile>;
+  blameByPath: Map<string, SourceBlameEntry>;
+}> {
   const { remote, draft, sourceSession, signal } = args;
   const fromEpochId = draft.fromEpochId ?? undefined;
   if (!draft.frozenAdmissionFrontier)
     throw new EpochCutoverGateError("缺少冻结前沿，拒绝构建源纯树");
   const baseFiles = new Map<string, EpochTreeFile>();
+  const baseBlame = new Map<string, SourceBlameEntry>();
   let baseSeen: Record<string, number> = {};
 
   if (draft.fromEpoch >= 2) {
@@ -1201,13 +1224,24 @@ async function computeSourceBaseAndTree(args: {
       rootRecordSha256: draft.sourceRootRecordSha256,
       signal,
     });
-    for (const f of vr.snapshot.files)
+    for (const f of vr.snapshot.files) {
       baseFiles.set(f.path, {
         path: f.path,
         blob: f.blob,
         mtimeMs: f.mtimeMs,
         lastCommit: f.lastCommit,
       });
+      if (vr.snapshot.blame && isBlameTextPath(f.path)) {
+        const compact = extractFileBlame(vr.snapshot.blame, f.path);
+        const decoded = compact ? decodeFileBlame(compact) : undefined;
+        if (decoded) {
+          baseBlame.set(f.path, {
+            blobSha256: f.blob.plainSha256,
+            origins: decoded,
+          });
+        }
+      }
+    }
     baseSeen = { ...vr.snapshot.seen };
   } else {
     const adm = await readAdmission(
@@ -1222,7 +1256,19 @@ async function computeSourceBaseAndTree(args: {
       signal
     );
     if (base) {
-      for (const f of base.files) baseFiles.set(f.path, f);
+      for (const f of base.files) {
+        baseFiles.set(f.path, f);
+        if (base.blame && isBlameTextPath(f.path)) {
+          const compact = extractFileBlame(base.blame, f.path);
+          const decoded = compact ? decodeFileBlame(compact) : undefined;
+          if (decoded) {
+            baseBlame.set(f.path, {
+              blobSha256: f.blob.plainSha256,
+              origins: decoded,
+            });
+          }
+        }
+      }
       baseSeen = { ...base.seen };
     }
   }
@@ -1250,8 +1296,51 @@ async function computeSourceBaseAndTree(args: {
       commits.push(cm);
     }
   }
-  return foldTreeFromCommits({ commits, baseFiles, baseSeen, fromEpochId })
-    .files;
+  const { files, ordered } = foldTreeFromCommits({
+    commits,
+    baseFiles,
+    baseSeen,
+    fromEpochId,
+  });
+  const work = new Map<string, EpochTreeFile>(baseFiles);
+  const blameByPath = new Map<string, SourceBlameEntry>(baseBlame);
+  for (const c of ordered) {
+    const meta = applyCommitMeta(c);
+    for (const op of c.ops) {
+      if (op.kind === "put") {
+        if (isBlameTextPath(op.path)) {
+          const compact = resolveBlameFromCommit(
+            c,
+            op.path,
+            op.blob.plainSha256,
+            op.path
+          );
+          const decoded = compact ? decodeFileBlame(compact) : undefined;
+          if (decoded) {
+            blameByPath.set(op.path, {
+              blobSha256: op.blob.plainSha256,
+              origins: decoded,
+            });
+          } else {
+            blameByPath.delete(op.path);
+          }
+        } else {
+          blameByPath.delete(op.path);
+        }
+      } else if (op.kind === "delete") {
+        if (deleteApplies(work.get(op.path), op.baseBlob, meta)) {
+          blameByPath.delete(op.path);
+        }
+      } else {
+        const prevBlame = blameByPath.get(op.from);
+        blameByPath.delete(op.from);
+        if (prevBlame) blameByPath.set(op.to, prevBlame);
+        else blameByPath.delete(op.to);
+      }
+      applyLogicalOps(work, meta, [op], (r) => r);
+    }
+  }
+  return { files, blameByPath };
 }
 
 async function verifyCutoverFullRestore(args: {
@@ -1356,15 +1445,22 @@ export async function buildEpochCutoverRoot(args: {
     const st = await readEffectiveV2(remote, signal);
     if (!st) throw new Error("缺少 v2 密钥状态");
     if (!draft.rootJsonBytesBase64) {
-      const sourceTree = await computeSourceBaseAndTree({
-        remote,
-        state,
-        sourceSession,
-        draft,
-        signal,
-      });
+      const { files: sourceTree, blameByPath: sourceBlameByPath } =
+        await computeSourceBaseAndTree({
+          remote,
+          state,
+          sourceSession,
+          draft,
+          signal,
+        });
       const rootCreatedAtMs = draft.rootCreatedAtMs ?? Date.now();
       draft.rootCreatedAtMs = rootCreatedAtMs;
+      const fromEpochLabel =
+        draft.fromEpoch === 1 ? "1" : (draft.fromEpochId ?? "1");
+      const crossEpochBlameEntries: Array<{
+        path: string;
+        origins: LineOrigin[];
+      }> = [];
       const paths = [...sourceTree.keys()].sort(compareCodePoint);
       for (const p of paths)
         if (!draft.fileSeeds[p]) draft.fileSeeds[p] = base64(random(16));
@@ -1390,6 +1486,38 @@ export async function buildEpochCutoverRoot(args: {
           4,
           draft.fromEpochId ?? undefined
         );
+        // 1. Convert verified exact old-epoch blame to self-contained flag=3 entries (never use estimated blame).
+        if (isBlameTextPath(p)) {
+          try {
+            const plainText = decode(plain);
+            const expectedLines = splitLines(plainText).length;
+            let rawOrigins: LineOrigin[] | undefined;
+            const fromTree = sourceBlameByPath.get(p);
+            if (
+              fromTree &&
+              fromTree.blobSha256 === row.blob.plainSha256 &&
+              fromTree.origins.length === expectedLines
+            ) {
+              rawOrigins = fromTree.origins;
+            } else {
+              const cur = await state.getBlameCur(p);
+              if (cur && cur.blobSha256 === row.blob.plainSha256) {
+                const decoded = decodeFileBlame(cur.blame);
+                if (decoded && decoded.length === expectedLines) {
+                  rawOrigins = decoded;
+                }
+              }
+            }
+            if (rawOrigins && rawOrigins.length === expectedLines) {
+              crossEpochBlameEntries.push({
+                path: p,
+                origins: rawOrigins.map((o) =>
+                  toCrossEpochOrigin(o, fromEpochLabel)
+                ),
+              });
+            }
+          } catch {}
+        }
         const newRef = await packFile(
           keysE,
           draft.vaultId,
@@ -1490,7 +1618,8 @@ export async function buildEpochCutoverRoot(args: {
           }))
           .sort((a, b) => compareCodePoint(a.path, b.path));
         const manifestSha = await computeFilesManifestSha256(snapFiles);
-        const snapshotObj = {
+        const snapBlame = buildCommitBlame(crossEpochBlameEntries);
+        const snapshotObj = parse(SnapshotSchema, {
           formatVersion: 1 as const,
           vaultId: draft.vaultId,
           deviceId: draft.newDeviceId,
@@ -1499,7 +1628,8 @@ export async function buildEpochCutoverRoot(args: {
           files: snapFiles,
           guard: "strict-v1" as const,
           epochId: draft.targetEpochId,
-        };
+          ...(snapBlame ? { blame: snapBlame } : {}),
+        });
         const snapBytes = await encodeMetadata(
           keysE.metaKey,
           draft.vaultId,

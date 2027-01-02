@@ -3,7 +3,6 @@ import {
   type CompactFileBlame,
   decodeFileBlame,
   encodeFileBlame,
-  extractFileBlame,
   isBlameTextPath,
   type LineOrigin,
   makeEditOrigin,
@@ -48,7 +47,14 @@ import {
   admissionCursorOf,
   readAdmission,
 } from "./admission-io";
-import { isRecordLineBlameEnabled, resolveMergedOrigins } from "./blame";
+import {
+  applyBlameOpsToL1,
+  buildSnapshotBlameCurOps,
+  clearBlameL1,
+  isRecordLineBlameEnabled,
+  resolveBlameFromCommit,
+  resolveMergedOrigins,
+} from "./blame";
 import { reviewBatch } from "./bulk-guard";
 import {
   mergeTextWithProvenance,
@@ -1660,7 +1666,7 @@ async function decideJoinPath(
                         baseR.lastCommit.seq
                       );
                       const compact = rc.blame
-                        ? extractFileBlame(rc.blame, p)
+                        ? resolveBlameFromCommit(rc, p, baseR.blob.plainSha256)
                         : undefined;
                       if (compact) remoteOrigins = decodeFileBlame(compact);
                     }
@@ -4540,6 +4546,16 @@ async function runEpochJoin(
       mtimeMs: r.mtimeMs,
       lastCommit: r.lastCommit,
     }));
+    const joinBlameOps =
+      rRes.rootSnapshotBlame && rRes.rootSnapshotFiles
+        ? buildSnapshotBlameCurOps(
+            {
+              blame: rRes.rootSnapshotBlame,
+              files: rRes.rootSnapshotFiles,
+            },
+            rFileRows
+          )
+        : [];
     // 16-9 state-installed 阶段不得提前丢弃未完成物化清理的退役别名所有权，
     // 仅在 completeEpochJoin 核实目标达成或持久 held 接管完成后才最终退役。
     const commitCaseAliases: CaseAliases = { ...(tx.nextCaseAliases ?? {}) };
@@ -4574,6 +4590,7 @@ async function runEpochJoin(
       },
       expectedDataSha256: dataHash,
       files: rFileRows,
+      ...(joinBlameOps.length ? { blameOps: joinBlameOps } : {}),
       conflicts: allConflicts,
       seen: tx.rFrontier,
       deviceId: tx.newDeviceId,
@@ -4615,6 +4632,8 @@ async function runEpochJoin(
         FRESH_MATERIALIZATION_KEY,
       ],
     });
+    clearBlameL1(engine);
+    if (joinBlameOps.length) applyBlameOpsToL1(engine, joinBlameOps);
     // 首次落盘后回读并用重新派生的 KEK 解密断言，证明跨重启可解
     const persistedRec = await readJoinBoxRaw(state);
     if (!persistedRec) throw new EpochBoxError("join 盒持久化后丢失");

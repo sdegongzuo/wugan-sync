@@ -60,7 +60,12 @@ type FileRow = {
   mtimeMs: number;
   blob: BlobRef;
   lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-  contentCommit?: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit?: {
+    deviceId: string;
+    seq: number;
+    createdAtMs?: number;
+    path?: string;
+  };
 };
 export const BLAME_CUR_PREFIX = "cur:";
 export const BLAME_STAGED_PREFIX = "staged:";
@@ -72,7 +77,12 @@ export const BLAME_HIST_MAX_BYTES = 2 * 1024 * 1024;
 
 export type BlameCurRecord = {
   blobSha256: string;
-  contentCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit: {
+    deviceId: string;
+    seq: number;
+    createdAtMs?: number;
+    path?: string;
+  };
   blame: CompactFileBlame;
 };
 export type BlameStagedRecord = {
@@ -89,6 +99,74 @@ export type BlameHistRecord = {
 };
 export type BlameStoreRecord =
   BlameCurRecord | BlameStagedRecord | BlameHistRecord;
+
+export type BlameTxOp =
+  | { kind: "put"; key: string; value: BlameStoreRecord }
+  | { kind: "delete"; key: string }
+  | { kind: "renameCur"; from: string; to: string }
+  | { kind: "renameStaged"; from: string; to: string };
+
+// 16. Reduce ordered blameOps inside a single IDB readwrite transaction so rename chains and swaps never race.
+function applyBlameOpsInTx(
+  blameStore: IDBObjectStore,
+  ops: readonly BlameTxOp[]
+): void {
+  if (!ops.length) return;
+  const keysToRead = new Set<string>();
+  for (const op of ops) {
+    if (op.kind === "renameCur") {
+      keysToRead.add(blameCurKey(op.from));
+      keysToRead.add(blameCurKey(op.to));
+    } else if (op.kind === "renameStaged") {
+      keysToRead.add(blameStagedKey(op.from));
+      keysToRead.add(blameStagedKey(op.to));
+    }
+  }
+  const runReduction = (initial: Map<string, BlameStoreRecord | undefined>) => {
+    const next = new Map<string, BlameStoreRecord | undefined>(initial);
+    const touched = new Set<string>();
+    for (const op of ops) {
+      if (op.kind === "put") {
+        next.set(op.key, op.value);
+        touched.add(op.key);
+      } else if (op.kind === "delete") {
+        next.set(op.key, undefined);
+        touched.add(op.key);
+      } else {
+        const keyOf = op.kind === "renameCur" ? blameCurKey : blameStagedKey;
+        const fromKey = keyOf(op.from);
+        const toKey = keyOf(op.to);
+        if (fromKey === toKey) continue;
+        const val = next.get(fromKey);
+        next.set(fromKey, undefined);
+        next.set(toKey, val);
+        touched.add(fromKey);
+        touched.add(toKey);
+      }
+    }
+    for (const key of touched) {
+      const val = next.get(key);
+      if (val === undefined) blameStore.delete(key);
+      else blameStore.put(val, key);
+    }
+  };
+  if (keysToRead.size === 0) {
+    runReduction(new Map());
+    return;
+  }
+  const loaded = new Map<string, BlameStoreRecord | undefined>();
+  let remaining = keysToRead.size;
+  for (const key of keysToRead) {
+    const req = blameStore.get(key) as IDBRequest<BlameStoreRecord | undefined>;
+    req.onsuccess = () => {
+      loaded.set(key, req.result);
+      remaining--;
+      if (remaining === 0) {
+        runReduction(loaded);
+      }
+    };
+  }
+}
 
 export function blameCurKey(path: string): string {
   return `${BLAME_CUR_PREFIX}${normalizeSyncPath(path).path}`;
@@ -648,9 +726,8 @@ type Batch = {
   admissionCursorPut?: AdmissionCursorPut;
   replaceFiles?: boolean;
   clearTextBaseCache?: boolean;
-  blamePut?: Array<{ key: string; value: BlameStoreRecord }>;
-  blameDelete?: string[];
-  blameRename?: Array<{ from: string; to: string }>;
+  clearBlame?: boolean;
+  blameOps?: BlameTxOp[];
 };
 export const RETAINED_KEY_PREFIX = "retained:";
 export const RETAINED_BYTES_PREFIX = "retained-bytes:";
@@ -3266,8 +3343,14 @@ export class StateStore {
       blob: BlobRef;
       mtimeMs: number;
       lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-      contentCommit?: { deviceId: string; seq: number; createdAtMs?: number };
+      contentCommit?: {
+        deviceId: string;
+        seq: number;
+        createdAtMs?: number;
+        path?: string;
+      };
     }[];
+    blameOps?: BlameTxOp[];
     conflicts: ConflictEntry[];
     conflictInlineBytes?: Record<string, ConflictInlineBytes>;
     seen: Seen;
@@ -3401,7 +3484,11 @@ export class StateStore {
         tx.objectStore("outbox").clear();
         tx.objectStore("pending").clear();
         tx.objectStore("textBaseCache").clear();
-        tx.objectStore("blame").clear();
+        const blameStore = tx.objectStore("blame");
+        blameStore.clear();
+        if (args.blameOps?.length) {
+          applyBlameOpsInTx(blameStore, args.blameOps);
+        }
         const m = tx.objectStore("meta");
         m.put(args.seen, "seen");
         m.put(
@@ -3568,10 +3655,7 @@ export class StateStore {
     const baseStores = batch.clearTextBaseCache
       ? stores.slice(0, 5)
       : stores.slice(0, 4);
-    const hasBlameOps =
-      !!batch.blamePut?.length ||
-      !!batch.blameDelete?.length ||
-      !!batch.blameRename?.length;
+    const hasBlameOps = !!batch.clearBlame || !!batch.blameOps?.length;
     const touchedStores = hasBlameOps ? [...baseStores, "blame"] : baseStores;
     await write(this.db, touchedStores, (tx) => {
       const files = tx.objectStore("files");
@@ -3633,24 +3717,9 @@ export class StateStore {
       applyDirtyPathsInTx(m, batch.addDirtyPaths, batch.removeDirtyPaths);
       if (hasBlameOps) {
         const blameStore = tx.objectStore("blame");
-        const putKeys = new Set((batch.blamePut ?? []).map((item) => item.key));
-        for (const key of batch.blameDelete ?? []) {
-          if (!putKeys.has(key)) blameStore.delete(key);
-        }
-        for (const item of batch.blamePut ?? []) {
-          blameStore.put(item.value, item.key);
-        }
-        for (const { from, to } of batch.blameRename ?? []) {
-          const fromKey = blameCurKey(from);
-          const toKey = blameCurKey(to);
-          if (fromKey === toKey) continue;
-          const req = blameStore.get(fromKey) as IDBRequest<unknown>;
-          req.onsuccess = () => {
-            if (req.result !== undefined && !putKeys.has(toKey)) {
-              blameStore.put(req.result, toKey);
-            }
-            if (!putKeys.has(fromKey)) blameStore.delete(fromKey);
-          };
+        if (batch.clearBlame) blameStore.clear();
+        if (batch.blameOps?.length) {
+          applyBlameOpsInTx(blameStore, batch.blameOps);
         }
       }
     });
@@ -3810,38 +3879,45 @@ export class StateStore {
     };
     await write(this.db, ["blame"], (tx) => {
       const store = tx.objectStore("blame");
-      store.put(record, key);
-      const entries: Array<{ key: string; usedAtMs: number; size: number }> =
-        [];
-      const cursorReq = store.openCursor(
-        IDBKeyRange.bound(BLAME_HIST_PREFIX, `${BLAME_HIST_PREFIX}\uffff`)
-      );
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor) {
-          const val = cursor.value as Partial<BlameHistRecord> | undefined;
-          entries.push({
-            key: String(cursor.key),
-            usedAtMs: typeof val?.usedAtMs === "number" ? val.usedAtMs : 0,
-            size: typeof val?.size === "number" ? val.size : 0,
-          });
-          cursor.continue();
-          return;
-        }
-        entries.sort((a, b) => b.usedAtMs - a.usedAtMs);
-        let totalSize = 0;
-        let kept = 0;
-        for (const item of entries) {
-          if (
-            kept < BLAME_HIST_MAX_ENTRIES &&
-            totalSize + item.size <= BLAME_HIST_MAX_BYTES
-          ) {
-            kept++;
-            totalSize += item.size;
-          } else if (item.key !== key) {
-            store.delete(item.key);
+      const existingReq = store.get(key) as IDBRequest<
+        BlameHistRecord | undefined
+      >;
+      existingReq.onsuccess = () => {
+        const existing = existingReq.result;
+        if (estimated && existing && !existing.estimated) return;
+        store.put(record, key);
+        const entries: Array<{ key: string; usedAtMs: number; size: number }> =
+          [];
+        const cursorReq = store.openCursor(
+          IDBKeyRange.bound(BLAME_HIST_PREFIX, `${BLAME_HIST_PREFIX}\uffff`)
+        );
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (cursor) {
+            const val = cursor.value as Partial<BlameHistRecord> | undefined;
+            entries.push({
+              key: String(cursor.key),
+              usedAtMs: typeof val?.usedAtMs === "number" ? val.usedAtMs : 0,
+              size: typeof val?.size === "number" ? val.size : 0,
+            });
+            cursor.continue();
+            return;
           }
-        }
+          entries.sort((a, b) => b.usedAtMs - a.usedAtMs);
+          let totalSize = 0;
+          let kept = 0;
+          for (const item of entries) {
+            if (
+              kept < BLAME_HIST_MAX_ENTRIES &&
+              totalSize + item.size <= BLAME_HIST_MAX_BYTES
+            ) {
+              kept++;
+              totalSize += item.size;
+            } else if (item.key !== key) {
+              store.delete(item.key);
+            }
+          }
+        };
       };
     });
   }

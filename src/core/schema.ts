@@ -1,5 +1,9 @@
 import * as v from "valibot";
-import { blamePathsMatchPutOps, CommitBlameSchema } from "./blame";
+import {
+  CommitBlameSchema,
+  isValidBlamePayload,
+  validateBlamePayload,
+} from "./blame";
 import { normalizeSyncPath } from "./path";
 export const CHUNK_SIZE = 4 * 1024 * 1024;
 const formatVersion = v.literal(1);
@@ -121,6 +125,15 @@ export const Op = v.variant("kind", [
   v.strictObject({ kind: v.literal("rename"), from: path, to: path, baseBlob }),
 ]);
 export type Op = v.InferOutput<typeof Op>;
+function putPathsOf(
+  ops: readonly { kind: string; path?: string }[]
+): Set<string> {
+  const putPaths = new Set<string>();
+  for (const op of ops) {
+    if (op.kind === "put" && op.path !== undefined) putPaths.add(op.path);
+  }
+  return putPaths;
+}
 export const Commit = v.pipe(
   v.strictObject({
     formatVersion,
@@ -133,12 +146,34 @@ export const Commit = v.pipe(
     ops: v.pipe(v.array(Op), v.maxLength(256)),
     blame: v.optional(CommitBlameSchema),
   }),
-  v.check((c) => !c.blame || blamePathsMatchPutOps(c.ops, c.blame)),
+  v.check((c) => !c.blame || isValidBlamePayload(c.blame, putPathsOf(c.ops))),
   v.check(
     (c) => new TextEncoder().encode(JSON.stringify(c)).length <= 512 * 1024
   )
 );
 export type Commit = v.InferOutput<typeof Commit>;
+// 1. Decouple optional Commit.blame validation on read so bad/oversized blame degrades safely without blocking body sync.
+export function parseCommitWithGracefulBlame(raw: unknown): {
+  commit: Commit;
+  blameWarning?: string;
+} {
+  if (
+    raw &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    "blame" in raw &&
+    (raw as Record<string, unknown>).blame !== undefined
+  ) {
+    const { blame: rawBlame, ...rest } = raw as Record<string, unknown>;
+    const commit = v.parse(Commit, rest);
+    const checked = validateBlamePayload(rawBlame, putPathsOf(commit.ops));
+    if (checked.blame) {
+      return { commit: { ...commit, blame: checked.blame } };
+    }
+    return { commit, blameWarning: checked.warning };
+  }
+  return { commit: v.parse(Commit, raw) };
+}
 export const ChunkManifest = v.pipe(
   v.strictObject({
     formatVersion,

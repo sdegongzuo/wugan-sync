@@ -36,6 +36,7 @@ export type BlameEditorData = {
   deviceId: string;
   origins: LineOrigin[];
   estimated: boolean;
+  expectedDocRev?: number;
 };
 
 export type BlameExtensionHost = {
@@ -52,6 +53,18 @@ export type BlameExtensionHost = {
 export const setBlameDataEffect = StateEffect.define<BlameEditorData | null>();
 export const setBlameGutterVisibleEffect = StateEffect.define<boolean>();
 export const setBlameInlineEnabledEffect = StateEffect.define<boolean>();
+
+// 2. Monotonic per-view document revision so stale async blame reads never overwrite edited lines.
+export const blameDocRevField = StateField.define<number>({
+  create: () => 0,
+  update(rev, tr) {
+    return tr.docChanged ? rev + 1 : rev;
+  },
+});
+
+export function getBlameDocRev(view: EditorView): number {
+  return view.state?.field?.(blameDocRevField, false) ?? 0;
+}
 
 type BlameFieldState = {
   path: string | null;
@@ -293,6 +306,7 @@ export function createBlameEditorExtension(
     }),
     update(value, tr) {
       let next = value;
+      const startDocRev = tr.startState.field(blameDocRevField, false) ?? 0;
       for (const e of tr.effects) {
         if (e.is(setBlameDataEffect)) {
           if (!e.value) {
@@ -302,6 +316,13 @@ export function createBlameEditorExtension(
               origins: [],
               estimated: false,
             };
+          } else if (
+            (e.value.expectedDocRev !== undefined &&
+              e.value.expectedDocRev !== startDocRev) ||
+            e.value.origins.length !== tr.startState.doc.lines
+          ) {
+            // Drop stale or line-count-mismatched async blame payload instead of misaligning lines.
+            continue;
           } else {
             next = {
               ...next,
@@ -386,7 +407,7 @@ export function createBlameEditorExtension(
     },
   });
 
-  return [field, inlineDecorations, blameGutter];
+  return [blameDocRevField, field, inlineDecorations, blameGutter];
 }
 
 export function dispatchBlameData(

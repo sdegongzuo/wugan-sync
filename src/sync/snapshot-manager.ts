@@ -1,5 +1,10 @@
 import * as v from "valibot";
 import type { SyncActivityChange } from "../core/activity";
+import {
+  CommitBlameSchema,
+  isValidBlamePayload,
+  validateBlamePayload,
+} from "../core/blame";
 import { normalizeSyncPath } from "../core/path";
 import { SpeedMeter, type SyncProgress } from "../core/progress";
 import {
@@ -14,6 +19,11 @@ import { decodeMetadata, encodeMetadata } from "../crypto/envelope";
 import { checkAbort, type RemoteObject } from "../remote/store";
 import { admissionCursorMapKey, isAdmissionActive } from "./admission-io";
 import { applyCommit } from "./apply";
+import {
+  applyBlameOpsToL1,
+  buildSnapshotBlameCurOps,
+  clearBlameL1,
+} from "./blame";
 import { reviewBatch } from "./bulk-guard";
 import { readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
@@ -33,6 +43,7 @@ const commitRef = v.object({
   deviceId: id,
   seq: num,
   createdAtMs: v.optional(num),
+  path: v.optional(v.string()),
 });
 const row = v.object({
   path: v.string(),
@@ -41,19 +52,52 @@ const row = v.object({
   lastCommit: commitRef,
   contentCommit: v.optional(commitRef),
 });
-const schema = v.object({
-  formatVersion: v.literal(1),
-  vaultId: id,
-  deviceId: id,
-  createdAtMs: num,
-  seen: v.record(id, num),
-  files: v.array(row),
-  guard: v.optional(v.literal("strict-v1")),
-  epochId: v.optional(id),
-  baseRootSha256: v.optional(v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/))),
-});
+const schema = v.pipe(
+  v.object({
+    formatVersion: v.literal(1),
+    vaultId: id,
+    deviceId: id,
+    createdAtMs: num,
+    seen: v.record(id, num),
+    files: v.array(row),
+    guard: v.optional(v.literal("strict-v1")),
+    epochId: v.optional(id),
+    baseRootSha256: v.optional(v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/))),
+    blame: v.optional(CommitBlameSchema),
+  }),
+  v.check(
+    (s) =>
+      !s.blame ||
+      isValidBlamePayload(s.blame, new Set(s.files.map((f) => f.path)))
+  )
+);
 export const SnapshotSchema = schema;
 export type Snapshot = v.InferOutput<typeof schema> & { contentHash: string };
+// 1. Decouple optional Snapshot.blame validation on read so bad/oversized blame degrades safely without blocking snapshot load.
+export function parseSnapshotWithGracefulBlame(raw: unknown): {
+  snapshot: v.InferOutput<typeof schema>;
+  blameWarning?: string;
+} {
+  if (
+    raw &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    "blame" in raw &&
+    (raw as Record<string, unknown>).blame !== undefined
+  ) {
+    const { blame: rawBlame, ...rest } = raw as Record<string, unknown>;
+    const snapshot = v.parse(schema, rest);
+    const checked = validateBlamePayload(
+      rawBlame,
+      new Set(snapshot.files.map((f) => f.path))
+    );
+    if (checked.blame) {
+      return { snapshot: { ...snapshot, blame: checked.blame } };
+    }
+    return { snapshot, blameWarning: checked.warning };
+  }
+  return { snapshot: v.parse(schema, raw) };
+}
 function key(
   s: Pick<Snapshot, "createdAtMs" | "deviceId" | "contentHash" | "epochId">
 ) {
@@ -175,11 +219,16 @@ export async function loadSnapshot(
   const bytes = await required(e.remote, obj.key, signal, obj.etag);
   const contentHash = await sha256(bytes);
   const { keys, vaultId } = e.session;
+  const { snapshot: parsed, blameWarning } = parseSnapshotWithGracefulBlame(
+    await decodeMetadata(keys.metaKey, vaultId, 5, bytes, e.session.epochId)
+  );
+  if (blameWarning) {
+    console.warn(
+      `[wugan-sync] Ignored invalid snapshot blame (${obj.key}): ${blameWarning}`
+    );
+  }
   const s = {
-    ...v.parse(
-      schema,
-      await decodeMetadata(keys.metaKey, vaultId, 5, bytes, e.session.epochId)
-    ),
+    ...parsed,
     contentHash,
   };
   if (
@@ -197,7 +246,10 @@ export async function loadSnapshot(
       paths.has(f.path) ||
       f.lastCommit.seq > (s.seen[f.lastCommit.deviceId] ?? 0) ||
       (f.contentCommit !== undefined &&
-        f.contentCommit.seq > (s.seen[f.contentCommit.deviceId] ?? 0))
+        (f.contentCommit.seq > (s.seen[f.contentCommit.deviceId] ?? 0) ||
+          (f.contentCommit.path !== undefined &&
+            normalizeSyncPath(f.contentCommit.path).path !==
+              f.contentCommit.path)))
     )
       throw new Error("Invalid snapshot row");
     paths.add(f.path);
@@ -525,6 +577,7 @@ export async function catchup(
       });
   }
   const deviceId = retired ? randomUUID() : e.deviceId;
+  const blameOps = picked.blame ? buildSnapshotBlameCurOps(picked, files) : [];
   checkAbort(signal);
   await e.state.commit({
     files,
@@ -533,6 +586,7 @@ export async function catchup(
     ...(conflicts.length ? { conflicts } : {}),
     ...(removeConflicts.length ? { removeConflicts } : {}),
     ...(dirtyPaths.size ? { addDirtyPaths: [...dirtyPaths] } : {}),
+    ...(blameOps.length ? { blameOps } : {}),
     seen: mergeMax(seen, picked.seen),
     headEtags: {},
     ...(admission
@@ -547,6 +601,10 @@ export async function catchup(
     deviceId,
     ...(retired && salvage ? { salvage } : {}),
   });
+  if (blameOps.length) {
+    clearBlameL1(e);
+    applyBlameOpsToL1(e, blameOps);
+  }
   e.deviceId = deviceId;
   return activity;
 }

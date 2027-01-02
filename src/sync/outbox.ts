@@ -18,6 +18,7 @@ import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
 import {
   type AdmissionCursorMeta,
+  type BlameTxOp,
   blameCurKey,
   blameStagedKey,
   PULL_PLAN,
@@ -44,7 +45,7 @@ import {
   readAdmission,
 } from "./admission-io";
 import {
-  applyCommitBlameToL1,
+  applyBlameOpsToL1,
   type ComputeCommitBlameResult,
   computeCommitBlame,
 } from "./blame";
@@ -1605,17 +1606,17 @@ async function advance(
       },
     };
   }
-  const blamePut: ComputeCommitBlameResult["blamePut"] = [];
-  const blameDelete: string[] = [];
-  const blameRename: Array<{ from: string; to: string }> = [];
-  const l1BlameUpdates: ComputeCommitBlameResult["l1Updates"] = [];
+  const blameOps: BlameTxOp[] = [];
   for (const op of c.ops) {
     if (op.kind === "delete") {
-      blameDelete.push(blameCurKey(op.path), blameStagedKey(op.path));
+      blameOps.push(
+        { kind: "delete", key: blameCurKey(op.path) },
+        { kind: "delete", key: blameStagedKey(op.path) }
+      );
     } else if (op.kind === "rename") {
-      blameRename.push({ from: op.from, to: op.to });
+      blameOps.push({ kind: "renameCur", from: op.from, to: op.to });
     } else {
-      blameDelete.push(blameStagedKey(op.path));
+      blameOps.push({ kind: "delete", key: blameStagedKey(op.path) });
       const fileBlame = c.blame?.files[op.path];
       if (c.blame && fileBlame) {
         try {
@@ -1627,17 +1628,23 @@ async function advance(
                 deviceId: c.deviceId,
                 seq: c.seq,
                 createdAtMs: c.createdAtMs,
+                path: op.path,
               },
               blame: compact,
             };
-            blamePut.push({ key: blameCurKey(op.path), value: record });
-            l1BlameUpdates.push({ path: op.path, record });
+            blameOps.push({
+              kind: "put",
+              key: blameCurKey(op.path),
+              value: record,
+            });
           } else {
-            blameDelete.push(blameCurKey(op.path));
+            blameOps.push({ kind: "delete", key: blameCurKey(op.path) });
           }
         } catch {
-          blameDelete.push(blameCurKey(op.path));
+          blameOps.push({ kind: "delete", key: blameCurKey(op.path) });
         }
+      } else {
+        blameOps.push({ kind: "delete", key: blameCurKey(op.path) });
       }
     }
   }
@@ -1651,10 +1658,8 @@ async function advance(
     removeOutbox: [seq],
     ...(admissionCursorPut ? { admissionCursorPut } : {}),
     ...(Object.keys(metaPutFinal).length ? { metaPut: metaPutFinal } : {}),
-    ...(blamePut.length ? { blamePut } : {}),
-    ...(blameDelete.length ? { blameDelete } : {}),
-    ...(blameRename.length ? { blameRename } : {}),
+    ...(blameOps.length ? { blameOps } : {}),
   });
-  applyCommitBlameToL1(engine, l1BlameUpdates, blameDelete, blameRename);
+  applyBlameOpsToL1(engine, blameOps);
   return c;
 }

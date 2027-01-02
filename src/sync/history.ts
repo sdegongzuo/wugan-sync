@@ -6,7 +6,7 @@ import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
 import {
   isRecordLineBlameEnabled,
-  loadCommitBlame,
+  readVersionBlame,
   stageFileBlame,
 } from "./blame";
 import type { SyncEngine } from "./engine";
@@ -473,14 +473,12 @@ export async function restoreVersion(
   // 2. Stage original version author attribution for both overwrite and copy restore modes; never block restore on failure.
   if (isRecordLineBlameEnabled(engine) && isBlameTextPath(target)) {
     try {
-      const originBlame = await loadCommitBlame(
-        engine,
-        version.deviceId,
-        version.seq,
-        version.path,
-        { signal, timeoutMs: 2000 }
-      );
-      if (originBlame) {
+      const originBlame = await readVersionBlame(engine, version, {
+        signal,
+        timeoutMs: 2000,
+        allowEstimated: false,
+      });
+      if (originBlame && !originBlame.estimated) {
         const text = decode(data);
         const plainSha = await sha256(data);
         await stageFileBlame(

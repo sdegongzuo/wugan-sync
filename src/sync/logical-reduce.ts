@@ -5,6 +5,7 @@ export type CommitRef = {
   deviceId: string;
   seq: number;
   createdAtMs?: number;
+  path?: string;
 };
 export type LogicalFileRow = {
   path: string;
@@ -66,7 +67,7 @@ export function applyLogicalOps<R extends LogicalFileRow>(
           blob: op.blob,
           mtimeMs: op.mtimeMs,
           lastCommit,
-          contentCommit: lastCommit,
+          contentCommit: { ...lastCommit, path: op.path },
         })
       );
       continue;
@@ -88,7 +89,10 @@ export function applyLogicalOps<R extends LogicalFileRow>(
           blob: prev.blob,
           mtimeMs: prev.mtimeMs,
           lastCommit,
-          contentCommit: prev.contentCommit ?? prev.lastCommit,
+          contentCommit: prev.contentCommit ?? {
+            ...prev.lastCommit,
+            path: op.from,
+          },
         })
       );
   }

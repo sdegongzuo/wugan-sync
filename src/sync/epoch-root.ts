@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import type { CommitBlame } from "../core/blame";
 import { canonicalJson } from "../core/canonical";
 import { type BlobRef, Commit } from "../core/schema";
 import {
@@ -16,6 +17,11 @@ import { checkAbort } from "../remote/store";
 import { type AdmissionState, admitHashKey } from "./admission";
 import { readAdmission } from "./admission-io";
 import { applyCommit } from "./apply";
+import {
+  applyBlameOpsToL1,
+  buildSnapshotBlameCurOps,
+  clearBlameL1,
+} from "./blame";
 import type { SyncEngine } from "./engine";
 import { commitKeyFor, rootRecordKeyFor } from "./epoch-ns";
 import { type FoldFile, foldCommits, orderCommits } from "./fold";
@@ -24,8 +30,8 @@ import { blobKey, readCommit, required } from "./protocol";
 import {
   isFloorSnapshot,
   loadSnapshot,
+  parseSnapshotWithGracefulBlame,
   type Snapshot,
-  SnapshotSchema,
   snapshotObjectKey,
   snapshotsRootFor,
 } from "./snapshot-manager";
@@ -260,8 +266,7 @@ export async function verifyAndDecodeEpochRoot(args: {
   const snapshotBytes = new Uint8Array(sobj.body) as Bytes;
   if ((await sha256(snapshotBytes)) !== root.snapshotSha256)
     throw new Error("根快照密文哈希与 root.snapshotSha256 不符");
-  const snapshot = parse(
-    SnapshotSchema,
+  const { snapshot: parsedSnap, blameWarning } = parseSnapshotWithGracefulBlame(
     await decodeMetadata(
       args.metaKey,
       args.vaultId,
@@ -269,7 +274,13 @@ export async function verifyAndDecodeEpochRoot(args: {
       snapshotBytes,
       args.epochId
     )
-  ) as Snapshot;
+  );
+  if (blameWarning) {
+    console.warn(
+      `[wugan-sync] Ignored invalid root snapshot blame (${root.snapshotKey}): ${blameWarning}`
+    );
+  }
+  const snapshot = parsedSnap as Snapshot;
   const contentHash = root.snapshotSha256;
   if (
     snapshot.vaultId !== args.vaultId ||
@@ -309,10 +320,15 @@ export async function loadInitialRootSnapshot(args: {
   const bytes = new Uint8Array(obj.body) as Bytes;
   if ((await sha256(bytes)) !== args.snapshotSha256)
     throw new Error("快照密文哈希不符");
-  const snap = parse(
-    SnapshotSchema,
+  const { snapshot: parsedSnap, blameWarning } = parseSnapshotWithGracefulBlame(
     await decodeMetadata(args.metaKey, args.vaultId, 5, bytes, args.epochId)
-  ) as Snapshot;
+  );
+  if (blameWarning) {
+    console.warn(
+      `[wugan-sync] Ignored invalid initial snapshot blame (${args.snapshotKey}): ${blameWarning}`
+    );
+  }
+  const snap = parsedSnap as Snapshot;
   if (snap.epochId !== args.epochId) throw new Error("快照 epochId 不符");
   return { ...snap, contentHash: args.snapshotSha256 };
 }
@@ -524,11 +540,14 @@ export async function ensureEpochRootApplied(
     if (appliedRes.removeConflicts.length)
       await state.commit({ removeConflicts: appliedRes.removeConflicts });
   }
+  const blameOps = picked.blame ? buildSnapshotBlameCurOps(picked, files) : [];
   checkAbort(signal);
   await state.commit({
     files,
     removeFiles,
     replaceFiles: true,
+    clearBlame: true,
+    ...(blameOps.length ? { blameOps } : {}),
     scopeSkipped: scope.skipped,
     caseAliases: scope.caseAliases,
     attachmentState: scope.attachments,
@@ -541,6 +560,8 @@ export async function ensureEpochRootApplied(
       admissionEnabled: true,
     },
   });
+  clearBlameL1(engine);
+  if (blameOps.length) applyBlameOpsToL1(engine, blameOps);
   return true;
 }
 
@@ -606,6 +627,8 @@ export async function loadEpochTreeAtFrontier(args: {
   rootRotationId: string;
   rootFrozenFrontier: Record<string, number>;
   rootFromEpochId: string | null;
+  rootSnapshotBlame?: CommitBlame;
+  rootSnapshotFiles?: readonly EpochTreeFile[];
 }> {
   const { session, remote, state, signal } = args;
   const newEpoch = !!(
@@ -778,5 +801,11 @@ export async function loadEpochTreeAtFrontier(args: {
     rootRotationId: verified?.root.rotationId ?? "",
     rootFrozenFrontier: verified ? { ...verified.root.frozenFrontier } : {},
     rootFromEpochId: verified?.root.fromEpochId ?? null,
+    ...(verified?.snapshot.blame
+      ? {
+          rootSnapshotBlame: verified.snapshot.blame,
+          rootSnapshotFiles: verified.snapshot.files,
+        }
+      : {}),
   };
 }

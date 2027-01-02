@@ -23,7 +23,8 @@ import { compareStamp, versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import {
-  type BlameStoreRecord,
+  type BlameStagedRecord,
+  type BlameTxOp,
   blameCurKey,
   blameStagedKey,
   type CaseAliasEntry,
@@ -215,9 +216,8 @@ export async function applyCommit(
   const pending: Pending[] = [];
   const mergedPaths = new Set<string>();
   const dirtyPaths = new Set<string>();
-  const blamePut: Array<{ key: string; value: BlameStoreRecord }> = [];
-  const blameDelete: string[] = [];
-  const blameRename: Array<{ from: string; to: string }> = [];
+  const stagedBlameByPath = new Map<string, BlameStagedRecord>();
+  const blameOps: BlameTxOp[] = [];
   const canPush = !engine.writeBlockedReason;
   const conflicts = new Map<string, ConflictEntry>();
   const conflictInlineBytes: Record<string, ConflictInlineBytes> = {};
@@ -2109,10 +2109,7 @@ export async function applyCommit(
                     mergedSha,
                     resolved
                   );
-                  blamePut.push({
-                    key: blameStagedKey(path),
-                    value: stagedRec,
-                  });
+                  stagedBlameByPath.set(path, stagedRec);
                 }
               } catch {}
             }
@@ -2141,20 +2138,14 @@ export async function applyCommit(
     p: string,
     opBlobSha256: string
   ): {
-    contentCommit: { deviceId: string; seq: number; createdAtMs?: number };
+    contentCommit: {
+      deviceId: string;
+      seq: number;
+      createdAtMs?: number;
+      path?: string;
+    };
     blame?: ReturnType<typeof extractFileBlame>;
   } => {
-    const direct = c.blame ? extractFileBlame(c.blame, p) : undefined;
-    if (direct) {
-      return {
-        contentCommit: {
-          deviceId: c.deviceId,
-          seq: c.seq,
-          createdAtMs: c.createdAtMs,
-        },
-        blame: direct,
-      };
-    }
     const folded = foldedOrigins?.get(p);
     if (folded && folded.blobSha256 === opBlobSha256) {
       return {
@@ -2162,11 +2153,24 @@ export async function applyCommit(
         blame: folded.blame,
       };
     }
+    const direct = c.blame ? extractFileBlame(c.blame, p) : undefined;
+    if (direct) {
+      return {
+        contentCommit: {
+          deviceId: c.deviceId,
+          seq: c.seq,
+          createdAtMs: c.createdAtMs,
+          path: p,
+        },
+        blame: direct,
+      };
+    }
     return {
       contentCommit: {
         deviceId: c.deviceId,
         seq: c.seq,
         createdAtMs: c.createdAtMs,
+        path: p,
       },
     };
   };
@@ -2181,7 +2185,8 @@ export async function applyCommit(
       }
       if (isBlameTextPath(op.path)) {
         if (originInfo.blame) {
-          blamePut.push({
+          blameOps.push({
+            kind: "put",
             key: blameCurKey(op.path),
             value: {
               blobSha256: op.blob.plainSha256,
@@ -2190,16 +2195,27 @@ export async function applyCommit(
             },
           });
         } else {
-          blameDelete.push(blameCurKey(op.path));
+          blameOps.push({ kind: "delete", key: blameCurKey(op.path) });
+        }
+        const stagedRec = stagedBlameByPath.get(op.path);
+        if (stagedRec) {
+          blameOps.push({
+            kind: "put",
+            key: blameStagedKey(op.path),
+            value: stagedRec,
+          });
         }
       }
     } else if (op.kind === "delete") {
       projectedFilePaths.delete(op.path);
-      blameDelete.push(blameCurKey(op.path), blameStagedKey(op.path));
+      blameOps.push(
+        { kind: "delete", key: blameCurKey(op.path) },
+        { kind: "delete", key: blameStagedKey(op.path) }
+      );
     } else {
       projectedFilePaths.delete(op.from);
       projectedFilePaths.add(op.to);
-      blameRename.push({ from: op.from, to: op.to });
+      blameOps.push({ kind: "renameCur", from: op.from, to: op.to });
     }
   }
   const materializedLogicalPaths = [...projectedFilePaths].filter(
@@ -2229,8 +2245,6 @@ export async function applyCommit(
       ? { caseAliases: Object.fromEntries(caseAliases) }
       : {}),
     ...(attachmentDirty ? { attachmentState } : {}),
-    ...(blamePut.length ? { blamePut } : {}),
-    ...(blameDelete.length ? { blameDelete } : {}),
-    ...(blameRename.length ? { blameRename } : {}),
+    ...(blameOps.length ? { blameOps } : {}),
   };
 }

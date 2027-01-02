@@ -180,17 +180,9 @@ export async function applySurvivors(
     applied.removeConflicts.push(...part.removeConflicts);
     applied.merged.push(...part.merged);
     applied.dirtyPaths.push(...part.dirtyPaths);
-    if (part.blamePut?.length) {
-      applied.blamePut ??= [];
-      applied.blamePut.push(...part.blamePut);
-    }
-    if (part.blameDelete?.length) {
-      applied.blameDelete ??= [];
-      applied.blameDelete.push(...part.blameDelete);
-    }
-    if (part.blameRename?.length) {
-      applied.blameRename ??= [];
-      applied.blameRename.push(...part.blameRename);
+    if (part.blameOps?.length) {
+      applied.blameOps ??= [];
+      applied.blameOps.push(...part.blameOps);
     }
   }
 }

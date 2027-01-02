@@ -5,6 +5,7 @@ import {
   BLAME_FLAG_UNKNOWN,
   BLAME_MAX_LINES,
   BLAME_MAX_PLAIN_SIZE,
+  type BlameEvidence,
   buildCommitBlame,
   type CommitBlame,
   type CompactFileBlame,
@@ -36,7 +37,7 @@ import {
   BLAME_STAGED_MAX_BYTES,
   type BlameCurRecord,
   type BlameStagedRecord,
-  type BlameStoreRecord,
+  type BlameTxOp,
   blameCurKey,
   blameStagedKey,
 } from "../local/state-store";
@@ -44,7 +45,7 @@ import { checkAbort } from "../remote/store";
 import type { MergedLineSource } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
 import { type HistoryVersion, pathHistory, readVersion } from "./history";
-import { effectiveContentCommit } from "./logical-reduce";
+import { type CommitRef, effectiveContentCommit } from "./logical-reduce";
 import { blobKey, commitKey, readCommit, required } from "./protocol";
 
 const L1_MAX_ENTRIES = 128;
@@ -53,7 +54,7 @@ const L1_MAX_BYTES = 4 * 1024 * 1024;
 type L1Entry = {
   origins: LineOrigin[];
   blobSha256?: string;
-  contentCommit?: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit?: CommitRef;
   estimated?: boolean;
   size: number;
 };
@@ -114,7 +115,7 @@ function getL1Cache(engine: SyncEngine): BlameL1Cache {
 
 export type FoldedContentOrigin = {
   blobSha256: string;
-  contentCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit: CommitRef;
   blame?: CompactFileBlame;
 };
 
@@ -125,8 +126,8 @@ export function trackFoldedContentOrigins(
     string,
     {
       blob: { plainSha256: string };
-      lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
-      contentCommit?: { deviceId: string; seq: number; createdAtMs?: number };
+      lastCommit: CommitRef;
+      contentCommit?: CommitRef;
     }
   >
 ): Map<string, FoldedContentOrigin> {
@@ -138,7 +139,7 @@ export function trackFoldedContentOrigins(
     });
   }
   for (const c of ordered) {
-    const commitRef = {
+    const commitRef: CommitRef = {
       deviceId: c.deviceId,
       seq: c.seq,
       ...(c.createdAtMs !== undefined ? { createdAtMs: c.createdAtMs } : {}),
@@ -146,11 +147,11 @@ export function trackFoldedContentOrigins(
     for (const op of c.ops) {
       if (op.kind === "put") {
         const compact = c.blame
-          ? extractFileBlame(c.blame, op.path)
+          ? resolveBlameFromCommit(c, op.path, op.blob.plainSha256, op.path)
           : undefined;
         byPath.set(op.path, {
           blobSha256: op.blob.plainSha256,
-          contentCommit: commitRef,
+          contentCommit: { ...commitRef, path: op.path },
           ...(compact ? { blame: compact } : {}),
         });
       } else if (op.kind === "rename") {
@@ -194,16 +195,88 @@ function l1HistKey(
   engine: SyncEngine,
   deviceId: string,
   seq: number,
-  path: string
+  path: string,
+  estimated = false
 ): string {
-  return `${epochKeyOf(engine)}:hist:${deviceId}:${String(seq).padStart(12, "0")}:${normalizeSyncPath(path).path}`;
+  return `${epochKeyOf(engine)}:hist:${deviceId}:${String(seq).padStart(12, "0")}:${normalizeSyncPath(path).path}${estimated ? ":est" : ""}`;
 }
 
 export type ResolvedBlameResult = {
   origins: LineOrigin[];
   estimated: boolean;
+  evidence: BlameEvidence;
   dirty?: boolean;
 };
+
+export function toCrossEpochOrigin(
+  origin: LineOrigin,
+  fromEpochLabel: string
+): LineOrigin {
+  if (origin.flag === BLAME_FLAG_UNKNOWN) {
+    return { ...UNKNOWN_ORIGIN };
+  }
+  if (origin.flag === BLAME_FLAG_CROSS_EPOCH) {
+    return { ...origin };
+  }
+  return {
+    ...origin,
+    flag: BLAME_FLAG_CROSS_EPOCH,
+    epoch: origin.epoch ?? fromEpochLabel,
+  };
+}
+
+// 7. Build self-contained blameOps from a verified snapshot's optional blame payload.
+export function buildSnapshotBlameCurOps(
+  snapshot: {
+    blame?: CommitBlame;
+    files: readonly {
+      path: string;
+      blob: { plainSha256: string };
+      lastCommit: CommitRef;
+      contentCommit?: CommitRef;
+    }[];
+  },
+  installedFiles: readonly {
+    path: string;
+    blob: { plainSha256: string };
+    lastCommit: CommitRef;
+    contentCommit?: CommitRef;
+  }[],
+  lineCountsByPath?: ReadonlyMap<string, number>
+): BlameTxOp[] {
+  if (!snapshot.blame) return [];
+  const snapByPath = new Map(snapshot.files.map((f) => [f.path, f]));
+  const ops: BlameTxOp[] = [];
+  for (const row of installedFiles) {
+    if (!isBlameTextPath(row.path)) continue;
+    const snapRow = snapByPath.get(row.path);
+    if (!snapRow) continue;
+    if (snapRow.blob.plainSha256 !== row.blob.plainSha256) continue;
+    if (
+      snapRow.lastCommit.deviceId !== row.lastCommit.deviceId ||
+      snapRow.lastCommit.seq !== row.lastCommit.seq
+    ) {
+      continue;
+    }
+    const compact = extractFileBlame(snapshot.blame, row.path);
+    if (!compact) continue;
+    const expectedLines = lineCountsByPath?.get(row.path);
+    if (expectedLines !== undefined && compact.lineCount !== expectedLines) {
+      continue;
+    }
+    const cc = effectiveContentCommit(row);
+    ops.push({
+      kind: "put",
+      key: blameCurKey(row.path),
+      value: {
+        blobSha256: row.blob.plainSha256,
+        contentCommit: { ...cc, ...(cc.path ? {} : { path: row.path }) },
+        blame: compact,
+      },
+    });
+  }
+  return ops;
+}
 
 export async function buildStagedBlameRecord(
   text: string,
@@ -430,23 +503,63 @@ async function fetchCommitWithOptionalTimeout(
   }
 }
 
-function resolveBlameFromCommit(
+function resolveBlameEntryFromCommit(
   commit: { blame?: CommitBlame; ops?: readonly Op[] },
-  path: string,
-  expectedPlainSha256?: string
-) {
+  lookupPath: string,
+  expectedPlainSha256?: string,
+  contentCommitPath?: string
+): { compact: CompactFileBlame; resolvedPath: string } | undefined {
   if (!commit.blame) return undefined;
-  const direct = extractFileBlame(commit.blame, path);
-  if (direct) return direct;
-  if (expectedPlainSha256 && commit.ops) {
-    // 4. After rename chains, contentCommit still points to the original put commit under its old path.
-    const matched = commit.ops.find(
+  const targetPutPath = contentCommitPath ?? lookupPath;
+  if (commit.ops) {
+    const directPut = commit.ops.find(
       (op): op is Extract<Op, { kind: "put" }> =>
-        op.kind === "put" && op.blob.plainSha256 === expectedPlainSha256
+        op.kind === "put" && op.path === targetPutPath
     );
-    if (matched) return extractFileBlame(commit.blame, matched.path);
+    if (directPut) {
+      if (
+        expectedPlainSha256 === undefined ||
+        directPut.blob.plainSha256 === expectedPlainSha256
+      ) {
+        const compact = extractFileBlame(commit.blame, directPut.path);
+        return compact ? { compact, resolvedPath: directPut.path } : undefined;
+      }
+      if (contentCommitPath !== undefined) return undefined;
+    } else if (contentCommitPath !== undefined) {
+      return undefined;
+    }
+    // 4. Legacy fallback without contentCommit.path: accept only a strictly unique matching put digest.
+    if (contentCommitPath === undefined && expectedPlainSha256 !== undefined) {
+      const matches = commit.ops.filter(
+        (op): op is Extract<Op, { kind: "put" }> =>
+          op.kind === "put" && op.blob.plainSha256 === expectedPlainSha256
+      );
+      if (matches.length === 1) {
+        const matched = matches[0];
+        const compact = extractFileBlame(commit.blame, matched.path);
+        return compact ? { compact, resolvedPath: matched.path } : undefined;
+      }
+      return undefined;
+    }
+    return undefined;
   }
-  return undefined;
+  if (expectedPlainSha256 !== undefined) return undefined;
+  const compact = extractFileBlame(commit.blame, targetPutPath);
+  return compact ? { compact, resolvedPath: targetPutPath } : undefined;
+}
+
+export function resolveBlameFromCommit(
+  commit: { blame?: CommitBlame; ops?: readonly Op[] },
+  lookupPath: string,
+  expectedPlainSha256?: string,
+  contentCommitPath?: string
+): CompactFileBlame | undefined {
+  return resolveBlameEntryFromCommit(
+    commit,
+    lookupPath,
+    expectedPlainSha256,
+    contentCommitPath
+  )?.compact;
 }
 
 export async function loadCommitBlame(
@@ -458,76 +571,103 @@ export async function loadCommitBlame(
     signal?: AbortSignal;
     timeoutMs?: number;
     expectedPlainSha256?: string;
+    contentCommitPath?: string;
+    allowEstimated?: boolean;
     preloadedCommit?: { blame?: CommitBlame; ops?: readonly Op[] };
   }
 ): Promise<ResolvedBlameResult | undefined> {
-  const normalized = normalizeSyncPath(path).path;
+  const normalizedLookup = normalizeSyncPath(path).path;
+  const normalizedContentPath =
+    opts?.contentCommitPath !== undefined
+      ? normalizeSyncPath(opts.contentCommitPath).path
+      : undefined;
+  const cachePath = normalizedContentPath ?? normalizedLookup;
+  const allowEstimated = opts?.allowEstimated === true;
   const epochKey = epochKeyOf(engine);
-  const cacheKey = l1HistKey(engine, deviceId, seq, normalized);
-  const l1 = getL1Cache(engine).get(cacheKey);
-  if (l1) {
-    return { origins: l1.origins, estimated: l1.estimated === true };
+  const exactKey = l1HistKey(engine, deviceId, seq, cachePath, false);
+  const estKey = l1HistKey(engine, deviceId, seq, cachePath, true);
+  const l1Exact = getL1Cache(engine).get(exactKey);
+  if (l1Exact && !l1Exact.estimated) {
+    return { origins: l1Exact.origins, estimated: false, evidence: "exact" };
   }
   const cached = await engine.state.getBlameHist(
     epochKey,
     deviceId,
     seq,
-    normalized
+    cachePath
   );
-  if (cached) {
+  if (cached && !cached.estimated) {
     const decoded = decodeFileBlame(cached.blame);
     if (decoded) {
-      getL1Cache(engine).set(cacheKey, {
+      getL1Cache(engine).set(exactKey, {
         origins: decoded,
-        estimated: cached.estimated,
+        estimated: false,
         size: estimateOriginsSize(decoded),
       });
-      return { origins: decoded, estimated: cached.estimated === true };
+      return { origins: decoded, estimated: false, evidence: "exact" };
     }
   }
-  if (opts?.preloadedCommit) {
-    const compact = resolveBlameFromCommit(
-      opts.preloadedCommit,
-      normalized,
-      opts.expectedPlainSha256
+  const commit = opts?.preloadedCommit
+    ? opts.preloadedCommit
+    : await fetchCommitWithOptionalTimeout(engine, deviceId, seq, opts);
+  if (commit?.blame) {
+    const resolved = resolveBlameEntryFromCommit(
+      commit,
+      normalizedLookup,
+      opts?.expectedPlainSha256,
+      normalizedContentPath
     );
-    if (!compact) return undefined;
-    const decoded = decodeFileBlame(compact);
-    if (!decoded) return undefined;
-    await engine.state
-      .putBlameHist(epochKey, deviceId, seq, normalized, compact, false)
-      .catch(() => undefined);
-    getL1Cache(engine).set(cacheKey, {
-      origins: decoded,
-      estimated: false,
-      size: estimateOriginsSize(decoded),
-    });
-    return { origins: decoded, estimated: false };
+    if (resolved) {
+      const decoded = decodeFileBlame(resolved.compact);
+      if (decoded) {
+        const resolvedExactKey = l1HistKey(
+          engine,
+          deviceId,
+          seq,
+          resolved.resolvedPath,
+          false
+        );
+        await engine.state
+          .putBlameHist(
+            epochKey,
+            deviceId,
+            seq,
+            resolved.resolvedPath,
+            resolved.compact,
+            false
+          )
+          .catch(() => undefined);
+        getL1Cache(engine).set(resolvedExactKey, {
+          origins: decoded,
+          estimated: false,
+          size: estimateOriginsSize(decoded),
+        });
+        return { origins: decoded, estimated: false, evidence: "exact" };
+      }
+    }
   }
-  const commit = await fetchCommitWithOptionalTimeout(
-    engine,
-    deviceId,
-    seq,
-    opts
-  );
-  if (!commit?.blame) return undefined;
-  const compact = resolveBlameFromCommit(
-    commit,
-    normalized,
-    opts?.expectedPlainSha256
-  );
-  if (!compact) return undefined;
-  const decoded = decodeFileBlame(compact);
-  if (!decoded) return undefined;
-  await engine.state
-    .putBlameHist(epochKey, deviceId, seq, normalized, compact, false)
-    .catch(() => undefined);
-  getL1Cache(engine).set(cacheKey, {
-    origins: decoded,
-    estimated: false,
-    size: estimateOriginsSize(decoded),
-  });
-  return { origins: decoded, estimated: false };
+  if (allowEstimated) {
+    const l1Est = getL1Cache(engine).get(estKey);
+    if (l1Est?.estimated) {
+      return {
+        origins: l1Est.origins,
+        estimated: true,
+        evidence: "estimated",
+      };
+    }
+    if (cached?.estimated) {
+      const decoded = decodeFileBlame(cached.blame);
+      if (decoded) {
+        getL1Cache(engine).set(estKey, {
+          origins: decoded,
+          estimated: true,
+          size: estimateOriginsSize(decoded),
+        });
+        return { origins: decoded, estimated: true, evidence: "estimated" };
+      }
+    }
+  }
+  return undefined;
 }
 
 export async function readCurrentBlame(
@@ -553,7 +693,7 @@ export async function readCurrentBlame(
   if (staged && diskSha && staged.plainSha256 === diskSha) {
     const origins = decodeFileBlame(staged.blame);
     if (origins && (!diskLines || origins.length === diskLines.length)) {
-      return { origins, estimated: false, dirty: true };
+      return { origins, estimated: false, evidence: "exact", dirty: true };
     }
   }
 
@@ -562,7 +702,11 @@ export async function readCurrentBlame(
 
   const curL1Key = l1CurKey(engine, normalized);
   const l1Hit = getL1Cache(engine).get(curL1Key);
-  if (l1Hit && (!row || l1Hit.blobSha256 === row.blob.plainSha256)) {
+  if (
+    l1Hit &&
+    !l1Hit.estimated &&
+    (!row || l1Hit.blobSha256 === row.blob.plainSha256)
+  ) {
     curOrigins = l1Hit.origins;
     curBlobSha = l1Hit.blobSha256;
   } else {
@@ -592,9 +736,11 @@ export async function readCurrentBlame(
       {
         signal: opts?.signal,
         expectedPlainSha256: row.blob.plainSha256,
+        ...(cc.path !== undefined ? { contentCommitPath: cc.path } : {}),
+        allowEstimated: false,
       }
     );
-    if (loaded) {
+    if (loaded && !loaded.estimated) {
       curOrigins = loaded.origins;
       curBlobSha = row.blob.plainSha256;
       try {
@@ -634,18 +780,29 @@ export async function readCurrentBlame(
               unsavedOrigin
             ),
             estimated: false,
+            evidence: "exact",
             dirty: true,
           };
         }
       } catch {}
     }
-    if (curOrigins && curBlobSha && diskSha === curBlobSha) {
+    if (curOrigins && curBlobSha && diskSha && diskSha === curBlobSha) {
       if (curOrigins.length === diskLines.length) {
-        return { origins: curOrigins, estimated: false, dirty: false };
+        return {
+          origins: curOrigins,
+          estimated: false,
+          evidence: "exact",
+          dirty: false,
+        };
       }
       return undefined;
     }
-    if (curOrigins && row && row.blob.kind === "single") {
+    if (
+      curOrigins &&
+      row &&
+      row.blob.kind === "single" &&
+      curBlobSha === row.blob.plainSha256
+    ) {
       try {
         const baseText = await engine.state.readText(row.blob.blobId);
         if (
@@ -655,54 +812,83 @@ export async function readCurrentBlame(
           return {
             origins: diffBlame(baseText, curOrigins, diskText, unsavedOrigin),
             estimated: false,
+            evidence: "exact",
             dirty: true,
           };
         }
       } catch {}
     }
-    if (!curOrigins) return undefined;
-    return curOrigins.length === diskLines.length
-      ? { origins: curOrigins, estimated: false, dirty: false }
-      : undefined;
+    // Never return stale cur blame merely because lineCount matches when content hash differs and no baseline text exists.
+    return undefined;
   }
 
   if (!curOrigins) return undefined;
-  return { origins: curOrigins, estimated: false, dirty: false };
+  return {
+    origins: curOrigins,
+    estimated: false,
+    evidence: "exact",
+    dirty: false,
+  };
 }
 
 export async function readVersionBlame(
   engine: SyncEngine,
   version: HistoryVersion,
-  opts?: { signal?: AbortSignal; versions?: HistoryVersion[] }
+  opts?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    versions?: HistoryVersion[];
+    allowEstimated?: boolean;
+  }
 ): Promise<ResolvedBlameResult | undefined> {
   if (!isBlameTextPath(version.path)) return undefined;
   if (version.kind === "delete") return undefined;
-  if (version.kind === "rename" && opts?.versions) {
-    // 1. Follow history backwards from a rename event to the latest put version with 0 extra computation.
-    const idx = opts.versions.indexOf(version);
+  if (version.kind === "rename") {
+    // 1. Follow history backwards from a rename event to the latest matching put version with 0 extra computation.
+    const versions =
+      opts?.versions ?? (await pathHistory(engine, version.path, opts?.signal));
+    const idx = versions.findIndex(
+      (v) =>
+        v.deviceId === version.deviceId &&
+        v.seq === version.seq &&
+        v.path === version.path &&
+        v.kind === "rename"
+    );
     if (idx >= 0) {
-      for (let i = idx + 1; i < opts.versions.length; i++) {
-        const prev = opts.versions[i];
-        if (prev.kind === "put") {
-          return loadCommitBlame(engine, prev.deviceId, prev.seq, prev.path, {
-            signal: opts.signal,
-            expectedPlainSha256: prev.blob?.plainSha256,
-          });
+      for (let i = idx + 1; i < versions.length; i++) {
+        const prev = versions[i];
+        if (prev.kind !== "put") continue;
+        if (
+          version.blob &&
+          prev.blob &&
+          prev.blob.plainSha256 !== version.blob.plainSha256
+        ) {
+          continue;
         }
+        return loadCommitBlame(engine, prev.deviceId, prev.seq, prev.path, {
+          signal: opts?.signal,
+          timeoutMs: opts?.timeoutMs,
+          expectedPlainSha256:
+            version.blob?.plainSha256 ?? prev.blob?.plainSha256,
+          contentCommitPath: prev.path,
+          allowEstimated: opts?.allowEstimated,
+        });
       }
     }
+    return undefined;
   }
   return loadCommitBlame(engine, version.deviceId, version.seq, version.path, {
     signal: opts?.signal,
+    timeoutMs: opts?.timeoutMs,
     expectedPlainSha256: version.blob?.plainSha256,
+    contentCommitPath: version.path,
+    allowEstimated: opts?.allowEstimated,
   });
 }
 
 export type ComputeCommitBlameResult = {
   blame?: CommitBlame;
-  blamePut: Array<{ key: string; value: BlameStoreRecord }>;
-  blameDelete: string[];
-  blameRename: Array<{ from: string; to: string }>;
+  blameOps: BlameTxOp[];
   l1Updates: Array<{ path: string; record: BlameCurRecord }>;
 };
 
@@ -714,9 +900,7 @@ export async function computeCommitBlame(
   signal?: AbortSignal
 ): Promise<ComputeCommitBlameResult> {
   const empty: ComputeCommitBlameResult = {
-    blamePut: [],
-    blameDelete: [],
-    blameRename: [],
+    blameOps: [],
     l1Updates: [],
   };
   if (!isRecordLineBlameEnabled(engine)) {
@@ -725,21 +909,12 @@ export async function computeCommitBlame(
   const { state, deviceId, disk } = engine;
   const entries: Array<{ path: string; origins: LineOrigin[] }> = [];
   const putOpMap = new Map<string, Extract<Op, { kind: "put" }>>();
-  const consumedStaged: string[] = [];
-  const deletedPaths: string[] = [];
-  const renamedPaths: Array<{ from: string; to: string }> = [];
 
   for (const op of ops) {
-    if (op.kind === "delete") {
-      deletedPaths.push(op.path);
-      continue;
-    }
-    if (op.kind === "rename") {
-      renamedPaths.push({ from: op.from, to: op.to });
+    if (op.kind === "delete" || op.kind === "rename") {
       continue;
     }
     if (!isBlameTextPath(op.path) || op.blob.plainSize > BLAME_MAX_PLAIN_SIZE) {
-      deletedPaths.push(op.path);
       continue;
     }
     putOpMap.set(op.path, op);
@@ -750,7 +925,6 @@ export async function computeCommitBlame(
       try {
         text = decode(sourceBytes);
       } catch {
-        deletedPaths.push(op.path);
         continue;
       }
     } else if (op.blob.kind === "single") {
@@ -766,13 +940,11 @@ export async function computeCommitBlame(
       } catch {}
     }
     if (text === undefined) {
-      deletedPaths.push(op.path);
       continue;
     }
 
     const lines = splitLines(text);
     if (lines.length > BLAME_MAX_LINES) {
-      deletedPaths.push(op.path);
       continue;
     }
 
@@ -785,7 +957,6 @@ export async function computeCommitBlame(
         const decoded = decodeFileBlame(staged.blame);
         if (decoded && decoded.length === lines.length) {
           origins = decoded;
-          consumedStaged.push(op.path);
         }
       } else if (staged.textGz) {
         try {
@@ -793,7 +964,6 @@ export async function computeCommitBlame(
           const decoded = decodeFileBlame(staged.blame);
           if (decoded && decoded.length === splitLines(stagedText).length) {
             origins = diffBlame(stagedText, decoded, text, currentOrigin);
-            consumedStaged.push(op.path);
           }
         } catch {}
       }
@@ -817,9 +987,13 @@ export async function computeCommitBlame(
               signal,
               timeoutMs: 2000,
               expectedPlainSha256: op.baseBlob.plainSha256,
+              ...(cc.path !== undefined ? { contentCommitPath: cc.path } : {}),
+              allowEstimated: false,
             }
           );
-          baseOrigins = fetched?.origins;
+          if (fetched && !fetched.estimated) {
+            baseOrigins = fetched.origins;
+          }
         }
       }
       if (op.baseBlob.kind === "single") {
@@ -843,7 +1017,6 @@ export async function computeCommitBlame(
     }
 
     if (!origins || origins.length !== lines.length) {
-      deletedPaths.push(op.path);
       continue;
     }
 
@@ -858,80 +1031,84 @@ export async function computeCommitBlame(
   }
 
   const blame = buildCommitBlame(entries);
-  const blamePut: Array<{ key: string; value: BlameStoreRecord }> = [];
-  const blameDelete: string[] = [];
+  const blameOps: BlameTxOp[] = [];
   const l1Updates: Array<{ path: string; record: BlameCurRecord }> = [];
 
-  for (const p of consumedStaged) {
-    blameDelete.push(blameStagedKey(p));
-  }
-  for (const p of deletedPaths) {
-    blameDelete.push(blameCurKey(p));
-    blameDelete.push(blameStagedKey(p));
-  }
-  for (const [path, op] of putOpMap) {
-    if (!blame?.files[path]) {
-      // 2. If trimmed by the 64 KiB budget, clear stale cur:<path> rather than leaving mismatched blame.
-      blameDelete.push(blameCurKey(path));
+  for (const op of ops) {
+    if (op.kind === "delete") {
+      blameOps.push(
+        { kind: "delete", key: blameCurKey(op.path) },
+        { kind: "delete", key: blameStagedKey(op.path) }
+      );
       continue;
     }
-    const compact = extractFileBlame(blame, path);
+    if (op.kind === "rename") {
+      blameOps.push({ kind: "renameCur", from: op.from, to: op.to });
+      continue;
+    }
+    blameOps.push({ kind: "delete", key: blameStagedKey(op.path) });
+    const putOp = putOpMap.get(op.path);
+    if (!putOp || !blame?.files[op.path]) {
+      // 2. If skipped or trimmed by the 64 KiB budget, clear stale cur:<path> rather than leaving mismatched blame.
+      blameOps.push({ kind: "delete", key: blameCurKey(op.path) });
+      continue;
+    }
+    const compact = extractFileBlame(blame, op.path);
     if (!compact) {
-      blameDelete.push(blameCurKey(path));
+      blameOps.push({ kind: "delete", key: blameCurKey(op.path) });
       continue;
     }
     const record: BlameCurRecord = {
-      blobSha256: op.blob.plainSha256,
+      blobSha256: putOp.blob.plainSha256,
       contentCommit: {
         deviceId,
         seq: row.seq,
         createdAtMs: row.createdAtMs,
+        path: op.path,
       },
       blame: compact,
     };
-    blamePut.push({ key: blameCurKey(path), value: record });
-    l1Updates.push({ path, record });
-    blameDelete.push(blameStagedKey(path));
+    blameOps.push({ kind: "put", key: blameCurKey(op.path), value: record });
+    l1Updates.push({ path: op.path, record });
   }
 
   return {
     ...(blame ? { blame } : {}),
-    blamePut,
-    blameDelete,
-    blameRename: renamedPaths,
+    blameOps,
     l1Updates,
   };
 }
 
-export function applyCommitBlameToL1(
+export function applyBlameOpsToL1(
   engine: SyncEngine,
-  updates: ReadonlyArray<{ path: string; record: BlameCurRecord }>,
-  deletes: readonly string[],
-  renames: ReadonlyArray<{ from: string; to: string }>
+  ops: readonly BlameTxOp[]
 ): void {
+  if (!ops.length) return;
   const cache = getL1Cache(engine);
   const epochKey = epochKeyOf(engine);
-  for (const key of deletes) {
-    if (key.startsWith("cur:")) {
-      cache.delete(`${epochKey}:${key}`);
+  for (const op of ops) {
+    if (op.kind === "delete") {
+      if (op.key.startsWith("cur:")) {
+        cache.delete(`${epochKey}:${op.key}`);
+      }
+    } else if (op.kind === "renameCur") {
+      const fromKey = `${epochKey}:${blameCurKey(op.from)}`;
+      const toKey = `${epochKey}:${blameCurKey(op.to)}`;
+      if (fromKey === toKey) continue;
+      const hit = cache.get(fromKey);
+      cache.delete(fromKey);
+      if (hit) cache.set(toKey, hit);
+    } else if (op.kind === "put" && op.key.startsWith("cur:")) {
+      const record = op.value as BlameCurRecord;
+      const decoded = decodeFileBlame(record.blame);
+      if (!decoded) continue;
+      cache.set(`${epochKey}:${op.key}`, {
+        origins: decoded,
+        blobSha256: record.blobSha256,
+        contentCommit: record.contentCommit,
+        size: estimateOriginsSize(decoded),
+      });
     }
-  }
-  for (const { from, to } of renames) {
-    const fromKey = `${epochKey}:cur:${normalizeSyncPath(from).path}`;
-    const toKey = `${epochKey}:cur:${normalizeSyncPath(to).path}`;
-    const hit = cache.get(fromKey);
-    cache.delete(fromKey);
-    if (hit) cache.set(toKey, hit);
-  }
-  for (const { path, record } of updates) {
-    const decoded = decodeFileBlame(record.blame);
-    if (!decoded) continue;
-    cache.set(l1CurKey(engine, path), {
-      origins: decoded,
-      blobSha256: record.blobSha256,
-      contentCommit: record.contentCommit,
-      size: estimateOriginsSize(decoded),
-    });
   }
 }
 
@@ -1026,7 +1203,12 @@ export async function estimateVersionBlame(
     opts?.onProgress?.(step + 1, maxDepth);
     const commit = await getCommit(cursor);
     if (step > 0 && commit?.blame) {
-      const compact = extractFileBlame(commit.blame, cursor.path);
+      const compact = resolveBlameFromCommit(
+        commit,
+        cursor.path,
+        cursor.blob?.plainSha256,
+        cursor.path
+      );
       if (compact) {
         const decoded = decodeFileBlame(compact);
         if (decoded) {
@@ -1110,14 +1292,20 @@ export async function estimateVersionBlame(
     )
     .catch(() => undefined);
   getL1Cache(engine).set(
-    l1HistKey(engine, targetVersion.deviceId, targetVersion.seq, normalized),
+    l1HistKey(
+      engine,
+      targetVersion.deviceId,
+      targetVersion.seq,
+      normalized,
+      true
+    ),
     {
       origins,
       estimated: true,
       size: estimateOriginsSize(origins),
     }
   );
-  return { origins, estimated: true };
+  return { origins, estimated: true, evidence: "estimated" };
 }
 
 export async function readVersionBytesForBlame(

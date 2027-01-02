@@ -204,7 +204,7 @@ type Op =
 
 - **去掉独立 Lamport 时钟**：`seen` 向量时钟已完全覆盖因果偏序判断；仅在不可合并冲突需要确定性裁决（如大小写碰撞）时，以 `(createdAtMs, deviceId)` 作为 tie-breaker，减少跨重启状态维护。
 - **v1 不同步空文件夹**：不定义 `mkdir` / `rmdir` op；删除目录下最后一个文件后按平台习惯保留或清理空父目录，避免各端目录树语义漂移。
-- **可选 `Commit.blame` 与 `Snapshot` 行 `contentCommit`**：详见 [行级设备归属设计](line-blame.md)。`Commit.blame` 直接内嵌在既有 Commit 加密信封中（64 KiB JSON 预算裁剪、超 1024 origin 自动折叠为 `flag=4`），`put` 同时推进 `lastCommit` 与 `contentCommit`，纯 `rename` 仅推进 `lastCommit` 并写 0 字节归属。不占用新 `MetadataType`，不新增远端对象前缀。
+- **可选 `Commit.blame`、`Snapshot.blame` 与 `contentCommit`**：详见 [行级设备归属设计](line-blame.md)。`Commit.blame` 直接内嵌在既有 Commit 加密信封中（64 KiB JSON 预算裁剪、单篇超 1024 origin 自动折叠为 `flag=4`），`put` 同时推进 `lastCommit` 与 `contentCommit`（含原 `put` 路径 `path`），纯 `rename` 仅推进 `lastCommit` 并写 0 字节归属。切钥认证根快照可携带自包含可选顶层字段 `Snapshot.blame`（与 `Commit.blame` 同构、共享 64 KiB/1024 origin 预算校验且与合法正文解耦安全降级，不改变 `filesManifestSha256`），将已核验的旧纪元精确归属转换为 `flag=3` + 原纪元标识（纪元 1 为 `"1"`，纪元 2+ 为 `fromEpochId`），确保彻底清理旧纪元对象后本机/fresh/join 仍可还原行归属。不占用新 `MetadataType`，不新增远端对象前缀。
 - **路径规范化（`normalizeSyncPath`）**：所有写入 Commit、Snapshot 与 IndexedDB `files` 的路径必须：
   1. 统一分隔符为 `/`、去除首尾 `/`、拒绝 `..` 与控制字符；
   2. 强制执行 `canonicalPath.normalize("NFC")`（使用 `String.prototype.normalize`，严禁误用 Node `path` 模块），消除 macOS NFD 分解字符导致的幽灵重复文件；

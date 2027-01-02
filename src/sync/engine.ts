@@ -52,7 +52,7 @@ import {
   type PullProgressTracker,
   type PullReport,
 } from "./apply";
-import { applyCommitBlameToL1, trackFoldedContentOrigins } from "./blame";
+import { applyBlameOpsToL1, trackFoldedContentOrigins } from "./blame";
 import {
   type BulkGuard,
   confirmInboundDeletes,
@@ -1165,32 +1165,10 @@ export class SyncEngine {
             ...(applied.dirtyPaths.length
               ? { addDirtyPaths: applied.dirtyPaths }
               : {}),
-            ...(applied.blamePut?.length ? { blamePut: applied.blamePut } : {}),
-            ...(applied.blameDelete?.length
-              ? { blameDelete: applied.blameDelete }
-              : {}),
-            ...(applied.blameRename?.length
-              ? { blameRename: applied.blameRename }
-              : {}),
+            ...(applied.blameOps?.length ? { blameOps: applied.blameOps } : {}),
             seen,
           });
-          applyCommitBlameToL1(
-            this,
-            [],
-            applied.blameDelete ?? [],
-            applied.blameRename ?? []
-          );
-          for (const item of applied.blamePut ?? []) {
-            if (item.key.startsWith("cur:")) {
-              const p = item.key.slice(4);
-              applyCommitBlameToL1(
-                this,
-                [{ path: p, record: item.value as never }],
-                [],
-                []
-              );
-            }
-          }
+          applyBlameOpsToL1(this, applied.blameOps ?? []);
         }
         if (seenDirty || changed) {
           checkAbort(signal);
@@ -1452,13 +1430,7 @@ export class SyncEngine {
         ...(applied.dirtyPaths.length
           ? { addDirtyPaths: applied.dirtyPaths }
           : {}),
-        ...(applied.blamePut?.length ? { blamePut: applied.blamePut } : {}),
-        ...(applied.blameDelete?.length
-          ? { blameDelete: applied.blameDelete }
-          : {}),
-        ...(applied.blameRename?.length
-          ? { blameRename: applied.blameRename }
-          : {}),
+        ...(applied.blameOps?.length ? { blameOps: applied.blameOps } : {}),
         seen: { ...seen },
         admissionCursorPut: cursorPut,
         metaPut: {
@@ -1470,22 +1442,7 @@ export class SyncEngine {
       };
       if (writes) await writes.commit(commitBatch, signal);
       else await state.commit(commitBatch);
-      applyCommitBlameToL1(
-        this,
-        [],
-        applied.blameDelete ?? [],
-        applied.blameRename ?? []
-      );
-      for (const item of applied.blamePut ?? []) {
-        if (item.key.startsWith("cur:")) {
-          applyCommitBlameToL1(
-            this,
-            [{ path: item.key.slice(4), record: item.value as never }],
-            [],
-            []
-          );
-        }
-      }
+      applyBlameOpsToL1(this, applied.blameOps ?? []);
       for (const p of await getRetainedUnrecoveredPaths(state))
         retainedPaths.add(p);
     }
