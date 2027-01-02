@@ -51,6 +51,16 @@ export class PhysicalOwnershipTable {
     return o !== undefined && o !== logicalPath;
   }
 
+  resolvePhysicalForRead(logicalPath: string): string | null {
+    const lp = normalizeSyncPath(logicalPath).path;
+    const owned = this.physByLogical.get(logicalPath);
+    if (owned) return this.isForeign(lp, owned) ? null : owned;
+    const fold = foldOf(lp);
+    if (this.aliasOwnerByFold.has(fold)) return null;
+    if (this.reservedFolds.has(fold)) return null;
+    return lp;
+  }
+
   setLogicalPhys(logicalPath: string, physPath: string): void {
     const next = normalizeSyncPath(physPath).path;
     const prev = this.physByLogical.get(logicalPath);
@@ -104,11 +114,9 @@ export class PhysicalOwnershipTable {
     const phys = this.physByLogical.get(logicalPath) ?? lp;
     const owner = this.aliasOwnerByFold.get(foldOf(phys));
     if (owner !== undefined && owner !== lp) return { kind: "foreign", owner };
-    if (ignored?.(lp)) return { kind: "unknown" };
-    if (this.reservedFolds.has(foldOf(phys)) && owner === undefined)
-      return { kind: "unknown" };
-    if (!baseDisk.read) return { kind: "unknown" };
-    const f = await baseDisk.read(phys);
+    const target = this.resolvePhysicalForRead(logicalPath);
+    if (!target || ignored?.(lp) || !baseDisk.read) return { kind: "unknown" };
+    const f = await baseDisk.read(target);
     if (!f) return { kind: "absent" };
     return { kind: "present", data: f.data, mtimeMs: f.mtimeMs };
   }

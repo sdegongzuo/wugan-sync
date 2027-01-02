@@ -468,7 +468,13 @@ export class SyncEngine {
       const { disk, state, remote, session } = this;
       if (!disk.read || !disk.ignored || !disk.exceedsLimit) return 0;
       if (await state.getMeta(PULL_PLAN)) {
-        await recoverPull(this, { admittedSeq: {} }, signal);
+        const adm = (await isAdmissionActive(
+          { remote, state, session },
+          signal
+        ))
+          ? (await readAdmission({ remote, state, session }, { signal })).state
+          : { admittedSeq: {} };
+        await recoverPull(this, adm, signal);
       }
       const skipped: ScopeSkipped = {
         ...(await state.getScopeSkipped()),
@@ -544,21 +550,26 @@ export class SyncEngine {
         if (!local.some((item) => item.path === path))
           local.push({ path, mtimeMs, size: data.length });
       };
-      const readSafe = async (path: string, remoteSize?: number) => {
-        if (held.has(path) || disk.ignored?.(path)) return { skip: true };
-        if (remoteSize !== undefined && disk.exceedsLimit?.(remoteSize, path))
+      const readSafe = async (rawPath: string, remoteSize?: number) => {
+        const phys = ownershipTable.resolvePhysicalForRead(rawPath);
+        if (phys === null || held.has(rawPath) || disk.ignored?.(rawPath))
           return { skip: true };
-        const size = await wdisk.size?.(path);
+        if (
+          remoteSize !== undefined &&
+          disk.exceedsLimit?.(remoteSize, rawPath)
+        )
+          return { skip: true };
+        const size = await wdisk.size?.(phys);
         if (
           size !== null &&
           size !== undefined &&
-          disk.exceedsLimit?.(size, path)
+          disk.exceedsLimit?.(size, phys)
         )
           return { skip: true };
-        const actual = await wdisk.read?.(path);
-        if (actual && disk.exceedsLimit?.(actual.data.length, path))
+        const actual = await wdisk.read?.(phys);
+        if (actual && disk.exceedsLimit?.(actual.data.length, phys))
           return { skip: true };
-        return { skip: false, actual };
+        return { skip: false, actual, phys };
       };
       const materialize = async (
         row: { path: string; mtimeMs: number; blob: BlobRef },
@@ -575,7 +586,7 @@ export class SyncEngine {
         await wdisk.apply(
           {
             kind: "put",
-            path: row.path,
+            path: checked.phys ?? row.path,
             blob: row.blob,
             mtimeMs: row.mtimeMs,
           },
@@ -589,6 +600,7 @@ export class SyncEngine {
         checkAbort(signal);
         if (path in caseAliases) continue;
         if (ownershipTable.isForeign(path, path)) {
+          if (held.has(path)) continue;
           const frow = state.files.get(path);
           if (!frow) {
             clearSkip(path);

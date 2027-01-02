@@ -5,6 +5,7 @@ import type { Op } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { downloadAttachment, evictAttachment } from "../src/sync/attachments";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { assertUniqueAliasPhysicalOwnership } from "../src/sync/epoch-join-guard";
@@ -209,22 +210,23 @@ describe("全局物理路径所有权契约（R8 根因验收）", () => {
     expect(aliases["shared.md"]?.localPath).toBe(Q);
     const q2 = aliases[Q]?.localPath;
     expect(q2).toBeTruthy();
-    expect(foldOf(q2!)).not.toBe(foldOf(Q));
+    if (!q2) throw new Error("missing q2");
+    expect(foldOf(q2)).not.toBe(foldOf(Q));
     expect(c.d.text(Q)).toBe("内容-B");
-    expect(c.d.text(q2!)).toBe("独立-X");
+    expect(c.d.text(q2)).toBe("独立-X");
     expect((await c.state.getScopeSkipped())[Q]).toBeUndefined();
     await expectTwoColdCyclesClean(c.engine, c.d.disk);
 
     d.d.setLocal(Q, "独立-X2");
     await d.engine.push(Q, utf8("独立-X2"), 5000);
     await c.engine.pull();
-    expect(c.d.text(q2!)).toBe("独立-X2");
+    expect(c.d.text(q2)).toBe("独立-X2");
     expect(c.d.text(Q)).toBe("内容-B");
 
     d.d.removeLocal(Q);
     await d.engine.change({ kind: "delete", path: Q });
     await c.engine.pull();
-    expect(c.d.text(q2!)).toBeUndefined();
+    expect(c.d.text(q2)).toBeUndefined();
     expect(c.d.text(Q)).toBe("内容-B");
     expect((await c.state.getCaseAliases())[Q]).toBeUndefined();
     expect((await c.state.getCaseAliases())["shared.md"]?.localPath).toBe(Q);
@@ -429,9 +431,9 @@ describe("全局物理路径所有权契约（R8 根因验收）", () => {
       expect(aliases["shared.md"]?.localPath).toBe(Q);
       const q2 = aliases[Q]?.localPath;
       expect(q2).toBeTruthy();
-      expect(foldOf(q2!)).not.toBe(foldOf(Q));
-      if (point === "after-apply")
-        expect(savedDisk.text(q2!)).toBe("独立-断电");
+      if (!q2) throw new Error("missing q2");
+      expect(foldOf(q2)).not.toBe(foldOf(Q));
+      if (point === "after-apply") expect(savedDisk.text(q2)).toBe("独立-断电");
       assertUniqueAliasPhysicalOwnership(
         [...st2.files.keys()].filter(
           (p) =>
@@ -500,4 +502,141 @@ describe("全局物理路径所有权契约（R8 根因验收）", () => {
     );
     expect(alloc2).toBe("held.md-1");
   });
+
+  test("附件按需下载未物化 foreign Q（同/异摘要）必须分配独立 Q2，随后删除任一方互不殃及", async () => {
+    for (const sameDigest of [true, false]) {
+      const { remote, session, c, copyPath: Q } = await setupAliasVault();
+      const indepText = sameDigest ? "内容-B" : "独立附件内容";
+      c.d.ctrl.ignoredFn = (p) => p === Q;
+      const d = await pushIndependentQ(remote, session, Q, indepText);
+      await c.engine.pull();
+      expect(await c.state.getScopeSkipped()).toHaveProperty(Q);
+      c.d.ctrl.ignoredFn = undefined;
+
+      const writes = trackWrites(remote);
+      const res = await downloadAttachment(c.engine, Q);
+      expect(res.status).toBe("downloaded");
+      expect(writes.put).toBe(0);
+      const aliases = await c.state.getCaseAliases();
+      const q2 = aliases[Q]?.localPath;
+      expect(q2).toBeTruthy();
+      if (!q2) throw new Error("missing q2");
+      expect(foldOf(q2)).not.toBe(foldOf(Q));
+      expect(c.d.text(q2)).toBe(indepText);
+      expect(c.d.text(Q)).toBe("内容-B");
+      expect(await c.state.getScopeSkipped()).not.toHaveProperty(Q);
+      expect(aliases["shared.md"]?.localPath).toBe(Q);
+      assertUniqueAliasPhysicalOwnership([...c.state.files.keys()], aliases);
+      await expectTwoColdCyclesClean(c.engine, c.d.disk);
+
+      // 远端合法删除 P（shared.md）触发 alias 删除，绝不能误伤已物化到 Q2 的独立 Q
+      await d.engine.pull();
+      const dAliasP =
+        (await d.state.getCaseAliases())["shared.md"]?.localPath ?? "shared.md";
+      d.d.removeLocal(dAliasP);
+      await d.engine.change({ kind: "delete", path: "shared.md" });
+      await c.engine.pull();
+      expect(c.d.text(q2)).toBe(indepText);
+      expect((await c.state.getCaseAliases())[Q]?.localPath).toBe(q2);
+      expect(await c.state.getScopeSkipped()).not.toHaveProperty(Q);
+      await expectTwoColdCyclesClean(c.engine, c.d.disk);
+      expect(c.d.text(q2)).toBe(indepText);
+      c.state.close();
+      d.state.close();
+    }
+  }, 30_000);
+
+  test("附件释放未物化 foreign Q 安全拒绝不动盘；已物化 Q2 只释放 Q2，随后删除独立 Q 不伤胜方", async () => {
+    for (const sameDigest of [true, false]) {
+      const { remote, session, c, copyPath: Q } = await setupAliasVault();
+      c.d.ctrl.ignoredFn = (p) => p === Q;
+      const d = await pushIndependentQ(
+        remote,
+        session,
+        Q,
+        sameDigest ? "内容-B" : "独立-B2"
+      );
+      await c.engine.pull();
+      c.d.ctrl.ignoredFn = undefined;
+      await c.state.commit({
+        removePending: (await c.state.pending()).map((p) => p.opId),
+      });
+
+      c.d.ctrl.opsLog.length = 0;
+      await expect(evictAttachment(c.engine, Q)).rejects.toThrow(
+        "没有独立的本地物理副本"
+      );
+      expect(c.d.ctrl.opsLog).toEqual([]);
+      expect(c.d.text(Q)).toBe("内容-B");
+      expect(c.d.text("Shared.md")).toBe("内容-A");
+
+      await downloadAttachment(c.engine, Q);
+      const q2 = (await c.state.getCaseAliases())[Q]?.localPath;
+      expect(q2).toBeTruthy();
+      if (!q2) throw new Error("missing q2");
+      c.d.ctrl.opsLog.length = 0;
+      const ev = await evictAttachment(c.engine, Q);
+      expect(ev.freedBytes).toBeGreaterThan(0);
+      expect(c.d.text(q2)).toBeUndefined();
+      expect(c.d.text(Q)).toBe("内容-B");
+      for (const op of c.d.ctrl.opsLog) {
+        if (op.kind === "delete") expect(foldOf(op.path)).not.toBe(foldOf(Q));
+      }
+      expect((await c.state.getAttachmentState()).entries[Q]?.status).toBe(
+        "evicted"
+      );
+      expect((await c.state.getCaseAliases())[Q]?.localPath).toBe(q2);
+
+      d.d.removeLocal(Q);
+      await d.engine.change({ kind: "delete", path: Q });
+      await c.engine.pull();
+      expect(c.d.text(Q)).toBe("内容-B");
+      await expectTwoColdCyclesClean(c.engine, c.d.disk);
+      expect(c.d.text(Q)).toBe("内容-B");
+      c.state.close();
+      d.state.close();
+    }
+  }, 30_000);
+
+  test("held 冲突路径遇到 reconcileScope 与按需下载均 0 写盘、不分配 Q2", async () => {
+    const { remote, session, c, copyPath: Q } = await setupAliasVault();
+    c.d.ctrl.ignoredFn = (p) => p === Q;
+    const d = await pushIndependentQ(remote, session, Q, "held-独立内容");
+    await c.engine.pull();
+    c.d.ctrl.ignoredFn = undefined;
+    const hex = await sha256(utf8("held-独立内容"));
+    await c.state.commit({
+      conflicts: [
+        {
+          id: `held-${Q}`,
+          path: Q,
+          kind: "edit",
+          mode: "local-held",
+          current: {
+            deviceId: c.engine.deviceId,
+            createdAtMs: 1,
+            plainSha256: hex,
+            plainSize: 3,
+          },
+          other: {
+            deviceId: d.engine.deviceId,
+            createdAtMs: 1,
+            plainSha256: hex,
+            plainSize: 3,
+          },
+          detectedAtMs: Date.now(),
+        },
+      ],
+    });
+    c.d.ctrl.opsLog.length = 0;
+    await c.engine.reconcileScope();
+    expect(c.d.ctrl.opsLog).toEqual([]);
+    expect((await c.state.getCaseAliases())[Q]).toBeUndefined();
+    expect(await c.state.getScopeSkipped()).toHaveProperty(Q);
+    expect(c.d.text(Q)).toBe("内容-B");
+    await expect(evictAttachment(c.engine, Q)).rejects.toThrow();
+    expect(c.d.text(Q)).toBe("内容-B");
+    c.state.close();
+    d.state.close();
+  }, 30_000);
 });

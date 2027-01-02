@@ -9,10 +9,13 @@ import {
 } from "../core/attachments";
 import { normalizeSyncPath } from "../core/path";
 import { SpeedMeter, type SyncProgress } from "../core/progress";
+import type { Commit } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
 import { sha256 } from "../crypto/bytes";
+import { type CaseAliases, PULL_PLAN } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { isAdmissionActive } from "./admission-io";
+import { shortConflictPath } from "./conflict-resolver";
 import type { SyncEngine } from "./engine";
 import {
   assertEpochReadyForSession,
@@ -20,7 +23,9 @@ import {
 } from "./epoch-join-guard";
 import { loadEpochTreeAtFrontier } from "./epoch-root";
 import { sameLogicalRow } from "./logical-reduce";
+import { PhysicalOwnershipTable } from "./physical-ownership";
 import { blobKey, paths, required } from "./protocol";
+import { PullWrites } from "./pull-writes";
 
 export interface AttachmentItemView {
   path: string;
@@ -61,6 +66,39 @@ export interface FolderDownloadResult {
   downloaded: string[];
   skipped: { path: string; reason: string }[];
   bytes: number;
+}
+
+const foldOf = (p: string) => normalizeSyncPath(p).foldPath;
+
+function localPullTrigger(engine: SyncEngine): Commit {
+  const { session } = engine;
+  return {
+    formatVersion: 1,
+    vaultId: session.vaultId,
+    ...(session.epochId ? { epochId: session.epochId } : {}),
+    deviceId: engine.deviceId,
+    seq: 1,
+    seen: {},
+    createdAtMs: Date.now(),
+    ops: [],
+  };
+}
+
+async function buildAttachmentOwnership(
+  engine: SyncEngine,
+  extraProtected: Iterable<string> = []
+) {
+  const caseAliases = await engine.state.getCaseAliases();
+  const heldPaths = new Set<string>(extraProtected);
+  for (const c of engine.state.conflicts.values())
+    if (c.mode === "local-held") heldPaths.add(c.path);
+  for (const p of await getRetainedUnrecoveredPaths(engine.state))
+    heldPaths.add(p);
+  const ownership = PhysicalOwnershipTable.build({
+    caseAliases,
+    protectedPaths: [...heldPaths],
+  });
+  return { caseAliases, heldPaths, ownership };
 }
 
 function assertNotIgnored(engine: SyncEngine, path: string) {
@@ -152,7 +190,14 @@ export async function downloadAttachment(
   const meter = ctx?.meter ?? new SpeedMeter();
   if (!ctx) meter.reset(0);
 
-  const local = await engine.disk.read?.(path);
+  const { caseAliases, heldPaths, ownership } =
+    await buildAttachmentOwnership(engine);
+  if (!caseAliases[path] && heldPaths.has(path))
+    throw new Error(
+      `「${path}」存在待裁决的本地保留修改，请先完成裁决后再下载`
+    );
+  const phys = ownership.resolvePhysicalForRead(path);
+  const local = phys !== null ? await engine.disk.read?.(phys) : null;
   const attState = cloneAttachmentState(
     await engine.state.getAttachmentState()
   );
@@ -221,7 +266,8 @@ export async function downloadAttachment(
   );
 
   checkAbort(signal);
-  const recheck = await engine.disk.read?.(path);
+  if (await engine.state.getMeta(PULL_PLAN)) await engine.pull(signal);
+  const recheck = phys !== null ? await engine.disk.read?.(phys) : null;
   if (recheck) {
     const digest = await sha256(recheck.data);
     if (digest !== row.blob.plainSha256)
@@ -230,12 +276,52 @@ export async function downloadAttachment(
     return { path, status: "already-local", size: recheck.data.length };
   }
 
-  await engine.disk.apply(
-    { kind: "put", path, blob: row.blob, mtimeMs: row.mtimeMs },
+  const nextAtt = cloneAttachmentState(attState);
+  delete nextAtt.entries[path];
+  const nextSkipped = { ...(await engine.state.getScopeSkipped()) };
+  delete nextSkipped[path];
+
+  const writes = new PullWrites(engine, {}, localPullTrigger(engine));
+  const wdisk = writes.disk;
+  let targetPhys: string | null = phys;
+  let nextCaseAliases: CaseAliases | undefined;
+  if (targetPhys === null) {
+    const preferred = shortConflictPath(path, Date.now());
+    targetPhys = await ownership.reserveFree(
+      path,
+      preferred,
+      (base, n) => (n === 0 ? base : `${base} (${n})`),
+      async (name) =>
+        !engine.state.files.has(name) &&
+        !engine.state.findByFoldPath(foldOf(name)) &&
+        !Object.values(caseAliases).some(
+          (entry) => foldOf(entry.localPath) === foldOf(name)
+        ) &&
+        !(await wdisk.read?.(name))
+    );
+    nextCaseAliases = {
+      ...caseAliases,
+      [path]: {
+        localPath: targetPhys,
+        materializedSha256: row.blob.plainSha256,
+      },
+    };
+  }
+  const finalPhys = targetPhys;
+  if (!finalPhys) throw new Error("无法分配独立物理路径");
+  await wdisk.apply(
+    { kind: "put", path: finalPhys, blob: row.blob, mtimeMs: row.mtimeMs },
     bytes,
     null
   );
-  await clearSkippedAndEntry(engine, path, attState);
+  await writes.commit(
+    {
+      attachmentState: nextAtt,
+      scopeSkipped: nextSkipped,
+      ...(nextCaseAliases ? { caseAliases: nextCaseAliases } : {}),
+    },
+    signal
+  );
   onProgress?.({
     phase: "pull",
     transferState: "transferring",
@@ -264,7 +350,13 @@ export async function evictAttachment(
   await assertNoPendingOps(engine, path);
   checkAbort(opts?.signal);
 
-  const local = await engine.disk.read?.(path);
+  const { ownership: evictOwnership } = await buildAttachmentOwnership(engine);
+  const phys = evictOwnership.resolvePhysicalForRead(path);
+  if (phys === null)
+    throw new Error(
+      `「${path}」本机没有独立的本地物理副本，为保护其他文件已取消释放`
+    );
+  const local = await engine.disk.read?.(phys);
   if (!local) {
     const attState = cloneAttachmentState(
       await engine.state.getAttachmentState()
@@ -303,7 +395,7 @@ export async function evictAttachment(
     throw new Error("云端附件无法完整恢复，已保留本地文件");
   const current = await checkedAttachment(engine, path, opts?.signal);
   await assertNoPendingOps(engine, path);
-  const latest = await engine.disk.read?.(path);
+  const latest = await engine.disk.read?.(phys);
   if (
     !current ||
     !sameLogicalRow(row, current) ||
@@ -338,15 +430,15 @@ export async function evictAttachment(
 
   checkAbort(opts?.signal);
   if (engine.disk.evictLocal) {
-    await engine.disk.evictLocal(path, row.blob.plainSha256);
+    await engine.disk.evictLocal(phys, row.blob.plainSha256);
   } else {
     await engine.disk.apply(
-      { kind: "delete", path, baseBlob: row.blob },
+      { kind: "delete", path: phys, baseBlob: row.blob },
       undefined,
       row.blob.plainSha256
     );
   }
-  if (await engine.disk.read?.(path))
+  if (await engine.disk.read?.(phys))
     throw new Error("释放时本地附件发生变化，等待重新对账");
   const finished = await engine.state.getAttachmentState();
   const entry = finished.entries[path];
@@ -458,6 +550,9 @@ export async function pinFolder(
   }
   await engine.state.setAttachmentState(attState);
 
+  const pfOwnership = PhysicalOwnershipTable.build({
+    caseAliases: await engine.state.getCaseAliases(),
+  });
   const missing: { path: string; size: number }[] = [];
   for (const [path, row] of engine.state.files) {
     try {
@@ -467,7 +562,12 @@ export async function pinFolder(
       continue;
     }
     if (engine.disk.ignored?.(path)) continue;
-    const local = await engine.disk.size?.(path);
+    const phys = pfOwnership.resolvePhysicalForRead(path);
+    if (phys === null) {
+      missing.push({ path, size: row.blob.plainSize });
+      continue;
+    }
+    const local = await engine.disk.size?.(phys);
     if (local === null || local === undefined)
       missing.push({ path, size: row.blob.plainSize });
   }
