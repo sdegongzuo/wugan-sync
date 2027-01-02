@@ -4,6 +4,7 @@ import {
   currentMonthKey,
   emptySyncCostStats,
   formatCostStatsSummary,
+  isDataSaverActive,
   normalizeSyncCostStats,
   presentIdleStatus,
 } from "../src/ui/sync-status-presenter";
@@ -114,5 +115,33 @@ describe("SyncStatusPresenter 诚实状态栏与成本预设", () => {
     );
     expect(formatCostStatsSummary(cur)).toContain("304 省流 8 次");
     expect(formatCostStatsSummary(cur)).toContain("1.00 MB");
+  });
+
+  test("移动端省流模式默认关闭，并安全兼容无 navigator.connection 的环境（iOS）", () => {
+    expect(isDataSaverActive({ connection: { type: "cellular" } })).toBe(false);
+    expect(isDataSaverActive({ manualEnabled: true, connection: null })).toBe(
+      true
+    );
+    expect(
+      isDataSaverActive({
+        autoOnCellular: true,
+        connection: { type: "cellular" },
+      })
+    ).toBe(true);
+    expect(
+      isDataSaverActive({
+        autoOnCellular: true,
+        connection: { saveData: true },
+      })
+    ).toBe(true);
+    expect(
+      isDataSaverActive({
+        autoOnCellular: true,
+        connection: { type: "wifi", saveData: false },
+      })
+    ).toBe(false);
+    expect(isDataSaverActive({ autoOnCellular: true, connection: null })).toBe(
+      false
+    );
   });
 });

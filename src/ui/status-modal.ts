@@ -84,7 +84,7 @@ export interface StatusActions {
   prioritize: (path: string) => void;
   overwriteFile: (path: string) => Promise<void>;
   sync: () => void;
-  pauseSync?: () => void;
+  pauseSync?: (durationMs?: number) => void;
   resumeSync?: () => void;
   attachments?: () => Promise<AttachmentOverview>;
   downloadAttachment?: (
@@ -643,6 +643,10 @@ export class StatusPanel {
           text: transferState === "retrying" ? "暂停自动重试" : "暂停",
         });
         btn.addEventListener("click", () => a.pauseSync?.());
+        const btn30m = actionsRow.createEl("button", { text: "暂停 30m" });
+        btn30m.addEventListener("click", () => a.pauseSync?.(30 * 60_000));
+        const btn2h = actionsRow.createEl("button", { text: "暂停 2h" });
+        btn2h.addEventListener("click", () => a.pauseSync?.(2 * 60 * 60_000));
       }
     }
   }

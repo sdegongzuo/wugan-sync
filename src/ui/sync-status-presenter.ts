@@ -189,3 +189,25 @@ export function formatCostStatsSummary(stats: SyncCostStats): string {
   const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${stats.month} · 读 ${stats.reads} / 写 ${stats.writes} / 304 省流 ${stats.notModified304} 次 · ↑ ${mb(stats.bytesUp)} / ↓ ${mb(stats.bytesDown)}`;
 }
+
+// 3. Safe network-awareness helper (defaults OFF; degrades gracefully on iOS without navigator.connection).
+export function isDataSaverActive(opts: {
+  manualEnabled?: boolean;
+  autoOnCellular?: boolean;
+  connection?: { saveData?: boolean; type?: string } | null;
+}): boolean {
+  if (opts.manualEnabled === true) return true;
+  if (!opts.autoOnCellular) return false;
+  const conn =
+    opts.connection !== undefined
+      ? opts.connection
+      : typeof navigator !== "undefined"
+        ? (
+            navigator as unknown as {
+              connection?: { saveData?: boolean; type?: string };
+            }
+          ).connection
+        : undefined;
+  if (!conn) return false;
+  return conn.saveData === true || conn.type === "cellular";
+}

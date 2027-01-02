@@ -710,13 +710,28 @@ export class Controller implements Actions {
       true
     );
     this.plugin.registerEvent(
-      this.plugin.app.workspace.on("file-open", () => {
+      this.plugin.app.workspace.on("file-open", (file) => {
+        if (file?.path) {
+          try {
+            this.cycle?.prioritize(normalizeSyncPath(file.path).path);
+          } catch {
+            // ignore non-syncable paths
+          }
+        }
         this.scheduler?.probe();
         void this.refreshActiveEditorBlame();
       })
     );
     this.plugin.registerEvent(
       this.plugin.app.workspace.on("active-leaf-change", () => {
+        const active = this.plugin.app.workspace.getActiveFile?.();
+        if (active?.path) {
+          try {
+            this.cycle?.prioritize(normalizeSyncPath(active.path).path);
+          } catch {
+            // ignore non-syncable paths
+          }
+        }
         void this.refreshActiveEditorBlame();
       })
     );
@@ -2119,9 +2134,24 @@ export class Controller implements Actions {
       folder
     );
   }
-  pauseSync() {
+  pauseSync(durationMs?: number) {
     if (!this.scheduler) return;
+    if (this.pauseResumeTimer !== undefined) {
+      clearTimeout(this.pauseResumeTimer);
+      this.pauseResumeTimer = undefined;
+    }
     this.pausedByUser = true;
+    this.pausedUntilMs =
+      durationMs && durationMs > 0 ? Date.now() + durationMs : undefined;
+    if (this.pausedUntilMs !== undefined && durationMs) {
+      this.pauseResumeTimer = setTimeout(() => {
+        this.pauseResumeTimer = undefined;
+        if (this.disposed || this.locked || !this.pausedByUser || this.manual) {
+          return;
+        }
+        this.resumeSync();
+      }, durationMs);
+    }
     this.syncingText = undefined;
     this.currentProgress = {
       ...(this.lastTransferProgress ?? { phase: "push" }),
@@ -2129,9 +2159,19 @@ export class Controller implements Actions {
     };
     this.scheduler.pauseByUser();
     this.renderStatus();
-    new Notice("已暂停同步，已完成的分片已保留，点击「继续」可断点续传");
+    if (this.pausedUntilMs !== undefined && durationMs) {
+      const mins = Math.round(durationMs / 60_000);
+      new Notice(`已暂停同步 ${mins} 分钟，到期自动恢复（可随时手动继续）`);
+    } else {
+      new Notice("已暂停同步，已完成的分片已保留，点击「继续」可断点续传");
+    }
   }
   resumeSync() {
+    if (this.pauseResumeTimer !== undefined) {
+      clearTimeout(this.pauseResumeTimer);
+      this.pauseResumeTimer = undefined;
+    }
+    this.pausedUntilMs = undefined;
     this.pausedByUser = false;
     this.currentProgress = undefined;
     this.sync();
@@ -2376,7 +2416,7 @@ export class Controller implements Actions {
       prioritize: (path) => this.prioritize(path),
       overwriteFile: (path) => this.overwriteFromRemote(path),
       sync: () => this.sync(),
-      pauseSync: () => this.pauseSync(),
+      pauseSync: (durationMs?: number) => this.pauseSync(durationMs),
       resumeSync: () => this.resumeSync(),
       attachments: () => this.attachmentOverview(),
       downloadAttachment: (path, opts) => this.downloadAttachment(path, opts),
@@ -3306,6 +3346,11 @@ export class Controller implements Actions {
     this.currentProgress = undefined;
     this.notifyEpochSweepStatus();
     this.lastTransferProgress = undefined;
+    if (this.pauseResumeTimer !== undefined) {
+      clearTimeout(this.pauseResumeTimer);
+      this.pauseResumeTimer = undefined;
+    }
+    this.pausedUntilMs = undefined;
     this.pausedByUser = false;
     this.waiting = false;
     this.issue = undefined;
@@ -3488,6 +3533,11 @@ export class Controller implements Actions {
     }
   };
   async dispose() {
+    if (this.pauseResumeTimer !== undefined) {
+      clearTimeout(this.pauseResumeTimer);
+      this.pauseResumeTimer = undefined;
+    }
+    this.pausedUntilMs = undefined;
     closeBlamePopover();
     this.blameRefreshToken++;
     const cm = this.activeEditorCm();
