@@ -149,6 +149,33 @@ describe("Batch 1B 降本引擎与韧性守卫", () => {
     const stagedCount = (st as unknown as { blameStagedCount?: number })
       .blameStagedCount;
     expect(stagedCount).toBe(10);
+
+    // P2-1: commit(clearBlame) and resetSyncIndex must invalidate blameStagedCount & pendingTextTouches
+    await st.commit({ clearBlame: true });
+    expect(
+      (st as unknown as { blameStagedCount?: number }).blameStagedCount
+    ).toBeUndefined();
+    await st.putBlameStaged("notes/s-after.md", {
+      plainSha256: "sha-after",
+      blame: sampleBlame,
+      updatedAtMs: Date.now(),
+    });
+    expect(
+      (st as unknown as { blameStagedCount?: number }).blameStagedCount
+    ).toBe(1);
+    await st.readText("blob-1");
+    expect(
+      (st as unknown as { pendingTextTouches: Set<string> }).pendingTextTouches
+        .size
+    ).toBeGreaterThan(0);
+    await st.resetSyncIndex();
+    expect(
+      (st as unknown as { blameStagedCount?: number }).blameStagedCount
+    ).toBeUndefined();
+    expect(
+      (st as unknown as { pendingTextTouches: Set<string> }).pendingTextTouches
+        .size
+    ).toBe(0);
     st.close();
   });
 
@@ -159,11 +186,30 @@ describe("Batch 1B 降本引擎与韧性守卫", () => {
       getRange?: (...args: never[]) => Promise<unknown>;
     };
     const origGet = remote.get.bind(remote);
+    const origHead = remote.head.bind(remote);
     let genesisGets = 0;
+    let genesisHeads = 0;
+    let genesisEtag = '"strong-genesis-etag-1"';
+    let genesisDeleted = false;
     let wrapFullGets = 0;
     let wrapRange304 = 0;
+    let returnPartial206 = false;
+    remote.head = async (key, signal) => {
+      if (key === vaultV2GenesisPath) {
+        genesisHeads++;
+        if (genesisDeleted) return null;
+        const h = await origHead(key, signal);
+        return h ? { ...h, etag: genesisEtag } : null;
+      }
+      return origHead(key, signal);
+    };
     remote.get = async (key, opts) => {
-      if (key === vaultV2GenesisPath) genesisGets++;
+      if (key === vaultV2GenesisPath) {
+        genesisGets++;
+        if (genesisDeleted) return null;
+        const res = await origGet(key, opts);
+        return res ? { ...res, etag: genesisEtag } : null;
+      }
       if (key === keyWrapV2LogPath) wrapFullGets++;
       const res = await origGet(key, opts);
       if (res && key === keyWrapV2LogPath) {
@@ -176,8 +222,19 @@ describe("Batch 1B 降本引擎与韧性守卫", () => {
       startByte: number,
       opts?: { ifNoneMatch?: string }
     ) => {
+      if (key === keyWrapV2LogPath && returnPartial206) {
+        return {
+          status: 206,
+          bytes: new Uint8Array([0x0a]),
+          etag: '"strong-wrap-etag-2"',
+          rangeStart: 5,
+          rangeEnd: 5,
+          totalSize: 6,
+        };
+      }
       if (
         key === keyWrapV2LogPath &&
+        startByte === 0 &&
         opts?.ifNoneMatch === '"strong-wrap-etag-1"'
       ) {
         wrapRange304++;
@@ -185,8 +242,8 @@ describe("Batch 1B 降本引擎与韧性守卫", () => {
           status: 304,
           bytes: new Uint8Array(0),
           etag: '"strong-wrap-etag-1"',
-          rangeStart: startByte,
-          rangeEnd: startByte - 1,
+          rangeStart: 0,
+          rangeEnd: -1,
         };
       }
       return null;
@@ -201,15 +258,37 @@ describe("Batch 1B 降本引擎与韧性守卫", () => {
     const second = await readEffectiveV2(remote, undefined, { useCache: true });
     expect(second?.effectiveWrapSha256).toBe(first?.effectiveWrapSha256);
     expect(genesisGets).toBe(1);
+    expect(genesisHeads).toBe(1);
     expect(wrapFullGets).toBe(1);
     expect(wrapRange304).toBe(1);
+
+    // Partial 206 cannot prove old prefix continuity and must fail closed to full GET
+    returnPartial206 = true;
+    const afterPartial = await readEffectiveV2(remote, undefined, {
+      useCache: true,
+    });
+    expect(afterPartial?.effectiveWrapSha256).toBe(first?.effectiveWrapSha256);
+    expect(wrapFullGets).toBe(2);
+    returnPartial206 = false;
+
+    // Genesis ETag change must invalidate genesis cache and re-GET
+    genesisEtag = '"strong-genesis-etag-2"';
+    await readEffectiveV2(remote, undefined, { useCache: true });
+    expect(genesisGets).toBe(2);
+
+    // Genesis deletion must be detected immediately even with useCache: true
+    genesisDeleted = true;
+    expect(
+      await readEffectiveV2(remote, undefined, { useCache: true })
+    ).toBeNull();
+    genesisDeleted = false;
 
     // Clear cache -> next read must re-fetch full objects
     clearV2ReadCache(remote);
     const third = await readEffectiveV2(remote, undefined, { useCache: true });
     expect(third?.effectiveWrapSha256).toBe(first?.effectiveWrapSha256);
-    expect(genesisGets).toBe(2);
-    expect(wrapFullGets).toBe(2);
+    expect(genesisGets).toBe(3);
+    expect(wrapFullGets).toBe(3);
 
     // Weak ETag must fail closed and never populate wrap cache
     const weakRemote = pair.v.remote;

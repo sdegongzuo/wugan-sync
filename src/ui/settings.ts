@@ -196,6 +196,18 @@ export interface Actions {
   importEpochCard?: () => void;
   showEpochCard?: () => void;
   showLocalSecretKey?: () => Promise<void>;
+  importEncryptedSecretKey?: (
+    settings: Settings,
+    credentials: Credentials,
+    rawText: string,
+    password: string
+  ) => Promise<{
+    vaultId: string;
+    genesisSha256: string;
+    secretKey: string;
+    epoch?: number;
+    epochId?: string;
+  }>;
   openEpochJoin?: () => void;
   openEpochArchive?: () => void;
   openEpochSweep?: (onClose?: () => void) => void;
@@ -891,6 +903,55 @@ export class SettingsTab extends PluginSettingTab {
             picker.click();
           },
         },
+        ...(a.importEncryptedSecretKey
+          ? [
+              {
+                label: "从加密传输文本导入 Secret Key",
+                onClick: (setValue: (index: number, value: string) => void) => {
+                  const importFn = a.importEncryptedSecretKey;
+                  if (!importFn) return;
+                  const payload: Settings = {
+                    ...a.settings,
+                    ...cloneSettingsPatch(
+                      Object.fromEntries(
+                        connectionPatchKeys.map((k) => [k, this.draft[k]])
+                      ) as Partial<Settings>
+                    ),
+                  };
+                  const creds = this.resolvedCredentials();
+                  new Prompt(
+                    this.app,
+                    "导入加密传输的 Secret Key",
+                    [
+                      {
+                        label: "加密传输文本（wugan-sk:v1:…）",
+                        secret: false,
+                        placeholder: "粘贴扫码或复制得到的 wugan-sk:v1:…",
+                      },
+                      {
+                        label: "传输解密口令",
+                        secret: true,
+                        placeholder: "生成二维码时设置的口令",
+                      },
+                    ],
+                    async ([rawText, transferPassword]) => {
+                      const imported = await importFn(
+                        payload,
+                        creds,
+                        rawText,
+                        transferPassword
+                      );
+                      setValue(1, imported.secretKey);
+                      new Notice(
+                        `已校验仓库与纪元（E${imported.epoch ?? 1}）并回填 Secret Key；请继续输入同步口令解锁`
+                      );
+                    },
+                    "导入后将实时核验目标仓库的 vaultId、genesisSha256 与当前纪元一致性；E2+ 纪元仍需遵守恢复卡要求。"
+                  ).open();
+                },
+              },
+            ]
+          : []),
       ]
     ).open();
   }

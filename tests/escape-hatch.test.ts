@@ -58,7 +58,9 @@ test("reset sync index keeps keys, credentials, vault identity, isolation and de
   expect(await store.getSeen()).toBeUndefined();
   expect(await store.lastSnapshot()).toBeUndefined();
   expect(await store.getHeadEtags()).toBeUndefined();
-  expect(await store.getScopeSkipped()).toEqual({});
+  expect(await store.getScopeSkipped()).toEqual({
+    x: { materializedSha256: null },
+  });
   expect(await store.readText(hash)).toBeUndefined();
   expect(await store.getVaultId()).toBe("vault");
   expect(await store.getKeys()).toEqual(keys);

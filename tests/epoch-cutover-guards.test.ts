@@ -849,6 +849,36 @@ describe("切钥门禁与中止恢复（原 round2-cutover）", () => {
       expect(underlyingDelete).toBe(0);
       setVersioning(v.remote, "disabled");
 
+      // P2-3: deleteMany fallback checks versioning before each individual delete and forwards signal
+      const ac = new AbortController();
+      let probeCount = 0;
+      const seenSignals: Array<AbortSignal | undefined> = [];
+      const fallbackInner = {
+        list: v.remote.list.bind(v.remote),
+        head: v.remote.head.bind(v.remote),
+        get: v.remote.get.bind(v.remote),
+        put: v.remote.put.bind(v.remote),
+        supportsAppendObject: true as const,
+        appendObject: v.remote.appendObject,
+        bucketVersioning: async (sig?: AbortSignal) => {
+          probeCount++;
+          seenSignals.push(sig);
+          return "disabled" as const;
+        },
+        probeBucketVersioning: async (sig?: AbortSignal) => {
+          probeCount++;
+          seenSignals.push(sig);
+          return { state: "disabled" as const };
+        },
+        delete: async () => undefined,
+      };
+      await strictWriteRemote(fallbackInner).deleteMany!(
+        ["wugan/k1", "wugan/k2"],
+        ac.signal
+      );
+      expect(probeCount).toBe(2);
+      expect(seenSignals.every((s) => s === ac.signal)).toBe(true);
+
       let prepareProbeCalled = false;
       await expect(
         prepareEpochCutover({

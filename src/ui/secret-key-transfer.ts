@@ -8,6 +8,8 @@ import {
 import { random, utf8 } from "../crypto/bytes";
 import { pbkdf2Sha256AesKey } from "../crypto/pbkdf2";
 import { parseSecretKey } from "../crypto/secret-key";
+import type { RemoteStore } from "../remote/store";
+import { readEffectiveV2 } from "../sync/vault-v2";
 import { copyToClipboard } from "./export-actions";
 import { message } from "./messages";
 import { encodeQrMatrix, renderQrSvg } from "./qr-pairing";
@@ -152,16 +154,56 @@ export async function decodeSecretKeyQrPayload(
   };
 }
 
+export async function importSecretKeyFromEncryptedPayload(args: {
+  remote: RemoteStore;
+  rawText: string;
+  password: string;
+  signal?: AbortSignal;
+}): Promise<SecretKeyTransferPayload> {
+  const decoded = await decodeSecretKeyQrPayload(args.rawText, args.password);
+  const st = await readEffectiveV2(args.remote, args.signal);
+  if (!st) {
+    throw new Error("未在目标远端检测到 2SKD（v2）仓库，已拒绝导入 Secret Key");
+  }
+  if (st.vaultId !== decoded.vaultId) {
+    throw new Error(
+      "传输载荷的仓库标识（vaultId）与当前目标仓库不一致，已拒绝导入"
+    );
+  }
+  if (st.genesisSha256 !== decoded.genesisSha256) {
+    throw new Error(
+      "传输载荷的创世指纹（genesisSha256）与当前目标仓库不一致，已拒绝导入"
+    );
+  }
+  const remoteEpoch = st.epoch ?? 1;
+  const payloadEpoch = decoded.epoch ?? 1;
+  if (
+    payloadEpoch !== remoteEpoch ||
+    (decoded.epochId ?? undefined) !== (st.epochId ?? undefined)
+  ) {
+    throw new Error(
+      `传输载荷纪元（E${payloadEpoch}）与目标远端当前纪元（E${remoteEpoch}）不一致，已拒绝导入`
+    );
+  }
+  return decoded;
+}
+
 export class SecretKeyExportModal extends Modal {
   private payload: SecretKeyTransferPayload | null;
   private qrPassword = "";
   private currentQrPayload = "";
   private busy = false;
   private generation = 0;
+  private onCloseCleanup?: () => void;
 
-  constructor(app: App, payload: SecretKeyTransferPayload) {
+  constructor(
+    app: App,
+    payload: SecretKeyTransferPayload,
+    onCloseCleanup?: () => void
+  ) {
     super(app);
     this.payload = payload;
+    this.onCloseCleanup = onCloseCleanup;
   }
 
   onOpen() {
@@ -181,7 +223,12 @@ export class SecretKeyExportModal extends Modal {
     new Setting(this.contentEl).addButton((b) =>
       b.setButtonText("复制 Secret Key").onClick(() => {
         void copyToClipboard(info.secretKey).then(
-          (ok) => new Notice(ok ? "已复制 Secret Key" : "复制失败，请手动抄写")
+          (ok) =>
+            new Notice(
+              ok
+                ? "已复制 Secret Key（注意：锁定同步无法自动清空系统剪贴板）"
+                : "复制失败，请手动抄写"
+            )
         );
       })
     );
@@ -275,5 +322,8 @@ export class SecretKeyExportModal extends Modal {
     this.qrPassword = "";
     this.currentQrPayload = "";
     this.contentEl.empty();
+    const cleanup = this.onCloseCleanup;
+    this.onCloseCleanup = undefined;
+    cleanup?.();
   }
 }

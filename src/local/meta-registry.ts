@@ -58,6 +58,8 @@ export const META_REGISTRY: Readonly<Record<string, MetaRegistryEntry>> = {
   epochReadyForSync: { reset: "preserve", unbind: "clear" },
   verifiedEpochBindings: { reset: "preserve", unbind: "clear" },
   syncCostStats: { reset: "preserve", unbind: "clear" },
+  scopeSkipped: { reset: "preserve", unbind: "clear" },
+  caseAliases: { reset: "preserve", unbind: "clear" },
 
   // Preserved across resetSyncIndex, blocked on unbindRemote if present
   [RETAINED_META_KEY]: {
@@ -70,8 +72,6 @@ export const META_REGISTRY: Readonly<Record<string, MetaRegistryEntry>> = {
   // Cleared on both resetSyncIndex and unbindRemote
   seen: { reset: "clear", unbind: "clear" },
   appliedRootSha256: { reset: "clear", unbind: "clear" },
-  scopeSkipped: { reset: "clear", unbind: "clear" },
-  caseAliases: { reset: "clear", unbind: "clear" },
   dirtyPaths: { reset: "clear", unbind: "clear" },
   sweepCursor: { reset: "clear", unbind: "clear" },
   admissionEnabled: { reset: "clear", unbind: "clear" },

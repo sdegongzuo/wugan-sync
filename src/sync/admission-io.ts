@@ -1242,10 +1242,11 @@ async function computeEpochRotateProofKey(args: {
   positionInWrap: number;
   sourcePrefixSha256: string;
   candidateLineSha256: string;
+  cursorAnchor: string;
 }): Promise<string> {
   return sha256(
     utf8(
-      `${args.vaultId}|${args.genesisSha256}|${args.sourceEpoch}|${args.sourceEpochId ?? "root"}|${args.row.epoch}|${args.row.epochId}|${args.positionInWrap}|${args.sourcePrefixSha256}|${args.candidateLineSha256}|${args.row.rootRecordSha256}`
+      `${args.vaultId}|${args.genesisSha256}|${args.sourceEpoch}|${args.sourceEpochId ?? "root"}|${args.row.epoch}|${args.row.epochId}|${args.positionInWrap}|${args.sourcePrefixSha256}|${args.candidateLineSha256}|${args.row.rootRecordSha256}|${args.cursorAnchor}`
     )
   );
 }
@@ -1264,13 +1265,19 @@ export async function verifyEpochRotateAdmissionBinding(args: {
   bypassProofCache?: boolean;
 }): Promise<EffectiveIntent> {
   // 12. Cryptographically pinned proof cache for immutable historical epoch-rotate bindings.
-  // Strong verification callers (join/cutover) pass bypassProofCache: true.
+  // Defaults to fail-closed (bypassProofCache = true); only explicit cached-restore callers opt in.
+  const bypass = args.bypassProofCache !== false;
   let proofKey: string | undefined;
   let genesisForCache: string | undefined;
   if (args.state && args.row.rootRecordSha256 && args.row.epochId) {
     const pin = await args.state.getV2VaultPin();
     if (pin?.genesisSha256) {
       genesisForCache = pin.genesisSha256;
+      const mapKey = `${args.row.vaultId}:${pin.genesisSha256}:${args.sourceEpoch}:${args.sourceEpochId ?? "root"}`;
+      const savedCursor = (await args.state.getAdmissionCursors())[mapKey];
+      const cursorAnchor = savedCursor
+        ? await sha256(utf8(JSON.stringify(savedCursor)))
+        : "no-cursor";
       const sourcePrefixSha256 = await sha256(args.sourceWrapPrefixBytes);
       const candidateLineSha256 = await sha256(args.rawCandidateLineWithNl);
       proofKey = await computeEpochRotateProofKey({
@@ -1284,8 +1291,9 @@ export async function verifyEpochRotateAdmissionBinding(args: {
         positionInWrap: args.positionInWrap,
         sourcePrefixSha256,
         candidateLineSha256,
+        cursorAnchor,
       });
-      if (!args.bypassProofCache) {
+      if (!bypass) {
         const memHit = verifiedEpochBindingMemCache.get(proofKey);
         if (memHit) return memHit;
         const stored = await args.state.getMeta<

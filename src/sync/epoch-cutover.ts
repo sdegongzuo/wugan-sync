@@ -320,7 +320,7 @@ export class StrictWriteRemote implements RemoteStore {
     if (typeof inner.appendObject === "function") {
       const fn = inner.appendObject.bind(inner);
       this.appendObject = async (key, position, body, contentType, options) => {
-        await assertStrictVersioningDisabled(this.inner);
+        await assertStrictVersioningDisabled(this.inner, options?.signal);
         return fn(key, position, body, contentType, options);
       };
     }
@@ -355,19 +355,20 @@ export class StrictWriteRemote implements RemoteStore {
     contentType: string,
     options?: Parameters<RemoteStore["put"]>[3]
   ) {
-    await assertStrictVersioningDisabled(this.inner);
+    await assertStrictVersioningDisabled(this.inner, options?.signal);
     return this.inner.put(key, body, contentType, options);
   }
   async delete(key: string, signal?: AbortSignal, etag?: string) {
-    await assertStrictVersioningDisabled(this.inner);
+    await assertStrictVersioningDisabled(this.inner, signal);
     return this.inner.delete(key, signal, etag);
   }
   async deleteMany(keys: string[], signal?: AbortSignal) {
-    await assertStrictVersioningDisabled(this.inner);
     if (this.inner.deleteMany) {
+      await assertStrictVersioningDisabled(this.inner, signal);
       return this.inner.deleteMany(keys, signal);
     }
     for (const key of keys) {
+      await assertStrictVersioningDisabled(this.inner, signal);
       await this.inner.delete(key, signal);
     }
   }

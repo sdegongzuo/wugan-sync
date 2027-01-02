@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { describe, expect, test, vi } from "vitest";
 
 vi.mock("obsidian", async () => {
@@ -6,9 +7,17 @@ vi.mock("obsidian", async () => {
 });
 
 import { generateSecretKey } from "../src/crypto/secret-key";
+import { StateStore } from "../src/local/state-store";
+import { FakeRemoteStore } from "../src/remote/fake-store";
+import {
+  commitPreparedVaultV2,
+  prepareVaultV2Draft,
+  readEffectiveV2,
+} from "../src/sync/vault-v2";
 import {
   decodeSecretKeyQrPayload,
   encodeSecretKeyQrPayload,
+  importSecretKeyFromEncryptedPayload,
   parseSecretKeyFromRecoveryInput,
   SK_QR_PREFIX,
 } from "../src/ui/secret-key-transfer";
@@ -61,9 +70,87 @@ describe("E1/E2+ Secret Key 恢复卡回填与加密二维码载荷", () => {
       "解密失败"
     );
 
-    const flipped = qr.slice(0, -1) + (qr.endsWith("A") ? "B" : "A");
+    const idx = qr.length - 10;
+    const flipped =
+      qr.slice(0, idx) + (qr[idx] === "A" ? "B" : "A") + qr.slice(idx + 1);
     await expect(
       decodeSecretKeyQrPayload(flipped, "temp-pass-123")
     ).rejects.toThrow();
+  });
+
+  test("importSecretKeyFromEncryptedPayload 端到端校验目标仓库 vaultId / genesisSha256 / epoch", async () => {
+    const remote = new FakeRemoteStore();
+    remote.supportsPutIfMatch = true;
+    const st = await StateStore.open(`sk-import-${crypto.randomUUID()}`);
+    await prepareVaultV2Draft({
+      state: st,
+      password: "sync-password-1",
+      updateMode: "if-match-object",
+    });
+    const out = await commitPreparedVaultV2({
+      remote,
+      state: st,
+      password: "sync-password-1",
+    });
+    const skEncoded = await st.getV2SecretKey({
+      vaultId: out.session.vaultId,
+      genesisSha256: (await readEffectiveV2(remote))!.genesisSha256,
+    });
+    const eff = (await readEffectiveV2(remote))!;
+    const qr = await encodeSecretKeyQrPayload(
+      {
+        v: 1,
+        vaultId: eff.vaultId,
+        genesisSha256: eff.genesisSha256,
+        secretKey: skEncoded!,
+        epoch: eff.epoch ?? 1,
+      },
+      "xfer-pw-9"
+    );
+
+    const imported = await importSecretKeyFromEncryptedPayload({
+      remote,
+      rawText: qr,
+      password: "xfer-pw-9",
+    });
+    expect(imported.secretKey).toBe(skEncoded);
+
+    const badVaultQr = await encodeSecretKeyQrPayload(
+      {
+        v: 1,
+        vaultId: "other-vault",
+        genesisSha256: eff.genesisSha256,
+        secretKey: skEncoded!,
+        epoch: 1,
+      },
+      "xfer-pw-9"
+    );
+    await expect(
+      importSecretKeyFromEncryptedPayload({
+        remote,
+        rawText: badVaultQr,
+        password: "xfer-pw-9",
+      })
+    ).rejects.toThrow("vaultId");
+
+    const badEpochQr = await encodeSecretKeyQrPayload(
+      {
+        v: 1,
+        vaultId: eff.vaultId,
+        genesisSha256: eff.genesisSha256,
+        secretKey: skEncoded!,
+        epoch: 2,
+        epochId: "e2-fake",
+      },
+      "xfer-pw-9"
+    );
+    await expect(
+      importSecretKeyFromEncryptedPayload({
+        remote,
+        rawText: badEpochQr,
+        password: "xfer-pw-9",
+      })
+    ).rejects.toThrow("纪元");
+    st.close();
   });
 });

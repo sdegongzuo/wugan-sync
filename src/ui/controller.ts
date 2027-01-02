@@ -57,7 +57,10 @@ import {
   type RemoteStore,
 } from "../remote/store";
 import { WebDavStore } from "../remote/webdav-store";
-import { readAdmission } from "../sync/admission-io";
+import {
+  clearVerifiedEpochBindingCache,
+  readAdmission,
+} from "../sync/admission-io";
 import {
   buildAttachmentOverview,
   downloadAttachment as downloadCloudAttachment,
@@ -223,7 +226,10 @@ import {
 } from "./recovery-card-modal";
 import { RecycleModal } from "./recycle-modal";
 import { sameTarget } from "./same-target";
-import { SecretKeyExportModal } from "./secret-key-transfer";
+import {
+  importSecretKeyFromEncryptedPayload,
+  SecretKeyExportModal,
+} from "./secret-key-transfer";
 import {
   deriveWriteBlockReason,
   v2IfMatchReadOnlyReasonForRemote,
@@ -426,6 +432,8 @@ export class Controller implements Actions {
   private cachedSkippedCount = 0;
   private pausedUntilMs?: number;
   private pauseResumeTimer?: ReturnType<typeof setTimeout>;
+  private pendingTimedResume = false;
+  private activeSecretModals = new Set<SecretKeyExportModal>();
   private log = new ActivityLog();
   private diagLog = new DiagnosticLog();
   private diagCleared = false;
@@ -1454,6 +1462,41 @@ export class Controller implements Actions {
       this.markSessionIntegrityFailure(err, writeTarget);
     }
   }
+  private closeActiveSecretModals() {
+    if (!this.activeSecretModals) return;
+    for (const modal of [...this.activeSecretModals]) {
+      this.activeSecretModals.delete(modal);
+      try {
+        modal.close();
+      } catch {}
+    }
+  }
+  private isCurrentOwner(owner: AbortController, gen: number): boolean {
+    return (
+      !this.disposed &&
+      this.lockGeneration === gen &&
+      this.manual === owner &&
+      !owner.signal.aborted
+    );
+  }
+  private flushPendingTimedResume() {
+    if (
+      this.pendingTimedResume &&
+      this.pausedByUser &&
+      !this.manual &&
+      !this.locked &&
+      !this.disposed
+    ) {
+      this.pendingTimedResume = false;
+      this.resumeSync();
+    }
+  }
+  private releaseManual(owner: AbortController) {
+    if (this.manual === owner) {
+      this.manual = undefined;
+      this.flushPendingTimedResume();
+    }
+  }
   private markSessionIntegrityFailure(
     err: unknown,
     writeTarget?: SyncEngine
@@ -1461,6 +1504,7 @@ export class Controller implements Actions {
     const msg = `会话完整性/钉扎校验未通过，已阻断本机远端写入：${message(err)}`;
     this.sessionIntegrityError = msg;
     clearV2ReadCache(writeTarget?.remote ?? this.engine?.remote);
+    clearVerifiedEpochBindingCache();
     const eng = writeTarget ?? this.engine;
     if (eng) eng.writeBlockedReason = msg;
     this.recordLog({ level: "error", summary: msg, detail: message(err) });
@@ -2140,13 +2184,18 @@ export class Controller implements Actions {
       clearTimeout(this.pauseResumeTimer);
       this.pauseResumeTimer = undefined;
     }
+    this.pendingTimedResume = false;
     this.pausedByUser = true;
     this.pausedUntilMs =
       durationMs && durationMs > 0 ? Date.now() + durationMs : undefined;
     if (this.pausedUntilMs !== undefined && durationMs) {
       this.pauseResumeTimer = setTimeout(() => {
         this.pauseResumeTimer = undefined;
-        if (this.disposed || this.locked || !this.pausedByUser || this.manual) {
+        if (this.disposed || this.locked || !this.pausedByUser) {
+          return;
+        }
+        if (this.manual) {
+          this.pendingTimedResume = true;
           return;
         }
         this.resumeSync();
@@ -2171,6 +2220,7 @@ export class Controller implements Actions {
       clearTimeout(this.pauseResumeTimer);
       this.pauseResumeTimer = undefined;
     }
+    this.pendingTimedResume = false;
     this.pausedUntilMs = undefined;
     this.pausedByUser = false;
     this.currentProgress = undefined;
@@ -2748,7 +2798,7 @@ export class Controller implements Actions {
     try {
       await withLock(this.appId, this.state, controller, fn);
     } finally {
-      if (!owner && this.manual === controller) this.manual = undefined;
+      if (!owner) this.releaseManual(controller);
     }
   }
   async testConnection(settings: Settings, credentials: Credentials) {
@@ -3319,7 +3369,7 @@ export class Controller implements Actions {
       throw err;
     } finally {
       this.enabling = false;
-      if (this.manual === owner) this.manual = undefined;
+      this.releaseManual(owner);
       this.notifyEpochSweepStatus();
     }
   }
@@ -3331,7 +3381,9 @@ export class Controller implements Actions {
     this.settingsGeneration = (this.settingsGeneration ?? 0) + 1;
     this.locked = true;
     this.explicitUserLock = true;
+    this.closeActiveSecretModals();
     clearV2ReadCache(this.engine?.remote);
+    clearVerifiedEpochBindingCache();
     this.manual?.abort();
     const clearingSecrets = this.state.lock();
     await this.pause();
@@ -3350,6 +3402,7 @@ export class Controller implements Actions {
       clearTimeout(this.pauseResumeTimer);
       this.pauseResumeTimer = undefined;
     }
+    this.pendingTimedResume = false;
     this.pausedUntilMs = undefined;
     this.pausedByUser = false;
     this.waiting = false;
@@ -3368,6 +3421,7 @@ export class Controller implements Actions {
     }
   };
   resetLocalIndex = async () => {
+    let owner: AbortController | undefined;
     try {
       if (this.manual) throw new Error("操作进行中，请稍后再试");
       await this.state.assertResettable({ allowRetained: true });
@@ -3380,9 +3434,20 @@ export class Controller implements Actions {
         prevSession?.protocolVersion ??
         ((await this.state.getProtocolVersion()) === 2 ? 2 : 1);
       await this.pause();
+      if (this.disposed) return;
+      if (this.manual) throw new Error("操作进行中，请稍后再试");
+      const resetGen = this.lockGeneration;
+      owner = new AbortController();
+      this.manual = owner;
       this.locked = true;
       this.renderStatus();
+      const assertOwner = () => {
+        if (!owner || !this.isCurrentOwner(owner, resetGen)) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+      };
       await this.exclusive(async (signal) => {
+        assertOwner();
         // 2. Verify using the real full VaultSession (including E2+ epoch fields), never a stripped stub.
         let verifySession: VaultSession = prevSession ?? {
           vaultId,
@@ -3396,8 +3461,10 @@ export class Controller implements Actions {
             keys,
             signal,
           });
+          assertOwner();
           if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
           const authKey = await this.state.getV2AuthKey();
+          assertOwner();
           this.v2UpdateMode = st.updateMode;
           verifySession = {
             vaultId,
@@ -3423,9 +3490,12 @@ export class Controller implements Actions {
           remote,
           session: verifySession,
         });
+        assertOwner();
         await this.state.resetSyncIndex();
-      });
+      }, owner);
+      assertOwner();
       await this.disk.load();
+      assertOwner();
       this.devices.clear();
       this.lastSync = undefined;
       this.lastProfileAt = 0;
@@ -3436,9 +3506,12 @@ export class Controller implements Actions {
           remote,
           state: this.state,
           keys,
+          signal: owner.signal,
         });
+        assertOwner();
         if (st.vaultId !== vaultId) throw new Error("仓库标识不一致");
         const authKey = await this.state.getV2AuthKey();
+        assertOwner();
         this.v2UpdateMode = st.updateMode;
         restartSession = {
           keys,
@@ -3463,6 +3536,7 @@ export class Controller implements Actions {
           const ready = await getEpochReadyForSync(this.state);
           const joinM = await getEpochJoinMarker(this.state);
           const freshM = await getEpochFreshInitMarker(this.state);
+          assertOwner();
           if (!isReadyForSession(ready, restartSession) || joinM || freshM) {
             this.locked = true;
             this.explicitUserLock = false;
@@ -3477,16 +3551,25 @@ export class Controller implements Actions {
           }
         }
       }
-      await this.start(remote, restartSession);
+      await this.start(remote, restartSession, owner.signal, assertOwner);
+      if (!this.isCurrentOwner(owner, resetGen)) return;
       this.recordLog({
         level: "warn",
         summary: "已重置本机同步索引并重新对齐远端",
       });
       new Notice("本机同步索引已重置，本地笔记未改动；正在重新对齐远端");
     } catch (err) {
-      this.locked = !this.engine;
+      if (owner && err instanceof DOMException && err.name === "AbortError") {
+        this.renderStatus();
+        return;
+      }
+      if (!owner || this.manual === owner) {
+        this.locked = !this.engine;
+      }
       this.renderStatus();
       new Notice(`重置本机同步索引失败：${actionError(err)}`);
+    } finally {
+      if (owner) this.releaseManual(owner);
     }
   };
   unbindRemote = async () => {
@@ -3501,7 +3584,9 @@ export class Controller implements Actions {
       this.locked = true;
       this.settingsGeneration++;
       this.explicitUserLock = true;
+      this.closeActiveSecretModals();
       clearV2ReadCache(this.engine?.remote);
+      clearVerifiedEpochBindingCache();
       this.renderStatus();
       await this.exclusive(async () => {
         await this.state.unbindRemote();
@@ -3537,7 +3622,11 @@ export class Controller implements Actions {
       clearTimeout(this.pauseResumeTimer);
       this.pauseResumeTimer = undefined;
     }
+    this.pendingTimedResume = false;
     this.pausedUntilMs = undefined;
+    this.closeActiveSecretModals();
+    clearV2ReadCache(this.engine?.remote);
+    clearVerifiedEpochBindingCache();
     closeBlamePopover();
     this.blameRefreshToken++;
     const cm = this.activeEditorCm();
@@ -4694,26 +4783,67 @@ export class Controller implements Actions {
     }).open();
   };
 
+  importEncryptedSecretKey = async (
+    settings: Settings,
+    credentials: Credentials,
+    rawText: string,
+    password: string
+  ) => {
+    const remote = this.store(settings, credentials);
+    return importSecretKeyFromEncryptedPayload({
+      remote,
+      rawText,
+      password,
+    });
+  };
+
   showLocalSecretKey = async () => {
-    const engine = this.engine;
-    if (!engine || engine.session.protocolVersion !== 2) {
+    const startEngine = this.engine;
+    if (!startEngine || startEngine.session.protocolVersion !== 2) {
       new Notice("请先解锁 2SKD（v2）仓库后再查看或传输本机 Secret Key");
       return;
     }
+    const gen = this.lockGeneration;
+    const assertActive = () => {
+      if (
+        this.disposed ||
+        this.locked ||
+        this.lockGeneration !== gen ||
+        this.engine !== startEngine
+      ) {
+        throw new Error("同步会话已锁定或变更，已中止查看 Secret Key");
+      }
+    };
     const prompt = new Prompt(
       this.plugin.app,
       "验证当前同步口令",
       ["当前同步口令"],
       async ([password]) => {
         if (!password) throw new Error("请输入当前同步口令");
-        const st = await readEffectiveV2(engine.remote);
-        if (!st || st.vaultId !== engine.session.vaultId) {
-          throw new Error("无法读取远端仓库元数据或仓库标识不一致");
+        assertActive();
+        const st = await verifyV2WithCachedKeys({
+          remote: startEngine.remote,
+          state: this.state,
+          keys: startEngine.session.keys,
+        });
+        assertActive();
+        if (
+          st.vaultId !== startEngine.session.vaultId ||
+          (st.epoch ?? 1) !== (startEngine.session.epoch ?? 1) ||
+          (st.epochId ?? undefined) !==
+            (startEngine.session.epochId ?? undefined) ||
+          (st.rootRecordSha256 ?? undefined) !==
+            (startEngine.session.rootRecordSha256 ?? undefined)
+        ) {
+          throw new Error(
+            "远端仓库或纪元状态与当前会话不一致，已拒绝展示 Secret Key"
+          );
         }
         const sk = await this.state.getV2SecretKey({
-          vaultId: engine.session.vaultId,
+          vaultId: startEngine.session.vaultId,
           genesisSha256: st.genesisSha256,
         });
+        assertActive();
         if (!sk) {
           throw new Error("本机未保存当前纪元的 Secret Key");
         }
@@ -4732,16 +4862,26 @@ export class Controller implements Actions {
         } catch {
           throw new Error("当前同步口令不正确，已拒绝展示 Secret Key");
         }
-        new SecretKeyExportModal(this.plugin.app, {
-          v: 1,
-          vaultId: st.vaultId,
-          genesisSha256: st.genesisSha256,
-          secretKey: parsedSk.encoded,
-          epoch: engine.session.epoch ?? 1,
-          ...(engine.session.epochId
-            ? { epochId: engine.session.epochId }
-            : {}),
-        }).open();
+        assertActive();
+        const modal = new SecretKeyExportModal(
+          this.plugin.app,
+          {
+            v: 1,
+            vaultId: st.vaultId,
+            genesisSha256: st.genesisSha256,
+            secretKey: parsedSk.encoded,
+            epoch: startEngine.session.epoch ?? 1,
+            ...(startEngine.session.epochId
+              ? { epochId: startEngine.session.epochId }
+              : {}),
+          },
+          () => {
+            this.activeSecretModals?.delete(modal);
+          }
+        );
+        this.activeSecretModals ??= new Set();
+        this.activeSecretModals.add(modal);
+        modal.open();
       },
       "安全验证：展示或生成加密传输二维码前，必须重新验证当前同步口令。"
     );

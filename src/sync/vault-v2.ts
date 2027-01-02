@@ -161,6 +161,7 @@ type V2GenesisCacheEntry = {
   genesis: VaultV2Genesis;
   bytes: Bytes;
   genesisSha256: string;
+  etag: string;
 };
 type WrapLogCacheEntry = {
   raw: Bytes;
@@ -183,7 +184,17 @@ async function readGenesisObject(
 ) {
   if (useCache) {
     const hit = genesisCache.get(remote);
-    if (hit) return hit;
+    if (hit && isStrongEtag(hit.etag)) {
+      const head = await remote.head(vaultV2GenesisPath, signal);
+      if (!head) {
+        genesisCache.delete(remote);
+        return null;
+      }
+      if (isStrongEtag(head.etag) && head.etag === hit.etag) {
+        return hit;
+      }
+      genesisCache.delete(remote);
+    }
   }
   const obj = await remote.get(vaultV2GenesisPath, { signal });
   if (!obj) {
@@ -197,10 +208,20 @@ async function readGenesisObject(
   try {
     genesis = parse(VaultV2Genesis, JSON.parse(decode(bytes)));
   } catch {
+    genesisCache.delete(remote);
     throw new Error("v2 创世对象 schema 无效");
   }
-  const entry = { genesis, bytes, genesisSha256: await sha256(bytes) };
-  if (useCache) genesisCache.set(remote, entry);
+  const entry: V2GenesisCacheEntry = {
+    genesis,
+    bytes,
+    genesisSha256: await sha256(bytes),
+    etag: obj.etag ?? "",
+  };
+  if (useCache && isStrongEtag(entry.etag)) {
+    genesisCache.set(remote, entry);
+  } else if (!isStrongEtag(entry.etag)) {
+    genesisCache.delete(remote);
+  }
   return entry;
 }
 
@@ -208,7 +229,7 @@ async function readWrapLogConditional(
   remote: RemoteStore,
   signal?: AbortSignal,
   useCache = false
-): Promise<{ raw: Bytes; etag?: string } | null> {
+): Promise<{ raw: Bytes; etag?: string; fromCache?: boolean } | null> {
   const cached = useCache ? wrapLogCache.get(remote) : undefined;
   if (
     cached &&
@@ -216,30 +237,29 @@ async function readWrapLogConditional(
     typeof remote.getRange === "function"
   ) {
     try {
-      const range = await remote.getRange(
-        keyWrapV2LogPath,
-        cached.raw.byteLength,
-        { signal, ifNoneMatch: cached.etag }
-      );
+      // Request from byte 0 with If-None-Match: only a matching 304 reuses cached bytes.
+      // Any partial 206 (rangeStart !== 0) cannot prove old prefix continuity and fails closed to full GET.
+      const range = await remote.getRange(keyWrapV2LogPath, 0, {
+        signal,
+        ifNoneMatch: cached.etag,
+      });
       if (range?.status === 304 && range.etag === cached.etag) {
-        return { raw: cached.raw, etag: cached.etag };
+        return { raw: cached.raw, etag: cached.etag, fromCache: true };
       }
       if (
-        range?.status === 206 &&
-        range.rangeStart === cached.raw.byteLength &&
-        isStrongEtag(range.etag) &&
-        range.bytes.byteLength > 0 &&
-        cached.raw.byteLength + range.bytes.byteLength <= MAX_WRAP_LOG_BYTES
+        range &&
+        (range.status === 200 ||
+          (range.status === 206 &&
+            range.rangeStart === 0 &&
+            range.totalSize !== undefined &&
+            range.rangeEnd + 1 === range.totalSize &&
+            range.bytes.byteLength === range.totalSize)) &&
+        range.bytes.byteLength <= MAX_WRAP_LOG_BYTES
       ) {
-        const merged = new Uint8Array(
-          cached.raw.byteLength + range.bytes.byteLength
-        ) as Bytes;
-        merged.set(cached.raw, 0);
-        merged.set(range.bytes, cached.raw.byteLength);
-        wrapLogCache.set(remote, { raw: merged, etag: range.etag });
-        return { raw: merged, etag: range.etag };
+        wrapLogCache.delete(remote);
+        return { raw: new Uint8Array(range.bytes) as Bytes, etag: range.etag };
       }
-      // Weak ETag, regression, 200, or unexpected range: fail closed to full GET.
+      // Weak ETag, partial range, regression, or unexpected status: fail closed to full GET.
       wrapLogCache.delete(remote);
     } catch {
       checkAbort(signal);
@@ -251,13 +271,7 @@ async function readWrapLogConditional(
     wrapLogCache.delete(remote);
     return null;
   }
-  const raw = new Uint8Array(log.body) as Bytes;
-  if (useCache && isStrongEtag(log.etag)) {
-    wrapLogCache.set(remote, { raw, etag: log.etag });
-  } else if (!isStrongEtag(log.etag)) {
-    wrapLogCache.delete(remote);
-  }
-  return { raw, etag: log.etag };
+  return { raw: new Uint8Array(log.body) as Bytes, etag: log.etag };
 }
 
 export async function hasV1Genesis(remote: RemoteStore, signal?: AbortSignal) {
@@ -290,119 +304,127 @@ export async function readEffectiveV2(
     let lastRotate: KeyWrapV2Entry | undefined;
     const usedEpochIds = new Set<string>();
     const log = await readWrapLogConditional(remote, signal, useCache);
-    if (log) {
-      const raw = log.raw;
-      rawLog = raw;
-      if (!raw.byteLength || raw.byteLength > MAX_WRAP_LOG_BYTES)
-        throw new V2LogCorruptError("v2 密钥日志为空或超出大小上限");
-      if (raw[raw.byteLength - 1] !== 0x0a)
-        throw new V2LogCorruptError(
-          "v2 密钥日志存在未以换行结尾的残尾，fail-closed"
-        );
-      let text: string;
-      try {
-        text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
-      } catch {
-        throw new V2LogCorruptError("v2 密钥日志包含非法 UTF-8");
-      }
-      const lines = text.slice(0, -1).split("\n");
-      if (lines.length > MAX_WRAP_LOG_ROWS)
-        throw new V2LogCorruptError("v2 密钥日志行数超出上限");
-      let expected = 2;
-      let offset = 0;
-      for (const line of lines) {
-        if (!line || utf8(line).byteLength > MAX_WRAP_LINE_BYTES)
-          throw new V2LogCorruptError("v2 密钥日志行长度非法");
-        let row: KeyWrapV2Entry;
-        try {
-          row = parse(KeyWrapV2Entry, JSON.parse(line));
-        } catch {
-          throw new V2LogCorruptError("v2 密钥日志行 schema 无效");
-        }
-        if (row.vaultId !== genesis.vaultId)
-          throw new V2LogCorruptError("v2 密钥日志 vaultId 不一致");
-        if (row.keyVersion !== expected)
+    try {
+      if (log) {
+        const raw = log.raw;
+        rawLog = raw;
+        if (!raw.byteLength || raw.byteLength > MAX_WRAP_LOG_BYTES)
+          throw new V2LogCorruptError("v2 密钥日志为空或超出大小上限");
+        if (raw[raw.byteLength - 1] !== 0x0a)
           throw new V2LogCorruptError(
-            "v2 密钥日志 keyVersion 不连续或未严格递增"
+            "v2 密钥日志存在未以换行结尾的残尾，fail-closed"
           );
-        expected++;
-        const lineBytes = utf8(line);
-        const byteLength = lineBytes.byteLength + 1;
-        lineSpans.push({ offset, byteLength });
-        offset += byteLength;
+        let text: string;
+        try {
+          text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+        } catch {
+          throw new V2LogCorruptError("v2 密钥日志包含非法 UTF-8");
+        }
+        const lines = text.slice(0, -1).split("\n");
+        if (lines.length > MAX_WRAP_LOG_ROWS)
+          throw new V2LogCorruptError("v2 密钥日志行数超出上限");
+        let expected = 2;
+        let offset = 0;
+        for (const line of lines) {
+          if (!line || utf8(line).byteLength > MAX_WRAP_LINE_BYTES)
+            throw new V2LogCorruptError("v2 密钥日志行长度非法");
+          let row: KeyWrapV2Entry;
+          try {
+            row = parse(KeyWrapV2Entry, JSON.parse(line));
+          } catch {
+            throw new V2LogCorruptError("v2 密钥日志行 schema 无效");
+          }
+          if (row.vaultId !== genesis.vaultId)
+            throw new V2LogCorruptError("v2 密钥日志 vaultId 不一致");
+          if (row.keyVersion !== expected)
+            throw new V2LogCorruptError(
+              "v2 密钥日志 keyVersion 不连续或未严格递增"
+            );
+          expected++;
+          const lineBytes = utf8(line);
+          const byteLength = lineBytes.byteLength + 1;
+          lineSpans.push({ offset, byteLength });
+          offset += byteLength;
 
-        if (row.macV === 2) {
-          macV2Started = true;
-          if (
-            !row.kind ||
-            row.epoch === undefined ||
-            !row.epochId ||
-            !row.prevChainSha256
-          )
-            throw new V2LogCorruptError(
-              "macV:2 行缺少 kind/epoch/epochId/prevChainSha256"
-            );
-          if (row.prevChainSha256 !== chain)
-            throw new V2LogCorruptError(
-              `v2 密钥日志第 ${row.keyVersion} 行 prevChainSha256 与滚动链不符`
-            );
-          if (row.kind === "rewrap") {
+          if (row.macV === 2) {
+            macV2Started = true;
             if (
+              !row.kind ||
+              row.epoch === undefined ||
+              !row.epochId ||
+              !row.prevChainSha256
+            )
+              throw new V2LogCorruptError(
+                "macV:2 行缺少 kind/epoch/epochId/prevChainSha256"
+              );
+            if (row.prevChainSha256 !== chain)
+              throw new V2LogCorruptError(
+                `v2 密钥日志第 ${row.keyVersion} 行 prevChainSha256 与滚动链不符`
+              );
+            if (row.kind === "rewrap") {
+              if (
+                row.prevMac !== undefined ||
+                row.rootRecordKey !== undefined ||
+                row.rootRecordSha256 !== undefined
+              )
+                throw new V2LogCorruptError(
+                  "macV:2 rewrap 行禁止携带 prevMac/rootRecord 字段"
+                );
+              if (
+                curEpochId === undefined ||
+                row.epoch !== curEpoch ||
+                row.epochId !== curEpochId
+              )
+                throw new V2LogCorruptError(
+                  "macV:2 rewrap 的 epoch/epochId 必须等于当前已激活纪元"
+                );
+            } else if (row.kind === "epoch-rotate") {
+              if (!row.prevMac || !row.rootRecordKey || !row.rootRecordSha256)
+                throw new V2LogCorruptError(
+                  "macV:2 epoch-rotate 行缺少 prevMac/rootRecord 绑定"
+                );
+              if (row.epoch !== curEpoch + 1 || row.epoch < 2)
+                throw new V2LogCorruptError(
+                  "epoch-rotate 的 epoch 必须严格 +1 且 >= 2"
+                );
+              if (usedEpochIds.has(row.epochId))
+                throw new V2LogCorruptError("epochId 被重复使用");
+              usedEpochIds.add(row.epochId);
+              curEpoch = row.epoch;
+              curEpochId = row.epochId;
+              lastRotate = row;
+            } else {
+              throw new V2LogCorruptError("未知 macV:2 kind");
+            }
+          } else {
+            if (macV2Started)
+              throw new V2LogCorruptError(
+                "首条 macV:2 行之后禁止再出现 macV:1 行"
+              );
+            if (
+              row.kind !== undefined ||
+              row.epoch !== undefined ||
+              row.epochId !== undefined ||
+              row.prevChainSha256 !== undefined ||
               row.prevMac !== undefined ||
               row.rootRecordKey !== undefined ||
               row.rootRecordSha256 !== undefined
             )
-              throw new V2LogCorruptError(
-                "macV:2 rewrap 行禁止携带 prevMac/rootRecord 字段"
-              );
-            if (
-              curEpochId === undefined ||
-              row.epoch !== curEpoch ||
-              row.epochId !== curEpochId
-            )
-              throw new V2LogCorruptError(
-                "macV:2 rewrap 的 epoch/epochId 必须等于当前已激活纪元"
-              );
-          } else if (row.kind === "epoch-rotate") {
-            if (!row.prevMac || !row.rootRecordKey || !row.rootRecordSha256)
-              throw new V2LogCorruptError(
-                "macV:2 epoch-rotate 行缺少 prevMac/rootRecord 绑定"
-              );
-            if (row.epoch !== curEpoch + 1 || row.epoch < 2)
-              throw new V2LogCorruptError(
-                "epoch-rotate 的 epoch 必须严格 +1 且 >= 2"
-              );
-            if (usedEpochIds.has(row.epochId))
-              throw new V2LogCorruptError("epochId 被重复使用");
-            usedEpochIds.add(row.epochId);
-            curEpoch = row.epoch;
-            curEpochId = row.epochId;
-            lastRotate = row;
-          } else {
-            throw new V2LogCorruptError("未知 macV:2 kind");
+              throw new V2LogCorruptError("macV:1 行携带了仅限 macV:2 的字段");
           }
-        } else {
-          if (macV2Started)
-            throw new V2LogCorruptError(
-              "首条 macV:2 行之后禁止再出现 macV:1 行"
-            );
-          if (
-            row.kind !== undefined ||
-            row.epoch !== undefined ||
-            row.epochId !== undefined ||
-            row.prevChainSha256 !== undefined ||
-            row.prevMac !== undefined ||
-            row.rootRecordKey !== undefined ||
-            row.rootRecordSha256 !== undefined
-          )
-            throw new V2LogCorruptError("macV:1 行携带了仅限 macV:2 的字段");
+          const nextChain = await advanceWrapChain(chain, lineBytes);
+          chainHistory[String(row.keyVersion)] = nextChain;
+          chain = nextChain;
+          entries.push(row);
         }
-        const nextChain = await advanceWrapChain(chain, lineBytes);
-        chainHistory[String(row.keyVersion)] = nextChain;
-        chain = nextChain;
-        entries.push(row);
+        position = raw.byteLength;
       }
-      position = raw.byteLength;
+      if (useCache && log && !log.fromCache && isStrongEtag(log.etag)) {
+        wrapLogCache.set(remote, { raw: log.raw, etag: log.etag });
+      }
+    } catch (err) {
+      wrapLogCache.delete(remote);
+      throw err;
     }
     const last = entries[entries.length - 1];
     const keyVersion = last ? last.keyVersion : 1;
@@ -1013,6 +1035,7 @@ async function verifyActivationBoundPrefix<T>(
         positionInWrap: span.offset,
         sourceWrapPrefixBytes: raw.slice(0, span.offset),
         state: args.state,
+        bypassProofCache: args.usage !== "cached-restore",
         ...(args.signal ? { signal: args.signal } : {}),
       });
     } catch (err) {
@@ -1036,6 +1059,7 @@ export async function readAdmissionBoundEffectiveV2(args: {
   remote: RemoteStore;
   state: StateStore;
   signal?: AbortSignal;
+  usage?: "guard" | "cached-restore";
 }): Promise<V2Effective | null> {
   const st = await readEffectiveV2(args.remote, args.signal);
   if (!st) return null;
@@ -1044,7 +1068,7 @@ export async function readAdmissionBoundEffectiveV2(args: {
       remote: args.remote,
       state: args.state,
       st,
-      usage: "cached-restore",
+      usage: args.usage === "cached-restore" ? "cached-restore" : "unlock",
       ...(args.signal ? { signal: args.signal } : {}),
     },
     st

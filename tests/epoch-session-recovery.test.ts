@@ -244,4 +244,135 @@ describe("E2+ P0-A/P0-B 会话写策略与重置索引恢复回归", () => {
     st.close();
     pair.ySt.close();
   }, 30_000);
+
+  test("resetLocalIndex 保留 caseAliases/scopeSkipped，途中 lock() 不得把 locked 重置为 false", async () => {
+    const pair = await snap.clone(`e2-reset-lock-${crypto.randomUUID()}`);
+    const appId = `e2-reset-lock-${crypto.randomUUID()}`;
+    const st = pair.x.st;
+    const remote = pair.v.remote;
+    const e2Session = pair.x.session;
+    const settings = publicSettings({
+      provider: "oss",
+      endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+      region: "cn-hangzhou",
+      bucket: "bucket",
+      root: "",
+    });
+    await st.commit({
+      vaultId: e2Session.vaultId,
+      caseAliases: {
+        "a (alias).md": {
+          localPath: "a (alias).md",
+          materializedSha256: null,
+        },
+      },
+      scopeSkipped: { "skip.md": { materializedSha256: null } },
+      metaPut: {
+        [EPOCH_READY_FOR_SYNC_META_KEY]: {
+          vaultId: e2Session.vaultId,
+          epoch: e2Session.epoch,
+          epochId: e2Session.epochId,
+          rootRecordSha256: e2Session.rootRecordSha256,
+        },
+      },
+    });
+    await st.setKeys(e2Session.keys);
+    await st.setProtocolVersion(2);
+    if (e2Session.authKey) await st.setV2AuthKey(e2Session.authKey);
+
+    const { controller, internal } = makeController(
+      st,
+      appId,
+      remote,
+      settings
+    );
+    await internal.start(remote, e2Session);
+
+    const rawCtrl = controller as unknown as {
+      disk: { load: () => Promise<void> };
+    };
+    const origLoad = rawCtrl.disk.load.bind(rawCtrl.disk);
+    let lockedMidReset = false;
+    rawCtrl.disk.load = async () => {
+      await origLoad();
+      if (!lockedMidReset) {
+        lockedMidReset = true;
+        await controller.lock();
+      }
+    };
+
+    await controller.resetLocalIndex();
+    expect(lockedMidReset).toBe(true);
+    expect(controller.isLocked()).toBe(true);
+    expect(await st.getCaseAliases()).toEqual({
+      "a (alias).md": {
+        localPath: "a (alias).md",
+        materializedSha256: null,
+      },
+    });
+    expect(await st.getScopeSkipped()).toEqual({
+      "skip.md": { materializedSha256: null },
+    });
+
+    st.close();
+    pair.ySt.close();
+  }, 30_000);
+
+  test("P2-2: 定时勿扰到期时若 manual 正在执行，释放后自动恢复", async () => {
+    const pair = await snap.clone(`e2-dnd-${crypto.randomUUID()}`);
+    const appId = `e2-dnd-${crypto.randomUUID()}`;
+    const st = pair.x.st;
+    const remote = pair.v.remote;
+    const settings = publicSettings({
+      provider: "oss",
+      endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+      region: "cn-hangzhou",
+      bucket: "bucket",
+      root: "",
+    });
+    const { controller } = makeController(st, appId, remote, settings);
+    const rawCtrl = controller as unknown as {
+      scheduler: {
+        pauseByUser: () => void;
+        resumeByUser: () => void;
+        stop: () => Promise<void>;
+      };
+      sync: () => void;
+      locked: boolean;
+      manual?: AbortController;
+      pausedByUser: boolean;
+      pendingTimedResume: boolean;
+      releaseManual: (owner: AbortController) => void;
+    };
+    const fakeScheduler = {
+      pauseByUser: vi.fn(),
+      resumeByUser: vi.fn(),
+      stop: vi.fn(async () => undefined),
+    };
+    rawCtrl.locked = false;
+    rawCtrl.scheduler = fakeScheduler;
+    rawCtrl.sync = vi.fn();
+
+    vi.useFakeTimers();
+    try {
+      const owner = new AbortController();
+      rawCtrl.manual = owner;
+      controller.pauseSync(1_000);
+      vi.advanceTimersByTime(1_000);
+      // Still paused while manual holds ownership
+      expect(rawCtrl.pausedByUser).toBe(true);
+      expect(rawCtrl.pendingTimedResume).toBe(true);
+
+      // Releasing manual triggers automatic resume
+      rawCtrl.releaseManual(owner);
+      expect(rawCtrl.pausedByUser).toBe(false);
+      expect(rawCtrl.pendingTimedResume).toBe(false);
+      expect(rawCtrl.sync).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    await controller.lock();
+    st.close();
+    pair.ySt.close();
+  }, 30_000);
 });

@@ -2131,6 +2131,9 @@ export class StateStore {
       tx.oncomplete = () => {
         this.clearRows();
         this.conflictRows.clear();
+        this.pendingTextTouches.clear();
+        this.lastTextTouchAtMs = 0;
+        this.blameStagedCount = undefined;
         if (!keepMeta.has(RETAINED_META_KEY)) {
           this.retainedEntries.clear();
           this.retainedRows = [];
@@ -3480,6 +3483,9 @@ export class StateStore {
     }
     this.clearRows();
     for (const row of rows) this.setRow(row);
+    this.pendingTextTouches.clear();
+    this.lastTextTouchAtMs = 0;
+    this.blameStagedCount = undefined;
     if (args.attachmentState)
       this.attachmentStateCache = normalizeAttachmentState(
         args.attachmentState
@@ -3658,6 +3664,11 @@ export class StateStore {
     if (batch.replaceFiles) this.clearRows();
     for (const path of remove) this.deleteRow(path);
     for (const row of rows) this.setRow(row);
+    if (batch.clearTextBaseCache) {
+      this.pendingTextTouches.clear();
+      this.lastTextTouchAtMs = 0;
+    }
+    if (hasBlameOps) this.blameStagedCount = undefined;
     if (batch.attachmentState !== undefined)
       this.attachmentStateCache = normalizeAttachmentState(
         batch.attachmentState
@@ -3821,31 +3832,24 @@ export class StateStore {
           cursor.continue();
           return;
         }
-        if (entries.length <= BLAME_STAGED_MAX_ENTRIES) {
-          this.blameStagedCount = entries.length;
-          return;
-        }
+        if (entries.length <= BLAME_STAGED_MAX_ENTRIES) return;
         entries.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
         const dropCount = entries.length - BLAME_STAGED_MAX_ENTRIES;
         for (let i = 0; i < dropCount; i++) {
           if (entries[i].key !== key) store.delete(entries[i].key);
         }
-        this.blameStagedCount = BLAME_STAGED_MAX_ENTRIES;
       };
     });
-    if (!shouldTrim) this.blameStagedCount = predictedCount;
+    // 18. Only mutate/invalidate cached count after the transaction commits.
+    this.blameStagedCount = shouldTrim ? undefined : predictedCount;
   }
   async deleteBlameStaged(path: string): Promise<void> {
     const existing = await this.getBlameStaged(path);
     await write(this.db, ["blame"], (tx) => {
       tx.objectStore("blame").delete(blameStagedKey(path));
     });
-    if (
-      existing &&
-      this.blameStagedCount !== undefined &&
-      this.blameStagedCount > 0
-    ) {
-      this.blameStagedCount--;
+    if (existing && this.blameStagedCount !== undefined) {
+      this.blameStagedCount = Math.max(0, this.blameStagedCount - 1);
     }
   }
   async getBlameHist(
