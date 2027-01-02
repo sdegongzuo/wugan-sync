@@ -3,6 +3,8 @@ dist/
 main.js
 *.map
 .env
+.wugan-oss-test.local.env
+*.local.env
 .DS_Store
 .obsidian/
 .vitest/
