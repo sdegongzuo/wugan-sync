@@ -113,59 +113,6 @@ function getL1Cache(engine: SyncEngine): BlameL1Cache {
   return cache;
 }
 
-export type FoldedContentOrigin = {
-  blobSha256: string;
-  contentCommit: CommitRef;
-  blame?: CompactFileBlame;
-};
-
-// 6. Track original put commit and blame across rename chains so folded pulls keep exact contentCommit.
-export function trackFoldedContentOrigins(
-  ordered: readonly Commit[],
-  initialFiles: ReadonlyMap<
-    string,
-    {
-      blob: { plainSha256: string };
-      lastCommit: CommitRef;
-      contentCommit?: CommitRef;
-    }
-  >
-): Map<string, FoldedContentOrigin> {
-  const byPath = new Map<string, FoldedContentOrigin>();
-  for (const [p, row] of initialFiles) {
-    byPath.set(p, {
-      blobSha256: row.blob.plainSha256,
-      contentCommit: { ...effectiveContentCommit(row) },
-    });
-  }
-  for (const c of ordered) {
-    const commitRef: CommitRef = {
-      deviceId: c.deviceId,
-      seq: c.seq,
-      ...(c.createdAtMs !== undefined ? { createdAtMs: c.createdAtMs } : {}),
-    };
-    for (const op of c.ops) {
-      if (op.kind === "put") {
-        const compact = c.blame
-          ? resolveBlameFromCommit(c, op.path, op.blob.plainSha256, op.path)
-          : undefined;
-        byPath.set(op.path, {
-          blobSha256: op.blob.plainSha256,
-          contentCommit: { ...commitRef, path: op.path },
-          ...(compact ? { blame: compact } : {}),
-        });
-      } else if (op.kind === "rename") {
-        const prev = byPath.get(op.from);
-        byPath.delete(op.from);
-        if (prev) byPath.set(op.to, prev);
-      } else {
-        byPath.delete(op.path);
-      }
-    }
-  }
-  return byPath;
-}
-
 export function clearBlameL1(engine: SyncEngine): void {
   l1Caches.get(engine)?.clear();
 }

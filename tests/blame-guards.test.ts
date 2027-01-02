@@ -25,6 +25,7 @@ import {
   BLAME_FLAG_UNKNOWN,
   BLAME_MAX_JSON_BYTES,
   BLAME_MAX_ORIGINS,
+  buildCommitBlame,
   decodeFileBlame,
   encodeFileBlame,
   makeEditOrigin,
@@ -47,6 +48,7 @@ import {
   resolveBlameFromCommit,
 } from "../src/sync/blame";
 import { SyncEngine } from "../src/sync/engine";
+import { foldCommitsWithOrigins } from "../src/sync/fold";
 import { pathHistory, restoreVersion } from "../src/sync/history";
 import { commitKey, readCommit } from "../src/sync/protocol";
 import {
@@ -942,5 +944,273 @@ describe("P2-1: shared validateBlamePayload & graceful degradation for Commit, S
 
     clone.state.close();
     peerState.close();
+  });
+});
+
+describe("single causal reducer: concurrent put/rename same-digest and ambiguity guards", () => {
+  const mkBlob = (sha: string, size = 10) => ({
+    kind: "single" as const,
+    blobId: sha,
+    plainSha256: sha,
+    plainSize: size,
+    cipherSize: size + 34,
+  });
+
+  const mkBlame = (deviceId: string, seq: number, lineCount = 1) =>
+    buildCommitBlame([
+      {
+        path: "a.md",
+        origins: Array.from({ length: lineCount }, () =>
+          makeEditOrigin(deviceId, seq, 1000)
+        ),
+      },
+    ])!;
+
+  test("concurrent same-digest put + rename preserves separate causal origins in both orders", () => {
+    const sha = "1".repeat(64);
+    const e1Blame = encodeFileBlame([makeEditOrigin("e1", 1, 500)]);
+    const baseFiles = new Map([
+      [
+        "a.md",
+        {
+          blob: mkBlob(sha),
+          mtimeMs: 500,
+          lastCommit: { deviceId: "init", seq: 1 },
+          contentCommit: { deviceId: "init", seq: 1, path: "a.md" },
+          blame: e1Blame,
+        },
+      ],
+    ]);
+    const xCommit = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "X",
+      seq: 1,
+      seen: { init: 1 },
+      createdAtMs: 1000,
+      ops: [
+        {
+          kind: "put" as const,
+          path: "a.md",
+          blob: mkBlob(sha),
+          mtimeMs: 1000,
+          baseBlob: mkBlob(sha),
+        },
+      ],
+      blame: mkBlame("X", 1),
+    } as Commit;
+    const yCommit = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "Y",
+      seq: 1,
+      seen: { init: 1 },
+      createdAtMs: 1100,
+      ops: [
+        {
+          kind: "rename" as const,
+          from: "a.md",
+          to: "a-renamed.md",
+          baseBlob: mkBlob(sha),
+        },
+      ],
+    } as Commit;
+
+    for (const ordered of [
+      [xCommit, yCommit],
+      [yCommit, xCommit],
+    ]) {
+      const res = foldCommitsWithOrigins(ordered, baseFiles);
+      const xOrigin = res.originMaps.get(xCommit)?.get("a.md");
+      const yOrigin = res.originMaps.get(yCommit)?.get("a-renamed.md");
+      expect(xOrigin?.contentCommit?.deviceId).toBe("X");
+      expect(decodeFileBlame(xOrigin!.blame!)?.[0].deviceId).toBe("X");
+      expect(yOrigin?.contentCommit?.deviceId).toBe("init");
+      expect(yOrigin?.contentCommit?.path).toBe("a.md");
+      expect(decodeFileBlame(yOrigin!.blame!)?.[0].deviceId).toBe("e1");
+    }
+  });
+
+  test("ambiguous concurrent same-digest puts followed by rename degrade strictly to unknown", () => {
+    const sha = "2".repeat(64);
+    const aCommit = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "A",
+      seq: 1,
+      seen: {},
+      createdAtMs: 1000,
+      ops: [
+        {
+          kind: "put" as const,
+          path: "a.md",
+          blob: mkBlob(sha),
+          mtimeMs: 1000,
+        },
+      ],
+      blame: mkBlame("A", 1),
+    } as Commit;
+    const bCommit = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "B",
+      seq: 1,
+      seen: {},
+      createdAtMs: 1000,
+      ops: [
+        {
+          kind: "put" as const,
+          path: "a.md",
+          blob: mkBlob(sha),
+          mtimeMs: 1000,
+        },
+      ],
+      blame: mkBlame("B", 1),
+    } as Commit;
+    const cCommit = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "C",
+      seq: 1,
+      seen: { A: 1, B: 1 },
+      createdAtMs: 1200,
+      ops: [
+        {
+          kind: "rename" as const,
+          from: "a.md",
+          to: "a-renamed.md",
+          baseBlob: mkBlob(sha),
+        },
+      ],
+    } as Commit;
+
+    for (const ordered of [
+      [aCommit, bCommit, cCommit],
+      [bCommit, aCommit, cCommit],
+    ]) {
+      const res = foldCommitsWithOrigins(ordered, new Map());
+      const cOrigin = res.originMaps.get(cCommit)?.get("a-renamed.md");
+      expect(cOrigin?.blobSha256).toBe(sha);
+      expect(cOrigin?.contentCommit).toBeUndefined();
+      expect(cOrigin?.blame).toBeUndefined();
+    }
+  });
+
+  test("rename with mismatched baseBlob or missing causal source degrades strictly to unknown", () => {
+    const sha0 = "3".repeat(64);
+    const sha1 = "4".repeat(64);
+    const baseFiles = new Map([
+      [
+        "a.md",
+        {
+          blob: mkBlob(sha0),
+          mtimeMs: 500,
+          lastCommit: { deviceId: "init", seq: 1 },
+          contentCommit: { deviceId: "init", seq: 1, path: "a.md" },
+          blame: encodeFileBlame([makeEditOrigin("e1", 1, 500)]),
+        },
+      ],
+    ]);
+    const mismatchRename = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "X",
+      seq: 1,
+      seen: { init: 1 },
+      createdAtMs: 1000,
+      ops: [
+        {
+          kind: "rename" as const,
+          from: "a.md",
+          to: "b.md",
+          baseBlob: mkBlob(sha1),
+        },
+      ],
+    } as Commit;
+    const missingRename = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "X",
+      seq: 2,
+      seen: { init: 1, X: 1 },
+      createdAtMs: 1100,
+      ops: [
+        {
+          kind: "rename" as const,
+          from: "missing.md",
+          to: "c.md",
+          baseBlob: mkBlob(sha1),
+        },
+      ],
+    } as Commit;
+
+    const res = foldCommitsWithOrigins(
+      [mismatchRename, missingRename],
+      baseFiles
+    );
+    const bOrigin = res.originMaps.get(mismatchRename)?.get("b.md");
+    const cOrigin = res.originMaps.get(missingRename)?.get("c.md");
+    expect(bOrigin?.contentCommit).toBeUndefined();
+    expect(bOrigin?.blame).toBeUndefined();
+    expect(cOrigin?.contentCommit).toBeUndefined();
+    expect(cOrigin?.blame).toBeUndefined();
+  });
+
+  test("pureMove over intermediate same-digest rewrite keeps intermediate author instead of stale snapshot author", () => {
+    const sha = "5".repeat(64);
+    const baseFiles = new Map([
+      [
+        "a.md",
+        {
+          blob: mkBlob(sha),
+          mtimeMs: 500,
+          lastCommit: { deviceId: "init", seq: 1 },
+          contentCommit: { deviceId: "init", seq: 1, path: "a.md" },
+          blame: encodeFileBlame([makeEditOrigin("e1", 1, 500)]),
+        },
+      ],
+    ]);
+    const c1 = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "M",
+      seq: 1,
+      seen: { init: 1 },
+      createdAtMs: 1000,
+      ops: [
+        {
+          kind: "put" as const,
+          path: "a.md",
+          blob: mkBlob(sha),
+          mtimeMs: 1000,
+          baseBlob: mkBlob(sha),
+        },
+      ],
+      blame: mkBlame("M", 1),
+    } as Commit;
+    const c2 = {
+      formatVersion: 1,
+      vaultId: "v",
+      deviceId: "R",
+      seq: 1,
+      seen: { init: 1, M: 1 },
+      createdAtMs: 1100,
+      ops: [
+        {
+          kind: "rename" as const,
+          from: "a.md",
+          to: "b.md",
+          baseBlob: mkBlob(sha),
+        },
+      ],
+    } as Commit;
+
+    const res = foldCommitsWithOrigins([c1, c2], baseFiles);
+    expect(res.folded.get(c2)).toEqual([
+      { kind: "rename", from: "a.md", to: "b.md", baseBlob: mkBlob(sha) },
+    ]);
+    const bOrigin = res.originMaps.get(c2)?.get("b.md");
+    expect(bOrigin?.contentCommit?.deviceId).toBe("M");
+    expect(decodeFileBlame(bOrigin!.blame!)?.[0].deviceId).toBe("M");
   });
 });

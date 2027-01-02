@@ -4,6 +4,7 @@ import {
   type SyncActivityChange,
 } from "../core/activity";
 import { absenceReason, cloneAttachmentState } from "../core/attachments";
+import { isBlameTextPath } from "../core/blame";
 import { runBatch } from "../core/concurrency";
 import { normalizeSyncPath } from "../core/path";
 import { SpeedMeter, type SyncProgress } from "../core/progress";
@@ -52,7 +53,7 @@ import {
   type PullProgressTracker,
   type PullReport,
 } from "./apply";
-import { applyBlameOpsToL1, trackFoldedContentOrigins } from "./blame";
+import { applyBlameOpsToL1 } from "./blame";
 import {
   type BulkGuard,
   confirmInboundDeletes,
@@ -72,7 +73,11 @@ import {
 } from "./epoch-join-guard";
 import { ADMISSION_BOOTSTRAP_LOCK_KEY, commitKeyFor } from "./epoch-ns";
 import { ensureEpochRootApplied, loadEpochTreeAtFrontier } from "./epoch-root";
-import { foldCommits, orderCommits } from "./fold";
+import {
+  type FoldBlameEntry,
+  foldCommitsWithOrigins,
+  orderCommits,
+} from "./fold";
 import { archiveFloor, coversArchive } from "./gc-archive";
 import {
   appendHeadLog,
@@ -104,6 +109,30 @@ import { readEffectiveVaultMeta, type VaultSession } from "./vault";
 import { hasV2Genesis, verifyV2WithCachedKeys } from "./vault-v2";
 // 13-3 held 规范化待完成标记：与本次 seen 同事务持久化，规范化写入后原子清除
 export const HELD_CANONICAL_PENDING_META_KEY = "heldCanonicalPendingV1";
+async function preloadRenameSourceBlame(
+  state: StateStore,
+  ordered: readonly Commit[]
+): Promise<Map<string, FoldBlameEntry>> {
+  const result = new Map<string, FoldBlameEntry>();
+  const needed = new Set<string>();
+  for (const c of ordered) {
+    for (const op of c.ops) {
+      if (op.kind === "rename" && isBlameTextPath(op.from)) {
+        needed.add(op.from);
+      }
+    }
+  }
+  if (!needed.size) return result;
+  for (const p of needed) {
+    const row = state.files.get(p);
+    if (!row) continue;
+    const cur = await state.getBlameCur(p);
+    if (cur && cur.blobSha256 === row.blob.plainSha256) {
+      result.set(p, cur);
+    }
+  }
+  return result;
+}
 export interface Disk {
   read?(path: string): Promise<{ data: Bytes; mtimeMs: number } | null>;
   apply(op: Op, content?: Bytes, expected?: string | null): Promise<void>;
@@ -1094,8 +1123,12 @@ export class SyncEngine {
         }
         const count = queue.length;
         const ordered = orderCommits(queue, seen);
-        const foldedOrigins = trackFoldedContentOrigins(ordered, state.files);
-        const folded = foldCommits(ordered, state.files);
+        const initialBlame = await preloadRenameSourceBlame(state, ordered);
+        const { folded, originMaps } = foldCommitsWithOrigins(
+          ordered,
+          state.files,
+          initialBlame
+        );
         if (this.bulkGuard)
           await reviewBatch(
             this,
@@ -1129,7 +1162,7 @@ export class SyncEngine {
             pullProgress,
             undefined,
             undefined,
-            foldedOrigins
+            originMaps.get(c)
           );
           pulledChanges.push(...applied.changes);
           for (const p of applied.merged) merged.add(p);
@@ -1321,8 +1354,12 @@ export class SyncEngine {
     };
     const count = queue.length;
     const ordered = orderCommits(queue, seen);
-    const foldedOrigins = trackFoldedContentOrigins(ordered, state.files);
-    const folded = foldCommits(ordered, state.files);
+    const initialBlame = await preloadRenameSourceBlame(state, ordered);
+    const { folded, originMaps } = foldCommitsWithOrigins(
+      ordered,
+      state.files,
+      initialBlame
+    );
     const survivors = await planSurvivors(
       this,
       ordered,
@@ -1379,7 +1416,7 @@ export class SyncEngine {
         pullProgress,
         undefined,
         writes?.disk,
-        foldedOrigins
+        originMaps.get(c)
       );
       if (rows)
         await applySurvivors(
@@ -1388,7 +1425,8 @@ export class SyncEngine {
           writes?.disk,
           applied,
           currentHeldPaths(),
-          signal
+          signal,
+          survivors.blameMap
         );
       if (groups)
         await reconcileLiveVersions(

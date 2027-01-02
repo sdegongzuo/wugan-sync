@@ -33,7 +33,6 @@ import {
 import { checkAbort } from "../remote/store";
 import {
   buildStagedBlameRecord,
-  type FoldedContentOrigin,
   isRecordLineBlameEnabled,
   resolveLocalOriginsForMerge,
   resolveMergedOrigins,
@@ -50,6 +49,7 @@ import {
   getRetainedUnrecoveredPaths,
 } from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
+import type { FoldedOpOrigin } from "./fold";
 import { deleteApplies } from "./logical-reduce";
 import { PhysicalOwnershipTable } from "./physical-ownership";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
@@ -98,7 +98,7 @@ export async function applyCommit(
     attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
   },
   staged?: Disk,
-  foldedOrigins?: ReadonlyMap<string, FoldedContentOrigin>
+  foldedOrigins?: ReadonlyMap<string, FoldedOpOrigin>
 ) {
   const { state, remote, session } = engine;
   const disk = staged ?? (await journalDisk(state, session, engine.disk, c));
@@ -2138,7 +2138,7 @@ export async function applyCommit(
     p: string,
     opBlobSha256: string
   ): {
-    contentCommit: {
+    contentCommit?: {
       deviceId: string;
       seq: number;
       createdAtMs?: number;
@@ -2149,8 +2149,10 @@ export async function applyCommit(
     const folded = foldedOrigins?.get(p);
     if (folded && folded.blobSha256 === opBlobSha256) {
       return {
-        contentCommit: folded.contentCommit,
-        blame: folded.blame,
+        ...(folded.contentCommit
+          ? { contentCommit: folded.contentCommit }
+          : {}),
+        ...(folded.blame ? { blame: folded.blame } : {}),
       };
     }
     const direct = c.blame ? extractFileBlame(c.blame, p) : undefined;
@@ -2181,10 +2183,14 @@ export async function applyCommit(
       const originInfo = resolveIncomingPutOrigin(op.path, op.blob.plainSha256);
       const rowMatch = updatedRows.files.find((f) => f.path === op.path);
       if (rowMatch) {
-        rowMatch.contentCommit = { ...originInfo.contentCommit };
+        if (originInfo.contentCommit) {
+          rowMatch.contentCommit = { ...originInfo.contentCommit };
+        } else {
+          delete rowMatch.contentCommit;
+        }
       }
       if (isBlameTextPath(op.path)) {
-        if (originInfo.blame) {
+        if (originInfo.blame && originInfo.contentCommit) {
           blameOps.push({
             kind: "put",
             key: blameCurKey(op.path),
@@ -2215,7 +2221,52 @@ export async function applyCommit(
     } else {
       projectedFilePaths.delete(op.from);
       projectedFilePaths.add(op.to);
-      blameOps.push({ kind: "renameCur", from: op.from, to: op.to });
+      const foldedTo = foldedOrigins?.get(op.to);
+      const rowMatch = updatedRows.files.find((f) => f.path === op.to);
+      const renameBlob = op.baseBlob ?? rowMatch?.blob;
+      if (
+        foldedTo &&
+        renameBlob &&
+        foldedTo.blobSha256 === renameBlob.plainSha256
+      ) {
+        if (rowMatch) {
+          if (foldedTo.contentCommit) {
+            rowMatch.contentCommit = { ...foldedTo.contentCommit };
+          } else {
+            delete rowMatch.contentCommit;
+          }
+        }
+        if (isBlameTextPath(op.to)) {
+          if (foldedTo.blame && foldedTo.contentCommit) {
+            blameOps.push(
+              { kind: "delete", key: blameCurKey(op.from) },
+              {
+                kind: "put",
+                key: blameCurKey(op.to),
+                value: {
+                  blobSha256: renameBlob.plainSha256,
+                  contentCommit: { ...foldedTo.contentCommit },
+                  blame: foldedTo.blame,
+                },
+              }
+            );
+          } else if (foldedTo.fromInitial && foldedTo.contentCommit) {
+            blameOps.push({ kind: "renameCur", from: op.from, to: op.to });
+          } else {
+            blameOps.push(
+              { kind: "delete", key: blameCurKey(op.from) },
+              { kind: "delete", key: blameCurKey(op.to) }
+            );
+          }
+        } else {
+          blameOps.push(
+            { kind: "delete", key: blameCurKey(op.from) },
+            { kind: "delete", key: blameCurKey(op.to) }
+          );
+        }
+      } else {
+        blameOps.push({ kind: "renameCur", from: op.from, to: op.to });
+      }
     }
   }
   const materializedLogicalPaths = [...projectedFilePaths].filter(

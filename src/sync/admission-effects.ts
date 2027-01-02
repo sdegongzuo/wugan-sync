@@ -7,11 +7,13 @@ import type {
 } from "../core/schema";
 import { type Seen, versionCovered } from "../core/vector";
 import { sha256 } from "../crypto/bytes";
+import type { BlameCurRecord } from "../local/state-store";
 import type { AdmissionState } from "./admission";
 import { applyCommit } from "./apply";
 import { conflictId } from "./conflicts";
 import type { Disk, SyncEngine } from "./engine";
 import { type EpochTreeFile, loadEpochTreeAtFrontier } from "./epoch-root";
+import type { FoldedOpOrigin } from "./fold";
 import { sameLogicalRow } from "./logical-reduce";
 import { paths } from "./protocol";
 
@@ -49,7 +51,8 @@ export async function planSurvivors(
   }
   const restorations = new Map<Commit, EpochTreeFile[]>();
   const conflicts = new Map<Commit, VersionGroup[]>();
-  if (!touched.size) return { restorations, conflicts };
+  const blameMap = new Map<string, BlameCurRecord>();
+  if (!touched.size) return { restorations, conflicts, blameMap };
   const { remote, state, session } = engine;
   const tree = await loadEpochTreeAtFrontier({
     remote,
@@ -59,6 +62,7 @@ export async function planSurvivors(
     admissionState,
     allowFrozen: true,
   });
+  for (const [p, entry] of tree.blameMap) blameMap.set(p, entry);
   for (const [path, c] of touched) {
     const versions = tree.livePuts.get(path) ?? [];
     if (!versions.length && tree.unresolvedConcurrentPaths.includes(path))
@@ -107,7 +111,7 @@ export async function planSurvivors(
       }
       folded.set(commit, next);
     }
-  return { restorations, conflicts };
+  return { restorations, conflicts, blameMap };
 }
 
 // 21-2 存活行沿用原作者和版本；物化结果、缺盘凭据、已覆盖的冲突与触发提交的 seen 一次落账。
@@ -117,7 +121,8 @@ export async function applySurvivors(
   staged: Disk | undefined,
   applied: Awaited<ReturnType<typeof applyCommit>>,
   held: Set<string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  blameMap?: ReadonlyMap<string, BlameCurRecord>
 ) {
   const { state } = engine;
   const scope = {
@@ -133,6 +138,25 @@ export async function applySurvivors(
       if (!sameLogicalRow(prior, row)) applied.files.push(row);
       continue;
     }
+    const blameEntry = blameMap?.get(path);
+    const hasExactBlame =
+      !!blameEntry && blameEntry.blobSha256 === blob.plainSha256;
+    const survivorOrigins = blameMap
+      ? new Map<string, FoldedOpOrigin>([
+          [
+            path,
+            {
+              blobSha256: blob.plainSha256,
+              ...(row.contentCommit
+                ? { contentCommit: row.contentCommit }
+                : hasExactBlame
+                  ? { contentCommit: blameEntry.contentCommit }
+                  : {}),
+              ...(hasExactBlame ? { blame: blameEntry.blame } : {}),
+            },
+          ],
+        ])
+      : undefined;
     const part = await applyCommit(
       engine,
       {
@@ -155,7 +179,8 @@ export async function applySurvivors(
       signal,
       undefined,
       scope,
-      staged
+      staged,
+      survivorOrigins
     );
     if (part.scopeSkipped)
       applied.scopeSkipped = scope.skipped = part.scopeSkipped;

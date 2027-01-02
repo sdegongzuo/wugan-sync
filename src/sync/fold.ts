@@ -1,11 +1,30 @@
+import { type CompactFileBlame, isBlameTextPath } from "../core/blame";
 import type { BlobRef, Commit, Op } from "../core/schema";
 import { versionCovered } from "../core/vector";
-
-import { deleteApplies } from "./logical-reduce";
+import { resolveBlameFromCommit } from "./blame";
+import { type CommitRef, deleteApplies } from "./logical-reduce";
 export interface FoldFile {
   blob: BlobRef;
   mtimeMs: number;
-  lastCommit: { deviceId: string; seq: number };
+  lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit?: CommitRef;
+  blame?: CompactFileBlame;
+}
+export interface FoldBlameEntry {
+  blobSha256: string;
+  contentCommit: CommitRef;
+  blame: CompactFileBlame;
+}
+export interface FoldedOpOrigin {
+  blobSha256: string;
+  contentCommit?: CommitRef;
+  blame?: CompactFileBlame;
+  fromInitial?: boolean;
+}
+export interface FoldResult {
+  folded: Map<Commit, Op[]>;
+  origins: Map<Commit, (FoldedOpOrigin | undefined)[]>;
+  originMaps: Map<Commit, Map<string, FoldedOpOrigin>>;
 }
 interface Effect {
   path: string;
@@ -14,6 +33,9 @@ interface Effect {
   mtimeMs?: number;
   emitBase?: BlobRef;
   descendantBase?: BlobRef;
+  contentCommit?: CommitRef;
+  blame?: CompactFileBlame;
+  fromInitial?: boolean;
   commit: Commit;
   order: number;
   opIndex: number;
@@ -47,6 +69,67 @@ function commonBase(effects: Effect[]) {
     ? first
     : undefined;
 }
+function initialOriginFor(
+  path: string,
+  row: FoldFile,
+  initialBlame?: ReadonlyMap<string, FoldBlameEntry>
+): Pick<Effect, "contentCommit" | "blame" | "fromInitial"> {
+  const cc: CommitRef = row.contentCommit
+    ? { ...row.contentCommit }
+    : { ...row.lastCommit, path };
+  let blame: CompactFileBlame | undefined;
+  if (isBlameTextPath(path)) {
+    if (row.blame) {
+      blame = row.blame;
+    } else {
+      const entry = initialBlame?.get(path);
+      if (entry && entry.blobSha256 === row.blob.plainSha256) {
+        blame = entry.blame;
+      }
+    }
+  }
+  return {
+    contentCommit: cc,
+    ...(blame ? { blame } : {}),
+    fromInitial: true,
+  };
+}
+function uniqueCausalOrigin(
+  tips: readonly Effect[],
+  sourceBlob: BlobRef
+): Pick<Effect, "contentCommit" | "blame" | "fromInitial"> {
+  const matching = tips.filter(
+    (t) => t.kind === "put" && sameBlob(t.blob, sourceBlob)
+  );
+  if (!matching.length) return {};
+  const first = matching[0];
+  if (!first.contentCommit) return {};
+  // 28-1 并发同摘要 tip 若来自不同因果源，无法唯一证明归属，严格降级未知。
+  const sameOrigin = matching.every(
+    (t) =>
+      t.contentCommit &&
+      t.contentCommit.deviceId === first.contentCommit?.deviceId &&
+      t.contentCommit.seq === first.contentCommit?.seq &&
+      t.contentCommit.path === first.contentCommit?.path
+  );
+  if (!sameOrigin) return {};
+  return {
+    contentCommit: { ...first.contentCommit },
+    ...(first.blame ? { blame: first.blame } : {}),
+    ...(first.fromInitial ? { fromInitial: true } : {}),
+  };
+}
+function effectOrigin(effect: Effect): FoldedOpOrigin | undefined {
+  if (!effect.blob) return undefined;
+  return {
+    blobSha256: effect.blob.plainSha256,
+    ...(effect.contentCommit
+      ? { contentCommit: { ...effect.contentCommit } }
+      : {}),
+    ...(effect.blame ? { blame: effect.blame } : {}),
+    ...(effect.fromInitial ? { fromInitial: true } : {}),
+  };
+}
 export function orderCommits(queue: Commit[], seen: Record<string, number>) {
   const pending = [...queue];
   const ordered: Commit[] = [];
@@ -64,10 +147,11 @@ export function orderCommits(queue: Commit[], seen: Record<string, number>) {
   }
   return ordered;
 }
-export function foldCommits(
+export function foldCommitsWithOrigins(
   queue: Commit[],
-  files: ReadonlyMap<string, FoldFile>
-) {
+  files: ReadonlyMap<string, FoldFile>,
+  initialBlame?: ReadonlyMap<string, FoldBlameEntry>
+): FoldResult {
   const histories = new Map<string, Effect[]>();
   const tokensByOrder: Token[][] = queue.map(() => []);
   function causalEffects(path: string, order: number, opIndex: number) {
@@ -92,13 +176,14 @@ export function foldCommits(
       return {
         blob: latest.kind === "put" ? latest.blob : undefined,
         mtimeMs: latest.mtimeMs,
+        tips,
       };
     }
     const row = files.get(path);
     const commit = queue[order];
     return row && coveredByCommit(commit, row)
-      ? { blob: row.blob, mtimeMs: row.mtimeMs }
-      : {};
+      ? { blob: row.blob, mtimeMs: row.mtimeMs, tips: [] as Effect[], row }
+      : { tips: [] as Effect[] };
   }
   function addEffect(
     token: Token,
@@ -129,6 +214,22 @@ export function foldCommits(
       const token: Token = { op, commit, order, effects: [] };
       tokensByOrder[order].push(token);
       if (op.kind === "put") {
+        const contentCommit: CommitRef = {
+          deviceId: commit.deviceId,
+          seq: commit.seq,
+          ...(commit.createdAtMs !== undefined
+            ? { createdAtMs: commit.createdAtMs }
+            : {}),
+          path: op.path,
+        };
+        const blame = isBlameTextPath(op.path)
+          ? resolveBlameFromCommit(
+              commit,
+              op.path,
+              op.blob.plainSha256,
+              op.path
+            )
+          : undefined;
         addEffect(
           token,
           {
@@ -136,6 +237,8 @@ export function foldCommits(
             kind: "put",
             blob: op.blob,
             mtimeMs: op.mtimeMs,
+            contentCommit,
+            ...(blame ? { blame } : {}),
             commit,
             order,
             opIndex,
@@ -167,6 +270,12 @@ export function foldCommits(
           sameBlob(source.blob, sourceBlob) && source.mtimeMs !== undefined
             ? source.mtimeMs
             : commit.createdAtMs;
+        // 28-2 rename 目标严格与正文共用同一因果源与摘要校验，不匹配或无源时归属置 undefined。
+        const inherited = source.tips.length
+          ? uniqueCausalOrigin(source.tips, sourceBlob)
+          : source.row && sameBlob(source.row.blob, sourceBlob)
+            ? initialOriginFor(op.from, source.row, initialBlame)
+            : {};
         addEffect(
           token,
           {
@@ -174,6 +283,7 @@ export function foldCommits(
             kind: "put",
             blob: sourceBlob,
             mtimeMs,
+            ...inherited,
             commit,
             order,
             opIndex,
@@ -225,9 +335,21 @@ export function foldCommits(
     return (histories.get(path) ?? []).filter(survived);
   }
   const folded = new Map<Commit, Op[]>();
+  const origins = new Map<Commit, (FoldedOpOrigin | undefined)[]>();
+  const originMaps = new Map<Commit, Map<string, FoldedOpOrigin>>();
   for (let order = 0; order < queue.length; order++) {
     const commit = queue[order];
     const ops: Op[] = [];
+    const opOrigins: (FoldedOpOrigin | undefined)[] = [];
+    const originMap = new Map<string, FoldedOpOrigin>();
+    const pushOp = (emitted: Op, origin?: FoldedOpOrigin) => {
+      ops.push(emitted);
+      opOrigins.push(origin);
+      if (origin) {
+        if (emitted.kind === "put") originMap.set(emitted.path, origin);
+        else if (emitted.kind === "rename") originMap.set(emitted.to, origin);
+      }
+    };
     for (const token of tokensByOrder[order]) {
       const op = token.op;
       if (op.kind === "put" || op.kind === "delete") {
@@ -235,9 +357,9 @@ export function foldCommits(
         if (!effect) continue;
         if (op.kind === "delete") {
           const emitted = deleteFor(effect);
-          if (emitted) ops.push(emitted);
+          if (emitted) pushOp(emitted);
         } else if (survived(effect)) {
-          ops.push(putFor(effect));
+          pushOp(putFor(effect), effectOrigin(effect));
         }
         continue;
       }
@@ -261,28 +383,40 @@ export function foldCommits(
         if (pureMove) {
           const toRow = files.get(op.to);
           if (toRow && coveredByCommit(commit, toRow))
-            ops.push({ kind: "delete", path: op.to, baseBlob: toRow.blob });
+            pushOp({ kind: "delete", path: op.to, baseBlob: toRow.blob });
           const baseBlob = effectiveBase(deleteEffect);
-          ops.push({
-            kind: "rename",
-            from: op.from,
-            to: op.to,
-            ...(baseBlob ? { baseBlob } : {}),
-          });
+          pushOp(
+            {
+              kind: "rename",
+              from: op.from,
+              to: op.to,
+              ...(baseBlob ? { baseBlob } : {}),
+            },
+            effectOrigin(putEffect)
+          );
           continue;
         }
         const del = deleteFor(deleteEffect);
-        if (del) ops.push(del);
-        ops.push(putFor(putEffect));
+        if (del) pushOp(del);
+        pushOp(putFor(putEffect), effectOrigin(putEffect));
         continue;
       }
       if (deleteSurvives && deleteEffect) {
         const del = deleteFor(deleteEffect);
-        if (del) ops.push(del);
+        if (del) pushOp(del);
       }
-      if (putSurvives && putEffect) ops.push(putFor(putEffect));
+      if (putSurvives && putEffect)
+        pushOp(putFor(putEffect), effectOrigin(putEffect));
     }
     folded.set(commit, ops);
+    origins.set(commit, opOrigins);
+    originMaps.set(commit, originMap);
   }
-  return folded;
+  return { folded, origins, originMaps };
+}
+export function foldCommits(
+  queue: Commit[],
+  files: ReadonlyMap<string, FoldFile>
+) {
+  return foldCommitsWithOrigins(queue, files).folded;
 }

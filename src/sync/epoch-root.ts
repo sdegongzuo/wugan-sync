@@ -25,11 +25,15 @@ import {
   applyBlameOpsToL1,
   buildSnapshotBlameCurOps,
   clearBlameL1,
-  resolveBlameFromCommit,
 } from "./blame";
 import type { SyncEngine } from "./engine";
 import { commitKeyFor, rootRecordKeyFor } from "./epoch-ns";
-import { type FoldFile, foldCommits, orderCommits } from "./fold";
+import {
+  type FoldFile,
+  type FoldResult,
+  foldCommitsWithOrigins,
+  orderCommits,
+} from "./fold";
 import {
   applyCommitMeta,
   applyLogicalOps,
@@ -101,31 +105,25 @@ export function initEpochBlameMap(
   return map;
 }
 
-// 27-2 与 applyLogicalOps 严格同序归约原始 ordered commits 的 contentCommit 与精确 blameMap，
-// 避免 foldCommits 把 edit+rename 折成 [delete, put] 后丢失原 put commit 上的归属载荷。
-export function reduceEpochBlameFromCommits(args: {
+// 27-2 与 foldCommitsWithOrigins 严格同源地应用折叠后的正文、contentCommit 与精确 blameMap，
+// 确保并发 put/rename 下正文与归属共用唯一因果源。
+function applyFoldedTree(args: {
   ordered: readonly Commit[];
-  baseFiles: ReadonlyMap<string, EpochTreeFile>;
+  foldedResult: FoldResult;
+  baseRows: Map<string, EpochTreeFile>;
   baseBlame?: ReadonlyMap<string, BlameCurRecord>;
+  trackLivePuts?: boolean;
 }): {
   files: Map<string, EpochTreeFile>;
   blameMap: Map<string, BlameCurRecord>;
+  livePuts: Map<string, EpochTreeFile[]>;
+  survivingPuts: Map<string, Map<string, BlobRef>>;
 } {
-  const work = new Map<string, EpochTreeFile>();
-  for (const [p, r] of args.baseFiles) {
-    const cc = r.contentCommit
-      ? { ...r.contentCommit }
-      : { ...r.lastCommit, path: r.path };
-    work.set(p, {
-      ...r,
-      lastCommit: { ...r.lastCommit },
-      contentCommit: cc,
-    });
-  }
+  const { ordered, foldedResult, baseRows } = args;
   const blameMap = new Map<string, BlameCurRecord>();
   if (args.baseBlame) {
     for (const [p, entry] of args.baseBlame) {
-      const row = work.get(p);
+      const row = baseRows.get(p);
       if (row && row.blob.plainSha256 === entry.blobSha256) {
         blameMap.set(p, {
           blobSha256: entry.blobSha256,
@@ -135,53 +133,93 @@ export function reduceEpochBlameFromCommits(args: {
       }
     }
   }
-  for (const c of args.ordered) {
+  const livePuts = new Map<string, EpochTreeFile[]>();
+  const survivingPuts = new Map<string, Map<string, BlobRef>>();
+  for (const c of ordered) {
+    const ops = foldedResult.folded.get(c) ?? [];
+    const origins = foldedResult.origins.get(c) ?? [];
     const meta = applyCommitMeta(c);
-    for (const op of c.ops) {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      const origin = origins[i];
+      if (args.trackLivePuts && op.kind === "put") {
+        const versions = livePuts.get(op.path) ?? [];
+        versions.push({
+          path: op.path,
+          blob: op.blob,
+          mtimeMs: op.mtimeMs,
+          lastCommit: {
+            deviceId: c.deviceId,
+            seq: c.seq,
+            createdAtMs: c.createdAtMs,
+          },
+        });
+        livePuts.set(op.path, versions);
+        const m = survivingPuts.get(op.path) ?? new Map<string, BlobRef>();
+        m.set(
+          op.blob.kind === "single" ? op.blob.blobId : op.blob.manifestBlobId,
+          op.blob
+        );
+        survivingPuts.set(op.path, m);
+      }
       if (op.kind === "put") {
-        if (isBlameTextPath(op.path)) {
-          const compact = resolveBlameFromCommit(
-            c,
-            op.path,
-            op.blob.plainSha256,
-            op.path
-          );
-          if (compact) {
+        applyLogicalOps(baseRows, meta, [op], (r) => r);
+        const row = baseRows.get(op.path);
+        if (row && origin && origin.blobSha256 === op.blob.plainSha256) {
+          if (origin.contentCommit) {
+            row.contentCommit = { ...origin.contentCommit };
+          } else {
+            delete row.contentCommit;
+          }
+          if (
+            isBlameTextPath(op.path) &&
+            origin.blame &&
+            origin.contentCommit
+          ) {
             blameMap.set(op.path, {
               blobSha256: op.blob.plainSha256,
-              contentCommit: {
-                deviceId: c.deviceId,
-                seq: c.seq,
-                ...(c.createdAtMs !== undefined
-                  ? { createdAtMs: c.createdAtMs }
-                  : {}),
-                path: op.path,
-              },
-              blame: compact,
+              contentCommit: { ...origin.contentCommit },
+              blame: origin.blame,
             });
           } else {
             blameMap.delete(op.path);
           }
         } else {
+          if (row) delete row.contentCommit;
           blameMap.delete(op.path);
         }
       } else if (op.kind === "delete") {
-        if (deleteApplies(work.get(op.path), op.baseBlob, meta)) {
+        if (deleteApplies(baseRows.get(op.path), op.baseBlob, meta)) {
           blameMap.delete(op.path);
         }
+        applyLogicalOps(baseRows, meta, [op], (r) => r);
       } else {
-        const prev = work.get(op.from);
-        const prevBlame = blameMap.get(op.from);
         blameMap.delete(op.from);
-        if (prev) {
-          if (prevBlame) blameMap.set(op.to, prevBlame);
-          else blameMap.delete(op.to);
+        applyLogicalOps(baseRows, meta, [op], (r) => r);
+        const row = baseRows.get(op.to);
+        if (row && origin && origin.blobSha256 === row.blob.plainSha256) {
+          if (origin.contentCommit) {
+            row.contentCommit = { ...origin.contentCommit };
+          } else {
+            delete row.contentCommit;
+          }
+          if (isBlameTextPath(op.to) && origin.blame && origin.contentCommit) {
+            blameMap.set(op.to, {
+              blobSha256: row.blob.plainSha256,
+              contentCommit: { ...origin.contentCommit },
+              blame: origin.blame,
+            });
+          } else {
+            blameMap.delete(op.to);
+          }
+        } else {
+          if (row) delete row.contentCommit;
+          blameMap.delete(op.to);
         }
       }
-      applyLogicalOps(work, meta, [op], (r) => r);
     }
   }
-  return { files: work, blameMap };
+  return { files: baseRows, blameMap, livePuts, survivingPuts };
 }
 
 export async function computeFilesManifestSha256(
@@ -498,8 +536,13 @@ export function foldTreeFromCommits(args: {
   commits: Commit[];
   baseFiles: ReadonlyMap<string, EpochTreeFile>;
   baseSeen: Record<string, number>;
+  baseBlame?: ReadonlyMap<string, BlameCurRecord>;
   fromEpochId?: string;
-}): { files: Map<string, EpochTreeFile>; ordered: Commit[] } {
+}): {
+  files: Map<string, EpochTreeFile>;
+  blameMap: Map<string, BlameCurRecord>;
+  ordered: Commit[];
+} {
   const ordered = orderCommits(args.commits, { ...args.baseSeen });
   for (const c of ordered) {
     for (const op of c.ops) {
@@ -516,14 +559,37 @@ export function foldTreeFromCommits(args: {
   const conflictPaths = unresolvedConcurrentPathsOf(ordered);
   if (conflictPaths.length) throw new EpochTreeConflictError(conflictPaths);
   const baseMap = new Map<string, FoldFile>();
-  for (const [p, row] of args.baseFiles) baseMap.set(p, row);
-  const folded = foldCommits(ordered, baseMap);
   const out = new Map<string, EpochTreeFile>();
-  for (const [p, r] of args.baseFiles) out.set(p, { ...r, blob: r.blob });
-  // 11-4 认证树归约与普通/held 逻辑基线共用同一契约
-  for (const c of ordered)
-    applyLogicalOps(out, applyCommitMeta(c), folded.get(c) ?? [], (r) => r);
-  return { files: out, ordered };
+  for (const [p, row] of args.baseFiles) {
+    const cc = row.contentCommit
+      ? { ...row.contentCommit }
+      : { ...row.lastCommit, path: row.path };
+    const blameEntry = args.baseBlame?.get(p);
+    baseMap.set(p, {
+      blob: row.blob,
+      mtimeMs: row.mtimeMs,
+      lastCommit: { ...row.lastCommit },
+      contentCommit: cc,
+      ...(blameEntry && blameEntry.blobSha256 === row.blob.plainSha256
+        ? { blame: blameEntry.blame }
+        : {}),
+    });
+    out.set(p, {
+      ...row,
+      blob: row.blob,
+      lastCommit: { ...row.lastCommit },
+      contentCommit: cc,
+    });
+  }
+  const foldedResult = foldCommitsWithOrigins(ordered, baseMap, args.baseBlame);
+  // 11-4 认证树正文与归属共用 foldCommitsWithOrigins 单一因果归约结果
+  const { files, blameMap } = applyFoldedTree({
+    ordered,
+    foldedResult,
+    baseRows: out,
+    baseBlame: args.baseBlame,
+  });
+  return { files, blameMap, ordered };
 }
 
 export async function verifyFullRemoteTree(args: {
@@ -806,7 +872,6 @@ export async function loadEpochTreeAtFrontier(args: {
   }
   const baseMap = new Map<string, FoldFile>();
   const baseRows = new Map<string, EpochTreeFile>();
-  let initialBaseRows = new Map<string, EpochTreeFile>();
   let initialBlameMap = new Map<string, BlameCurRecord>();
   let baseSeen: Record<string, number> = {};
   let rootSnapshotCreatedAtMs = 0;
@@ -827,15 +892,23 @@ export async function loadEpochTreeAtFrontier(args: {
         lastCommit: { ...f.lastCommit },
         contentCommit: cc,
       };
-      baseMap.set(row.path, {
-        blob: row.blob,
-        mtimeMs: row.mtimeMs,
-        lastCommit: row.lastCommit,
-      });
       baseRows.set(row.path, row);
     }
-    initialBaseRows = new Map(baseRows);
     initialBlameMap = initEpochBlameMap(files, blame);
+    for (const [p, row] of baseRows) {
+      const blameEntry = initialBlameMap.get(p);
+      baseMap.set(p, {
+        blob: row.blob,
+        mtimeMs: row.mtimeMs,
+        lastCommit: { ...row.lastCommit },
+        ...(row.contentCommit
+          ? { contentCommit: { ...row.contentCommit } }
+          : {}),
+        ...(blameEntry && blameEntry.blobSha256 === row.blob.plainSha256
+          ? { blame: blameEntry.blame }
+          : {}),
+      });
+    }
   };
   if (verified) {
     baseSeen = { ...verified.snapshot.seen };
@@ -885,49 +958,18 @@ export async function loadEpochTreeAtFrontier(args: {
     }
   }
   const ordered = orderCommits(commits, { ...baseSeen });
-  const folded = foldCommits(ordered, baseMap);
-  const livePuts = new Map<string, EpochTreeFile[]>();
-  const survivingPuts = new Map<string, Map<string, BlobRef>>();
-  for (const c of ordered) {
-    const ops = folded.get(c) ?? [];
-    for (const op of ops) {
-      if (op.kind === "put") {
-        const versions = livePuts.get(op.path) ?? [];
-        versions.push({
-          path: op.path,
-          blob: op.blob,
-          mtimeMs: op.mtimeMs,
-          lastCommit: {
-            deviceId: c.deviceId,
-            seq: c.seq,
-            createdAtMs: c.createdAtMs,
-          },
-        });
-        livePuts.set(op.path, versions);
-        const m = survivingPuts.get(op.path) ?? new Map<string, BlobRef>();
-        m.set(
-          op.blob.kind === "single" ? op.blob.blobId : op.blob.manifestBlobId,
-          op.blob
-        );
-        survivingPuts.set(op.path, m);
-      }
-    }
-    applyLogicalOps(baseRows, applyCommitMeta(c), ops, (r) => r);
-  }
-  const { files: reducedFiles, blameMap } = reduceEpochBlameFromCommits({
+  const foldedResult = foldCommitsWithOrigins(
     ordered,
-    baseFiles: initialBaseRows,
+    baseMap,
+    initialBlameMap
+  );
+  const { blameMap, livePuts, survivingPuts } = applyFoldedTree({
+    ordered,
+    foldedResult,
+    baseRows,
     baseBlame: initialBlameMap,
+    trackLivePuts: true,
   });
-  for (const [p, row] of baseRows) {
-    const origin = reducedFiles.get(p);
-    if (
-      origin?.contentCommit &&
-      origin.blob.plainSha256 === row.blob.plainSha256
-    ) {
-      row.contentCommit = { ...origin.contentCommit };
-    }
-  }
   // 并发幸存 put 不做静默覆盖：全部交给 join 生成自包含 held 冲突
   const concurrentConflicts: { path: string; blobs: BlobRef[] }[] = [];
   for (const [p, m] of [...survivingPuts.entries()].sort((a, b) =>

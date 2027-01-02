@@ -86,7 +86,6 @@ import {
   freezeProof,
   initEpochBlameMap,
   putImmutableVerified,
-  reduceEpochBlameFromCommits,
   serializeRootRecord,
   verifyAndDecodeEpochRoot,
   verifyFullRemoteTree,
@@ -1285,26 +1284,13 @@ async function computeSourceBaseAndTree(args: {
       commits.push(cm);
     }
   }
-  const { files, ordered } = foldTreeFromCommits({
+  const { files, blameMap } = foldTreeFromCommits({
     commits,
     baseFiles,
     baseSeen,
+    baseBlame,
     fromEpochId,
   });
-  const { files: reducedFiles, blameMap } = reduceEpochBlameFromCommits({
-    ordered,
-    baseFiles,
-    baseBlame,
-  });
-  for (const [p, row] of files) {
-    const origin = reducedFiles.get(p);
-    if (
-      origin?.contentCommit &&
-      origin.blob.plainSha256 === row.blob.plainSha256
-    ) {
-      row.contentCommit = { ...origin.contentCommit };
-    }
-  }
   const blameByPath = new Map<string, SourceBlameEntry>();
   for (const [p, entry] of blameMap) {
     const decoded = decodeFileBlame(entry.blame);
