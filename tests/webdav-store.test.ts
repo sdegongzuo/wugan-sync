@@ -101,3 +101,70 @@ test("WebDavStore enforces chunk lane concurrency and handles abort while queued
   while (waiters.length) waiters.shift()?.();
   await Promise.all([p1, p2]);
 });
+
+test("WebDavStore chunked get and put share the same concurrency lane cap", async () => {
+  for (const [mobile, cap] of [
+    [false, 4],
+    [true, 2],
+  ] as const) {
+    let active = 0;
+    let peak = 0;
+    const remote = new WebDavStore(
+      {
+        endpoint: "https://dav.test/files/",
+        root: "vault",
+        accessKeyId: "u",
+        secretAccessKey: "p",
+        mobile,
+      },
+      async (req) => {
+        if (req.method === "HEAD") {
+          const headers: Record<string, string> = {
+            etag: '"e"',
+            "content-length": "1",
+            "last-modified": "Tue, 29 Dec 2026 05:00:00 GMT",
+          };
+          return {
+            status: 200,
+            headers,
+            arrayBuffer: new ArrayBuffer(0),
+          };
+        }
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 15));
+        active--;
+        if (req.method === "PUT") {
+          const headers: Record<string, string> = { etag: '"e"' };
+          return {
+            status: 201,
+            headers,
+            arrayBuffer: new ArrayBuffer(0),
+          };
+        }
+        const headers: Record<string, string> = {
+          etag: '"e"',
+          "content-length": "1",
+          "last-modified": "Tue, 29 Dec 2026 05:00:00 GMT",
+        };
+        return {
+          status: 200,
+          headers,
+          arrayBuffer: new Uint8Array([1]).buffer,
+        };
+      }
+    );
+    const body = new Uint8Array([1]).buffer;
+    await Promise.all([
+      ...Array.from({ length: 4 }, (_, i) =>
+        remote.get(`wugan/blobs/g${i}`, { chunk: true })
+      ),
+      ...Array.from({ length: 4 }, (_, i) =>
+        remote.put(`wugan/blobs/p${i}`, body, "application/octet-stream", {
+          chunk: true,
+        })
+      ),
+    ]);
+    expect(peak).toBe(cap);
+  }
+});

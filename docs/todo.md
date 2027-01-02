@@ -86,6 +86,12 @@
   - 核查确认 `bootstrapEpoch1Admission` 的 `2× bucketVersioning` 与 `2× scanInitialHeadAdmits` 均为一次性迁移的锁前/锁后安全屏障，不予合并裁剪。
   - **Android `17` / Obsidian `1.16.2` / WebView `144.0.7559.132` 实测确认**：缺失对象的 `HEAD 404` 仍 100% 触发 `Stream closed`（`2.2 s` vs `lookupViaList` `90 ms`），移动端维持 `ListObjectsV2` 绕过；同期发现并修复 Android `requestUrl` 对 `DELETE` 注入 `application/x-www-form-urlencoded` 导致的 OSS V4 `403 SignatureDoesNotMatch`（`src/remote/s3-store.ts` 对 OSS `DELETE` 显式携带 `content-type: application/octet-stream`）。
   - 桌面 `32 MiB` 并发对比实测 `c4` 最优（上传 `8.71 MiB/s`、下载 `4.97 MiB/s` vs `c6`/`c8` 下降），维持桌面分片并发 `4`。
+- [x] **大文件与主线程管线优化（`70bb452`）**：
+  - `unpackFile()` 改为滑动窗口并发下载，`RemoteStore.get(..., { chunk: true })` 与上传共享 `chunks` 车道（桌面 `4` / 移动 `2`）。
+  - 内联保留载荷路径改为直接传递原始 `Uint8Array`（移除 `apply.ts` / `pull-writes.ts` / `status-modal.ts` 中的冗余 `encodeBytesBase64`）。
+  - 断点续传通过 `skipChunks` 跳过已上传分片重加密与重传（`src/crypto/blob.ts` + `src/sync/outbox.ts`）。
+  - `engine.recover()` 复用 `precheckHeadRollbacks()` 的 `listHeadRefs` 结果（`!rotated` 且无 `salvage` 时减少 1 次冗余远端列举）。
+  - `src/crypto/keys.ts` 的 `base64()` 改为 `0x8000` 分块编码，避免大载荷栈溢出。
 
 ---
 
@@ -99,7 +105,6 @@
 | 冲突与合并 | `.canvas` / `.obsidian/*.json` 语义合并（`#11`）                                     | 在现有 YAML Frontmatter 合并基础上放开受控大小的非 `.md` 合并通道，失败自动降级冲突收件箱。                                                                          |
 | 冲突与合并 | 冲突块级（Hunk-by-Hunk）勾选合并（`#12`）                                            | 交互式逐块选择左右版本。                                                                                                                                             |
 | 同步核心   | 任意因果前沿重放（Arbitrary Causal Frontier Replay）                                 | 审计报告中的 L 级独立课题，用于更精细的历史/分叉恢复。                                                                                                               |
-| 同步核心   | 断点续传跳过已上传分片重加密                                                         | 降低大文件中断恢复时的 CPU 与电量开销。                                                                                                                              |
 | 同步核心   | 离线重命名折叠（`#33`）                                                              | 减少离线改名产生的删除+新增抖动。                                                                                                                                    |
 | 移动端     | 大附件按需下载与本地空间释放（`#05`）                                                | 需在 `StateStore` 增加显式 `evicted`/`cloudOnly` 标记防止误判为删除。                                                                                                |
 | 移动端     | 网络感知与省流策略（`#06`）                                                          | 蜂窝网络延后大附件 / 仅 Wi-Fi 自动同步（兼容 iOS 无 `navigator.connection`）。                                                                                       |

@@ -608,3 +608,20 @@ test("sent frozen excluded outbox resumes original commit and refuses resolution
   expect((await state.getSeen())?.[e.deviceId]).toBe(1);
   state.close();
 });
+
+test("recover reuses precheckHeadRollbacks list when not rotated and no salvage", async () => {
+  const remote = new FakeRemoteStore();
+  const state = await StateStore.open("recover-head-dedupe");
+  const e = await SyncEngine.open(remote, state, session, { async apply() {} });
+  await e.push("a.md", utf8("v1"), 1);
+  expect((await state.getSeen())?.[e.deviceId]).toBe(1);
+  expect(await state.outbox()).toEqual([]);
+
+  const listSpy = vi.spyOn(remote, "list");
+  await e.recover();
+  const headListCalls = listSpy.mock.calls.filter(([prefix]) =>
+    prefix.includes("heads")
+  );
+  expect(headListCalls).toHaveLength(1);
+  state.close();
+});

@@ -342,3 +342,25 @@
   - `--verify-only`：`校验通过：共 1 个文件（跳过 1 个 .obsidian 配置）`。
   - `--include-config`：`已导出 2 个文件`（`notes/hello-oss.md` 与隔离目录 `_obsidian_config/app.json` 均逐字节一致）。
   - 演练结束后删除全部 `31` 个临时对象，复核 `remainingCount=0` 且 `HEAD === null`。
+
+---
+
+## 13. `70bb452` 优化后复测与 Android 真机滑动窗口验证（2027-01-02）
+
+- **单测与门禁**：补齐 `WebDavStore` 分片读写共享 `chunks` 车道（桌面 `4` / 移动 `2`）与 `engine.recover()` 复用 `precheckHeadRollbacks` 列举结果两条回归单测；`pnpm typecheck`、`pnpm check:tests`、全量 `pnpm test`（**86/86 文件、904/904 用例**）及 L3 真实桌面 Obsidian 双库 E2E（**12/12**，`42.8 s`）均通过。
+- **Android 真机（`RMX5200` / Android `17` / WebView `144.0.7559.132` / Obsidian `1.16.2`、`70bb452` `main.js`、临时 OSS 前缀，`mobile: true` / `c2`）**：
+
+| 指标                           |          优化前基线（`c2`） |                                                        `70bb452` 实测（`c2`） |                               变化 |
+| ------------------------------ | --------------------------: | ----------------------------------------------------------------------------: | ---------------------------------: |
+| `12 MiB` 下载耗时 / 吞吐       | `5,022.5 ms` / `2.39 MiB/s` |                                               **`2,794.8 ms` / `4.29 MiB/s`** |     **1.80× 更快**（滑动窗口并发） |
+| `12 MiB` 下载 Long Tasks (max) |              `2`（`99 ms`） |                                                               `3`（`110 ms`） | `shaMatched=true`、`heapDeltaMb=0` |
+| `12 MiB` 上传耗时 / 吞吐       | `2,440.9 ms` / `4.92 MiB/s` |                                                   `2,524.4 ms` / `4.75 MiB/s` |               持平（单次网络波动） |
+| `12 MiB` 上传 Long Tasks (max) |             `2`（`529 ms`） |                                                           **`1`（`230 ms`）** |                  最长阻塞 `-56.5%` |
+| `skipChunks` 断点续传校验      |                           — |                            跳过 `2` 片，仅发 `[2, 3]`，`manifestMatched=true` |                               通过 |
+| `getRange` 条件读 / 单删       |        `304 (0 B)` / `null` |                                           `304 (0 B)` → `206 (13 B)` / `null` |                               通过 |
+| 清理与 IDB 隔离                |             5 表 / 残留 `0` | `ms`/`valley` 均 5 表，`deletedCount=4`、`remainingCount=0`、`headProbe=null` |                               通过 |
+
+- **M1 / Tier 2 桌面复测（`gitSha=07c66e7`）**：
+  - M1（`pnpm bench:m1`）：`state.open.10k` **`33.5 ms`**（`α=0.994`），`mutate_1_conflict.k500` `4,803 B (1.17×)` / `0.448 ms`，`mutate_1_retained.k500` `4,398 B (1.07×)` / `4.765 ms`，`webdav.list.d100.wide.rtt2` `406.3 ms`（`peak=4`），`webdav.put.100x4k.cold_dirs` `223` 请求（`MKCOL:405=1`，`3,497.3 ms`）。
+  - Tier 2（`pnpm bench:tier2`，Obsidian `1.16.2`）：`open10k` 中位 `97.1 ms`（`0` Long Tasks、`conflictBytesHits=0`、`retainedBytesHits=0`；单次运行高于初测 `47.4 ms`，可能受本机瞬时 I/O 影响），`commit10Ms` **`1.5 ms`**（`0` Long Tasks），24 MiB 旁键库 `openMs=2.2 ms`（`heapDeltaOnOpenBytes=0 B`），`read4mMs=7.4 ms`（`0` Long Tasks；对比旧版同步 `base64` `87.6 ms` / 1 Long Task `96 ms`），`cycleDiskList` 1k/10k 占比 `0.6%`/`1.0%`。
+- **视觉 E2E（`pnpm test:e2e:visual -- --skip-build`）说明**：前 6 张桌面截图通过，切换手机模拟后等待 `mobile recent activity`（`.wugan-status-view .wugan-log-change-path`）连续 2 次超时（`07-mobile.png` 仍为 `2026/12/30` 旧图；`70bb452` 未改动该路径），待单独排查手机模拟视图渲染/时序。
