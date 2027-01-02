@@ -140,3 +140,33 @@
 3. **M2 核查项（OSS）**：在真实 OSS 测试桶上确认 `S3Store.getRange(key, lastOffset)` 在 EOF（无新增行）时返回 `416` 还是 `200`，避免 `readAdmission` 误抛异常或无意义全量重验。
 4. **M3 架构拍板（稳定性方向）**：基于本报告 4 MiB 单次 `95 ms` 同步编码与 `K=500` `751×` 整包重写数据，按计划 §4.2 并列评审 A（五表内分键）/ B（本地冲突副本）/ C（在线远端引用 + 离线兜底）。
 5. **暂不做**：WebDAV 304 条件读（当前不可达）、默认删掉 `put` 后 `HEAD`、缓存/跳过 `assertPublishingBeforeNewWrite`。
+
+## 7. M2 实施结果与前后对照（同 seed `20270101`）
+
+本轮已合入两项证据明确、语义局部且零安全退让的 M2 优化：
+
+1. **`WebDavStore`（`src/remote/webdav-store.ts`）**：
+   - 新增独立有界 `listLane`（桌面并发 `4`、移动 `2`，与 `small` 车道隔离），保持 `Depth: 1`，首错触发内部 `AbortController` 取消并等待在途收敛。
+   - **修复 `maxKeys` LIFO 未排序早退缺陷**：完整遍历前缀后按字典序排序再切片 `maxKeys`。
+   - 新增实例级 `knownDirs` 会话缓存：仅缓存本实例已确认存在/创建的目录，遇外部删除（`409`/`404`/`403`）或二次 `PUT` `409` 时清空缓存并从首段逐级回退一次。`put` 后置 `HEAD` 保持不变。
+2. **`StateStore`（`src/local/state-store.ts`）**：
+   - `rowsByFoldPath` 改为 `Map<string, string | Set<string>>`：无碰撞内联单路径字符串，碰撞升格 `Set`，删至 1 条降格回 `string`，删空删除键。
+
+| 指标 | M1 基线 (`d252161`) | M2 实测 | 变化 |
+| --- | ---: | ---: | ---: |
+| `webdav.list.d10.wide.rtt2` | 166.8 ms (`peak=1`) | **53.4 ms** (`peak=4`) | **3.12× 更快** |
+| `webdav.list.d100.wide.rtt2` | 1,557.0 ms (`peak=1`) | **404.0 ms** (`peak=4`) | **3.85× 更快** |
+| `webdav.list.d100.deep.rtt2` | 1,725.9 ms (`peak=1`) | **450.8 ms** (`peak=4`) | **3.83× 更快** |
+| `webdav.list.d300.wide.rtt2` | 4,677.2 ms (`peak=1`) | **1,186.3 ms** (`peak=4`) | **3.94× 更快** |
+| `webdav.list.d100.wide.rtt20` | 3,123.4 ms (`peak=1`) | **815.2 ms** (`peak=4`) | **3.83× 更快** |
+| `webdav.put.100x4k.cold_dirs` 总请求 | 250 | **223** | **-27 请求** |
+| `webdav.put.100x4k.cold_dirs` `MKCOL:405` | 28 | **1** | **-96.4%** |
+| `webdav.put.100x4k.cold_dirs` 耗时 | 3,921.9 ms | **3,499.6 ms** | **-10.8%** |
+| `webdav.list` `maxKeys` + `startAfter` | LIFO 未排序切片 | 严格字典序 oracle 一致 | **缺陷已修复** |
+| `rowsByFoldPath` 单例 `Set`（10k / 0.1% 碰撞） | 9,987 个 `Set` | **13 个 `Set`**（理论确定值） | **-99.87% 对象分配** |
+| `state.open` 10k / 25k（`fake-indexeddb`） | 35.7 / 91.4 ms (`α=0.95`) | 41.9 / 102.9 ms (`α=0.94`) | 线性斜率不变；`fake-indexeddb` 噪声主导，真实堆与耗时待 Tier 2 验证 |
+
+> **仍待后续里程碑验证**：
+> - **Tier 2**：隔离真实 Obsidian Electron Vault 的 10k `open()`、长任务与二次 `disk.list()` 占比；iOS/Android 真机表现。
+> - **真实 OSS 黑盒**：确认 `S3Store.getRange(key, lastOffset)` 在 EOF 无新增行时返回 `416` 还是 `200` 全量重验。
+> - **M3**：内联二进制冲突格式 ADR（并列评审 A 五表内分键 / B 本地冲突副本 / C 在线远端引用 + 离线兜底）。

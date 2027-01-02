@@ -53,6 +53,9 @@ function objectKey(key: string) {
 export class WebDavStore implements RemoteStore {
   private readonly small = new Lane(16);
   private readonly chunks: Lane;
+  private readonly listConcurrency: number;
+  private readonly listLane: Lane;
+  private readonly knownDirs = new Set<string>();
   private base: string;
   private root: string;
   private auth: string;
@@ -64,6 +67,8 @@ export class WebDavStore implements RemoteStore {
     private send: Transport
   ) {
     this.chunks = new Lane(config.mobile ? 2 : 4);
+    this.listConcurrency = config.mobile ? 2 : 4;
+    this.listLane = new Lane(this.listConcurrency);
     const url = new URL(config.endpoint);
     if (
       url.username ||
@@ -131,6 +136,105 @@ export class WebDavStore implements RemoteStore {
       requestRetryPolicy(method, path.slice(this.root.length))
     );
   }
+  private async listDir(
+    dir: string,
+    rootDir: string,
+    prefix: string,
+    startAfter: string,
+    signal: AbortSignal,
+    visited: Set<string>,
+    out: RemoteObject[]
+  ): Promise<string[]> {
+    const path = this.root + dir;
+    const url = this.base + encode(path);
+    const response = await this.listLane.run(
+      () =>
+        this.request(
+          "PROPFIND",
+          path,
+          signal,
+          { depth: "1", "content-type": "application/xml" },
+          utf8(
+            '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>'
+          ).buffer
+        ),
+      signal
+    );
+    if (!response) {
+      if (dir === rootDir) return [];
+      throw new Error("WebDAV directory disappeared");
+    }
+    const body = decode(new Uint8Array(response.arrayBuffer));
+    if (response.status !== 207) throw new Error("Invalid WebDAV response");
+    let parsed: unknown;
+    try {
+      parsed = parseXml(body, {
+        removeNSPrefix: true,
+        parseTagValue: false,
+        isArray: (k) => k === "response" || k === "propstat",
+      });
+    } catch {
+      throw new Error("Invalid WebDAV response");
+    }
+    const multistatus = isRecord(parsed) ? parsed.multistatus : undefined;
+    const entries = isRecord(multistatus) ? multistatus.response : undefined;
+    if (!Array.isArray(entries)) throw new Error("Missing WebDAV responses");
+    const parent = decodeURIComponent(new URL(url).pathname);
+    let self = false;
+    const subdirs: string[] = [];
+    for (const rawItem of entries) {
+      if (!isRecord(rawItem)) throw new Error("Invalid WebDAV response");
+      const itemHref = xmlText(rawItem.href);
+      if (!itemHref) throw new Error("Invalid WebDAV href");
+      const href = new URL(itemHref, url);
+      const name = decodeURIComponent(href.pathname).replace(/\/$/, "");
+      if (
+        href.origin !== new URL(url).origin ||
+        href.search ||
+        href.hash ||
+        /%2f/i.test(href.pathname)
+      )
+        throw new Error("Invalid WebDAV path");
+      const props: Record<string, unknown> = {};
+      const stats = Array.isArray(rawItem.propstat) ? rawItem.propstat : [];
+      for (const rawStat of stats) {
+        if (!isRecord(rawStat)) throw new Error("Invalid WebDAV response");
+        const status = xmlText(rawStat.status);
+        if (status && /\s200\b/.test(status) && isRecord(rawStat.prop))
+          for (const [propKey, propValue] of Object.entries(rawStat.prop))
+            props[propKey] = propValue;
+      }
+      if (props.resourcetype === undefined)
+        throw new Error("Missing WebDAV resource type");
+      const collection =
+        typeof props.resourcetype === "object" && props.resourcetype !== null
+          ? "collection" in props.resourcetype
+          : false;
+      if (name === parent.slice(0, -1) && collection) {
+        self = true;
+        continue;
+      }
+      const part = name.slice(parent.length);
+      if (!name.startsWith(parent) || part.includes("/") || !part)
+        throw new Error("Unexpected WebDAV child");
+      const key = objectKey(dir + part);
+      if (visited.has(key)) throw new Error("Duplicate WebDAV entry");
+      visited.add(key);
+      if (!key.startsWith(prefix)) continue;
+      if (collection) subdirs.push(`${key}/`);
+      else if (key > startAfter)
+        out.push(
+          info(
+            key,
+            xmlText(props.getetag) ?? null,
+            xmlText(props.getcontentlength) ?? null,
+            xmlText(props.getlastmodified) ?? null
+          )
+        );
+    }
+    if (!self) throw new Error("Incomplete WebDAV listing");
+    return subdirs;
+  }
   async list(
     prefix: string,
     {
@@ -140,102 +244,62 @@ export class WebDavStore implements RemoteStore {
     }: Options & { startAfter?: string; maxKeys?: number } = {}
   ) {
     validPath(prefix);
-    const todo = [prefix.slice(0, prefix.lastIndexOf("/") + 1)];
+    checkAbort(signal);
+    const rootDir = prefix.slice(0, prefix.lastIndexOf("/") + 1);
+    const todo: string[] = [rootDir];
     const out: RemoteObject[] = [];
     const visited = new Set<string>();
-    while (todo.length) {
-      const dir = todo.pop() ?? "";
-      const path = this.root + dir;
-      const url = this.base + encode(path);
-      const response = await this.small.run(
-        () =>
-          this.request(
-            "PROPFIND",
-            path,
-            signal,
-            { depth: "1", "content-type": "application/xml" },
-            utf8(
-              '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>'
-            ).buffer
-          ),
-        signal
-      );
-      if (!response) {
-        if (dir === prefix.slice(0, prefix.lastIndexOf("/") + 1)) return [];
-        throw new Error("WebDAV directory disappeared");
-      }
-      const body = decode(new Uint8Array(response.arrayBuffer));
-      if (response.status !== 207) throw new Error("Invalid WebDAV response");
-      let parsed: unknown;
-      try {
-        parsed = parseXml(body, {
-          removeNSPrefix: true,
-          parseTagValue: false,
-          isArray: (k) => k === "response" || k === "propstat",
-        });
-      } catch {
-        throw new Error("Invalid WebDAV response");
-      }
-      const multistatus = isRecord(parsed) ? parsed.multistatus : undefined;
-      const entries = isRecord(multistatus) ? multistatus.response : undefined;
-      if (!Array.isArray(entries)) throw new Error("Missing WebDAV responses");
-      const parent = decodeURIComponent(new URL(url).pathname);
-      let self = false;
-      for (const rawItem of entries) {
-        if (!isRecord(rawItem)) throw new Error("Invalid WebDAV response");
-        const itemHref = xmlText(rawItem.href);
-        if (!itemHref) throw new Error("Invalid WebDAV href");
-        const href = new URL(itemHref, url);
-        const name = decodeURIComponent(href.pathname).replace(/\/$/, "");
-        if (
-          href.origin !== new URL(url).origin ||
-          href.search ||
-          href.hash ||
-          /%2f/i.test(href.pathname)
-        )
-          throw new Error("Invalid WebDAV path");
-        const props: Record<string, unknown> = {};
-        const stats = Array.isArray(rawItem.propstat) ? rawItem.propstat : [];
-        for (const rawStat of stats) {
-          if (!isRecord(rawStat)) throw new Error("Invalid WebDAV response");
-          const status = xmlText(rawStat.status);
-          if (status && /\s200\b/.test(status) && isRecord(rawStat.prop))
-            for (const [propKey, propValue] of Object.entries(rawStat.prop))
-              props[propKey] = propValue;
+    const localAbort = new AbortController();
+    const onExternalAbort = () => localAbort.abort();
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    let hasError = false;
+    let firstError: unknown;
+    const inFlight = new Set<Promise<void>>();
+
+    // 7 独立有界 listLane 并发遍历（保持 Depth:1）；首错触发内部取消并等待在途收敛
+    try {
+      while (!hasError && (todo.length > 0 || inFlight.size > 0)) {
+        while (
+          !hasError &&
+          todo.length > 0 &&
+          inFlight.size < this.listConcurrency
+        ) {
+          const dir = todo.shift() ?? "";
+          let p: Promise<void>;
+          p = this.listDir(
+            dir,
+            rootDir,
+            prefix,
+            startAfter,
+            localAbort.signal,
+            visited,
+            out
+          )
+            .then((subdirs) => {
+              if (!hasError) todo.push(...subdirs);
+            })
+            .catch((err) => {
+              if (!hasError) {
+                hasError = true;
+                firstError = err;
+                localAbort.abort();
+              }
+            })
+            .finally(() => {
+              inFlight.delete(p);
+            });
+          inFlight.add(p);
         }
-        if (props.resourcetype === undefined)
-          throw new Error("Missing WebDAV resource type");
-        const collection =
-          typeof props.resourcetype === "object" && props.resourcetype !== null
-            ? "collection" in props.resourcetype
-            : false;
-        if (name === parent.slice(0, -1) && collection) {
-          self = true;
-          continue;
-        }
-        const part = name.slice(parent.length);
-        if (!name.startsWith(parent) || part.includes("/") || !part)
-          throw new Error("Unexpected WebDAV child");
-        const key = objectKey(dir + part);
-        if (visited.has(key)) throw new Error("Duplicate WebDAV entry");
-        visited.add(key);
-        if (!key.startsWith(prefix)) continue;
-        if (collection) todo.push(`${key}/`);
-        else if (key > startAfter)
-          out.push(
-            info(
-              key,
-              xmlText(props.getetag) ?? null,
-              xmlText(props.getcontentlength) ?? null,
-              xmlText(props.getlastmodified) ?? null
-            )
-          );
+        if (inFlight.size > 0) await Promise.race(inFlight);
       }
-      if (!self) throw new Error("Incomplete WebDAV listing");
-      if (maxKeys !== undefined && out.length >= maxKeys)
-        return out.slice(0, maxKeys);
+      if (inFlight.size > 0) await Promise.allSettled(inFlight);
+      if (hasError) throw firstError;
+      out.sort((a, b) => (a.key < b.key ? -1 : 1));
+      return maxKeys !== undefined ? out.slice(0, maxKeys) : out;
+    } finally {
+      signal?.removeEventListener("abort", onExternalAbort);
     }
-    return out.sort((a, b) => (a.key < b.key ? -1 : 1));
   }
   private async headRaw(key: string, signal?: AbortSignal) {
     const r = await this.request("HEAD", this.root + objectKey(key), signal);
@@ -273,6 +337,38 @@ export class WebDavStore implements RemoteStore {
       };
     }, signal);
   }
+  // 8 会话级 MKCOL 缓存：遇外部删除(409/404/403)时清空缓存并从首段逐级回退一次
+  private async ensureDirs(path: string, signal?: AbortSignal) {
+    const dirs: string[] = [];
+    let cur = "";
+    for (const part of path.split("/").slice(0, -1)) {
+      cur += `${part}/`;
+      dirs.push(cur);
+    }
+    const createAll = async (skipKnown: boolean) => {
+      for (const dir of dirs) {
+        if (skipKnown && this.knownDirs.has(dir)) continue;
+        if (!(await this.request("MKCOL", dir, signal)))
+          throw new RemoteError(404);
+        this.knownDirs.add(dir);
+      }
+    };
+    const hasCached = dirs.some((d) => this.knownDirs.has(d));
+    try {
+      await createAll(hasCached);
+    } catch (e) {
+      if (
+        hasCached &&
+        e instanceof RemoteError &&
+        (e.status === 409 || e.status === 404 || e.status === 403)
+      ) {
+        this.knownDirs.clear();
+        await createAll(false);
+        return;
+      }
+      throw e;
+    }
+  }
   async put(
     key: string,
     body: ArrayBuffer,
@@ -302,13 +398,15 @@ export class WebDavStore implements RemoteStore {
         if (!(e instanceof RemoteError && e.status === 409)) throw e;
       }
       if (!result) {
-        let dir = "";
-        for (const part of path.split("/").slice(0, -1)) {
-          dir += `${part}/`;
-          if (!(await this.request("MKCOL", dir, signal)))
-            throw new RemoteError(404);
+        await this.ensureDirs(path, signal);
+        try {
+          result = await write();
+        } catch (e) {
+          if (e instanceof RemoteError && e.status === 409) {
+            this.knownDirs.clear();
+          }
+          throw e;
         }
-        result = await write();
       }
       if (!result) throw new RemoteError(404);
       const meta = await this.headRaw(key, signal);

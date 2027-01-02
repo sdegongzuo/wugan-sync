@@ -67,10 +67,20 @@
 
 ### 2. 性能与资源基准（对应审计报告 §3.6、§3.7）
 
-- [ ] **万级文件库基准**：测量 10,000+ 文件 Vault 下冷启动扫描、增量 `apply` 与 `rowsByFoldPath` 索引内存/耗时。
-- [ ] **内联二进制冲突体积**：评估并发冲突时将二进制副本以 base64 内联存储引发的膨胀风险，必要时改为独立 blob 引用。
-- [ ] **WebDAV 往返开销**：测量 WebDAV `put` 后置 `HEAD` 与串行 `PROPFIND` 的请求数与延迟，评估按服务商能力裁剪的可行性。
-- [ ] **`assertPublishingBeforeNewWrite` WebDAV GET 开销**：由纪元安全线跟进评估与优化，不在本分支单方面修改。
+- [x] **M1 方案刷新与基线建立**（`d252161`）：已刷新 [`docs/perf-benchmark-plan.md`](perf-benchmark-plan.md) 至 `0.4.4`，落地 Tier 0 零墙钟测试 [`tests/perf/invariants-budget.test.ts`](../tests/perf/invariants-budget.test.ts)、`pnpm bench:m1` 微基准与基线报告 [`docs/perf-baseline-0.4.4.md`](perf-baseline-0.4.4.md)。
+- [ ] **万级文件库基准（M2 代码已完成 / Tier 2 待验）**：
+  - M1 Node/`fake-indexeddb` 实测 `StateStore.open()` 线性健康（`α = 0.950`，10k 中位 `35.7 ms`），但 `rowsByFoldPath` 单例 `Set` 占比达 96.7%–99.9%（10k 分配 9,987 个 `Set`、仅 13 个真碰撞，留存 `~162 B/row`）→ **M2 已改为 `Map<string, string | Set<string>>`**，碰撞升/降格与删空清理回归通过。
+  - 待 Tier 2 复核：在隔离真实 Obsidian Electron Vault 中实测 10k `open()`、长任务（<50 ms 候选）及二次 `disk.list()` 占比。
+- [ ] **内联二进制冲突体积（M3 ADR 决策）**：
+  - M1 实测：4 MiB 单次 `encodeBytesBase64 + JSON.stringify` 同步耗时 `95.4–97.2 ms`（12 MiB `299.4 ms`）；`K=500`（每条 4 KiB）时增删 1 条冲突触发 `3.08 MB` 整包重写（`751×` 写放大）；20 条 1 MiB 叠放占 `26.7 MiB` JSON。
+  - 待 M3 按 [`docs/perf-benchmark-plan.md`](perf-benchmark-plan.md) §4.2 并列评审方案 A（五表内分键）/ B（本地冲突副本文件）/ C（在线远端 `BlobRef` + 离线兜底）。
+- [x] **WebDAV 往返开销（M2 已落地）**：
+  - 已实现独立 `listLane` 有界并发 `PROPFIND`（桌面 4 / 移动 2，保留 `Depth: 1`、首错取消与收敛）、修复 `maxKeys` 字典序排序缺陷、新增会话级 `knownDirs` `MKCOL` 缓存与失效回退。同 seed 基准下列表提速 **3.12×–3.94×**，冷启动冗余 `MKCOL:405` 从 **28 降至 1（-96.4%）**。
+  - `put` 后置 `HEAD` 继续保留（热目录占总请求 50%），未经服务商等价校验不默认裁剪。
+- [ ] **`assertPublishingBeforeNewWrite` 与 OSS 路径（待真实桶核查）**：
+  - 官方 `WebDavStore` 不支持写路径 admission（仅 OSS 激活增量可达），不给只读 WebDAV 补写能力，304 条件读维持“仅安全线评审”。
+  - M1 实测 1,000 行（394.6 KiB）真实 HMAC-SHA256 全量验签中位 `87.3 ms`；`0.4.4` 移动端 `ListObjectsV2` 替代 `HEAD` 100 次探测响应体 `20.4 KiB`（桌面 `0 B`）。
+  - **待真实 OSS 黑盒核查**：`S3Store.getRange(key, lastOffset)` 在 EOF 无新增行时返回 `416` 还是 `200` 全量重验（`FakeRemoteStore` 当前返回 `200`）。
 
 ---
 

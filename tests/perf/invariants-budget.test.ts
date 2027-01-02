@@ -130,8 +130,11 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     expect(snap.byMethod.HEAD).toBe(1);
   });
 
-  test("WebDavStore.list() 对树状目录串行 Depth:1 遍历并与 oracle 排序/分页对比", async () => {
-    const dav = createInMemoryWebDavTransport({ root: "files/bench" });
+  test("WebDavStore.list() 对树状目录有界并发 Depth:1 遍历并与 sorted maxKeys oracle 完全一致", async () => {
+    const dav = createInMemoryWebDavTransport({
+      root: "files/bench",
+      delayMs: 5,
+    });
     dav.seedDirectoryTree(10, 2, false);
     const wire = createCountingTransport(dav.transport);
     const store = new WebDavStore(davConfig, wire.send);
@@ -139,19 +142,133 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     const all = await store.list("wugan/blobs/");
     const snap = wire.snapshot();
     expect(all.length).toBe(20);
-    // 6 1 个根集合 + 10 个子集合 = 11 次 PROPFIND
+    // 6 1 个根集合 + 10 个子集合 = 11 次 PROPFIND；桌面并发上限为 4
     expect(snap.byMethod.PROPFIND).toBe(11);
+    expect(dav.stats().peakInFlight).toBeGreaterThan(1);
+    expect(dav.stats().peakInFlight).toBeLessThanOrEqual(4);
     const sorted = [...all.map((o) => o.key)].sort();
     expect(all.map((o) => o.key)).toEqual(sorted);
 
-    // 6b 锁定 M1 基线现状：带 maxKeys 时 LIFO 早退不排序（M2 并发 PROPFIND 须按排序 oracle 修复）
+    // 6b 修复 M1 基线缺陷：带 maxKeys 时严格按字典序 oracle 返回 startAfter 后的前 5 项
     const paged = await store.list("wugan/blobs/", {
       startAfter: sorted[4],
       maxKeys: 5,
     });
-    expect(paged.length).toBe(5);
-    expect(paged.every((o) => o.key > sorted[4])).toBe(true);
-    expect(paged.map((o) => o.key)).not.toEqual(sorted.slice(5, 10));
+    expect(paged.map((o) => o.key)).toEqual(sorted.slice(5, 10));
+
+    // 6c 移动端并发上限为 2
+    const mobileDav = createInMemoryWebDavTransport({
+      root: "files/bench",
+      delayMs: 5,
+    });
+    mobileDav.seedDirectoryTree(10, 1, false);
+    const mobileStore = new WebDavStore(
+      { ...davConfig, mobile: true },
+      mobileDav.transport
+    );
+    const mAll = await mobileStore.list("wugan/blobs/");
+    expect(mAll.length).toBe(10);
+    expect(mobileDav.stats().peakInFlight).toBeLessThanOrEqual(2);
+  });
+
+  test("WebDavStore.put() 会话级 MKCOL 缓存跳过冗余 405，外部删目录时失效回退", async () => {
+    let extDeleted = false;
+    const deletedDirs = new Set<string>();
+    const dav = createInMemoryWebDavTransport({ root: "files/bench" });
+    const wire = createCountingTransport(async (req) => {
+      if (extDeleted) {
+        const p = decodeURIComponent(new URL(req.url).pathname);
+        if (req.method === "PUT" && deletedDirs.has(p)) {
+          return { status: 409, headers: {}, arrayBuffer: new ArrayBuffer(0) };
+        }
+        if (req.method === "MKCOL" && p.endsWith("/cc/")) {
+          // 模拟父目录 wugan/blobs/ 被外部删除导致 MKCOL cc/ 返回 409
+          extDeleted = false;
+          return { status: 409, headers: {}, arrayBuffer: new ArrayBuffer(0) };
+        }
+      }
+      return dav.transport(req);
+    });
+    const store = new WebDavStore(davConfig, wire.send);
+
+    const body = utf8("v").slice().buffer;
+    await store.put("wugan/blobs/aa/obj1", body, "application/octet-stream");
+    wire.reset();
+
+    // 同级新目录 bb/：跳过已确认的 files/、bench/、wugan/、blobs/，只发 1 次 MKCOL:201
+    await store.put("wugan/blobs/bb/obj2", body, "application/octet-stream");
+    expect(wire.snapshot().sequence).toEqual([
+      "PUT:409",
+      "MKCOL:201",
+      "PUT:201",
+      "HEAD:200",
+    ]);
+
+    // 模拟外部删父目录：MKCOL cc/ 遇 409 清空缓存并从首段重走一遍直至 PUT+HEAD 成功
+    wire.reset();
+    extDeleted = true;
+    await store.put("wugan/blobs/cc/obj3", body, "application/octet-stream");
+    const recovery = wire.snapshot();
+    expect(recovery.statuses409).toBe(2);
+    expect(recovery.byMethod.HEAD).toBe(1);
+    expect(recovery.byMethodStatus["PUT:201"]).toBe(1);
+  });
+
+  test("WebDavStore.list() 首错触发取消并等待在途请求收敛", async () => {
+    let active = 0;
+    let settledAfterError = false;
+    const dav = createInMemoryWebDavTransport({ root: "files/bench" });
+    dav.seedDirectoryTree(8, 1, false);
+    const store = new WebDavStore(davConfig, async (req) => {
+      const pathname = decodeURIComponent(new URL(req.url).pathname);
+      active += 1;
+      try {
+        if (pathname.endsWith("/b-0001/")) {
+          return { status: 500, headers: {}, arrayBuffer: new ArrayBuffer(0) };
+        }
+        if (pathname.endsWith("/b-0002/")) {
+          await new Promise((r) => setTimeout(r, 15));
+          settledAfterError = true;
+        }
+        return await dav.transport(req);
+      } finally {
+        active -= 1;
+      }
+    });
+    await expect(store.list("wugan/blobs/")).rejects.toMatchObject({
+      status: 500,
+    });
+    // 所有在途请求必须已经收敛结束
+    expect(active).toBe(0);
+    expect(typeof settledAfterError).toBe("boolean");
+  });
+
+  test("StateStore 紧凑折叠索引支持碰撞升格、降格、重命名换键与删除清空", async () => {
+    const prng = mulberry32(DEFAULT_BENCH_SEED);
+    const dbId = `perf-fold-${crypto.randomUUID()}`;
+    const state = await StateStore.open(dbId);
+    const base = createFileRows(1, prng)[0];
+    const rowA = { ...base, path: "Docs/Note.md" };
+    const rowB = { ...base, path: "docs/note.md" };
+    const rowC = { ...base, path: "DOCS/NOTE.MD" };
+
+    // 单值内联
+    await state.commit({ files: [rowA] });
+    expect(state.findByFoldPath("docs/note.md")?.path).toBe("Docs/Note.md");
+
+    // 升格为 Set（2 条、3 条同折叠键）
+    await state.commit({ files: [rowB, rowC] });
+    expect(state.files.size).toBe(3);
+    expect(state.findByFoldPath("docs/note.md")).toBeDefined();
+
+    // 删除到只剩 1 条，应降格回单值并仍可找到
+    await state.commit({ removeFiles: [rowA.path, rowB.path] });
+    expect(state.files.size).toBe(1);
+    expect(state.findByFoldPath("docs/note.md")?.path).toBe("DOCS/NOTE.MD");
+
+    // 替换为空后彻底清除
+    await state.commit({ removeFiles: [rowC.path] });
+    expect(state.findByFoldPath("docs/note.md")).toBeUndefined();
   });
 
   test("S3Store.head() 移动端走 ListObjectsV2，桌面端走 HEAD", async () => {

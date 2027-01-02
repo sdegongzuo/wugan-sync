@@ -671,7 +671,8 @@ export class V2PinConcurrentUpdateError extends Error {
 
 export class StateStore {
   private readonly rows = new Map<string, FileRow>();
-  private readonly rowsByFoldPath = new Map<string, Set<string>>();
+  // 13 紧凑折叠索引：无碰撞时内联单路径字符串，消除 >96% 单例 Set 分配
+  private readonly rowsByFoldPath = new Map<string, string | Set<string>>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
   private retainedRows: RetainedUnrecoveredRecord[] = [];
   private attachmentStateCache: AttachmentState = emptyAttachmentState();
@@ -698,40 +699,56 @@ export class StateStore {
     return this.rows;
   }
   findByFoldPath(foldPath: string): FileRow | undefined {
-    const paths = this.rowsByFoldPath.get(foldPath.toLowerCase());
-    if (!paths) return undefined;
-    for (const path of paths) {
+    const entry = this.rowsByFoldPath.get(foldPath.toLowerCase());
+    if (!entry) return undefined;
+    if (typeof entry === "string") return this.rows.get(entry);
+    for (const path of entry) {
       const row = this.rows.get(path);
       if (row) return row;
     }
     return undefined;
   }
+  private addFoldEntry(foldPath: string, path: string) {
+    const entry = this.rowsByFoldPath.get(foldPath);
+    if (entry === undefined) {
+      this.rowsByFoldPath.set(foldPath, path);
+      return;
+    }
+    if (typeof entry === "string") {
+      if (entry !== path) {
+        this.rowsByFoldPath.set(foldPath, new Set([entry, path]));
+      }
+      return;
+    }
+    entry.add(path);
+  }
+  private removeFoldEntry(foldPath: string, path: string) {
+    const entry = this.rowsByFoldPath.get(foldPath);
+    if (!entry) return;
+    if (typeof entry === "string") {
+      if (entry === path) this.rowsByFoldPath.delete(foldPath);
+      return;
+    }
+    entry.delete(path);
+    if (entry.size === 0) this.rowsByFoldPath.delete(foldPath);
+    else if (entry.size === 1) {
+      const only = entry.values().next().value;
+      if (only !== undefined) this.rowsByFoldPath.set(foldPath, only);
+    }
+  }
   private setRow(row: FileRow) {
     const prev = this.rows.get(row.path);
     if (prev && prev.foldPath !== row.foldPath) {
-      const oldSet = this.rowsByFoldPath.get(prev.foldPath);
-      if (oldSet) {
-        oldSet.delete(row.path);
-        if (!oldSet.size) this.rowsByFoldPath.delete(prev.foldPath);
-      }
+      this.removeFoldEntry(prev.foldPath, row.path);
     }
     this.rows.set(row.path, row);
-    let set = this.rowsByFoldPath.get(row.foldPath);
-    if (!set) {
-      set = new Set();
-      this.rowsByFoldPath.set(row.foldPath, set);
-    }
-    set.add(row.path);
+    this.addFoldEntry(row.foldPath, row.path);
   }
   private deleteRow(path: string) {
     const prev = this.rows.get(path);
     if (!prev) return;
     this.rows.delete(path);
-    const set = this.rowsByFoldPath.get(prev.foldPath);
-    if (set) {
-      set.delete(path);
-      if (!set.size) this.rowsByFoldPath.delete(prev.foldPath);
-    }
+    this.removeFoldEntry(prev.foldPath, path);
   }
   private clearRows() {
     this.rows.clear();
