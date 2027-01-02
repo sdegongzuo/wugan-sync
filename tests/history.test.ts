@@ -1,14 +1,13 @@
 import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
+import { createFileDraft, packFile } from "../src/crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
+import { encodeMetadata } from "../src/crypto/envelope";
 import type { Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
-import { createFileDraft, packFile } from "../src/crypto/blob";
-import { encodeMetadata } from "../src/crypto/envelope";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { listHeadRefs } from "../src/sync/head-store";
-import { blobKey, commitKey } from "../src/sync/protocol";
 import { type Disk, SyncEngine } from "../src/sync/engine";
+import { listHeadRefs } from "../src/sync/head-store";
 import {
   availableRestorePath,
   deletedHistory,
@@ -16,6 +15,7 @@ import {
   readVersion,
   restoreVersion,
 } from "../src/sync/history";
+import { blobKey, commitKey } from "../src/sync/protocol";
 import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 type Session = { keys: Keys; vaultId: string };
@@ -438,8 +438,9 @@ test("restore cancels when the target changes during blob download", async () =>
   a.state.close();
 }, 15000);
 
-
-function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+function auditMemDisk(
+  files: Map<string, { data: Bytes; mtimeMs: number }>
+): Disk & {
   read: NonNullable<Disk["read"]>;
   size: NonNullable<Disk["size"]>;
   list: () => { path: string; size: number; mtimeMs: number }[];

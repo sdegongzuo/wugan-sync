@@ -4,9 +4,9 @@ import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { encodeMetadata } from "../src/crypto/envelope";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { listHeadRefs } from "../src/sync/head-store";
 import { resolveConflict } from "../src/sync/conflicts";
 import { type Disk, SyncEngine } from "../src/sync/engine";
+import { listHeadRefs } from "../src/sync/head-store";
 import { commitKey, headBytes, headKey } from "../src/sync/protocol";
 import {
   catchup,
@@ -453,8 +453,9 @@ test("legacy snapshot without strict guard is rejected after history sweep", asy
   stateC.close();
 });
 
-
-function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+function auditMemDisk(
+  files: Map<string, { data: Bytes; mtimeMs: number }>
+): Disk & {
   read: NonNullable<Disk["read"]>;
   size: NonNullable<Disk["size"]>;
   list: () => { path: string; size: number; mtimeMs: number }[];

@@ -2,9 +2,6 @@ import { expect, test } from "vitest";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
-import { canConcatConflict, isStructuredTextPath, loadConflict, resolveConflict } from "../src/sync/conflicts";
-import { type Disk, SyncEngine } from "../src/sync/engine";
-import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 import {
   caseCollision,
   concurrentAction,
@@ -13,6 +10,14 @@ import {
   renameSteps,
   shortConflictPath,
 } from "../src/sync/conflict-resolver";
+import {
+  canConcatConflict,
+  isStructuredTextPath,
+  loadConflict,
+  resolveConflict,
+} from "../src/sync/conflicts";
+import { type Disk, SyncEngine } from "../src/sync/engine";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 test("three-way lines and Chinese paragraph", () => {
   expect(mergeText("a1\nb\nc\n", "a\nb\nc\n", "a\nb\nc2\n")).toBe(
@@ -129,8 +134,9 @@ test("case collision converges, short conflict path is readable, and modify wins
   expect(concurrentAction("put", "rename")).toBe("copy-before-rename");
 });
 
-
-function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+function auditMemDisk(
+  files: Map<string, { data: Bytes; mtimeMs: number }>
+): Disk & {
   read: NonNullable<Disk["read"]>;
   size: NonNullable<Disk["size"]>;
   list: () => { path: string; size: number; mtimeMs: number }[];
@@ -192,8 +198,18 @@ test("structured text conflicts forbid concat in predicate and backend while mar
   const stateA = await StateStore.open(`audit-conf-a-${crypto.randomUUID()}`);
   const stateB = await StateStore.open(`audit-conf-b-${crypto.randomUUID()}`);
   try {
-    const a = await SyncEngine.open(remote, stateA, session, auditMemDisk(filesA));
-    const b = await SyncEngine.open(remote, stateB, session, auditMemDisk(filesB));
+    const a = await SyncEngine.open(
+      remote,
+      stateA,
+      session,
+      auditMemDisk(filesA)
+    );
+    const b = await SyncEngine.open(
+      remote,
+      stateB,
+      session,
+      auditMemDisk(filesB)
+    );
 
     // Seed shared base for structured files and markdown
     for (const [path, base] of [
@@ -251,4 +267,3 @@ test("structured text conflicts forbid concat in predicate and backend while mar
     stateB.close();
   }
 });
-

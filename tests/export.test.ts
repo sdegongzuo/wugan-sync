@@ -11,7 +11,13 @@ import {
   prepareV1ToV2UpgradeDraft,
   prepareVaultV2Draft,
 } from "../src/sync/vault-v2";
-import { DEFAULT_EXPORT_CONFIG_DIR, exportConfigPath, exportPath, exportToSink, restoreFiles } from "../tools/export";
+import {
+  DEFAULT_EXPORT_CONFIG_DIR,
+  exportConfigPath,
+  exportPath,
+  exportToSink,
+  restoreFiles,
+} from "../tools/export";
 import { createV2VaultSnapshot } from "./helpers/v2-fixture";
 
 test("export rejects unsafe paths", () => {
@@ -209,7 +215,6 @@ test("read-only export allows v1->v2 migrated vault.json anchor and rejects tamp
     mixedState.close();
   }
 }, 30_000);
-
 
 let v2AuditSnap: Awaited<ReturnType<typeof createV2VaultSnapshot>>;
 beforeAll(async () => {

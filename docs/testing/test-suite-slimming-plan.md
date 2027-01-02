@@ -1,6 +1,6 @@
 # 测试用例升级与验证提速方案（基线 `4639446` 终稿）
 
-> 状态：**核心提速、L1/L2 拆分、夹具去 v1 化、导出锚点修复与 E2E 分步退出码已落地**（`§1.5` 强制升级产品拦截、`dot-review-*` 剩余批量归并见 §8 待后续独立 PR）。
+> 状态：**方案已全部落地**（核心提速、L1/L2 拆分、夹具去 v1 化、导出锚点修复、E2E 分步退出码、`§1.5` v1 强制升级门禁与 Phase 4 Batch 1→5 归并均已完成）。
 > 基线：`main@4639446`（已合入黑盒反馈 01–06 修复及 11 个测试文件回归补测）。
 > 策略对齐：负责人已确立 **v1 不再兼容常规同步，新版本必须显式升级到 v2（2SKD）后才能同步**（见 `docs/testing/blackbox-testing-plan.md` §1.5、`B-03`、`B-04`）。
 
@@ -215,12 +215,16 @@ time UV_THREADPOOL_SIZE=4 node node_modules/vitest/vitest.mjs run --maxWorkers=6
 
 - 首轮方案（基线 `cb2305c`）：2 轮评审已完成，记录链接 `https://gemini.google.com/app/3990291ef1cd461f`。
 - 本轮修订（基线 `4639446`）：完成 2 轮评审定稿——对齐 `4639446` 887 实测全绿（386.45s）与 384s 单文件长尾基线，对齐“v1 停止常规同步、强制升级 v2”产品策略，修正 `pbkdf2.ts` 双签名与顶层 `vi.mock` 探针规范，改用合法 v2 快照克隆替代裸 session，补齐跨平台测量与 `Scheduler.stop()`/`closeAllConnections` 清理，明确 `dot-review-*` 五批独立归并顺序；记录链接 `https://gemini.google.com/app/669dd7800bb8e847`。
-- 当前状态：**已完成核心提速与配套落地**（实测基线 `386.45s` → **`28.76s` / 进程退出 `29.20s`，约 13.4× 提速**；L2 `pnpm test:e2e:http` 9/9 通过、`6.93s`；Vite ESM 警告已消除）：
+- 当前状态：**全部完成**（实测基线 `386.45s` / 94 文件 / 887 用例 → **L1 `30.66s`（进程退出 `31.08s`、81 文件、894 用例全绿）+ L2 `5.68s`（2 文件、9 用例全绿），合计 83 个测试文件 / 903 个展开用例全绿，提速约 12.6×**；`pnpm typecheck`、`pnpm build`、`pnpm build:export` 全绿，Vite ESM 警告已消除）：
   - Phase 1（`ec1e0f2`）：L1/L2 配置拆分与 CI 接入、`closeAllConnections` 与 `Scheduler.stop()` 句柄清理、`tests/helpers/v2-fixture.ts` 快照复用（`pull-plan-cross-epoch` / `sync-terminal-invariants`）。
   - Phase 2（`0ef088b`）：提取 `src/crypto/pbkdf2.ts` 双纯函数 seam 与 `tests/helpers/fast-kdf.ts` 探针，接入 26 个非 600k 重文件并保留 10 个强制真实 600k 文件 + `epoch-cutover-real-kdf.test.ts`；首次回收到 `59.74s`（`--maxWorkers=6` 为 `53.69s`）。
   - Phase 3a（`c0155ef`）：修复 `tools/export.ts` 允许合法 `v1→v2` 迁移锚点导出并补回归。
   - Phase 3b / 3c（`72b39ba`、`a9f5621`）：18 个夹具测试迁至 `createEnvelopeKeysOnly()` / `createV2VaultSnapshot()`。
   - Phase 4 Batch 0（`50de9b2`）：抽出 `tests/helpers/obsidian-dom.ts` 与 `tests/helpers/epoch-harness.ts`，归并并删除 `tests/audit-gaps.test.ts`。
   - Phase 5（`8f8f9f0`）：`scripts/e2e/obsidian-e2e.mjs` 增加 `--only <step>` 与 `0/2/3/4` 分类退出码。
-  - 收尾提速与清理（本批提交）：`dot-review-round3-softlimit.test.ts`（`243s` → `19.68s` → **`2.50s` 单跑**）与 `dot-review-round4-softlimit-ui.test.ts`（`300s` → `50.17s` → **`6.25s` 单跑**）改为 `beforeAll` 准入近软限快照复用；清理剩余 `60_000` / `120_000` 超时并迁移 `vitest.config.mts` / `vitest.e2e.config.mts` 消除 ESM 警告；修复 `attachments` / `export` / `readonly` 类型问题。
-  - **仍留待独立 PR**：① `§1.5` 破坏性产品策略改动（阻断 v1 常规同步、移除 `password-only` 并改造剩余 5 个协议测试及 `obsidian-e2e.mjs` WebDAV 建库分支、`oss-migration`/`oss-append-adapter`）；② 其余 `dot-review-*` / `settings-review-fixes` / `audit-fixes` 向 `obsidian-dom.ts` 的分批归并。
+  - 收尾提速与清理（`d6e12c7`）：`dot-review-round3-softlimit.test.ts`（`243s` → `2.50s` 单跑）与 `dot-review-round4-softlimit-ui.test.ts`（`300s` → `6.25s` 单跑）改为 `beforeAll` 准入近软限快照复用；清理剩余 `60_000` / `120_000` 超时并迁移 `vitest.config.mts` / `vitest.e2e.config.mts` 消除 ESM 警告。
+  - `§1.5` v1 强制升级策略与 E2E 同步（`290eeca`，`src/ui/controller.ts` 改动随 `8f3f0f2` 入库）：`Controller` 阻断 v1 常规同步（零远端写，支持条件写时引导原地升级 v2，不支持时拒绝并提示先导出）；移除 `password-only` 与 `vaultMode`；同步 `docs/design.md`、`AGENTS.md`、`controller-oss`/`controller-v2`/`dot-review-r2`/`settings`/`settings-review-fixes`/`webdav`/`e2e-http`/`scripts/e2e/obsidian-e2e.mjs`。
+  - Phase 4 Batch 1（`f8c197e`）：`dot-review-r2` + `round2-owner` → `tests/controller-v2-guards.test.ts`（41T，保留真实 600k `vault-v2`/`controller-v2` 不被 `fast-kdf` 污染）。
+  - Phase 4 Batch 2（`4b9fca2`）：`round2-cutover`/`round2-epoch`/`round3`/`round4`/`round5` → `tests/epoch-cutover-guards.test.ts`（16T）与 `tests/epoch-recovery-invariants.test.ts`（31T）。
+  - Phase 4 Batch 3 & 4（`c6a8c34`）：`round8–14` + `round3/4/8-ui` → `tests/epoch-held-invariants.test.ts`（56T）、`tests/epoch-auth-adjudication.test.ts`（49T）、`tests/epoch-wizard-guards.test.ts`（14T），复用 `tests/helpers/obsidian-dom.ts`；**保留 `dot-review-round3-softlimit.test.ts` 与 `dot-review-round4-softlimit-ui.test.ts` 独立并行**。
+  - Phase 4 Batch 5（`141a2ec`）：`settings-review-fixes`（13T）并入 `tests/settings.test.ts`（31T）；`audit-fixes`（7T）拆入 `history`/`conflict`/`export`/`scheduler`/`snapshot`/`cycle`/`webdav-store.test.ts`（L1 并发单测）。

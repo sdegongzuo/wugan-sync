@@ -951,8 +951,9 @@ test("CycleSummary reports push and pull file-level activity changes", async () 
   stateB.close();
 });
 
-
-function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+function auditMemDisk(
+  files: Map<string, { data: Bytes; mtimeMs: number }>
+): Disk & {
   read: NonNullable<Disk["read"]>;
   size: NonNullable<Disk["size"]>;
   list: () => { path: string; size: number; mtimeMs: number }[];

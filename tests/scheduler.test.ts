@@ -420,7 +420,6 @@ test("Scheduler.now(manualHooks) during active now() waits for replay and fires 
   }
 });
 
-
 test("scheduler.now(hooks) during active task or run waits until replay settles", async () => {
   const state = await StateStore.open(`audit-sched-${crypto.randomUUID()}`);
   let sched: Scheduler | undefined;

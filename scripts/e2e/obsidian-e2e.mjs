@@ -1939,6 +1939,7 @@ export async function runObsidian({ scenario, settings = {}, only } = {}) {
           dav.files.size === 0,
           `WebDAV empty-prefix create must write zero objects, got ${dav.files.size}`
         );
+        await closeAllModals(dPageA);
 
         // 2. Seed a pre-existing v2 vault from the S3 server objects into WebDAV and verify read-only unlock & pull.
         const seedPrefix = "desktop-e2e/";
@@ -1974,16 +1975,43 @@ export async function runObsidian({ scenario, settings = {}, only } = {}) {
         ]);
         await closeAllModals(dPageA);
         await waitStatusContains(dPageA, "只读", 25_000);
-        await importConfigViaUI(dPageB, davBundle, "", "pw-e2e-v2", s3SecretKey);
+        await importConfigViaUI(dPageB, davBundle, "", null);
+        await expandConnectionCard(dPageB);
+        await clickButton(dPageB, "保存连接并解锁");
+        await submitPromptModal(dPageB, "解锁或创建仓库", [
+          "pw-e2e-v2",
+          s3SecretKey,
+        ]);
+        await closeAllModals(dPageB);
         await waitStatusContains(dPageB, "只读", 25_000);
-        await syncAndWait(dPageA, 20_000);
-        await syncAndWait(dPageB, 20_000);
-        await waitSyncSettled(dPageA, 20_000);
-        await waitSyncSettled(dPageB, 20_000);
+        const davSizeAfterSeed = dav.files.size;
+        for (const p of [dPageA, dPageB]) {
+          await clearNotices(p);
+          await p.call(() => {
+            window.app.commands.executeCommandById("wugan-sync:sync-now");
+          });
+        }
+        const deadline = Date.now() + 20_000;
+        let filesDavA = new Map();
+        let filesDavB = new Map();
+        while (Date.now() < deadline) {
+          filesDavA = await snapshotVaultFiles(davA);
+          filesDavB = await snapshotVaultFiles(davB);
+          if (filesDavA.size > 0 && filesDavA.size === filesDavB.size) break;
+          await sleep(250);
+        }
+        assert(
+          filesDavA.size > 0,
+          `Expected WebDAV read-only pull to fetch notes, got 0 files in davA`
+        );
         assertHashMapsEqual(
-          await snapshotVaultFiles(davA),
-          await snapshotVaultFiles(davB),
+          filesDavA,
+          filesDavB,
           "Obsidian WebDAV dual-vault read-only v2 pull"
+        );
+        assert(
+          dav.files.size === davSizeAfterSeed,
+          `WebDAV read-only pull must perform zero remote writes (${davSizeAfterSeed} -> ${dav.files.size})`
         );
         assert(
           dPageA.exceptions.length === 0 && dPageB.exceptions.length === 0,
