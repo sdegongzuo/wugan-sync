@@ -551,6 +551,101 @@ describe("S3Store OSS adapter request tests", () => {
       code: "NoSuchBucket",
     });
   });
+
+  test("getRange supports conditional If-None-Match 304 and rejects weak/mismatched ETags", async () => {
+    let mode:
+      | "304-ok"
+      | "304-missing-etag"
+      | "304-weak-etag"
+      | "304-mismatch-etag"
+      | "206-tail" = "304-ok";
+    const reqs: RequestUrlParam[] = [];
+    const full = utf8("0123456789abcdef");
+    const store = new S3Store(ossConfig, async (req) => {
+      reqs.push(req);
+      if (mode === "304-ok") {
+        return httpRes(304, "", {
+          etag: '"r1"',
+          "x-oss-next-append-position": "16",
+        });
+      }
+      if (mode === "304-missing-etag") return httpRes(304, "");
+      if (mode === "304-weak-etag") return httpRes(304, "", { etag: 'W/"r1"' });
+      if (mode === "304-mismatch-etag")
+        return httpRes(304, "", { etag: '"r2"' });
+      const tail = full.slice(10);
+      return httpRes(206, tail, {
+        etag: '"r2"',
+        "content-range": "bytes 10-15/16",
+      });
+    });
+
+    const ok304 = await store.getRange("wugan/admission.ndjson", 16, {
+      ifNoneMatch: '"r1"',
+    });
+    expect(ok304).toMatchObject({
+      status: 304,
+      etag: '"r1"',
+      rangeStart: 16,
+      rangeEnd: 15,
+      totalSize: 16,
+      nextAppendPosition: 16,
+    });
+    expect(ok304?.bytes.byteLength).toBe(0);
+    const h = reqs[0].headers as Record<string, string>;
+    expect(h["if-none-match"]).toBe('"r1"');
+    const reSigned = await sign(
+      ossConfig,
+      "GET",
+      "wugan/admission.ndjson",
+      {},
+      {
+        range: "bytes=16-",
+        "accept-encoding": "identity",
+        "if-none-match": '"r1"',
+        "cache-control": "no-cache",
+      },
+      "UNSIGNED-PAYLOAD",
+      new Date(isoFromOssDate(h["x-oss-date"]))
+    );
+    expect(reSigned.headers.authorization).toBe(h.authorization);
+
+    // 1. 弱 ETag 不发送 If-None-Match，且未携带条件头的 304 在请求层即被拒绝
+    await expect(
+      store.getRange("wugan/admission.ndjson", 16, { ifNoneMatch: 'W/"r1"' })
+    ).rejects.toMatchObject({ status: 304 });
+    expect((reqs[1].headers as Record<string, string>)["if-none-match"]).toBe(
+      undefined
+    );
+
+    await expect(
+      store.getRange("wugan/admission.ndjson", 16)
+    ).rejects.toMatchObject({ status: 304 });
+
+    for (const m of [
+      "304-missing-etag",
+      "304-weak-etag",
+      "304-mismatch-etag",
+    ] as const) {
+      mode = m;
+      await expect(
+        store.getRange("wugan/admission.ndjson", 16, { ifNoneMatch: '"r1"' })
+      ).rejects.toThrow("Invalid 304 ETag");
+    }
+
+    mode = "206-tail";
+    const grown = await store.getRange("wugan/admission.ndjson", 10, {
+      ifNoneMatch: '"r1"',
+    });
+    expect(grown).toMatchObject({
+      status: 206,
+      etag: '"r2"',
+      rangeStart: 10,
+      rangeEnd: 15,
+      totalSize: 16,
+    });
+    expect(grown?.bytes.byteLength).toBe(6);
+  });
 });
 
 describe("S3Store + OSS protocol integration simulations", () => {

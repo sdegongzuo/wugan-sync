@@ -1,8 +1,10 @@
 import {
   type AppendResult,
   type Download,
+  isStrongEtag,
   type Options,
   type PutOptions,
+  type RangeGetOptions,
   type RangeGetResult,
   RemoteError,
   type RemoteObject,
@@ -85,7 +87,7 @@ export class FakeRemoteStore implements RemoteStore {
       return { ...rest, body: rest.body.slice(0) };
     });
   }
-  getRange(key: string, startByte: number, options: Options = {}) {
+  getRange(key: string, startByte: number, options: RangeGetOptions = {}) {
     if (!Number.isSafeInteger(startByte) || startByte < 0)
       return Promise.reject(new RangeError("Invalid range start"));
     return this.execute<RangeGetResult | null>(
@@ -94,6 +96,22 @@ export class FakeRemoteStore implements RemoteStore {
       () => {
         const obj = this.objects.get(key);
         if (!obj) return null;
+        if (
+          isStrongEtag(options.ifNoneMatch) &&
+          options.ifNoneMatch === obj.etag
+        ) {
+          const nextAppendPosition = obj.appendable ? obj.size : undefined;
+          return {
+            status: 304,
+            bytes: new Uint8Array(0),
+            etag: obj.etag,
+            rangeStart: startByte,
+            rangeEnd: startByte - 1,
+            ...(nextAppendPosition !== undefined
+              ? { nextAppendPosition, totalSize: nextAppendPosition }
+              : {}),
+          };
+        }
         const full = new Uint8Array(obj.body);
         const size = obj.size;
         if (this.forceFullRange || startByte >= size || size === 0)

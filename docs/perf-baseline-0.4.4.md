@@ -168,5 +168,38 @@
 
 > **仍待后续里程碑验证**：
 > - **Tier 2**：隔离真实 Obsidian Electron Vault 的 10k `open()`、长任务与二次 `disk.list()` 占比；iOS/Android 真机表现。
-> - **真实 OSS 黑盒**：确认 `S3Store.getRange(key, lastOffset)` 在 EOF 无新增行时返回 `416` 还是 `200` 全量重验。
 > - **M3**：内联二进制冲突格式 ADR（并列评审 A 五表内分键 / B 本地冲突副本 / C 在线远端引用 + 离线兜底）。
+
+## 8. OSS 真实桶验证与条件 `getRange`（`If-None-Match`）优化
+
+### 8.1 真实 Aliyun OSS 黑盒实测（临时前缀探测后立即 `DELETE` 并 `HEAD 404` 核验）
+
+| 场景 | 请求头 | 真实 OSS 响应 | 结论 |
+| --- | --- | --- | --- |
+| 精确 EOF（100 B，`bytes=100-`） | 无 `If-None-Match` | **`200 OK`**，100 B 全量返回，`content-range: null` | 与 `FakeRemoteStore` 一致；旧版每次无增长 `readAdmission` 均全量重下并全量 HMAC 验签 |
+| 超过 EOF（100 B，`bytes=101-`） | 无 `If-None-Match` | **`200 OK`**，100 B 全量返回 | 同上 |
+| 精确 EOF（100 B，`bytes=100-`） | `If-None-Match: "<strong-etag>"` | **`304 Not Modified`**，**0 B**，`etag` 匹配，`x-oss-next-append-position: 100`，`x-oss-object-type: Appendable` | 保留实时远端探测，同时省掉 100% 下载字节与 HMAC 复验 CPU |
+| 追加 50 B 后（150 B，`bytes=100-`） | `If-None-Match: "<old-etag>"` | **`206 Partial Content`**，仅 **50 B** 增量尾字节，`content-range: bytes 100-149/150`，新强 `etag` | 立即观测新行（如 `freeze` / `admit`） |
+| `DELETE` 后以相同 100 B 重建再 `append` | `If-None-Match: "<old-etag>"` | `etag` 改变 → **`200 OK`** 全量返回 | 不会误返回 `304` |
+| `PUT` 覆盖（不同或相同 100 B） | `If-None-Match: "<old-etag>"` | `etag` 改变且 `x-oss-object-type: Normal` → **`200 OK`** | 不会误返回 `304` |
+| 弱 ETag（`W/"..."`） | `If-None-Match: W/"..."` | **`200 OK`**（OSS 按强比较拒绝弱匹配） | 实现层亦禁止发送或信任弱 ETag |
+
+### 8.2 `bootstrapEpoch1Admission` 重复调用核查结论（不裁剪）
+
+`admission.oss.reachability_counts` 测得的 `bootstrap` 计数为 `4 list + 4 get + 1 put + 1 appendObject + 2 bucketVersioning`：
+- 两次 `assertOssWritePreconditions`（`bucketVersioning`）：锁前防止在已开启版控的桶上写入永久迁移锁；锁后 `append(0)` 前防止迁移窗口内版控被开启。
+- 两次 `scanInitialHeadAdmits`（`list + get`）：锁前做只读可读性与因果闭包预检；锁后在永久屏障下重取权威 Head/commit 输入。
+- 均为一次性迁移（每仓库生命周期仅一次）的关键安全屏障，**不予合并或裁剪**。
+
+### 8.3 已合入改动与端到端实测
+
+- **`src/remote/store.ts`**：`RangeGetOptions` 增加可选 `ifNoneMatch?: string`；`RangeGetResult` 增加 `status: 304` 分支（含 `nextAppendPosition?`）；导出统一 `isStrongEtag()` 校验函数。
+- **`src/remote/s3-store.ts`**：仅当传入强 ETag 时发送 `if-none-match` 并允许 `304` 通过；`304` 分支强制校验强 ETag 严格相等，否则 fail-closed 抛错；弱 ETag 或未携带条件头的 `304` 仍直接拒绝（HTTP `RemoteError(304)`）。
+- **`src/remote/fake-store.ts`**：`getRange` 支持 `ifNoneMatch` 强 ETag 匹配返回 `304`（含 appendable 对象 `nextAppendPosition`）。
+- **`src/sync/admission-io.ts`**：缓存记录强 `etag`；`readAdmission()` 增量探测时携带 `ifNoneMatch`，收到 `304` 后再次核对强 ETag 与 `nextAppendPosition`/`totalSize` == `lastOffset` 及本地钉扎游标，确认未偏离后直接返回 `{ fromFull: false }`。
+- **`src/sync/head-store.ts`**：显式拒绝未期望的 `304` 分支。
+- **真实 `S3Store` → 真实 Aliyun OSS 烟测结果**（临时前缀清理并 `HEAD` 验证 `null`）：
+  - 无条件 EOF：HTTP `200`，下载 `120 B`
+  - 条件 EOF：HTTP `304`，下载 **`0 B`**，`nextAppendPosition: 120`
+  - 追加 `45 B` 后以旧 ETag 探测：HTTP `206`，仅下载 **`45 B`**，`totalSize: 165`，ETag 更新
+  - 新 EOF 条件探测：HTTP `304`，下载 **`0 B`**，`nextAppendPosition: 165`

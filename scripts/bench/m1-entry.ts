@@ -675,7 +675,7 @@ async function benchTopic4AndOss(scenarios: ScenarioResult[]) {
           cachedNoGrowthRead: {
             fromFull: rCached.fromFull,
             ...cachedCounts,
-            note: "FakeRemoteStore.getRange returns status 200 full body when startByte >= size",
+            note: "Conditional getRange with If-None-Match strong ETag returns 304 (0 B body, 0 HMAC re-verify)",
           },
         }
       )

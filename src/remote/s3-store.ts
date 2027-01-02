@@ -11,9 +11,11 @@ import {
   type BucketVersioningProbe,
   checkAbort,
   classifyBucketVersioningFailure,
+  isStrongEtag,
   isTransientNetworkMessage,
   type Options,
   type PutOptions,
+  type RangeGetOptions,
   type RangeGetResult,
   RemoteError,
   type RemoteObject,
@@ -37,6 +39,7 @@ type Request = Options & {
   headers?: Fields;
   body?: ArrayBuffer;
   append?: boolean;
+  allowNotModified?: boolean;
 };
 function xml(response: Response): Record<string, unknown> {
   const text = decode(new Uint8Array(response.arrayBuffer));
@@ -219,7 +222,11 @@ export class S3Store implements RemoteStore {
           }
           checkAbort(signal);
           const status = response.status;
-          if (status >= 200 && status < 300) return response;
+          if (
+            (status >= 200 && status < 300) ||
+            (options.allowNotModified && status === 304)
+          )
+            return response;
           if (
             unsigned &&
             this.config.provider !== "oss" &&
@@ -375,19 +382,48 @@ export class S3Store implements RemoteStore {
   async getRange(
     key: string,
     startByte: number,
-    options: Options = {}
+    options: RangeGetOptions = {}
   ): Promise<RangeGetResult | null> {
     if (!key) throw new Error("Empty object key");
     if (!Number.isSafeInteger(startByte) || startByte < 0)
       throw new RangeError("Invalid range start");
+    const ifNoneMatch = isStrongEtag(options.ifNoneMatch)
+      ? options.ifNoneMatch
+      : undefined;
     const r = await this.lookup("GET", key, {
       signal: options.signal,
+      allowNotModified: ifNoneMatch !== undefined,
       headers: {
         range: `bytes=${startByte}-`,
         "accept-encoding": "identity",
+        ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
       },
     });
     if (!r) return null;
+    if (r.status === 304) {
+      if (!ifNoneMatch) throw new Error("Invalid range response");
+      const headers = new Headers(r.headers);
+      const etag = headers.get("etag");
+      if (!isStrongEtag(etag) || etag !== ifNoneMatch)
+        throw new Error("Invalid 304 ETag");
+      const rawNext = headers.get("x-oss-next-append-position");
+      const parsedNext =
+        rawNext !== null && /^\d+$/.test(rawNext) ? Number(rawNext) : undefined;
+      const nextAppendPosition =
+        parsedNext !== undefined && Number.isSafeInteger(parsedNext)
+          ? parsedNext
+          : undefined;
+      return {
+        status: 304,
+        bytes: new Uint8Array(0),
+        etag,
+        rangeStart: startByte,
+        rangeEnd: startByte - 1,
+        ...(nextAppendPosition !== undefined
+          ? { nextAppendPosition, totalSize: nextAppendPosition }
+          : {}),
+      };
+    }
     if (r.status !== 200 && r.status !== 206)
       throw new Error("Invalid range response");
     const headers = new Headers(r.headers);

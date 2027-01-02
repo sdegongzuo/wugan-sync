@@ -225,6 +225,7 @@ export async function readHeadLog(
       checkAbort(signal);
       const result = await remote.getRange(ref.key, start, { signal });
       if (!result) throw new Error("缺少 Head 日志对象");
+      if (result.status === 304) throw new Error("Head 日志 Range 响应不一致");
       if (result.status === 206) {
         if (
           result.rangeStart !== start ||
@@ -376,6 +377,7 @@ async function readTailWindow(
     const start = Math.max(0, sizeHint - window);
     const result = await remote.getRange(key, start, { signal });
     if (!result) throw new Error("缺少 Head 日志对象");
+    if (result.status === 304) throw new Error("Head 日志 Range 响应不一致");
     if (
       result.status === 206 &&
       (result.rangeStart !== start ||
@@ -498,6 +500,8 @@ export async function appendHeadLog(
         signal: options.signal,
       });
       if (!confirmed) throw new Error("Head 日志追加后缺少对象");
+      if (confirmed.status === 304)
+        throw new Error("Head 日志 Range 响应不一致");
       if (
         confirmed.status === 206 &&
         (confirmed.rangeStart !== position ||

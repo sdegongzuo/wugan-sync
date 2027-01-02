@@ -30,14 +30,33 @@ export type AppendResult = {
   etag: string;
   nextAppendPosition: number | undefined;
 };
-export type RangeGetResult = {
-  status: 200 | 206;
-  bytes: Uint8Array;
-  etag: string;
-  rangeStart: number;
-  rangeEnd: number;
-  totalSize: number;
-};
+export type RangeGetOptions = Options & { ifNoneMatch?: string };
+export type RangeGetResult =
+  | {
+      status: 200 | 206;
+      bytes: Uint8Array;
+      etag: string;
+      rangeStart: number;
+      rangeEnd: number;
+      totalSize: number;
+    }
+  | {
+      status: 304;
+      bytes: Uint8Array;
+      etag: string;
+      rangeStart: number;
+      rangeEnd: number;
+      totalSize?: number;
+      nextAppendPosition?: number;
+    };
+export function isStrongEtag(etag: string | null | undefined): etag is string {
+  return (
+    typeof etag === "string" &&
+    etag.length > 0 &&
+    !etag.startsWith("W/") &&
+    !etag.startsWith("w/")
+  );
+}
 export interface RemoteStore {
   readonly supportsPutIfMatch?: boolean;
   readonly supportsAppendObject?: boolean;
@@ -51,7 +70,7 @@ export interface RemoteStore {
   getRange?(
     key: string,
     startByte: number,
-    options?: Options
+    options?: RangeGetOptions
   ): Promise<RangeGetResult | null>;
   bucketVersioning?(
     signal?: AbortSignal

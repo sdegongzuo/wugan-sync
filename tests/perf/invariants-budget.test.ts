@@ -6,11 +6,15 @@ import { S3Store } from "../../src/remote/s3-store";
 import type { RemoteStore } from "../../src/remote/store";
 import { WebDavStore } from "../../src/remote/webdav-store";
 import {
+  AdmissionCorruptError,
+  buildAdmissionRow,
+} from "../../src/sync/admission";
+import {
   confirmAndBootstrapAdmission,
-  freezeAdmission,
   isAdmissionActive,
   readAdmission,
 } from "../../src/sync/admission-io";
+import { admissionKeyFor } from "../../src/sync/epoch-ns";
 import { supportsHeadLog } from "../../src/sync/head-store";
 import type { VaultSession } from "../../src/sync/vault";
 import {
@@ -385,24 +389,74 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     expect(counted.snapshot().get).toBe(1);
     expect(counted.snapshot().getRange).toBe(0);
 
-    // 7b 当日志无新增长时 FakeRemoteStore.getRange 返回 status 200 全量，readAdmission 仍会走 getRange 通道并重验
+    // 7b 当日志无新增长时携带强 ETag 触发 304，零下载字节、零全量重验且保留实时探测
     counted.reset();
     const second = await readAdmission(ctx);
     expect(counted.snapshot().get).toBe(0);
     expect(counted.snapshot().getRange).toBe(1);
-    expect(second.fromFull).toBe(true);
+    expect(counted.snapshot().rangeBytes).toBe(0);
+    expect(second.fromFull).toBe(false);
 
-    // 7c 冻结追加后 getRange 携带增量尾字节，readAdmission 走增量路径并观测到 activeFreeze
-    await freezeAdmission(ctx, {
-      rotationId: "rot-perf-1",
-      targetEpoch: 2,
-      targetEpochId: "ep-perf-2",
-    });
+    // 7c 远端其他设备追加 freeze 后 ETag 变化，下一次 readAdmission 必须立即以 206 尾字节观测到 activeFreeze
+    const authKey = session.authKey;
+    if (!authKey) throw new Error("missing authKey");
+    const freezeRow = await buildAdmissionRow(
+      authKey,
+      first.state.lastLineSha256,
+      {
+        type: "freeze",
+        rotationId: "rot-perf-1",
+        targetEpoch: 2,
+        targetEpochId: "ep-perf-2",
+      },
+      {
+        epoch: 1,
+        epochId: null,
+        opId: "op-perf-freeze-1",
+        ts: Date.now(),
+      }
+    );
+    await fake.appendObject(
+      admissionKeyFor(),
+      first.state.lastOffset,
+      freezeRow.bytes,
+      "application/octet-stream"
+    );
     counted.reset();
     const afterFreeze = await readAdmission(ctx);
     expect(afterFreeze.state.activeFreeze).not.toBeNull();
     expect(counted.snapshot().get).toBe(0);
     expect(counted.snapshot().getRange).toBe(1);
-    expect(afterFreeze.fromFull).toBe(true);
+    expect(counted.snapshot().rangeBytes).toBe(freezeRow.bytes.byteLength);
+    expect(afterFreeze.fromFull).toBe(false);
+
+    // 7d freeze 后再次无增长读取回到 304 零字节
+    counted.reset();
+    const stableAfterFreeze = await readAdmission(ctx);
+    expect(stableAfterFreeze.state.activeFreeze).not.toBeNull();
+    expect(counted.snapshot().getRange).toBe(1);
+    expect(counted.snapshot().rangeBytes).toBe(0);
+    expect(stableAfterFreeze.fromFull).toBe(false);
+
+    // 7e 防御性校验：304 返回错位 ETag 或错位 nextAppendPosition 时 fail-closed
+    const origGetRange = fake.getRange.bind(fake);
+    fake.getRange = async (key, start, opts) => {
+      const r = await origGetRange(key, start, opts);
+      if (r && r.status === 304) return { ...r, etag: '"tampered"' };
+      return r;
+    };
+    await expect(readAdmission(ctx)).rejects.toBeInstanceOf(
+      AdmissionCorruptError
+    );
+    fake.getRange = async (key, start, opts) => {
+      const r = await origGetRange(key, start, opts);
+      if (r && r.status === 304)
+        return { ...r, nextAppendPosition: start + 1, totalSize: start + 1 };
+      return r;
+    };
+    await expect(readAdmission(ctx)).rejects.toBeInstanceOf(
+      AdmissionCorruptError
+    );
+    fake.getRange = origGetRange;
   });
 });

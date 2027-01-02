@@ -6,6 +6,7 @@ import {
   bucketVersioningFailureMessage,
   checkAbort,
   isAppendPositionConflict,
+  isStrongEtag,
   probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
@@ -97,6 +98,7 @@ export type AdmissionReadResult = {
 
 type CacheEntry = {
   epochId?: string;
+  etag?: string;
   lines: ParsedAdmissionLine[];
   state: AdmissionState;
 };
@@ -233,7 +235,12 @@ async function fullRead(
   const st = computeAdmissionState(logical);
   const saved = await readSavedCursor(ctx);
   assertCursorPinnedOn(lines, st, saved);
-  cacheByState.set(ctx.state, { epochId, lines: logical, state: st });
+  cacheByState.set(ctx.state, {
+    epochId,
+    etag: isStrongEtag(obj.etag) ? obj.etag : undefined,
+    lines: logical,
+    state: st,
+  });
   if (await ctx.state.getMeta<boolean>("admissionEnabled"))
     activeSet.add(ctx.state);
   return { state: st, lines: logical, fromFull: true };
@@ -258,10 +265,28 @@ export async function readAdmission(
   if (typeof ctx.remote.getRange !== "function") return fullRead(ctx, opts);
   const range = await ctx.remote.getRange(key, cached.state.lastOffset, {
     signal: opts.signal,
+    ...(isStrongEtag(cached.etag) ? { ifNoneMatch: cached.etag } : {}),
   });
   if (!range) {
     cacheByState.delete(ctx.state);
     throw new AdmissionCorruptError("已初始化的 admission 日志在远端消失");
+  }
+  if (range.status === 304) {
+    // 1. 仅在服务端回传匹配的强 ETag 且追加位置/长度未偏离游标时复用已校验缓存
+    if (!isStrongEtag(cached.etag) || range.etag !== cached.etag)
+      throw new AdmissionCorruptError("admission 304 ETag 与已校验缓存不符");
+    if (
+      range.nextAppendPosition !== undefined &&
+      range.nextAppendPosition !== cached.state.lastOffset
+    )
+      throw new AdmissionCorruptError("admission 304 追加位置与已读游标不符");
+    if (
+      range.totalSize !== undefined &&
+      range.totalSize !== cached.state.lastOffset
+    )
+      throw new AdmissionCorruptError("admission 304 长度与已读游标不符");
+    assertCursorPinnedOn(cached.lines, cached.state, saved);
+    return { state: cached.state, lines: cached.lines, fromFull: false };
   }
   if (range.rangeStart !== cached.state.lastOffset) {
     if (range.rangeStart === 0 && range.status === 200) {
@@ -283,7 +308,12 @@ export async function readAdmission(
       );
       const st = computeAdmissionState(logical);
       assertCursorPinnedOn(lines, st, saved);
-      cacheByState.set(ctx.state, { epochId, lines: logical, state: st });
+      cacheByState.set(ctx.state, {
+        epochId,
+        etag: isStrongEtag(range.etag) ? range.etag : undefined,
+        lines: logical,
+        state: st,
+      });
       return { state: st, lines: logical, fromFull: true };
     }
     throw new AdmissionCorruptError("admission getRange 返回了非预期偏移");
@@ -308,7 +338,12 @@ export async function readAdmission(
   const merged = [...cached.lines, ...tail];
   const st = computeAdmissionState(merged);
   assertCursorPinnedOn(merged, st, saved);
-  cacheByState.set(ctx.state, { epochId, lines: merged, state: st });
+  cacheByState.set(ctx.state, {
+    epochId,
+    etag: isStrongEtag(range.etag) ? range.etag : undefined,
+    lines: merged,
+    state: st,
+  });
   return { state: st, lines: merged, fromFull: false };
 }
 
