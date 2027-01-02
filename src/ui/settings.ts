@@ -57,6 +57,8 @@ export type Settings = Omit<
   Pick<ScopeSettings, "configGroups" | "pluginIds"> & {
     background: boolean;
     confirmIncomingDeletes?: boolean;
+    recordLineBlame?: boolean;
+    showInlineBlame?: boolean;
     provider: Config["provider"] | "webdav";
     ignorePrefixes?: string[];
     allowPaths?: string[];
@@ -144,6 +146,8 @@ export function publicSettings(c: Partial<Settings>): Settings {
     root: c.root ?? "",
     background: c.background !== false,
     confirmIncomingDeletes: c.confirmIncomingDeletes !== false,
+    recordLineBlame: c.recordLineBlame !== false,
+    showInlineBlame: c.showInlineBlame !== false,
     virtualHost: c.virtualHost === true,
     ...scopeSettings(c),
     ...(consent ? { configScopeConsent: consent } : {}),
@@ -233,6 +237,10 @@ const connectionHint =
 const credentialDesc = "通过 Obsidian 密钥库保存，仅保存在此设备";
 const backgroundDesc = "开启后定期检查远端变化，修改后立即生效。";
 const confirmDeleteDesc = "关闭后仅提醒不弹窗确认，修改后立即生效。";
+const recordLineBlameDesc =
+  "默认开启：将紧凑行级设备归属直接内嵌进 Commit（0 额外云端请求），供编辑器行尾提示、左侧归属栏与历史版本查看。关闭后仅停止写入新归属，仍可查看已有记录。";
+const showInlineBlameDesc =
+  "在当前编辑行行尾显示极淡的来源设备与时间提示，不影响正文内容或输入法。";
 const obsidianConfigDesc =
   "默认开启，拨动即保存。基础配置与外观桌面/移动共用；社区插件启用列表与插件目录（含插件本体与 data.json）按桌面/移动自动分开同步。工作区布局和无感同步自身始终排除。";
 const mobileAttachmentDesc =
@@ -646,6 +654,8 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "background") return this.draft.background;
     if (key === "confirmIncomingDeletes")
       return this.draft.confirmIncomingDeletes !== false;
+    if (key === "recordLineBlame") return this.draft.recordLineBlame !== false;
+    if (key === "showInlineBlame") return this.draft.showInlineBlame !== false;
     if (key === "ignorePrefixes") return this.rawRules.ignorePrefixes;
     if (key === "allowPaths") return this.rawRules.allowPaths;
     if (key === "ignoreSuffixes") return this.rawRules.ignoreSuffixes;
@@ -682,6 +692,14 @@ export class SettingsTab extends PluginSettingTab {
     }
     if (key === "confirmIncomingDeletes") {
       void this.saveQuickScope({ confirmIncomingDeletes: value === true });
+      return;
+    }
+    if (key === "recordLineBlame") {
+      void this.saveQuickScope({ recordLineBlame: value === true });
+      return;
+    }
+    if (key === "showInlineBlame") {
+      void this.saveQuickScope({ showInlineBlame: value === true });
       return;
     }
     if (key === "syncObsidianConfig") {
@@ -1445,6 +1463,16 @@ export class SettingsTab extends PluginSettingTab {
             name: "确认云端批量删除",
             desc: confirmDeleteDesc,
             control: { type: "toggle", key: "confirmIncomingDeletes" },
+          },
+          {
+            name: "记录行级设备归属",
+            desc: recordLineBlameDesc,
+            control: { type: "toggle", key: "recordLineBlame" },
+          },
+          {
+            name: "编辑器当前行显示归属提示",
+            desc: showInlineBlameDesc,
+            control: { type: "toggle", key: "showInlineBlame" },
           },
         ],
       },

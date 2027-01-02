@@ -1,8 +1,14 @@
+import { isBlameTextPath } from "../core/blame";
 import { normalizeSyncPath } from "../core/path";
 import type { BlobRef, Op } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
-import { type Bytes, sha256 } from "../crypto/bytes";
+import { type Bytes, decode, sha256 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
+import {
+  isRecordLineBlameEnabled,
+  loadCommitBlame,
+  stageFileBlame,
+} from "./blame";
 import type { SyncEngine } from "./engine";
 import { commitsRootFor } from "./epoch-ns";
 import { blobKey, readCommit, required } from "./protocol";
@@ -464,6 +470,29 @@ export async function restoreVersion(
   }
   checkAbort(signal);
   const mtimeMs = Date.now();
+  // 2. Stage original version author attribution for both overwrite and copy restore modes; never block restore on failure.
+  if (isRecordLineBlameEnabled(engine) && isBlameTextPath(target)) {
+    try {
+      const originBlame = await loadCommitBlame(
+        engine,
+        version.deviceId,
+        version.seq,
+        version.path,
+        { signal, timeoutMs: 2000 }
+      );
+      if (originBlame) {
+        const text = decode(data);
+        const plainSha = await sha256(data);
+        await stageFileBlame(
+          engine,
+          target,
+          text,
+          plainSha,
+          originBlame.origins
+        );
+      }
+    } catch {}
+  }
   await engine.disk.apply(
     { kind: "put", path: target, blob, mtimeMs },
     data,

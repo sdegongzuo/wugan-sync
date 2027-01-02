@@ -12,6 +12,7 @@ import {
   isAttachmentStateEmpty,
   normalizeAttachmentState,
 } from "../core/attachments";
+import type { CompactFileBlame } from "../core/blame";
 import {
   DIAGNOSTIC_LOG_LIMIT,
   type DiagnosticEvent,
@@ -59,7 +60,59 @@ type FileRow = {
   mtimeMs: number;
   blob: BlobRef;
   lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  contentCommit?: { deviceId: string; seq: number; createdAtMs?: number };
 };
+export const BLAME_CUR_PREFIX = "cur:";
+export const BLAME_STAGED_PREFIX = "staged:";
+export const BLAME_HIST_PREFIX = "hist:";
+export const BLAME_STAGED_MAX_ENTRIES = 32;
+export const BLAME_STAGED_MAX_BYTES = 128 * 1024;
+export const BLAME_HIST_MAX_ENTRIES = 32;
+export const BLAME_HIST_MAX_BYTES = 2 * 1024 * 1024;
+
+export type BlameCurRecord = {
+  blobSha256: string;
+  contentCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  blame: CompactFileBlame;
+};
+export type BlameStagedRecord = {
+  plainSha256: string;
+  blame: CompactFileBlame;
+  textGz?: Bytes;
+  updatedAtMs: number;
+};
+export type BlameHistRecord = {
+  blame: CompactFileBlame;
+  estimated?: true;
+  usedAtMs: number;
+  size: number;
+};
+export type BlameStoreRecord =
+  BlameCurRecord | BlameStagedRecord | BlameHistRecord;
+
+export function blameCurKey(path: string): string {
+  return `${BLAME_CUR_PREFIX}${normalizeSyncPath(path).path}`;
+}
+export function blameStagedKey(path: string): string {
+  return `${BLAME_STAGED_PREFIX}${normalizeSyncPath(path).path}`;
+}
+export function blameHistKey(
+  epochKey: string,
+  deviceId: string,
+  seq: number,
+  path: string
+): string {
+  return `${BLAME_HIST_PREFIX}${epochKey}:${deviceId}:${String(seq).padStart(12, "0")}:${normalizeSyncPath(path).path}`;
+}
+function estimateBlameRecordSize(record: BlameStoreRecord): number {
+  const jsonBytes = JSON.stringify({
+    ...record,
+    ...("textGz" in record ? { textGz: undefined } : {}),
+  }).length;
+  const gzBytes =
+    "textGz" in record && record.textGz ? record.textGz.byteLength : 0;
+  return jsonBytes + gzBytes;
+}
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
@@ -595,6 +648,9 @@ type Batch = {
   admissionCursorPut?: AdmissionCursorPut;
   replaceFiles?: boolean;
   clearTextBaseCache?: boolean;
+  blamePut?: Array<{ key: string; value: BlameStoreRecord }>;
+  blameDelete?: string[];
+  blameRename?: Array<{ from: string; to: string }>;
 };
 export const RETAINED_KEY_PREFIX = "retained:";
 export const RETAINED_BYTES_PREFIX = "retained-bytes:";
@@ -827,8 +883,8 @@ function applyRetainedWritePlanInTx(
 }
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
-const version = 3;
-const stores = ["meta", "files", "pending", "outbox", "textBaseCache"];
+const version = 4;
+const stores = ["meta", "files", "pending", "outbox", "textBaseCache", "blame"];
 
 function toError(value: unknown, fallback: string): Error {
   if (value instanceof Error) return value;
@@ -1132,6 +1188,9 @@ function upgrade(db: IDBDatabase, tx: IDBTransaction, old: number) {
           : undefined;
     if (index && !store.indexNames.contains(index))
       store.createIndex(index, index === "used" ? ["used", "size"] : index);
+  }
+  if (!db.objectStoreNames.contains("blame")) {
+    db.createObjectStore("blame");
   }
 }
 export class V2PinConcurrentUpdateError extends Error {
@@ -2020,6 +2079,7 @@ export class StateStore {
           "pending",
           "outbox",
           "textBaseCache",
+          "blame",
         ] as const)
           tx.objectStore(name).clear();
         const meta = tx.objectStore("meta");
@@ -3206,6 +3266,7 @@ export class StateStore {
       blob: BlobRef;
       mtimeMs: number;
       lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+      contentCommit?: { deviceId: string; seq: number; createdAtMs?: number };
     }[];
     conflicts: ConflictEntry[];
     conflictInlineBytes?: Record<string, ConflictInlineBytes>;
@@ -3230,6 +3291,7 @@ export class StateStore {
       mtimeMs: f.mtimeMs,
       blob: parse(BlobRef, f.blob),
       lastCommit: { ...f.lastCommit },
+      ...(f.contentCommit ? { contentCommit: { ...f.contentCommit } } : {}),
     }));
     const conflictPlan = normalizeConflictWritePlan({
       existing: this.conflictRows,
@@ -3339,6 +3401,7 @@ export class StateStore {
         tx.objectStore("outbox").clear();
         tx.objectStore("pending").clear();
         tx.objectStore("textBaseCache").clear();
+        tx.objectStore("blame").clear();
         const m = tx.objectStore("meta");
         m.put(args.seen, "seen");
         m.put(
@@ -3477,6 +3540,7 @@ export class StateStore {
       ...normalizeSyncPath(f.path),
       blob: parse(BlobRef, f.blob),
       lastCommit: { ...f.lastCommit },
+      ...(f.contentCommit ? { contentCommit: { ...f.contentCommit } } : {}),
     }));
     const touchConflicts =
       !!batch.conflicts?.length || !!batch.removeConflicts?.length;
@@ -3501,9 +3565,14 @@ export class StateStore {
             next: commitRetainedInput,
           })
         : undefined;
-    const touchedStores = batch.clearTextBaseCache
-      ? [...stores]
+    const baseStores = batch.clearTextBaseCache
+      ? stores.slice(0, 5)
       : stores.slice(0, 4);
+    const hasBlameOps =
+      !!batch.blamePut?.length ||
+      !!batch.blameDelete?.length ||
+      !!batch.blameRename?.length;
+    const touchedStores = hasBlameOps ? [...baseStores, "blame"] : baseStores;
     await write(this.db, touchedStores, (tx) => {
       const files = tx.objectStore("files");
       if (batch.replaceFiles) files.clear();
@@ -3562,6 +3631,28 @@ export class StateStore {
       if (batch.admissionCursorPut)
         applyCursorMergeInTx(m, batch.admissionCursorPut);
       applyDirtyPathsInTx(m, batch.addDirtyPaths, batch.removeDirtyPaths);
+      if (hasBlameOps) {
+        const blameStore = tx.objectStore("blame");
+        const putKeys = new Set((batch.blamePut ?? []).map((item) => item.key));
+        for (const key of batch.blameDelete ?? []) {
+          if (!putKeys.has(key)) blameStore.delete(key);
+        }
+        for (const item of batch.blamePut ?? []) {
+          blameStore.put(item.value, item.key);
+        }
+        for (const { from, to } of batch.blameRename ?? []) {
+          const fromKey = blameCurKey(from);
+          const toKey = blameCurKey(to);
+          if (fromKey === toKey) continue;
+          const req = blameStore.get(fromKey) as IDBRequest<unknown>;
+          req.onsuccess = () => {
+            if (req.result !== undefined && !putKeys.has(toKey)) {
+              blameStore.put(req.result, toKey);
+            }
+            if (!putKeys.has(fromKey)) blameStore.delete(fromKey);
+          };
+        }
+      }
     });
     if (batch.replaceFiles) this.clearRows();
     for (const path of remove) this.deleteRow(path);
@@ -3615,5 +3706,143 @@ export class StateStore {
     if (!row) return;
     await this.touch((cache, used) => cache.put({ ...row, used }));
     return decode(await gunzip(row.bytes));
+  }
+  // 15. Blame table operations are strictly keyed on-demand; StateStore.open() never calls getAll() on blame.
+  async getBlameCur(path: string): Promise<BlameCurRecord | undefined> {
+    return request<BlameCurRecord | undefined>(
+      this.db.transaction("blame").objectStore("blame").get(blameCurKey(path))
+    );
+  }
+  async putBlameCur(path: string, record: BlameCurRecord): Promise<void> {
+    await write(this.db, ["blame"], (tx) => {
+      tx.objectStore("blame").put(record, blameCurKey(path));
+    });
+  }
+  async deleteBlameCur(path: string): Promise<void> {
+    await write(this.db, ["blame"], (tx) => {
+      tx.objectStore("blame").delete(blameCurKey(path));
+    });
+  }
+  async getBlameStaged(path: string): Promise<BlameStagedRecord | undefined> {
+    return request<BlameStagedRecord | undefined>(
+      this.db
+        .transaction("blame")
+        .objectStore("blame")
+        .get(blameStagedKey(path))
+    );
+  }
+  async putBlameStaged(path: string, record: BlameStagedRecord): Promise<void> {
+    const key = blameStagedKey(path);
+    const trimmed: BlameStagedRecord =
+      record.textGz && estimateBlameRecordSize(record) > BLAME_STAGED_MAX_BYTES
+        ? {
+            plainSha256: record.plainSha256,
+            blame: record.blame,
+            updatedAtMs: record.updatedAtMs,
+          }
+        : record;
+    await write(this.db, ["blame"], (tx) => {
+      const store = tx.objectStore("blame");
+      store.put(trimmed, key);
+      const entries: Array<{ key: string; updatedAtMs: number }> = [];
+      const cursorReq = store.openCursor(
+        IDBKeyRange.bound(BLAME_STAGED_PREFIX, `${BLAME_STAGED_PREFIX}\uffff`)
+      );
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as Partial<BlameStagedRecord> | undefined;
+          entries.push({
+            key: String(cursor.key),
+            updatedAtMs:
+              typeof val?.updatedAtMs === "number" ? val.updatedAtMs : 0,
+          });
+          cursor.continue();
+          return;
+        }
+        if (entries.length <= BLAME_STAGED_MAX_ENTRIES) return;
+        entries.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
+        const dropCount = entries.length - BLAME_STAGED_MAX_ENTRIES;
+        for (let i = 0; i < dropCount; i++) {
+          if (entries[i].key !== key) store.delete(entries[i].key);
+        }
+      };
+    });
+  }
+  async deleteBlameStaged(path: string): Promise<void> {
+    await write(this.db, ["blame"], (tx) => {
+      tx.objectStore("blame").delete(blameStagedKey(path));
+    });
+  }
+  async getBlameHist(
+    epochKey: string,
+    deviceId: string,
+    seq: number,
+    path: string
+  ): Promise<BlameHistRecord | undefined> {
+    const key = blameHistKey(epochKey, deviceId, seq, path);
+    const row = await request<BlameHistRecord | undefined>(
+      this.db.transaction("blame").objectStore("blame").get(key)
+    );
+    if (!row) return undefined;
+    const updated: BlameHistRecord = { ...row, usedAtMs: Date.now() };
+    void write(this.db, ["blame"], (tx) => {
+      tx.objectStore("blame").put(updated, key);
+    }).catch(() => undefined);
+    return updated;
+  }
+  async putBlameHist(
+    epochKey: string,
+    deviceId: string,
+    seq: number,
+    path: string,
+    blame: CompactFileBlame,
+    estimated?: boolean
+  ): Promise<void> {
+    const key = blameHistKey(epochKey, deviceId, seq, path);
+    const size = JSON.stringify(blame).length;
+    if (size > BLAME_HIST_MAX_BYTES) return;
+    const record: BlameHistRecord = {
+      blame,
+      ...(estimated ? { estimated: true as const } : {}),
+      usedAtMs: Date.now(),
+      size,
+    };
+    await write(this.db, ["blame"], (tx) => {
+      const store = tx.objectStore("blame");
+      store.put(record, key);
+      const entries: Array<{ key: string; usedAtMs: number; size: number }> =
+        [];
+      const cursorReq = store.openCursor(
+        IDBKeyRange.bound(BLAME_HIST_PREFIX, `${BLAME_HIST_PREFIX}\uffff`)
+      );
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as Partial<BlameHistRecord> | undefined;
+          entries.push({
+            key: String(cursor.key),
+            usedAtMs: typeof val?.usedAtMs === "number" ? val.usedAtMs : 0,
+            size: typeof val?.size === "number" ? val.size : 0,
+          });
+          cursor.continue();
+          return;
+        }
+        entries.sort((a, b) => b.usedAtMs - a.usedAtMs);
+        let totalSize = 0;
+        let kept = 0;
+        for (const item of entries) {
+          if (
+            kept < BLAME_HIST_MAX_ENTRIES &&
+            totalSize + item.size <= BLAME_HIST_MAX_BYTES
+          ) {
+            kept++;
+            totalSize += item.size;
+          } else if (item.key !== key) {
+            store.delete(item.key);
+          }
+        }
+      };
+    });
   }
 }

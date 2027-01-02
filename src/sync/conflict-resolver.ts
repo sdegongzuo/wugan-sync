@@ -1,4 +1,9 @@
-import { diff3Merge, diffComm } from "node-diff3";
+import {
+  diff3Merge,
+  diff3MergeRegions,
+  diffComm,
+  diffIndices,
+} from "node-diff3";
 import { compareStamp } from "../core/vector";
 import { utf8 } from "../crypto/bytes";
 
@@ -6,6 +11,15 @@ type Stamp = { deviceId: string; createdAtMs: number };
 type Named = Stamp & { path: string };
 type Split = (s: string) => string[];
 export type MergeOrder = { local?: Stamp; remote?: Stamp };
+export type MergedLineSource =
+  | { kind: "local"; line: number }
+  | { kind: "remote"; line: number }
+  | { kind: "base"; line: number }
+  | { kind: "merged" };
+export type MergeWithProvenanceResult = {
+  text: string;
+  sources: MergedLineSource[];
+};
 export type DiffSegment = { kind: "same" | "add" | "del"; text: string };
 export type DiffLine = {
   kind: "same" | "add" | "del";
@@ -90,18 +104,35 @@ function structure(text: string, initial?: Fence) {
 type YamlField =
   | { kind: "scalar"; raw: string }
   | { kind: "list"; style: "inline" | "block"; items: string[] };
-function splitFrontmatter(text: string): { head?: string; body: string } {
-  if (!text.startsWith("---\n") && text !== "---") return { body: text };
+type YamlFieldMeta = {
+  field: YamlField;
+  startLine: number;
+  endLine: number;
+  itemLines?: number[];
+};
+type FrontmatterSplit = {
+  head?: string;
+  body: string;
+  closeLine?: number;
+  bodyStart: number;
+};
+function splitFrontmatter(text: string): FrontmatterSplit {
+  if (!text.startsWith("---\n") && text !== "---")
+    return { body: text, bodyStart: 0 };
   const lines = text.split("\n");
   const end = lines.findIndex((s, i) => i > 0 && s.trim() === "---");
-  if (end < 0) return { body: text };
+  if (end < 0) return { body: text, bodyStart: 0 };
   return {
     head: lines.slice(1, end).join("\n"),
     body: lines.slice(end + 1).join("\n"),
+    closeLine: end,
+    bodyStart: end + 1,
   };
 }
-function parseYaml(head: string) {
-  const fields = new Map<string, YamlField>();
+function parseYamlWithRanges(
+  head: string
+): Map<string, YamlFieldMeta> | undefined {
+  const fields = new Map<string, YamlFieldMeta>();
   const lines = head ? head.split("\n") : [];
   for (let i = 0; i < lines.length; ) {
     const line = lines[i];
@@ -130,44 +161,51 @@ function parseYaml(head: string) {
             .map((s) => s.trim())
             .filter(Boolean)
         : [];
-      fields.set(key, { kind: "list", style: "inline", items });
+      fields.set(key, {
+        field: { kind: "list", style: "inline", items },
+        startLine: i,
+        endLine: i + 1,
+      });
       i++;
       continue;
     }
     if (rest === "") {
       const items: string[] = [];
+      const itemLines: number[] = [];
       let j = i + 1;
       while (j < lines.length && /^[ \t]+-[ \t]+(.+)$/.test(lines[j])) {
         const item = /^[ \t]+-[ \t]+(.+)$/.exec(lines[j])?.[1]?.trim();
         if (!item) return;
         items.push(item);
+        itemLines.push(j);
         j++;
       }
       if (j < lines.length && /^[ \t]+\S/.test(lines[j])) return;
       if (items.length) {
-        fields.set(key, { kind: "list", style: "block", items });
+        fields.set(key, {
+          field: { kind: "list", style: "block", items },
+          startLine: i,
+          endLine: j,
+          itemLines,
+        });
         i = j;
         continue;
       }
     }
-    fields.set(key, { kind: "scalar", raw: rest });
+    fields.set(key, {
+      field: { kind: "scalar", raw: rest },
+      startLine: i,
+      endLine: i + 1,
+    });
     i++;
   }
   return fields;
 }
-function formatYaml(fields: Map<string, YamlField>) {
-  const out: string[] = [];
-  for (const [key, field] of fields) {
-    if (field.kind === "scalar")
-      out.push(field.raw ? `${key}: ${field.raw}` : `${key}:`);
-    else if (field.style === "inline")
-      out.push(`${key}: [${field.items.join(", ")}]`);
-    else {
-      out.push(`${key}:`);
-      for (const item of field.items) out.push(`  - ${item}`);
-    }
-  }
-  return out.join("\n");
+function formatYamlFieldLines(key: string, field: YamlField): string[] {
+  if (field.kind === "scalar")
+    return [field.raw ? `${key}: ${field.raw}` : `${key}:`];
+  if (field.style === "inline") return [`${key}: [${field.items.join(", ")}]`];
+  return [`${key}:`, ...field.items.map((item) => `  - ${item}`)];
 }
 function fieldEqual(a?: YamlField, b?: YamlField) {
   if (!a || !b) return a === b;
@@ -192,19 +230,59 @@ function mergeLists(a: string[], o: string[], b: string[], order?: MergeOrder) {
     if (!out.includes(item)) out.push(item);
   return out;
 }
-function mergeFrontmatter(
+function mapFieldFromMeta(
+  kind: "local" | "remote",
+  meta: YamlFieldMeta,
+  outLen: number
+): MergedLineSource[] {
+  if (meta.endLine - meta.startLine === outLen) {
+    return Array.from({ length: outLen }, (_, idx) => ({
+      kind,
+      line: 1 + meta.startLine + idx,
+    }));
+  }
+  return Array.from({ length: outLen }, () => ({ kind: "merged" }));
+}
+function mergeFrontmatterWithProvenance(
   aHead: string | undefined,
   oHead: string | undefined,
   bHead: string | undefined,
   order?: MergeOrder
-): { ok: true; head?: string } | { ok: false } {
-  if (aHead === bHead || oHead === bHead) return { ok: true, head: aHead };
-  if (aHead === oHead) return { ok: true, head: bHead };
+):
+  | {
+      ok: true;
+      head?: string;
+      sources: MergedLineSource[];
+      closeFrom: "local" | "remote";
+    }
+  | { ok: false } {
+  const linesOf = (h: string | undefined) =>
+    h === undefined ? [] : h.split("\n");
+  if (aHead === bHead || oHead === bHead) {
+    const srcKind = aHead !== undefined ? "local" : "remote";
+    return {
+      ok: true,
+      head: aHead,
+      sources: linesOf(aHead).map((_, i) => ({ kind: srcKind, line: 1 + i })),
+      closeFrom: aHead !== undefined ? "local" : "remote",
+    };
+  }
+  if (aHead === oHead) {
+    const srcKind = bHead !== undefined ? "remote" : "local";
+    return {
+      ok: true,
+      head: bHead,
+      sources: linesOf(bHead).map((_, i) => ({ kind: srcKind, line: 1 + i })),
+      closeFrom: bHead !== undefined ? "remote" : "local",
+    };
+  }
   if (aHead === undefined || bHead === undefined) return { ok: false };
-  const aMap = parseYaml(aHead);
-  const bMap = parseYaml(bHead);
+  const aMap = parseYamlWithRanges(aHead);
+  const bMap = parseYamlWithRanges(bHead);
   const oMap =
-    oHead === undefined ? new Map<string, YamlField>() : parseYaml(oHead);
+    oHead === undefined
+      ? new Map<string, YamlFieldMeta>()
+      : parseYamlWithRanges(oHead);
   if (!aMap || !bMap || !oMap) return { ok: false };
   const [firstKeys, secondKeys] = orderPair(
     [...aMap.keys()],
@@ -212,32 +290,96 @@ function mergeFrontmatter(
     order
   );
   const keys = [...new Set([...oMap.keys(), ...firstKeys, ...secondKeys])];
-  const merged = new Map<string, YamlField>();
+  const outLines: string[] = [];
+  const outSources: MergedLineSource[] = [];
   for (const key of keys) {
-    const av = aMap.get(key);
-    const ov = oMap.get(key);
-    const bv = bMap.get(key);
+    const am = aMap.get(key);
+    const om = oMap.get(key);
+    const bm = bMap.get(key);
+    const av = am?.field;
+    const ov = om?.field;
+    const bv = bm?.field;
     if (fieldEqual(av, bv) || fieldEqual(ov, bv)) {
-      if (av) merged.set(key, av);
+      if (av && am) {
+        const lines = formatYamlFieldLines(key, av);
+        outLines.push(...lines);
+        outSources.push(...mapFieldFromMeta("local", am, lines.length));
+      }
       continue;
     }
     if (fieldEqual(av, ov)) {
-      if (bv) merged.set(key, bv);
+      if (bv && bm) {
+        const lines = formatYamlFieldLines(key, bv);
+        outLines.push(...lines);
+        outSources.push(...mapFieldFromMeta("remote", bm, lines.length));
+      }
       continue;
     }
-    if (av?.kind === "list" && bv?.kind === "list") {
+    if (av?.kind === "list" && bv?.kind === "list" && am && bm) {
       const baseItems = ov?.kind === "list" ? ov.items : [];
-      merged.set(key, {
-        kind: "list",
-        style:
-          av.style === "block" || bv.style === "block" ? "block" : "inline",
-        items: mergeLists(av.items, baseItems, bv.items, order),
-      });
+      const style =
+        av.style === "block" || bv.style === "block" ? "block" : "inline";
+      const items = mergeLists(av.items, baseItems, bv.items, order);
+      const lines = formatYamlFieldLines(key, { kind: "list", style, items });
+      outLines.push(...lines);
+      if (style === "inline") {
+        outSources.push(...lines.map(() => ({ kind: "merged" as const })));
+      } else {
+        // 2. Map block list header and each item line back to its originating side when format is unchanged.
+        if (av.style === "block")
+          outSources.push({ kind: "local", line: 1 + am.startLine });
+        else if (bv.style === "block")
+          outSources.push({ kind: "remote", line: 1 + bm.startLine });
+        else outSources.push({ kind: "merged" });
+        const aItemPos = new Map<string, number>();
+        if (av.style === "block" && am.itemLines) {
+          for (let k = 0; k < av.items.length; k++) {
+            if (!aItemPos.has(av.items[k]))
+              aItemPos.set(av.items[k], 1 + am.itemLines[k]);
+          }
+        }
+        const bItemPos = new Map<string, number>();
+        if (bv.style === "block" && bm.itemLines) {
+          for (let k = 0; k < bv.items.length; k++) {
+            if (!bItemPos.has(bv.items[k]))
+              bItemPos.set(bv.items[k], 1 + bm.itemLines[k]);
+          }
+        }
+        const baseSet = new Set(baseItems);
+        for (const item of items) {
+          const inA = av.items.includes(item);
+          const inB = bv.items.includes(item);
+          const inO = baseSet.has(item);
+          const la = aItemPos.get(item);
+          const lb = bItemPos.get(item);
+          if (inO) {
+            if (la !== undefined) outSources.push({ kind: "local", line: la });
+            else if (lb !== undefined)
+              outSources.push({ kind: "remote", line: lb });
+            else outSources.push({ kind: "merged" });
+          } else if (inA && !inB && la !== undefined) {
+            outSources.push({ kind: "local", line: la });
+          } else if (inB && !inA && lb !== undefined) {
+            outSources.push({ kind: "remote", line: lb });
+          } else if (la !== undefined) {
+            outSources.push({ kind: "local", line: la });
+          } else if (lb !== undefined) {
+            outSources.push({ kind: "remote", line: lb });
+          } else {
+            outSources.push({ kind: "merged" });
+          }
+        }
+      }
       continue;
     }
     return { ok: false };
   }
-  return { ok: true, head: formatYaml(merged) };
+  return {
+    ok: true,
+    head: outLines.join("\n"),
+    sources: outSources,
+    closeFrom: "local",
+  };
 }
 function refine(parts: string[], split: Split) {
   const [a, o, b] = parts.map(split);
@@ -311,31 +453,161 @@ function trimCommonLines(a: string[], o: string[], b: string[]) {
     b: b.slice(pre, b.length - suf),
   };
 }
-function mergeBody(
+function arraysEqual(a: readonly string[], b: readonly string[]) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+function buildOToAMap(o: readonly string[], a: readonly string[]): number[] {
+  const map = new Array<number>(o.length).fill(-1);
+  let oi = 0;
+  let ai = 0;
+  for (const hunk of diffIndices(o, a)) {
+    const [oStart, oLen] = hunk.buffer1;
+    const [aStart, aLen] = hunk.buffer2;
+    while (oi < oStart && ai < aStart) {
+      map[oi++] = ai++;
+    }
+    oi = oStart + oLen;
+    ai = aStart + aLen;
+  }
+  while (oi < o.length && ai < a.length) {
+    map[oi++] = ai++;
+  }
+  return map;
+}
+function resolveStableOStartInA(
+  regions: ReturnType<typeof diff3MergeRegions<string>>,
+  idx: number,
+  a: readonly string[],
+  o: readonly string[],
+  getOToA: () => number[]
+): number {
+  const region = regions[idx];
+  if (!region.stable || region.buffer !== "o") return -1;
+  if (region.bufferStart === 0) return 0;
+  const oEnd = region.bufferStart + region.bufferLength;
+  if (oEnd === o.length) return a.length - region.bufferLength;
+  if (idx > 0) {
+    const prev = regions[idx - 1];
+    if (prev.stable && prev.buffer === "a") {
+      return prev.bufferStart + prev.bufferLength;
+    }
+    if (!prev.stable) {
+      return prev.aStart + prev.aLength;
+    }
+  }
+  if (idx + 1 < regions.length) {
+    const next = regions[idx + 1];
+    if (next.stable && next.buffer === "a") {
+      return next.bufferStart - region.bufferLength;
+    }
+    if (!next.stable) {
+      return next.aStart - region.bufferLength;
+    }
+  }
+  const map = getOToA();
+  const mapped = map[region.bufferStart];
+  return mapped !== undefined ? mapped : -1;
+}
+function mergeBodyWithProvenance(
   local: string,
   base: string,
   remote: string,
   order?: MergeOrder
-): string | undefined {
-  if (local === remote || base === remote) return local;
-  if (local === base) return remote;
+): MergeWithProvenanceResult | undefined {
+  if (local === remote || base === remote) {
+    return {
+      text: local,
+      sources: local.split("\n").map((_, i) => ({ kind: "local", line: i })),
+    };
+  }
+  if (local === base) {
+    return {
+      text: remote,
+      sources: remote.split("\n").map((_, i) => ({ kind: "remote", line: i })),
+    };
+  }
   const start = performance.now();
   const [a, o, b] = [local, base, remote].map((s) => s.split("\n"));
   if (Math.max(a.length, b.length, o.length) > 10000) return;
   if (base === "") {
     if (fenceAt(a, a.length) || fenceAt(b, b.length)) return;
-    const [first, second] = orderPair(local, remote, order);
-    return first.endsWith("\n") ? `${first}${second}` : `${first}\n${second}`;
+    const [first, second] = orderPair(
+      { text: local, kind: "local" as const, lines: a },
+      { text: remote, kind: "remote" as const, lines: b },
+      order
+    );
+    const hasTrailingNl = first.text.endsWith("\n");
+    const text = hasTrailingNl
+      ? `${first.text}${second.text}`
+      : `${first.text}\n${second.text}`;
+    const firstLines = hasTrailingNl
+      ? first.lines.slice(0, first.lines.length - 1)
+      : first.lines;
+    const sources: MergedLineSource[] = [
+      ...firstLines.map((_, i) => ({ kind: first.kind, line: i })),
+      ...second.lines.map((_, i) => ({ kind: second.kind, line: i })),
+    ];
+    return { text, sources };
   }
+  const regions = diff3MergeRegions(a, o, b);
+  let cachedOToA: number[] | undefined;
+  const getOToA = () => {
+    if (!cachedOToA) cachedOToA = buildOToAMap(o, a);
+    return cachedOToA;
+  };
   const result: string[] = [];
-  for (const block of diff3Merge(a, o, b)) {
+  const sources: MergedLineSource[] = [];
+  for (let rIdx = 0; rIdx < regions.length; rIdx++) {
     if (performance.now() - start > 150) return;
-    if (block.ok) {
-      result.push(...block.ok);
+    const region = regions[rIdx];
+    if (region.stable) {
+      const content = region.bufferContent;
+      result.push(...content);
+      if (region.buffer === "a") {
+        for (let i = 0; i < content.length; i++)
+          sources.push({ kind: "local", line: region.bufferStart + i });
+      } else if (region.buffer === "b") {
+        for (let i = 0; i < content.length; i++)
+          sources.push({ kind: "remote", line: region.bufferStart + i });
+      } else {
+        const aStart = resolveStableOStartInA(regions, rIdx, a, o, getOToA);
+        for (let i = 0; i < content.length; i++) {
+          const ai = aStart + i;
+          if (ai >= 0 && ai < a.length && a[ai] === content[i]) {
+            sources.push({ kind: "local", line: ai });
+          } else {
+            sources.push({ kind: "base", line: region.bufferStart + i });
+          }
+        }
+      }
       continue;
     }
-    const c = block.conflict;
+    // 3. Mirror diff3Merge excludeFalseConflicts behavior while tracking exact winning branch provenance.
+    if (arraysEqual(region.aContent, region.bContent)) {
+      const [winner] = orderPair(
+        { kind: "local" as const, start: region.aStart },
+        { kind: "remote" as const, start: region.bStart },
+        order
+      );
+      result.push(...region.aContent);
+      for (let i = 0; i < region.aContent.length; i++) {
+        sources.push({ kind: winner.kind, line: winner.start + i });
+      }
+      continue;
+    }
+    const c = {
+      a: region.aContent,
+      aIndex: region.aStart,
+      o: region.oContent,
+      oIndex: region.oStart,
+      b: region.bContent,
+      bIndex: region.bStart,
+    };
     const trimmed = trimCommonLines(c.a, c.o, c.b);
+    const preLen = trimmed.prefix.length;
+    const sufLen = trimmed.suffix.length;
     const fences = [
       fenceAt(a, c.aIndex),
       fenceAt(o, c.oIndex),
@@ -358,14 +630,42 @@ function mergeBody(
         JSON.stringify(aEnds ?? null) === JSON.stringify(baseFence ?? null) &&
         JSON.stringify(bEnds ?? null) === JSON.stringify(baseFence ?? null)
       ) {
-        const [first, second] = orderPair(trimmed.a, trimmed.b, order);
-        result.push(
-          ...trimmed.prefix,
-          ...(trimmed.a.join("\n") === trimmed.b.join("\n")
-            ? trimmed.a
-            : [...first, ...second]),
-          ...trimmed.suffix
-        );
+        result.push(...trimmed.prefix);
+        for (let i = 0; i < preLen; i++)
+          sources.push({ kind: "local", line: c.aIndex + i });
+        if (trimmed.a.join("\n") === trimmed.b.join("\n")) {
+          const [winner] = orderPair(
+            { kind: "local" as const, start: c.aIndex + preLen },
+            { kind: "remote" as const, start: c.bIndex + preLen },
+            order
+          );
+          result.push(...trimmed.a);
+          for (let i = 0; i < trimmed.a.length; i++)
+            sources.push({ kind: winner.kind, line: winner.start + i });
+        } else {
+          const [first, second] = orderPair(
+            {
+              kind: "local" as const,
+              lines: trimmed.a,
+              start: c.aIndex + preLen,
+            },
+            {
+              kind: "remote" as const,
+              lines: trimmed.b,
+              start: c.bIndex + preLen,
+            },
+            order
+          );
+          result.push(...first.lines, ...second.lines);
+          for (let i = 0; i < first.lines.length; i++)
+            sources.push({ kind: first.kind, line: first.start + i });
+          for (let i = 0; i < second.lines.length; i++)
+            sources.push({ kind: second.kind, line: second.start + i });
+        }
+        result.push(...trimmed.suffix);
+        const sufAStart = c.aIndex + c.a.length - sufLen;
+        for (let i = 0; i < sufLen; i++)
+          sources.push({ kind: "local", line: sufAStart + i });
         continue;
       }
     }
@@ -387,25 +687,63 @@ function mergeBody(
       structure(merged, fences[1]) !== structure(parts[1], fences[1])
     )
       return;
+    const mergedLines = merged.split("\n");
     result.push(merged);
+    for (let i = 0; i < mergedLines.length; i++)
+      sources.push({ kind: "merged" });
   }
   if (performance.now() - start > 150) return;
-  return result.join("\n");
+  return { text: result.join("\n"), sources };
 }
-export function mergeText(
+function offsetSources(
+  sources: readonly MergedLineSource[],
+  localOffset: number,
+  baseOffset: number,
+  remoteOffset: number
+): MergedLineSource[] {
+  return sources.map((s) => {
+    if (s.kind === "local")
+      return { kind: "local", line: s.line + localOffset };
+    if (s.kind === "remote")
+      return { kind: "remote", line: s.line + remoteOffset };
+    if (s.kind === "base") return { kind: "base", line: s.line + baseOffset };
+    return s;
+  });
+}
+export function mergeTextWithProvenance(
   local: string,
   base: string | undefined,
   remote: string,
   order?: MergeOrder
-): string | undefined {
+): MergeWithProvenanceResult | undefined {
   const a = normalizeEol(local);
   const b = normalizeEol(remote);
   const o = base === undefined ? undefined : normalizeEol(base);
-  if (a === b || o === b) return a;
-  if (a === o) return b;
+  if (a === b || o === b) {
+    return {
+      text: a,
+      sources: a.split("\n").map((_, i) => ({ kind: "local", line: i })),
+    };
+  }
+  if (a === o) {
+    return {
+      text: b,
+      sources: b.split("\n").map((_, i) => ({ kind: "remote", line: i })),
+    };
+  }
   if (o === undefined) {
-    if (!a.trim()) return b;
-    if (!b.trim()) return a;
+    if (!a.trim()) {
+      return {
+        text: b,
+        sources: b.split("\n").map((_, i) => ({ kind: "remote", line: i })),
+      };
+    }
+    if (!b.trim()) {
+      return {
+        text: a,
+        sources: a.split("\n").map((_, i) => ({ kind: "local", line: i })),
+      };
+    }
     return;
   }
   if ([a, b, o].some((s) => s.includes("\0") || s.length > 1024 * 1024)) return;
@@ -413,14 +751,58 @@ export function mergeText(
   const so = splitFrontmatter(o);
   const sb = splitFrontmatter(b);
   if (sa.head !== undefined || so.head !== undefined || sb.head !== undefined) {
-    const head = mergeFrontmatter(sa.head, so.head, sb.head, order);
+    const head = mergeFrontmatterWithProvenance(
+      sa.head,
+      so.head,
+      sb.head,
+      order
+    );
     if (!head.ok) return;
-    const body = mergeBody(sa.body, so.body, sb.body, order);
+    const body = mergeBodyWithProvenance(sa.body, so.body, sb.body, order);
     if (body === undefined) return;
-    if (head.head === undefined) return body;
-    return body ? `---\n${head.head}\n---\n${body}` : `---\n${head.head}\n---`;
+    const bodySources = offsetSources(
+      body.sources,
+      sa.bodyStart,
+      so.bodyStart,
+      sb.bodyStart
+    );
+    if (head.head === undefined) {
+      return { text: body.text, sources: bodySources };
+    }
+    const openSource: MergedLineSource =
+      sa.head !== undefined
+        ? { kind: "local", line: 0 }
+        : { kind: "remote", line: 0 };
+    const closeSource: MergedLineSource =
+      head.closeFrom === "local" && sa.closeLine !== undefined
+        ? { kind: "local", line: sa.closeLine }
+        : sb.closeLine !== undefined
+          ? { kind: "remote", line: sb.closeLine }
+          : { kind: "merged" };
+    const text = body.text
+      ? `---\n${head.head}\n---\n${body.text}`
+      : `---\n${head.head}\n---`;
+    const headLinesCount = head.head.split("\n").length;
+    const headSources =
+      head.sources.length === headLinesCount
+        ? head.sources
+        : Array.from({ length: headLinesCount }, () => ({
+            kind: "merged" as const,
+          }));
+    const sources: MergedLineSource[] = body.text
+      ? [openSource, ...headSources, closeSource, ...bodySources]
+      : [openSource, ...headSources, closeSource];
+    return { text, sources };
   }
-  return mergeBody(a, o, b, order);
+  return mergeBodyWithProvenance(a, o, b, order);
+}
+export function mergeText(
+  local: string,
+  base: string | undefined,
+  remote: string,
+  order?: MergeOrder
+): string | undefined {
+  return mergeTextWithProvenance(local, base, remote, order)?.text;
 }
 export function diffSegments(oldText: string, newText: string): DiffSegment[] {
   const split = wordSplit() ?? ((s: string) => [...s]);

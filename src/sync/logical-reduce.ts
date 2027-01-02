@@ -1,12 +1,23 @@
 import type { BlobRef, Commit, Op } from "../core/schema";
 
 import { versionCovered } from "../core/vector";
+export type CommitRef = {
+  deviceId: string;
+  seq: number;
+  createdAtMs?: number;
+};
 export type LogicalFileRow = {
   path: string;
   blob: BlobRef;
   mtimeMs: number;
-  lastCommit: { deviceId: string; seq: number; createdAtMs?: number };
+  lastCommit: CommitRef;
+  contentCommit?: CommitRef;
 };
+export function effectiveContentCommit(
+  row: Pick<LogicalFileRow, "lastCommit" | "contentCommit">
+): CommitRef {
+  return row.contentCommit ?? row.lastCommit;
+}
 export type LogicalCommitMeta = {
   seen: Commit["seen"];
   deviceId: string;
@@ -35,6 +46,7 @@ export function applyLogicalOps<R extends LogicalFileRow>(
     blob: BlobRef;
     mtimeMs: number;
     lastCommit: LogicalFileRow["lastCommit"];
+    contentCommit?: LogicalFileRow["contentCommit"];
   }) => R,
   opts?: { strictRename?: boolean }
 ) {
@@ -54,6 +66,7 @@ export function applyLogicalOps<R extends LogicalFileRow>(
           blob: op.blob,
           mtimeMs: op.mtimeMs,
           lastCommit,
+          contentCommit: lastCommit,
         })
       );
       continue;
@@ -75,6 +88,7 @@ export function applyLogicalOps<R extends LogicalFileRow>(
           blob: prev.blob,
           mtimeMs: prev.mtimeMs,
           lastCommit,
+          contentCommit: prev.contentCommit ?? prev.lastCommit,
         })
       );
   }

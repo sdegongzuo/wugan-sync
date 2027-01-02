@@ -1,4 +1,5 @@
 import { parse } from "valibot";
+import { extractFileBlame } from "../core/blame";
 import { canonicalJson } from "../core/canonical";
 import { runBatch } from "../core/concurrency";
 import { assertEpochRefs } from "../core/epoch-refs";
@@ -15,7 +16,12 @@ import type { Seen } from "../core/vector";
 import { createFileDraft, packFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import { encodeMetadata } from "../crypto/envelope";
-import { type AdmissionCursorMeta, PULL_PLAN } from "../local/state-store";
+import {
+  type AdmissionCursorMeta,
+  blameCurKey,
+  blameStagedKey,
+  PULL_PLAN,
+} from "../local/state-store";
 import {
   checkAbort,
   delay,
@@ -37,6 +43,11 @@ import {
   isAdmissionActive,
   readAdmission,
 } from "./admission-io";
+import {
+  applyCommitBlameToL1,
+  type ComputeCommitBlameResult,
+  computeCommitBlame,
+} from "./blame";
 import { readDeviceRetirement, readGcState } from "./devices";
 import type { SyncEngine } from "./engine";
 import {
@@ -169,13 +180,32 @@ async function rebuildChanges(
   }
   return changes;
 }
-async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
+async function freeze(
+  engine: SyncEngine,
+  row: OutboxEntry,
+  ops: Op[],
+  sourcesMap?: ReadonlyMap<string, Bytes>,
+  signal?: AbortSignal
+) {
   assertEpochRefs(ops, engine.session.epochId);
   const {
     state,
     deviceId,
     session: { keys, vaultId, epochId },
   } = engine;
+  // 1. Compute embedded Commit.blame inside freeze(); degrade safely on any error so note sync is never blocked.
+  let blameResult: ComputeCommitBlameResult | undefined;
+  try {
+    blameResult = await computeCommitBlame(
+      engine,
+      row,
+      ops,
+      sourcesMap,
+      signal
+    );
+  } catch {
+    blameResult = undefined;
+  }
   const c = parse(Commit, {
     formatVersion: 1,
     deviceId,
@@ -187,11 +217,12 @@ async function freeze(engine: SyncEngine, row: OutboxEntry, ops: Op[]) {
     ...(epochId ? { epochId } : {}),
     createdAtMs: row.createdAtMs,
     ops,
+    ...(blameResult?.blame ? { blame: blameResult.blame } : {}),
   });
   const bytes = await encodeMetadata(keys.metaKey, vaultId, 4, c, epochId);
   row.commitBytes = bytes;
   row.commitBytesSha256 = await sha256(bytes);
-  return { c, bytes };
+  return { c, bytes, blameResult };
 }
 function changePaths(change: Change) {
   return isEdit(change) ? [change.path] : paths(change);
@@ -1328,7 +1359,12 @@ async function advance(
       });
       const ops = [...(row.ops ?? []), ...putOps];
       if (!ops.length) throw new Error("Missing frozen commit");
-      ({ c, bytes } = await freeze(engine, row, ops));
+      const sourcesMap = new Map<string, Bytes>();
+      for (let b = 0; b < row.blobs.length; b++) {
+        const s = input.sources?.[b];
+        if (s) sourcesMap.set(row.blobs[b].path, s);
+      }
+      ({ c, bytes } = await freeze(engine, row, ops, sourcesMap, signal));
     }
     if (!c || !bytes) throw new Error("Missing frozen commit");
     await persist("BlobsUploaded");
@@ -1569,6 +1605,42 @@ async function advance(
       },
     };
   }
+  const blamePut: ComputeCommitBlameResult["blamePut"] = [];
+  const blameDelete: string[] = [];
+  const blameRename: Array<{ from: string; to: string }> = [];
+  const l1BlameUpdates: ComputeCommitBlameResult["l1Updates"] = [];
+  for (const op of c.ops) {
+    if (op.kind === "delete") {
+      blameDelete.push(blameCurKey(op.path), blameStagedKey(op.path));
+    } else if (op.kind === "rename") {
+      blameRename.push({ from: op.from, to: op.to });
+    } else {
+      blameDelete.push(blameStagedKey(op.path));
+      const fileBlame = c.blame?.files[op.path];
+      if (c.blame && fileBlame) {
+        try {
+          const compact = extractFileBlame(c.blame, op.path);
+          if (compact) {
+            const record = {
+              blobSha256: op.blob.plainSha256,
+              contentCommit: {
+                deviceId: c.deviceId,
+                seq: c.seq,
+                createdAtMs: c.createdAtMs,
+              },
+              blame: compact,
+            };
+            blamePut.push({ key: blameCurKey(op.path), value: record });
+            l1BlameUpdates.push({ path: op.path, record });
+          } else {
+            blameDelete.push(blameCurKey(op.path));
+          }
+        } catch {
+          blameDelete.push(blameCurKey(op.path));
+        }
+      }
+    }
+  }
   await state.commit({
     ...updates(state, c),
     ...(skippedChanged ? { scopeSkipped: skipped } : {}),
@@ -1579,6 +1651,10 @@ async function advance(
     removeOutbox: [seq],
     ...(admissionCursorPut ? { admissionCursorPut } : {}),
     ...(Object.keys(metaPutFinal).length ? { metaPut: metaPutFinal } : {}),
+    ...(blamePut.length ? { blamePut } : {}),
+    ...(blameDelete.length ? { blameDelete } : {}),
+    ...(blameRename.length ? { blameRename } : {}),
   });
+  applyCommitBlameToL1(engine, l1BlameUpdates, blameDelete, blameRename);
   return c;
 }

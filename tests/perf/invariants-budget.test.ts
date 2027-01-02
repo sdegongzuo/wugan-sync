@@ -360,9 +360,9 @@ describe("Tier 0 性能与资源确定性不变量", () => {
       })
     ).rejects.toMatchObject({ name: "VersionError" });
 
-    const futureDbId = `perf-future-v4-${crypto.randomUUID()}`;
+    const futureDbId = `perf-future-v5-${crypto.randomUUID()}`;
     const futureDb = await new Promise<IDBDatabase>((resolve, reject) => {
-      const r = indexedDB.open(`wugan-sync-${futureDbId}`, 4);
+      const r = indexedDB.open(`wugan-sync-${futureDbId}`, 5);
       r.onupgradeneeded = () => {
         for (const s of [
           "meta",
@@ -370,6 +370,7 @@ describe("Tier 0 性能与资源确定性不变量", () => {
           "pending",
           "outbox",
           "textBaseCache",
+          "blame",
         ]) {
           if (!r.result.objectStoreNames.contains(s))
             r.result.createObjectStore(s);

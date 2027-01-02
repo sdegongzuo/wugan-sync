@@ -3,6 +3,12 @@ import {
   type AttachmentEntryStatus,
   cloneAttachmentState,
 } from "../core/attachments";
+import {
+  decodeFileBlame,
+  extractFileBlame,
+  isBlameTextPath,
+  makeMergedOrigin,
+} from "../core/blame";
 import { runBatch } from "../core/concurrency";
 import { normalizeSyncPath } from "../core/path";
 import type { SpeedMeter, SyncProgress } from "../core/progress";
@@ -16,11 +22,24 @@ import type {
 import { compareStamp, versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
-import type { CaseAliasEntry, ConflictInlineBytes } from "../local/state-store";
+import {
+  type BlameStoreRecord,
+  blameCurKey,
+  blameStagedKey,
+  type CaseAliasEntry,
+  type ConflictInlineBytes,
+} from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import {
+  buildStagedBlameRecord,
+  type FoldedContentOrigin,
+  isRecordLineBlameEnabled,
+  resolveLocalOriginsForMerge,
+  resolveMergedOrigins,
+} from "./blame";
+import {
   caseCollision,
-  mergeText,
+  mergeTextWithProvenance,
   shortConflictPath,
 } from "./conflict-resolver";
 import { conflictId, supersededConflicts } from "./conflicts";
@@ -77,7 +96,8 @@ export async function applyCommit(
     caseAliases?: Awaited<ReturnType<SyncEngine["state"]["getCaseAliases"]>>;
     attachments: Awaited<ReturnType<SyncEngine["state"]["getAttachmentState"]>>;
   },
-  staged?: Disk
+  staged?: Disk,
+  foldedOrigins?: ReadonlyMap<string, FoldedContentOrigin>
 ) {
   const { state, remote, session } = engine;
   const disk = staged ?? (await journalDisk(state, session, engine.disk, c));
@@ -195,6 +215,9 @@ export async function applyCommit(
   const pending: Pending[] = [];
   const mergedPaths = new Set<string>();
   const dirtyPaths = new Set<string>();
+  const blamePut: Array<{ key: string; value: BlameStoreRecord }> = [];
+  const blameDelete: string[] = [];
+  const blameRename: Array<{ from: string; to: string }> = [];
   const canPush = !engine.writeBlockedReason;
   const conflicts = new Map<string, ConflictEntry>();
   const conflictInlineBytes: Record<string, ConflictInlineBytes> = {};
@@ -1937,6 +1960,11 @@ export async function applyCommit(
             : false;
       }
       let output = incoming;
+      let mergedProvenance:
+        | ReturnType<typeof mergeTextWithProvenance>
+        | undefined;
+      let mergeBaseText: string | undefined;
+      let mergeLocalText: string | undefined;
       if (changed && actual) {
         const localStamp = localCommitted
           ? {
@@ -1954,12 +1982,21 @@ export async function applyCommit(
             ? ((await state.readText(op.baseBlob.blobId)) ??
               decode(await load(op.baseBlob)))
             : undefined;
+          mergeBaseText = base;
+          mergeLocalText = decode(actual.data);
           try {
-            merged = mergeText(decode(actual.data), base, decode(incoming), {
-              local: localStamp,
-              remote: { deviceId: c.deviceId, createdAtMs: c.createdAtMs },
-            });
+            mergedProvenance = mergeTextWithProvenance(
+              mergeLocalText,
+              base,
+              decode(incoming),
+              {
+                local: localStamp,
+                remote: { deviceId: c.deviceId, createdAtMs: c.createdAtMs },
+              }
+            );
+            merged = mergedProvenance?.text;
           } catch {
+            mergedProvenance = undefined;
             merged = undefined;
           }
         }
@@ -2029,9 +2066,56 @@ export async function applyCommit(
           }
         } else {
           output = utf8(merged);
-          if ((await sha256(output)) !== op.blob.plainSha256) {
+          const mergedSha = await sha256(output);
+          if (mergedSha !== op.blob.plainSha256) {
             mergedPaths.add(path);
             dirtyPaths.add(path);
+            if (
+              mergedProvenance &&
+              isRecordLineBlameEnabled(engine) &&
+              isBlameTextPath(path) &&
+              mergeLocalText !== undefined
+            ) {
+              try {
+                const remoteCompact = c.blame
+                  ? extractFileBlame(c.blame, path)
+                  : undefined;
+                const remoteOrigins = remoteCompact
+                  ? decodeFileBlame(remoteCompact)
+                  : undefined;
+                const localOrigins = await resolveLocalOriginsForMerge(
+                  engine,
+                  path,
+                  mergeLocalText,
+                  digest ?? (await sha256(actual.data)),
+                  mergeBaseText,
+                  op.baseBlob?.plainSha256
+                );
+                const resolved = resolveMergedOrigins({
+                  mergedText: merged,
+                  sources: mergedProvenance.sources,
+                  localOrigins,
+                  remoteOrigins,
+                  mergeOrigin: makeMergedOrigin(
+                    engine.deviceId,
+                    0,
+                    Date.now(),
+                    engine.deviceId
+                  ),
+                });
+                if (resolved) {
+                  const stagedRec = await buildStagedBlameRecord(
+                    merged,
+                    mergedSha,
+                    resolved
+                  );
+                  blamePut.push({
+                    key: blameStagedKey(path),
+                    value: stagedRec,
+                  });
+                }
+              } catch {}
+            }
           }
         }
       } else if (changed && !disk.read)
@@ -2053,12 +2137,69 @@ export async function applyCommit(
     acceptApplied(op);
   }
   const projectedFilePaths = new Set(state.files.keys());
+  const resolveIncomingPutOrigin = (
+    p: string,
+    opBlobSha256: string
+  ): {
+    contentCommit: { deviceId: string; seq: number; createdAtMs?: number };
+    blame?: ReturnType<typeof extractFileBlame>;
+  } => {
+    const direct = c.blame ? extractFileBlame(c.blame, p) : undefined;
+    if (direct) {
+      return {
+        contentCommit: {
+          deviceId: c.deviceId,
+          seq: c.seq,
+          createdAtMs: c.createdAtMs,
+        },
+        blame: direct,
+      };
+    }
+    const folded = foldedOrigins?.get(p);
+    if (folded && folded.blobSha256 === opBlobSha256) {
+      return {
+        contentCommit: folded.contentCommit,
+        blame: folded.blame,
+      };
+    }
+    return {
+      contentCommit: {
+        deviceId: c.deviceId,
+        seq: c.seq,
+        createdAtMs: c.createdAtMs,
+      },
+    };
+  };
+  const updatedRows = updates(state, { ...c, ops: accepted });
   for (const op of accepted) {
-    if (op.kind === "put") projectedFilePaths.add(op.path);
-    else if (op.kind === "delete") projectedFilePaths.delete(op.path);
-    else {
+    if (op.kind === "put") {
+      projectedFilePaths.add(op.path);
+      const originInfo = resolveIncomingPutOrigin(op.path, op.blob.plainSha256);
+      const rowMatch = updatedRows.files.find((f) => f.path === op.path);
+      if (rowMatch) {
+        rowMatch.contentCommit = { ...originInfo.contentCommit };
+      }
+      if (isBlameTextPath(op.path)) {
+        if (originInfo.blame) {
+          blamePut.push({
+            key: blameCurKey(op.path),
+            value: {
+              blobSha256: op.blob.plainSha256,
+              contentCommit: { ...originInfo.contentCommit },
+              blame: originInfo.blame,
+            },
+          });
+        } else {
+          blameDelete.push(blameCurKey(op.path));
+        }
+      }
+    } else if (op.kind === "delete") {
+      projectedFilePaths.delete(op.path);
+      blameDelete.push(blameCurKey(op.path), blameStagedKey(op.path));
+    } else {
       projectedFilePaths.delete(op.from);
       projectedFilePaths.add(op.to);
+      blameRename.push({ from: op.from, to: op.to });
     }
   }
   const materializedLogicalPaths = [...projectedFilePaths].filter(
@@ -2075,7 +2216,7 @@ export async function applyCommit(
     "applyCommit 物理路径所有权唯一性校验"
   );
   return {
-    ...updates(state, { ...c, ops: accepted }),
+    ...updatedRows,
     changes,
     pending,
     merged: [...mergedPaths],
@@ -2088,5 +2229,8 @@ export async function applyCommit(
       ? { caseAliases: Object.fromEntries(caseAliases) }
       : {}),
     ...(attachmentDirty ? { attachmentState } : {}),
+    ...(blamePut.length ? { blamePut } : {}),
+    ...(blameDelete.length ? { blameDelete } : {}),
+    ...(blameRename.length ? { blameRename } : {}),
   };
 }

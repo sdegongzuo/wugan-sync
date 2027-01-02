@@ -1,3 +1,4 @@
+import type { EditorView } from "@codemirror/view";
 import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
 import { parse } from "valibot";
 import {
@@ -64,6 +65,11 @@ import {
   pinAttachment as pinCloudAttachment,
   pinFolder as pinCloudFolder,
 } from "../sync/attachments";
+import {
+  estimateVersionBlame,
+  readCurrentBlame,
+  readVersionBlame,
+} from "../sync/blame";
 import { recoverPendingBulkRestore } from "../sync/bulk-guard";
 import {
   clearRetainedArchiveRecords,
@@ -168,6 +174,14 @@ import {
   verifyAndPinV2WithCachedKeys,
   verifyV2WithCachedKeys,
 } from "../sync/vault-v2";
+import {
+  closeBlamePopover,
+  createBlameEditorExtension,
+  dispatchBlameData,
+  dispatchBlameGutterVisible,
+  dispatchBlameInlineEnabled,
+} from "./blame-cm-extension";
+import { BlameModal } from "./blame-renderer";
 import { confirmBulk } from "./bulk-modal";
 import { ConflictModal } from "./conflict-modal";
 import { DeviceModal } from "./device-modal";
@@ -181,7 +195,7 @@ import {
   EpochJoinWizardModal,
   EpochSweepWizardModal,
 } from "./epoch-security-modal";
-import { HistoryModal } from "./history-modal";
+import { HistoryModal, type HistoryModalOptions } from "./history-modal";
 import {
   type ActivityEntry,
   ActivityLog,
@@ -412,6 +426,8 @@ export class Controller implements Actions {
   private statusListeners = new Set<() => void>();
   private preparedEngine?: SyncEngine;
   private lastProfileAt = 0;
+  private blameGutterVisible = false;
+  private blameRefreshToken = 0;
   private notifyStatus() {
     for (const listener of this.statusListeners) {
       try {
@@ -686,6 +702,26 @@ export class Controller implements Actions {
     this.plugin.registerEvent(
       this.plugin.app.workspace.on("file-open", () => {
         this.scheduler?.probe();
+        void this.refreshActiveEditorBlame();
+      })
+    );
+    this.plugin.registerEvent(
+      this.plugin.app.workspace.on("active-leaf-change", () => {
+        void this.refreshActiveEditorBlame();
+      })
+    );
+    this.plugin.registerEditorExtension?.(
+      createBlameEditorExtension({
+        label: (deviceId) => this.deviceLabel(deviceId),
+        openHistoryVersion: (path, target) => {
+          this.fileHistory(path, {
+            initialTarget: target,
+            initialTab: "blame",
+          });
+        },
+        isMobile: Platform.isMobile,
+        isInlineEnabled: () => this.settings.showInlineBlame !== false,
+        isGutterVisible: () => this.blameGutterVisible,
       })
     );
     this.plugin.app.workspace.onLayoutReady(() => {
@@ -929,6 +965,7 @@ export class Controller implements Actions {
       Platform.isMobile
     );
     engine.writeBlockedReason = writeBlockReason;
+    engine.recordLineBlame = this.settings.recordLineBlame !== false;
     this.sessionIntegrityError = undefined;
     engine.guardWrite = (signal, recoveryPermit) =>
       this.verifySessionIntegrity(
@@ -1063,6 +1100,7 @@ export class Controller implements Actions {
         }
         if (cycle.pending) this.scheduler?.edit(false);
         this.renderStatus();
+        void this.refreshActiveEditorBlame();
         return summary;
       },
       (e, hooks) => this.failed(e, !!hooks?.manual),
@@ -3314,6 +3352,7 @@ export class Controller implements Actions {
     }
   };
   async dispose() {
+    closeBlamePopover();
     this.lockGeneration++;
     this.settingsGeneration++;
     this.locked = true;
@@ -4930,6 +4969,13 @@ export class Controller implements Actions {
     if (args.credentials) this.credentials = { ...args.credentials };
     let restored = 0;
     try {
+      if (this.engine) {
+        this.engine.recordLineBlame = next.recordLineBlame !== false;
+      }
+      const activeCm = this.activeEditorCm();
+      if (activeCm) {
+        dispatchBlameInlineEnabled(activeCm, next.showInlineBlame !== false);
+      }
       if (args.applyScopeEffects !== false) {
         scheduler?.setBackground(next.background);
         if (changed) this.applyDiskScope(next);
@@ -5069,9 +5115,126 @@ export class Controller implements Actions {
       if (this.manual === controller) this.manual = undefined;
     }
   }
+  private activeEditorCm(): EditorView | undefined {
+    const editor = this.plugin.app?.workspace?.activeEditor?.editor;
+    if (!editor || typeof editor !== "object") return undefined;
+    const cm: unknown = Reflect.get(editor, "cm");
+    return cm && typeof cm === "object" && "dispatch" in cm
+      ? (cm as EditorView)
+      : undefined;
+  }
+  async refreshActiveEditorBlame(): Promise<void> {
+    if (this.disposed) return;
+    const cm = this.activeEditorCm();
+    const file = this.plugin.app?.workspace?.getActiveFile?.();
+    const engine = this.engine;
+    if (!cm || !file || !engine || !file.path.toLowerCase().endsWith(".md")) {
+      if (cm) dispatchBlameData(cm, null);
+      return;
+    }
+    const token = ++this.blameRefreshToken;
+    let normalizedPath: string;
+    try {
+      normalizedPath = normalizeSyncPath(file.path).path;
+    } catch {
+      dispatchBlameData(cm, null);
+      return;
+    }
+    const diskText = cm.state?.doc?.toString?.();
+    const resolved = await readCurrentBlame(engine, normalizedPath, {
+      diskText,
+      offlineOnly: !this.blameGutterVisible,
+    }).catch(() => undefined);
+    if (token !== this.blameRefreshToken || this.disposed) return;
+    const currentCm = this.activeEditorCm();
+    const currentFile = this.plugin.app?.workspace?.getActiveFile?.();
+    if (!currentCm || currentFile?.path !== file.path) return;
+    if (!resolved) {
+      dispatchBlameData(currentCm, null);
+      return;
+    }
+    dispatchBlameData(currentCm, {
+      path: normalizedPath,
+      deviceId: engine.deviceId,
+      origins: resolved.origins,
+      estimated: resolved.estimated,
+    });
+  }
+  toggleLineBlameGutter = () => {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁同步");
+      return;
+    }
+    const activeEditor = this.plugin.app?.workspace?.activeEditor as
+      | { getMode?: () => string }
+      | null
+      | undefined;
+    const file = this.plugin.app?.workspace?.getActiveFile?.();
+    if (!file || !file.path.toLowerCase().endsWith(".md")) {
+      new Notice("请先打开一篇 Markdown 笔记");
+      return;
+    }
+    const mode = activeEditor?.getMode?.();
+    if (mode === "preview") {
+      void this.openFileBlameModal(file.path);
+      return;
+    }
+    this.blameGutterVisible = !this.blameGutterVisible;
+    const cm = this.activeEditorCm();
+    if (cm) dispatchBlameGutterVisible(cm, this.blameGutterVisible);
+    if (this.blameGutterVisible) void this.refreshActiveEditorBlame();
+  };
+  async openFileBlameModal(path?: string) {
+    const engine = this.engine;
+    if (!engine) {
+      new Notice("请先解锁同步");
+      return;
+    }
+    const targetPath = path ?? this.plugin.app.workspace.getActiveFile()?.path;
+    if (!targetPath || !targetPath.toLowerCase().endsWith(".md")) {
+      new Notice("请先打开一篇 Markdown 笔记");
+      return;
+    }
+    let normalized: string;
+    try {
+      normalized = normalizeSyncPath(targetPath).path;
+    } catch (err) {
+      new Notice(message(err));
+      return;
+    }
+    const disk = await this.disk.read(normalized);
+    if (!disk) {
+      new Notice("无法读取当前文件");
+      return;
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(disk.data);
+    } catch {
+      new Notice("该文件为二进制或非 UTF-8 文本");
+      return;
+    }
+    const resolved = await readCurrentBlame(engine, normalized, {
+      diskText: text,
+      diskSha256: await sha256(disk.data),
+    }).catch(() => undefined);
+    new BlameModal(this.plugin.app, normalized, {
+      text,
+      origins: resolved?.origins,
+      estimated: resolved?.estimated,
+      label: (id) => this.deviceLabel(id),
+      onJump: (target) => {
+        this.fileHistory(normalized, {
+          initialTarget: target,
+          initialTab: "blame",
+        });
+      },
+    }).open();
+  }
   history = () =>
     this.fileHistory(this.plugin.app.workspace.getActiveFile()?.path);
-  fileHistory(path?: string) {
+  fileHistory(path?: string, options?: HistoryModalOptions) {
     const engine = this.engine;
     if (!engine) {
       new Notice("请先解锁");
@@ -5130,30 +5293,52 @@ export class Controller implements Actions {
         if (this.manual === controller) this.manual = undefined;
       }
       progress.close();
-      new HistoryModal(this.plugin.app, target, versions, {
-        preview: (version) => this.previewHistory(version),
-        current: async () => {
-          const actual = await this.disk.read(target);
-          return actual ? actual.data : null;
+      new HistoryModal(
+        this.plugin.app,
+        target,
+        versions,
+        {
+          preview: (version) => this.previewHistory(version),
+          current: async () => {
+            const actual = await this.disk.read(target);
+            return actual ? actual.data : null;
+          },
+          label,
+          blame: (version) =>
+            readVersionBlame(engine, version, { versions }).then((res) =>
+              res
+                ? { origins: res.origins, estimated: res.estimated }
+                : undefined
+            ),
+          estimateBlame: (version, signal, onProgress) =>
+            estimateVersionBlame(engine, target, version, {
+              signal,
+              versions,
+              onProgress,
+            }).then((res) =>
+              res
+                ? { origins: res.origins, estimated: res.estimated }
+                : undefined
+            ),
+          restore: (version, mode) =>
+            this.runAction(async (current, signal) => {
+              const restored = await restoreVersion(
+                current,
+                target,
+                version,
+                mode,
+                signal
+              );
+              this.renderStatus();
+              new Notice(
+                mode === "copy"
+                  ? `已恢复为副本：${restored}`
+                  : `已恢复：${restored}`
+              );
+            }),
         },
-        label,
-        restore: (version, mode) =>
-          this.runAction(async (current, signal) => {
-            const restored = await restoreVersion(
-              current,
-              target,
-              version,
-              mode,
-              signal
-            );
-            this.renderStatus();
-            new Notice(
-              mode === "copy"
-                ? `已恢复为副本：${restored}`
-                : `已恢复：${restored}`
-            );
-          }),
-      }).open();
+        options
+      ).open();
     })();
   }
   openRecycle = () => {

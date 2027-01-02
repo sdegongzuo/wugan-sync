@@ -29,15 +29,17 @@ export const snapshotsRootFor = (epochId?: string) =>
   epochId ? `wugan/e/${epochId}/snapshots/` : snapshots;
 const id = DeviceHead.pipe[0].entries.deviceId;
 const num = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
+const commitRef = v.object({
+  deviceId: id,
+  seq: num,
+  createdAtMs: v.optional(num),
+});
 const row = v.object({
   path: v.string(),
   blob: BlobRef,
   mtimeMs: num,
-  lastCommit: v.object({
-    deviceId: id,
-    seq: num,
-    createdAtMs: v.optional(num),
-  }),
+  lastCommit: commitRef,
+  contentCommit: v.optional(commitRef),
 });
 const schema = v.object({
   formatVersion: v.literal(1),
@@ -193,7 +195,9 @@ export async function loadSnapshot(
     if (
       normalizeSyncPath(f.path).path !== f.path ||
       paths.has(f.path) ||
-      f.lastCommit.seq > (s.seen[f.lastCommit.deviceId] ?? 0)
+      f.lastCommit.seq > (s.seen[f.lastCommit.deviceId] ?? 0) ||
+      (f.contentCommit !== undefined &&
+        f.contentCommit.seq > (s.seen[f.contentCommit.deviceId] ?? 0))
     )
       throw new Error("Invalid snapshot row");
     paths.add(f.path);

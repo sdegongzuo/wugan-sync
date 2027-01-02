@@ -168,6 +168,7 @@ interface Commit {
   seen: Record<string, number>; // 因果向量：提交时已知的各设备最大 seq
   createdAtMs: number; // 仅用于展示与不可合并冲突的 tie-breaker
   ops: Op[];
+  blame?: CommitBlame; // 可选内嵌行级设备归属（v1，详见 docs/line-blame.md；不占新 MetadataType、不新增远端前缀）
 }
 
 type BlobRef =
@@ -203,6 +204,7 @@ type Op =
 
 - **去掉独立 Lamport 时钟**：`seen` 向量时钟已完全覆盖因果偏序判断；仅在不可合并冲突需要确定性裁决（如大小写碰撞）时，以 `(createdAtMs, deviceId)` 作为 tie-breaker，减少跨重启状态维护。
 - **v1 不同步空文件夹**：不定义 `mkdir` / `rmdir` op；删除目录下最后一个文件后按平台习惯保留或清理空父目录，避免各端目录树语义漂移。
+- **可选 `Commit.blame` 与 `Snapshot` 行 `contentCommit`**：详见 [行级设备归属设计](line-blame.md)。`Commit.blame` 直接内嵌在既有 Commit 加密信封中（64 KiB JSON 预算裁剪、超 1024 origin 自动折叠为 `flag=4`），`put` 同时推进 `lastCommit` 与 `contentCommit`，纯 `rename` 仅推进 `lastCommit` 并写 0 字节归属。不占用新 `MetadataType`，不新增远端对象前缀。
 - **路径规范化（`normalizeSyncPath`）**：所有写入 Commit、Snapshot 与 IndexedDB `files` 的路径必须：
   1. 统一分隔符为 `/`、去除首尾 `/`、拒绝 `..` 与控制字符；
   2. 强制执行 `canonicalPath.normalize("NFC")`（使用 `String.prototype.normalize`，严禁误用 Node `path` 模块），消除 macOS NFD 分解字符导致的幽灵重复文件；
@@ -459,15 +461,16 @@ Obsidian 在同一设备上打开多个 Vault 时可能共享同一应用 origin
 
 ### 7.2 IndexedDB 数据库 `wugan-sync-${app.appId}`
 
-每个本地 Vault 拥有独立的 5 表数据库（不缓存二进制附件、不维护跨周期 `blobsMeta`）：
+每个本地 Vault 拥有独立的 6 表数据库（不缓存二进制附件、不维护跨周期 `blobsMeta`；`blame` 表按需按键读写，启动绝不 `getAll()`）：
 
-| store           | key      | value                                                                                                                              |
-| :-------------- | :------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `meta`          | 固定 key | `schemaVersion`、`vaultId`、`deviceId`、`seen` 向量、`conflicts`（零污染冲突收件箱）、`crypto` 参数、不可导出 `contentKey/metaKey` |
-| `files`         | `path`   | 已同步文件表：`blob`（`BlobRef`）、`foldPath`（索引）、`mtimeMs`、`lastCommit`                                                     |
-| `pending`       | `opId`   | 待推送 op、重试次数、创建时间                                                                                                      |
-| `outbox`        | `seq`    | 待提交 commit 字节/hash、`fileSeedBase64`、分片上传进度、当前状态                                                                  |
-| `textBaseCache` | `blobId` | **仅存本机 Markdown 文本基线**（gzip 压缩，20–50 MiB 有界 LRU），仅服务本机三方合并，不跨设备共享                                  |
+| store           | key      | value                                                                                                                                                               |
+| :-------------- | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `meta`          | 固定 key | `schemaVersion`、`vaultId`、`deviceId`、`seen` 向量、`conflicts`（零污染冲突收件箱）、`crypto` 参数、不可导出 `contentKey/metaKey`                                  |
+| `files`         | `path`   | 已同步文件表：`blob`（`BlobRef`）、`foldPath`（索引）、`mtimeMs`、`lastCommit`、可选 `contentCommit`                                                                |
+| `pending`       | `opId`   | 待推送 op、重试次数、创建时间                                                                                                                                       |
+| `outbox`        | `seq`    | 待提交 commit 字节/hash、`fileSeedBase64`、分片上传进度、当前状态                                                                                                   |
+| `textBaseCache` | `blobId` | **仅存本机 Markdown 文本基线**（gzip 压缩，20–50 MiB 有界 LRU），仅服务本机三方合并，不跨设备共享                                                                   |
+| `blame`         | 分区 key | **行级设备归属按需存储**（`cur:<path>` / `staged:<path>` / `hist:<epoch>:<device>:<seq12>:<path>`，详见 [line-blame.md](line-blame.md)）；启动时**严禁 `getAll()`** |
 
 写入策略：
 

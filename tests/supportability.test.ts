@@ -126,9 +126,10 @@ test("diagnostic log stays bounded and strips all paths, path hashes, credential
     expect(loaded[0]?.atMs).toBe(35);
     expect(loaded[loaded.length - 1]?.atMs).toBe(DIAGNOSTIC_LOG_LIMIT + 34);
 
-    // Ensure no extra IndexedDB object store was added (must stay strictly 5 tables)
+    // Ensure the expected IndexedDB object stores exist (5 core + on-demand blame table)
     const db = (state as unknown as { db: IDBDatabase }).db;
     expect(Array.from(db.objectStoreNames).sort()).toEqual([
+      "blame",
       "files",
       "meta",
       "outbox",

@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { blamePathsMatchPutOps, CommitBlameSchema } from "./blame";
 import { normalizeSyncPath } from "./path";
 export const CHUNK_SIZE = 4 * 1024 * 1024;
 const formatVersion = v.literal(1);
@@ -130,7 +131,9 @@ export const Commit = v.pipe(
     seen: v.record(id, int()),
     createdAtMs: int(),
     ops: v.pipe(v.array(Op), v.maxLength(256)),
+    blame: v.optional(CommitBlameSchema),
   }),
+  v.check((c) => !c.blame || blamePathsMatchPutOps(c.ops, c.blame)),
   v.check(
     (c) => new TextEncoder().encode(JSON.stringify(c)).length <= 512 * 1024
   )

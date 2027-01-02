@@ -1,5 +1,17 @@
 import { absenceReason } from "../core/attachments";
+import {
+  type CompactFileBlame,
+  decodeFileBlame,
+  encodeFileBlame,
+  extractFileBlame,
+  isBlameTextPath,
+  type LineOrigin,
+  makeEditOrigin,
+  makeMergedOrigin,
+  splitLines,
+} from "../core/blame";
 import { normalizeSyncPath } from "../core/path";
+import { diffBlame } from "../core/patience-diff";
 import type {
   BlobRef,
   ConflictEntry,
@@ -36,8 +48,12 @@ import {
   admissionCursorOf,
   readAdmission,
 } from "./admission-io";
+import { isRecordLineBlameEnabled, resolveMergedOrigins } from "./blame";
 import { reviewBatch } from "./bulk-guard";
-import { mergeText, shortConflictPath } from "./conflict-resolver";
+import {
+  mergeTextWithProvenance,
+  shortConflictPath,
+} from "./conflict-resolver";
 import { conflictId, decodeBytesBase64, encodeBytesBase64 } from "./conflicts";
 import type { SyncEngine } from "./engine";
 import {
@@ -92,7 +108,7 @@ import {
   resume as outboxResume,
   publishManyWithPermit,
 } from "./outbox";
-import { blobKey, paths as opPaths, readCommit } from "./protocol";
+import { blobKey, commitKey, paths as opPaths, readCommit } from "./protocol";
 import { takeoverPullPlanForJoin } from "./pull-writes";
 import type { VaultSession } from "./vault";
 import { verifiedSourceAdmission } from "./vault-v2";
@@ -329,6 +345,7 @@ export type JoinPathPlan = {
   physicalPath?: string;
   plannedBytesInlineBase64?: string;
   plannedMtimeMs?: number;
+  stagedBlame?: CompactFileBlame;
   deleteBaseBlob?: BlobRef;
   stage: JoinStage;
   conflictId?: string;
@@ -1599,16 +1616,20 @@ async function decideJoinPath(
   // ⑦ 并发双改或本地新文件与 R 碰撞
   if (lPresent && lBytes && baseR) {
     let mergedOut: Bytes | undefined;
+    let mergedStagedBlame: CompactFileBlame | undefined;
     if (hasP) {
       const baseB = await readPriorPlain(deps, p);
       if (baseB && isTextPath(p, lBytes) && isTextPath(p, baseB)) {
         try {
           const rB = await readNewEpochBlob(deps, baseR.blob);
           if (isTextPath(p, rB)) {
-            const merged = mergeText(
-              decode(lBytes),
-              decode(baseB),
-              decode(rB),
+            const localText = decode(lBytes);
+            const baseText = decode(baseB);
+            const remoteText = decode(rB);
+            const mergedRes = mergeTextWithProvenance(
+              localText,
+              baseText,
+              remoteText,
               {
                 local: { deviceId: tx.newDeviceId, createdAtMs: lMtime },
                 remote: {
@@ -1617,7 +1638,80 @@ async function decideJoinPath(
                 },
               }
             );
-            if (merged !== undefined) mergedOut = utf8(merged);
+            if (mergedRes !== undefined) {
+              mergedOut = utf8(mergedRes.text);
+              if (isBlameTextPath(p)) {
+                try {
+                  let remoteOrigins: LineOrigin[] | undefined;
+                  try {
+                    const ck = commitKey(
+                      baseR.lastCommit.deviceId,
+                      baseR.lastCommit.seq,
+                      deps.session.epochId
+                    );
+                    const cObj = await deps.remote.get(ck, {
+                      signal: deps.signal,
+                    });
+                    if (cObj) {
+                      const rc = await readCommit(
+                        deps.session,
+                        new Uint8Array(cObj.body),
+                        baseR.lastCommit.deviceId,
+                        baseR.lastCommit.seq
+                      );
+                      const compact = rc.blame
+                        ? extractFileBlame(rc.blame, p)
+                        : undefined;
+                      if (compact) remoteOrigins = decodeFileBlame(compact);
+                    }
+                  } catch {}
+                  let localOrigins: LineOrigin[] | undefined;
+                  try {
+                    const cur = await deps.state.getBlameCur(p);
+                    if (cur) {
+                      const decoded = decodeFileBlame(cur.blame);
+                      if (decoded) {
+                        if (
+                          cur.blobSha256 === lSha &&
+                          decoded.length === splitLines(localText).length
+                        ) {
+                          localOrigins = decoded;
+                        } else if (
+                          cur.blobSha256 === pSha &&
+                          decoded.length === splitLines(baseText).length
+                        ) {
+                          localOrigins = diffBlame(
+                            baseText,
+                            decoded,
+                            localText,
+                            makeEditOrigin(tx.newDeviceId, 0, lMtime)
+                          );
+                        }
+                      }
+                    }
+                  } catch {}
+                  const localEpoch = deps.priorSession?.epochId ?? "1";
+                  const resolved = resolveMergedOrigins({
+                    mergedText: mergedRes.text,
+                    sources: mergedRes.sources,
+                    localOrigins,
+                    remoteOrigins,
+                    mergeOrigin: makeMergedOrigin(
+                      tx.newDeviceId,
+                      0,
+                      Date.now(),
+                      tx.newDeviceId
+                    ),
+                    crossEpoch: { localEpoch },
+                  });
+                  if (resolved) {
+                    mergedStagedBlame = encodeFileBlame(resolved, {
+                      allowZeroSeq: true,
+                    });
+                  }
+                } catch {}
+              }
+            }
           }
         } catch {}
       }
@@ -1645,6 +1739,7 @@ async function decideJoinPath(
           planDiskSha256: mSha,
           plannedBytesInlineBase64: encodeBytesBase64(mergedOut),
           plannedMtimeMs: lMtime,
+          ...(mergedStagedBlame ? { stagedBlame: mergedStagedBlame } : {}),
           stage: "decided",
         },
       };
@@ -2381,6 +2476,15 @@ async function executeJoinLoop(ctx: {
         if (plan.stage !== "replay-queued") {
           plan.stage = "replay-queued";
           await save();
+        }
+        if (plan.stagedBlame && isRecordLineBlameEnabled(engine)) {
+          try {
+            await state.putBlameStaged(p, {
+              plainSha256: planSha,
+              blame: plan.stagedBlame,
+              updatedAtMs: Date.now(),
+            });
+          } catch {}
         }
         await publishManyWithPermit(
           engine,

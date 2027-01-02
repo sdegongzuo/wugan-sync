@@ -1,4 +1,5 @@
 import { cloneAttachmentState } from "../core/attachments";
+import { isBlameTextPath } from "../core/blame";
 import { normalizeSyncPath } from "../core/path";
 import type {
   BlobRef,
@@ -18,6 +19,12 @@ import { checkAbort } from "../remote/store";
 import type { AdmissionState } from "./admission";
 import { admitHashKey } from "./admission";
 import { isAdmissionActive, readAdmission } from "./admission-io";
+import {
+  isRecordLineBlameEnabled,
+  loadCommitBlame,
+  resolveLocalOriginsForMerge,
+  stageResolutionBlame,
+} from "./blame";
 import { shortConflictPath } from "./conflict-resolver";
 import { HELD_CANONICAL_PENDING_META_KEY, type SyncEngine } from "./engine";
 import {
@@ -1577,13 +1584,88 @@ export async function resolveConflict(
       "读取冲突版本期间文件已被修改，已保留当前内容，请重新确认解决方式"
     );
   const now = Date.now();
+  const mainSha256 = await sha256(nextBytes);
+  // 15. Stage conflict resolution provenance for text files so push preserves branch authors and marks manual edits flag=2.
+  if (
+    action.kind !== "save-copy" &&
+    loaded.isText &&
+    isRecordLineBlameEnabled(engine) &&
+    isBlameTextPath(entry.path) &&
+    loaded.currentText !== undefined &&
+    loaded.otherText !== undefined
+  ) {
+    try {
+      const baseBytes = await loadConflictBaseBytes(engine, entry, signal);
+      const baseText = baseBytes
+        ? (() => {
+            try {
+              return decode(baseBytes);
+            } catch {
+              return undefined;
+            }
+          })()
+        : undefined;
+      const baseSha = baseBytes ? await sha256(baseBytes) : undefined;
+      const currentOrigins = entry.current.seq
+        ? (
+            await loadCommitBlame(
+              engine,
+              entry.current.deviceId,
+              entry.current.seq,
+              entry.path,
+              { signal, timeoutMs: 2000 }
+            )
+          )?.origins
+        : await resolveLocalOriginsForMerge(
+            engine,
+            entry.path,
+            loaded.currentText,
+            entry.current.plainSha256,
+            baseText,
+            baseSha
+          );
+      const otherOrigins = entry.other.seq
+        ? (
+            await loadCommitBlame(
+              engine,
+              entry.other.deviceId,
+              entry.other.seq,
+              entry.path,
+              { signal, timeoutMs: 2000 }
+            )
+          )?.origins
+        : undefined;
+      await stageResolutionBlame(engine, entry.path, action.kind, {
+        nextText:
+          action.kind === "custom"
+            ? action.text
+            : action.kind === "keep-current"
+              ? loaded.currentText
+              : action.kind === "take-other"
+                ? loaded.otherText
+                : (() => {
+                    const first = loaded.currentText.replace(/\n+$/, "");
+                    const second = loaded.otherText.replace(/^\n+/, "");
+                    return first && second
+                      ? `${first}\n\n${second}`
+                      : first || second;
+                  })(),
+        nextSha256: mainSha256,
+        currentText: loaded.currentText,
+        currentOrigins,
+        otherText: loaded.otherText,
+        otherOrigins,
+        nowMs: now,
+      });
+    } catch {}
+  }
   const resolution: PendingResolution = {
     entryId,
     phase: "prepared",
     path: entry.path,
     nextBytes,
     diskSha256: baselineSha,
-    mainSha256: await sha256(nextBytes),
+    mainSha256,
     now,
     authorizationKind: "history",
     actionKey: resolutionActionKey(action),

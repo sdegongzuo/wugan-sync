@@ -37,7 +37,7 @@
    - 明文 `> 4 MiB` 必须拆分为独立 4 MiB 加密分片对象 + 加密 `ChunkManifest`；单次 `requestUrl` 负载严格 `<= 4 MiB + 34 B`，**不使用 S3 Multipart Upload**。
    - `OutboxEntry` 持久化 16B `fileSeedBase64`，通过 `HKDF-SHA256` 确定性派生 12B `manifestNonce` 与各 `chunkNonce(i)`，确保崩溃重启后 `blobId` 比特级一致。
 6. **本地状态与兼容约束**：
-   - 每个 Vault 的 IndexedDB 仅保留 5 张表（`meta`、`files`、`pending`、`outbox`、`textBaseCache`）；`textBaseCache` 仅 gzip 缓存本机 Markdown 文本基线（20–50 MiB LRU），**不缓存二进制附件，不建 `blobsMeta` 表，不维护独立 Lamport 时钟**。
+   - 每个 Vault 的 IndexedDB 仅保留 6 张表（`meta`、`files`、`pending`、`outbox`、`textBaseCache`、`blame`）；`textBaseCache` 仅 gzip 缓存本机 Markdown 文本基线（20–50 MiB LRU），`blame` 仅按需按键读写行级设备归属且启动绝不 `getAll()`，**不缓存二进制附件，不建 `blobsMeta` 表，不维护独立 Lamport 时钟**。
    - 严禁使用正则 lookbehind（`(?<=...)`，iOS < 16.4 报错）；`Intl.Segmenter` 与 `navigator.locks` 必须做特性检测并提供降级路径（TTL 租约锁 / 标点切分）。
 7. **冲突与编辑器安全**：
    - 路径强制 NFC 规范化并维护 `foldPath` 索引。v1 不同步空文件夹。

@@ -153,6 +153,7 @@ test("upgrade metadata-only v1 preserving identity and backup", async () => {
   s.close();
   const db = await inspect();
   expect([...Array.from(db.objectStoreNames)]).toEqual([
+    "blame",
     "files",
     "meta",
     "outbox",

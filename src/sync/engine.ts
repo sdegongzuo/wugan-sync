@@ -52,6 +52,7 @@ import {
   type PullProgressTracker,
   type PullReport,
 } from "./apply";
+import { applyCommitBlameToL1, trackFoldedContentOrigins } from "./blame";
 import {
   type BulkGuard,
   confirmInboundDeletes,
@@ -138,6 +139,7 @@ export class PendingBaseMismatchError extends Error {
 export class SyncEngine {
   bulkGuard?: BulkGuard;
   writeBlockedReason?: string;
+  recordLineBlame = true;
   guardWrite?: (signal?: AbortSignal, recoveryPermit?: symbol) => Promise<void>;
   guardPull?: (signal?: AbortSignal, recoveryPermit?: symbol) => Promise<void>;
   private busy = false;
@@ -1092,6 +1094,7 @@ export class SyncEngine {
         }
         const count = queue.length;
         const ordered = orderCommits(queue, seen);
+        const foldedOrigins = trackFoldedContentOrigins(ordered, state.files);
         const folded = foldCommits(ordered, state.files);
         if (this.bulkGuard)
           await reviewBatch(
@@ -1123,7 +1126,10 @@ export class SyncEngine {
             this,
             { ...c, ops },
             signal,
-            pullProgress
+            pullProgress,
+            undefined,
+            undefined,
+            foldedOrigins
           );
           pulledChanges.push(...applied.changes);
           for (const p of applied.merged) merged.add(p);
@@ -1159,8 +1165,32 @@ export class SyncEngine {
             ...(applied.dirtyPaths.length
               ? { addDirtyPaths: applied.dirtyPaths }
               : {}),
+            ...(applied.blamePut?.length ? { blamePut: applied.blamePut } : {}),
+            ...(applied.blameDelete?.length
+              ? { blameDelete: applied.blameDelete }
+              : {}),
+            ...(applied.blameRename?.length
+              ? { blameRename: applied.blameRename }
+              : {}),
             seen,
           });
+          applyCommitBlameToL1(
+            this,
+            [],
+            applied.blameDelete ?? [],
+            applied.blameRename ?? []
+          );
+          for (const item of applied.blamePut ?? []) {
+            if (item.key.startsWith("cur:")) {
+              const p = item.key.slice(4);
+              applyCommitBlameToL1(
+                this,
+                [{ path: p, record: item.value as never }],
+                [],
+                []
+              );
+            }
+          }
         }
         if (seenDirty || changed) {
           checkAbort(signal);
@@ -1313,6 +1343,7 @@ export class SyncEngine {
     };
     const count = queue.length;
     const ordered = orderCommits(queue, seen);
+    const foldedOrigins = trackFoldedContentOrigins(ordered, state.files);
     const folded = foldCommits(ordered, state.files);
     const survivors = await planSurvivors(
       this,
@@ -1369,7 +1400,8 @@ export class SyncEngine {
         signal,
         pullProgress,
         undefined,
-        writes?.disk
+        writes?.disk,
+        foldedOrigins
       );
       if (rows)
         await applySurvivors(
@@ -1420,6 +1452,13 @@ export class SyncEngine {
         ...(applied.dirtyPaths.length
           ? { addDirtyPaths: applied.dirtyPaths }
           : {}),
+        ...(applied.blamePut?.length ? { blamePut: applied.blamePut } : {}),
+        ...(applied.blameDelete?.length
+          ? { blameDelete: applied.blameDelete }
+          : {}),
+        ...(applied.blameRename?.length
+          ? { blameRename: applied.blameRename }
+          : {}),
         seen: { ...seen },
         admissionCursorPut: cursorPut,
         metaPut: {
@@ -1431,6 +1470,22 @@ export class SyncEngine {
       };
       if (writes) await writes.commit(commitBatch, signal);
       else await state.commit(commitBatch);
+      applyCommitBlameToL1(
+        this,
+        [],
+        applied.blameDelete ?? [],
+        applied.blameRename ?? []
+      );
+      for (const item of applied.blamePut ?? []) {
+        if (item.key.startsWith("cur:")) {
+          applyCommitBlameToL1(
+            this,
+            [{ path: item.key.slice(4), record: item.value as never }],
+            [],
+            []
+          );
+        }
+      }
       for (const p of await getRetainedUnrecoveredPaths(state))
         retainedPaths.add(p);
     }

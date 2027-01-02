@@ -71,6 +71,16 @@ export default class WuganSyncPlugin extends Plugin {
             .setIcon("history")
             .onClick(() => controller.fileHistory(path))
         );
+        if (path.toLowerCase().endsWith(".md")) {
+          menu.addItem((item) =>
+            item
+              .setTitle("查看行级设备归属")
+              .setIcon("users")
+              .onClick(() => {
+                void controller.openFileBlameModal(path);
+              })
+          );
+        }
         menu.addItem((item) =>
           item
             .setTitle("优先同步此文件")
@@ -107,6 +117,16 @@ export default class WuganSyncPlugin extends Plugin {
         );
       })
     );
+    this.registerEvent(
+      this.app.workspace.on("editor-menu", (menu) => {
+        menu.addItem((item) =>
+          item
+            .setTitle("切换行级设备归属")
+            .setIcon("users")
+            .onClick(() => controller.toggleLineBlameGutter())
+        );
+      })
+    );
     this.addSettingTab(new SettingsTab(this.app, this, controller));
     this.addRibbonIcon("cloud", "无感同步状态", () => controller.openStatus());
     this.addCommand({
@@ -140,6 +160,11 @@ export default class WuganSyncPlugin extends Plugin {
       id: "view-history",
       name: "查看当前笔记云端历史版本",
       callback: controller.history,
+    });
+    this.addCommand({
+      id: "toggle-line-blame",
+      name: "切换行级设备归属",
+      callback: controller.toggleLineBlameGutter,
     });
     this.addCommand({
       id: "view-deleted",

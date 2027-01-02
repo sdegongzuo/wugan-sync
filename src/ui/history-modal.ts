@@ -1,9 +1,17 @@
 import { type App, Modal, Notice } from "obsidian";
+import type { LineOrigin } from "../core/blame";
 import { decode } from "../crypto/bytes";
 import { formatDeviceLabel } from "../sync/devices";
 import type { HistoryVersion } from "../sync/history";
+import { renderBlamePanel } from "./blame-renderer";
 import { diffPreview } from "./diff-preview";
 import { message } from "./settings";
+
+export type HistoryTab = "preview" | "diff-current" | "diff-prev" | "blame";
+export type HistoryModalOptions = {
+  initialTarget?: { deviceId: string; seq: number };
+  initialTab?: HistoryTab;
+};
 
 export type HistoryActions = {
   preview: (version: HistoryVersion) => Promise<Uint8Array<ArrayBuffer>>;
@@ -13,6 +21,14 @@ export type HistoryActions = {
   ) => Promise<void>;
   current?: () => Promise<Uint8Array<ArrayBuffer> | null>;
   label?: (deviceId: string) => string;
+  blame?: (
+    version: HistoryVersion
+  ) => Promise<{ origins: LineOrigin[]; estimated: boolean } | undefined>;
+  estimateBlame?: (
+    version: HistoryVersion,
+    signal: AbortSignal,
+    onProgress: (done: number, total: number) => void
+  ) => Promise<{ origins: LineOrigin[]; estimated: boolean } | undefined>;
 };
 const maxRows = 200;
 const maxPreview = 50000;
@@ -39,11 +55,13 @@ function tryText(bytes: Uint8Array<ArrayBuffer>) {
 }
 export class HistoryModal extends Modal {
   private texts = new Map<string, Promise<string | undefined>>();
+  private disposeBlamePanel?: () => void;
   constructor(
     app: App,
     private path: string,
     private versions: HistoryVersion[],
-    private actions: HistoryActions
+    private actions: HistoryActions,
+    private options?: HistoryModalOptions
   ) {
     super(app);
   }
@@ -134,7 +152,13 @@ export class HistoryModal extends Modal {
         });
       }
     };
-    const renderDetail = async (v: HistoryVersion, index: number) => {
+    const renderDetail = async (
+      v: HistoryVersion,
+      index: number,
+      initialTab: HistoryTab = "preview"
+    ) => {
+      this.disposeBlamePanel?.();
+      this.disposeBlamePanel = undefined;
       selected = v;
       armOverwrite = false;
       detail.empty();
@@ -148,6 +172,7 @@ export class HistoryModal extends Modal {
         text: "与当前版对比",
       });
       const diffPrevTab = tabs.createEl("button", { text: "与上一版对比" });
+      const blameTab = tabs.createEl("button", { text: "行级归属" });
       const panel = detail.createDiv({
         text: "解密预览中…",
         cls: "wugan-history-preview",
@@ -163,6 +188,7 @@ export class HistoryModal extends Modal {
         previewTab.classList.remove("mod-cta");
         diffCurrentTab.classList.remove("mod-cta");
         diffPrevTab.classList.remove("mod-cta");
+        blameTab.classList.remove("mod-cta");
         active.classList.add("mod-cta");
       };
       if (!v.blob) {
@@ -171,6 +197,7 @@ export class HistoryModal extends Modal {
         overwrite.disabled = true;
         diffCurrentTab.disabled = true;
         diffPrevTab.disabled = true;
+        blameTab.disabled = true;
         return;
       }
       copy.onclick = () => void restore(v, "copy");
@@ -185,6 +212,8 @@ export class HistoryModal extends Modal {
       const token = v;
       const showPreview = async () => {
         if (selected !== token) return;
+        this.disposeBlamePanel?.();
+        this.disposeBlamePanel = undefined;
         setActive(previewTab);
         panel.className = "wugan-history-preview";
         panel.textContent = "解密预览中…";
@@ -205,11 +234,49 @@ export class HistoryModal extends Modal {
           panel.textContent = `预览失败：${message(err)}`;
         }
       };
+      const showBlame = async () => {
+        if (selected !== token) return;
+        this.disposeBlamePanel?.();
+        this.disposeBlamePanel = undefined;
+        setActive(blameTab);
+        panel.className = "wugan-history-blame";
+        panel.textContent = "正在加载行级归属…";
+        const selectedText = await this.versionText(v);
+        if (selected !== token) return;
+        if (selectedText === undefined) {
+          panel.className = "wugan-history-preview";
+          panel.textContent =
+            "该版本为二进制或无法解码为文本，不支持行级归属展示。";
+          return;
+        }
+        const resolved = this.actions.blame
+          ? await this.actions.blame(v).catch(() => undefined)
+          : undefined;
+        if (selected !== token) return;
+        const label =
+          this.actions.label ??
+          ((deviceId: string) => formatDeviceLabel(undefined, deviceId));
+        this.disposeBlamePanel = renderBlamePanel(panel, {
+          text: selectedText,
+          origins: resolved?.origins,
+          estimated: resolved?.estimated,
+          label,
+          onJump: (target) => {
+            selectByTarget(target, "blame");
+          },
+          onEstimate: this.actions.estimateBlame
+            ? (signal, onProgress) =>
+                this.actions.estimateBlame!(v, signal, onProgress)
+            : undefined,
+        });
+      };
       const showDiff = async (
         kind: "current" | "previous",
         tab: HTMLButtonElement
       ) => {
         if (selected !== token) return;
+        this.disposeBlamePanel?.();
+        this.disposeBlamePanel = undefined;
         setActive(tab);
         panel.className = "wugan-diff-panel";
         panel.textContent = "正在加载对比内容…";
@@ -274,7 +341,13 @@ export class HistoryModal extends Modal {
       previewTab.onclick = () => void showPreview();
       diffCurrentTab.onclick = () => void showDiff("current", diffCurrentTab);
       diffPrevTab.onclick = () => void showDiff("previous", diffPrevTab);
-      await showPreview();
+      blameTab.onclick = () => void showBlame();
+      if (initialTab === "blame") await showBlame();
+      else if (initialTab === "diff-current")
+        await showDiff("current", diffCurrentTab);
+      else if (initialTab === "diff-prev")
+        await showDiff("previous", diffPrevTab);
+      else await showPreview();
     };
     const restore = async (v: HistoryVersion, mode: "overwrite" | "copy") => {
       if (!restoreButtons) return;
@@ -296,21 +369,48 @@ export class HistoryModal extends Modal {
       }
     };
     const shown = this.versions.slice(0, maxRows);
+    const buttons: HTMLButtonElement[] = [];
+    const selectItem = (index: number, tab: HistoryTab = "preview") => {
+      const targetBtn = buttons[index];
+      const v = shown[index];
+      if (!targetBtn || !v) return;
+      for (const child of Array.from(list.children))
+        child.classList.remove("mod-cta");
+      targetBtn.classList.add("mod-cta");
+      targetBtn.scrollIntoView?.({ block: "center" });
+      void renderDetail(v, index, tab);
+    };
+    const selectByTarget = (
+      target: { deviceId: string; seq: number },
+      tab: HistoryTab = "blame"
+    ) => {
+      const idx = shown.findIndex(
+        (v) => v.deviceId === target.deviceId && v.seq === target.seq
+      );
+      if (idx >= 0) selectItem(idx, tab);
+      else new Notice("未在最近历史列表中找到对应版本");
+    };
     for (let index = 0; index < shown.length; index++) {
       const v = shown[index];
       const item = list.createEl("button", {
         text: this.describe(v),
         cls: "wugan-history-item",
       });
-      item.onclick = () => {
-        for (const child of Array.from(list.children))
-          child.classList.remove("mod-cta");
-        item.classList.add("mod-cta");
-        void renderDetail(v, index);
-      };
+      buttons.push(item);
+      item.onclick = () => selectItem(index, "preview");
+    }
+    if (this.options?.initialTarget) {
+      selectByTarget(
+        this.options.initialTarget,
+        this.options.initialTab ?? "preview"
+      );
+    } else if (this.options?.initialTab && shown.length > 0) {
+      selectItem(0, this.options.initialTab);
     }
   }
   onClose() {
+    this.disposeBlamePanel?.();
+    this.disposeBlamePanel = undefined;
     this.contentEl.empty();
   }
 }
