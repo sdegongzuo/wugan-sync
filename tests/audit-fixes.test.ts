@@ -1,8 +1,7 @@
-import { expect, test, vi } from "vitest";
+import { beforeAll, expect, test, vi } from "vitest";
 import { createFileDraft, packFile } from "../src/crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { encodeMetadata } from "../src/crypto/envelope";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import type { Transport } from "../src/remote/s3-store";
@@ -20,7 +19,6 @@ import { deletedHistory, pathHistory, readVersion } from "../src/sync/history";
 import { blobKey, commitKey } from "../src/sync/protocol";
 import { Scheduler } from "../src/sync/scheduler";
 import { catchup, createSnapshot } from "../src/sync/snapshot-manager";
-import { connect } from "../src/sync/vault";
 import {
   DEFAULT_EXPORT_CONFIG_DIR,
   exportConfigPath,
@@ -28,6 +26,10 @@ import {
   exportToSink,
   restoreFiles,
 } from "../tools/export";
+import {
+  createEnvelopeKeysOnly,
+  createV2VaultSnapshot,
+} from "./helpers/v2-fixture";
 
 function memDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
   read: NonNullable<Disk["read"]>;
@@ -67,7 +69,8 @@ function memDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
 
 test("history and deletedHistory read commits under epoch namespace", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const epochId = "ep-audit-2";
   const session = { keys, vaultId: meta.vaultId, epochId };
   const deviceId = "dev-a";
@@ -171,7 +174,8 @@ test("structured text conflicts forbid concat in predicate and backend while mar
   }
 
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const filesA = new Map<string, { data: Bytes; mtimeMs: number }>();
   const filesB = new Map<string, { data: Bytes; mtimeMs: number }>();
@@ -238,6 +242,11 @@ test("structured text conflicts forbid concat in predicate and backend while mar
   }
 });
 
+let v2AuditSnap: Awaited<ReturnType<typeof createV2VaultSnapshot>>;
+beforeAll(async () => {
+  v2AuditSnap = await createV2VaultSnapshot({ password: "pw" });
+}, 30_000);
+
 test("export handles synced .obsidian configs safely with skip reporting and isolated export", async () => {
   expect(() => exportPath(".obsidian/app.json")).toThrow();
   expect(() => exportConfigPath("../evil.json")).toThrow();
@@ -246,18 +255,15 @@ test("export handles synced .obsidian configs safely with skip reporting and iso
     `${DEFAULT_EXPORT_CONFIG_DIR}/plugins/foo/data.json`
   );
 
-  const remote = new FakeRemoteStore();
-  const state = await StateStore.open(`audit-exp-${crypto.randomUUID()}`);
+  const cloned = await v2AuditSnap.clone(`audit-exp-${crypto.randomUUID()}`);
+  const remote = cloned.remote;
+  const state = cloned.state;
+  const exportOpts = { secretKeyText: cloned.secretKeyEncoded };
   try {
-    const engine = await SyncEngine.open(
-      remote,
-      state,
-      await connect(remote, "pw"),
-      {
-        ignored: () => false,
-        async apply() {},
-      }
-    );
+    const engine = await SyncEngine.open(remote, state, cloned.session, {
+      ignored: () => false,
+      async apply() {},
+    });
     await engine.push("note.md", utf8("hello"), 1000);
     await engine.push(
       ".obsidian/plugins/foo/data.json",
@@ -266,21 +272,26 @@ test("export handles synced .obsidian configs safely with skip reporting and iso
     );
 
     const written = new Map<string, Bytes>();
-    const skippedSummary = await exportToSink(remote, "pw", {
-      async write(path, data) {
-        written.set(path, data);
+    const skippedSummary = await exportToSink(
+      remote,
+      "pw",
+      {
+        async write(path, data) {
+          written.set(path, data);
+        },
+        async rename(from, to) {
+          const d = written.get(from);
+          if (d) {
+            written.set(to, d);
+            written.delete(from);
+          }
+        },
+        async remove(path) {
+          written.delete(path);
+        },
       },
-      async rename(from, to) {
-        const d = written.get(from);
-        if (d) {
-          written.set(to, d);
-          written.delete(from);
-        }
-      },
-      async remove(path) {
-        written.delete(path);
-      },
-    });
+      exportOpts
+    );
     expect([...written.keys()]).toEqual(["note.md"]);
     expect(skippedSummary.exportedCount).toBe(1);
     expect(skippedSummary.exportedConfigCount).toBe(0);
@@ -289,7 +300,10 @@ test("export handles synced .obsidian configs safely with skip reporting and iso
       ".obsidian/plugins/foo/data.json",
     ]);
 
-    const withCfg = await restoreFiles(remote, "pw", { includeConfig: true });
+    const withCfg = await restoreFiles(remote, "pw", {
+      ...exportOpts,
+      includeConfig: true,
+    });
     expect(withCfg.has(".obsidian/plugins/foo/data.json")).toBe(false);
     const exportedCfg = withCfg.get(
       `${DEFAULT_EXPORT_CONFIG_DIR}/plugins/foo/data.json`
@@ -306,7 +320,7 @@ test("export handles synced .obsidian configs safely with skip reporting and iso
       3000
     );
     await expect(
-      restoreFiles(remote, "pw", { includeConfig: true })
+      restoreFiles(remote, "pw", { ...exportOpts, includeConfig: true })
     ).rejects.toThrow("collision");
   } finally {
     state.close();
@@ -407,7 +421,8 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
 
 test("catchUpSnapshot loads each valid snapshot only once without refetching best", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const stateA = await StateStore.open(`audit-snap-a-${crypto.randomUUID()}`);
   const stateB = await StateStore.open(`audit-snap-b-${crypto.randomUUID()}`);
@@ -451,7 +466,8 @@ test("catchUpSnapshot loads each valid snapshot only once without refetching bes
 
 test("cycle reads changed file once and StateStore foldPath index stays consistent", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const files = new Map<string, { data: Bytes; mtimeMs: number }>([
     ["once.md", { data: utf8("single read payload"), mtimeMs: 1234 }],

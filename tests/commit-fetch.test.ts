@@ -4,13 +4,16 @@ import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { checkAbort } from "../src/remote/store";
 import { SyncEngine } from "../src/sync/engine";
-import { connect } from "../src/sync/vault";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 test.each([true, false])(
   "pull bounds commit fetches, mobile=%s",
   async (mobile) => {
     const remote = new FakeRemoteStore();
-    const session = await connect(remote, "pw");
+    const session = {
+      keys: await createEnvelopeKeysOnly(),
+      vaultId: crypto.randomUUID(),
+    };
     const a = await StateStore.open(`fetch-a-${mobile}`);
     const b = await StateStore.open(`fetch-b-${mobile}`);
     const sender = await SyncEngine.open(remote, a, session, {
@@ -61,7 +64,10 @@ test.each(["abort", "gap"] as const)(
   "pull preserves state on %s",
   async (mode) => {
     const remote = new FakeRemoteStore();
-    const session = await connect(remote, "pw");
+    const session = {
+      keys: await createEnvelopeKeysOnly(),
+      vaultId: crypto.randomUUID(),
+    };
     const a = await StateStore.open(`fetch-fail-a-${mode}`);
     const b = await StateStore.open(`fetch-fail-b-${mode}`);
     const sender = await SyncEngine.open(remote, a, session, {

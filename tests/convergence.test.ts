@@ -1,14 +1,15 @@
-import { expect, test, vi } from "vitest";
+import { beforeAll, expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
-import { FakeRemoteStore } from "../src/remote/fake-store";
+import type { FakeRemoteStore } from "../src/remote/fake-store";
 import { Cycle } from "../src/sync/cycle";
 import { SyncEngine } from "../src/sync/engine";
 import { commitKey, headKey, heads } from "../src/sync/protocol";
 import { createSnapshot } from "../src/sync/snapshot-manager";
-import { connect, type VaultSession } from "../src/sync/vault";
+import type { VaultSession } from "../src/sync/vault";
 import { restoreFiles } from "../tools/export";
+import { createV2VaultSnapshot } from "./helpers/v2-fixture";
 
 type Session = VaultSession;
 
@@ -51,12 +52,25 @@ async function engineDevice(
   const engine = await SyncEngine.open(remote, state, session, disk);
   return { files, disk, state, engine };
 }
+let convV2Snap: Awaited<ReturnType<typeof createV2VaultSnapshot>>;
+beforeAll(async () => {
+  convV2Snap = await createV2VaultSnapshot({ password: "pw" });
+}, 30_000);
+
+async function freshConvRemote() {
+  const c = await convV2Snap.clone(`conv-seed-${crypto.randomUUID()}`);
+  c.state.close();
+  return c;
+}
+
 async function assertConverged(
   remote: FakeRemoteStore,
   password: string,
   devices: { files: Map<string, string>; state: StateStore }[]
 ) {
-  const exported = await restoreFiles(remote, password);
+  const exported = await restoreFiles(remote, password, {
+    secretKeyText: convV2Snap.secretKeyEncoded,
+  });
   const hashes = new Map<string, string>();
   for (const [path, file] of exported)
     hashes.set(path, await sha256(file.data));
@@ -75,8 +89,7 @@ async function assertConverged(
 }
 
 test("three devices converge across concurrent edits, renames, deletes and folder moves", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const { remote, session } = await freshConvRemote();
   const base = {
     "长文.md":
       "---\ntags: [日记]\n---\n\n第一段中文内容，用来测试段落合并。\n\n第二段中文内容，保持独立。\n\n```ts\nconst a = 1;\n```\n\n| 列1 | 列2 |\n| --- | --- |\n| a | b |\n",
@@ -162,8 +175,7 @@ test("three devices converge across concurrent edits, renames, deletes and folde
 });
 
 test("retired device rotates identity and salvages its outbox without reviving the old head", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const { remote, session } = await freshConvRemote();
   const a = await engineDevice("conv-retired-a", remote, session);
   const b = await engineDevice("conv-retired-b", remote, session);
   const c = await engineDevice("conv-retired-c", remote, session);
@@ -216,8 +228,7 @@ test("retired device rotates identity and salvages its outbox without reviving t
 });
 
 test("retired rotation crash before outbox cleanup resumes salvage after reopen", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const { remote, session } = await freshConvRemote();
   const a = await engineDevice("conv-retire-crash-a1", remote, session);
   const b = await engineDevice("conv-retire-crash-b1", remote, session);
   const c = await engineDevice("conv-retire-crash-c1", remote, session);
@@ -274,8 +285,7 @@ test("retired rotation crash before outbox cleanup resumes salvage after reopen"
   c.state.close();
 });
 test("retired rotation crash after old outbox cleanup still publishes salvage changes", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const { remote, session } = await freshConvRemote();
   const a = await engineDevice("conv-retire-crash-a2", remote, session);
   const b = await engineDevice("conv-retire-crash-b2", remote, session);
   const c = await engineDevice("conv-retire-crash-c2", remote, session);
@@ -335,8 +345,7 @@ test("retired rotation crash after old outbox cleanup still publishes salvage ch
   c.state.close();
 });
 test("salvage preserves local-held conflict paths for user resolution", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const { remote, session } = await freshConvRemote();
   const a = await engineDevice("conv-salvage-held-a", remote, session);
   const b = await engineDevice("conv-salvage-held-b", remote, session);
   a.files.set("x.md", "base");
@@ -358,8 +367,7 @@ test("salvage preserves local-held conflict paths for user resolution", async ()
   b.state.close();
 });
 test("device missing causal dependency enters snapshot catchup automatically", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const { remote, session } = await freshConvRemote();
   const a = await engineDevice("conv-gap-a", remote, session);
   const b = await engineDevice("conv-gap-b", remote, session);
   const c = await engineDevice("conv-gap-c", remote, session);

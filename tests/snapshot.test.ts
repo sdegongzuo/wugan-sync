@@ -1,8 +1,7 @@
-import { expect, test, vi } from "vitest";
+import { beforeAll, expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { encodeMetadata } from "../src/crypto/envelope";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { resolveConflict } from "../src/sync/conflicts";
@@ -14,8 +13,11 @@ import {
   snapshotBlockReason,
   snapshotIfDue,
 } from "../src/sync/snapshot-manager";
-import { connect } from "../src/sync/vault";
 import { restoreFiles } from "../tools/export";
+import {
+  createEnvelopeKeysOnly,
+  createV2VaultSnapshot,
+} from "./helpers/v2-fixture";
 
 function textDisk(files: Map<string, string>) {
   const disk = {
@@ -103,7 +105,8 @@ function deleteRawMeta(appId: string, key: string) {
   });
 }
 test("local state from an older store cannot create trusted snapshots", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const files = new Map<string, string>();
@@ -122,7 +125,8 @@ test("local state from an older store cannot create trusted snapshots", async ()
   state.close();
 });
 test("catchup picks the global causally maximal snapshot among three candidates", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open("three-snap-a");
@@ -183,7 +187,8 @@ test("catchup picks the global causally maximal snapshot among three candidates"
   stateD.close();
 });
 test("retention gap catches up from snapshot then resumes incremental", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const a = await StateStore.open("snapshot-a");
@@ -220,9 +225,15 @@ test("retention gap catches up from snapshot then resumes incremental", async ()
   b.close();
   fresh.close();
 });
+let snapV2: Awaited<ReturnType<typeof createV2VaultSnapshot>>;
+beforeAll(async () => {
+  snapV2 = await createV2VaultSnapshot({ password: "pw" });
+}, 30_000);
+
 test("local-held conflict blocks automatic and manual snapshots until resolved", async () => {
-  const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const cloned = await snapV2.clone(`snap-seed-${crypto.randomUUID()}`);
+  cloned.state.close();
+  const { remote, session } = cloned;
   const filesA = new Map([["data.bin", "v1"]]);
   const filesB = new Map<string, string>();
   const diskA = textDisk(filesA);
@@ -282,7 +293,9 @@ test("local-held conflict blocks automatic and manual snapshots until resolved",
     await c.pull();
     expect(filesC.get("data.bin")).toBe("v2");
     expect(stateC.getConflicts()).toEqual([]);
-    const exported = await restoreFiles(remote, "pw");
+    const exported = await restoreFiles(remote, "pw", {
+      secretKeyText: cloned.secretKeyEncoded,
+    });
     const bytes = exported.get("data.bin")?.data;
     const expected = await sha256(utf8("v2"));
     for (const value of [
@@ -300,7 +313,8 @@ test("local-held conflict blocks automatic and manual snapshots until resolved",
   stateB.close();
 });
 test("catchup scans all snapshots and reloads the causally newest winner", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open("lazy-snap-a");
@@ -351,7 +365,8 @@ test("catchup scans all snapshots and reloads the causally newest winner", async
   stateC.close();
 });
 test("causal snapshot selection ignores newer timestamp on stale snapshot", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open("skew-a");
@@ -390,7 +405,8 @@ test("causal snapshot selection ignores newer timestamp on stale snapshot", asyn
   stateC.close();
 });
 test("legacy snapshot without strict guard is rejected after history sweep", async () => {
-  const { keys, meta } = await createVault("pw");
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
   const session = { keys, vaultId: meta.vaultId };
   const remote = new FakeRemoteStore();
   const stateA = await StateStore.open("legacy-a");

@@ -11,7 +11,7 @@ import { type Disk, SyncEngine } from "../src/sync/engine";
 import { archiveHead } from "../src/sync/gc-archive";
 import { manualGC } from "../src/sync/gc-manager";
 import { createSnapshot } from "../src/sync/snapshot-manager";
-import { connect } from "../src/sync/vault";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 function makeDisk(content: Map<string, Bytes>): Disk & CycleDisk {
   return {
@@ -55,7 +55,10 @@ async function setup(
 
 test("read-only engine can pull commits locally but rejects every remote write", async () => {
   const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const session = {
+    keys: await createEnvelopeKeysOnly(),
+    vaultId: crypto.randomUUID(),
+  };
   const a = await setup("readonly-a", remote, session);
   const b = await setup("readonly-b", remote, session);
   await a.engine.push("note.md", utf8("hello"), 1);
@@ -111,7 +114,10 @@ test("read-only engine can pull commits locally but rejects every remote write",
 
 test("read-only engine blocks conflict resolution and preserves pending resolution", async () => {
   const remote = new FakeRemoteStore();
-  const session = await connect(remote, "pw");
+  const session = {
+    keys: await createEnvelopeKeysOnly(),
+    vaultId: crypto.randomUUID(),
+  };
   const a = await setup("readonly-conf-a", remote, session);
   const b = await setup("readonly-conf-b", remote, session);
   await a.engine.push("x.md", utf8("base"), 1);
