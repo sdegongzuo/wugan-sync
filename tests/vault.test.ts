@@ -3,13 +3,13 @@ import { expect, test, vi } from "vitest";
 import type { Op } from "../src/core/schema";
 import { createScopePolicy } from "../src/core/scope";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { EditorGuard, VaultAdapter } from "../src/local/vault-adapter";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { Cycle } from "../src/sync/cycle";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { readCommit } from "../src/sync/protocol";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 test("composition and typing block remote changes", () => {
   vi.useFakeTimers();
@@ -277,8 +277,8 @@ test("persisted isolation mapping protects ignored sources after restart", async
   );
 
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
-  const session = { keys, vaultId: meta.vaultId };
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
   const engine = await SyncEngine.open(remote, store2, session, d2);
   await new Cycle(engine, d2).run(new AbortController().signal);
   expect(
@@ -376,8 +376,8 @@ test("double isolation keeps final original mapping after restart and cycles no 
   expect(d2.ignored(privatePath)).toBe(true);
   expect(d2.list().map((f) => f.path)).not.toContain(privatePath);
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
-  const session = { keys, vaultId: meta.vaultId };
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
   const engine = await SyncEngine.open(remote, store2, session, d2);
   await new Cycle(engine, d2).run(new AbortController().signal);
   expect(
@@ -543,8 +543,8 @@ test("isolation persistence failure after folder rename keeps outbound blocked a
     remoteListCalls++;
     return originalList(key, options);
   };
-  const { keys, meta } = await createVault("pw");
-  const session = { keys, vaultId: meta.vaultId };
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
   const engine = await SyncEngine.open(remote, store2, session, d2);
   await expect(
     new Cycle(engine, d2).run(new AbortController().signal)
@@ -620,8 +620,8 @@ test("vault adapter isolates file/folder collisions before remote writes", async
 });
 test("three independent edits converge without dropping characters", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
-  const session = { keys, vaultId: meta.vaultId };
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
   async function device(id: string) {
     const notes = new Map<string, string>();
     const disk: Disk = {
@@ -944,8 +944,8 @@ test("folder prune failure does not fail delete and isolated folders are never p
 
 test("deleting a folder on device A removes its files and empty folders on device B", async () => {
   const remote = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
-  const session = { keys, vaultId: meta.vaultId };
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
   const signal = () => new AbortController().signal;
 
   const vaultA = folderVault({

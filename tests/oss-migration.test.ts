@@ -1,5 +1,5 @@
 import { parse } from "valibot";
-import { afterAll, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 
 const kdfMock = vi.hoisted(() => ({ calls: 0 }));
 vi.mock("../src/crypto/pbkdf2", async () => {
@@ -12,6 +12,7 @@ afterAll(() => {
 
 import { DeviceHead } from "../src/core/schema";
 import { decode, utf8 } from "../src/crypto/bytes";
+import { createVault, type Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
@@ -23,8 +24,32 @@ import {
   parseHeadLogKey,
 } from "../src/sync/head-store";
 import { commitKey, headKey } from "../src/sync/protocol";
-import { connect } from "../src/sync/vault";
 import { restoreFiles } from "../tools/export";
+
+let sharedV1!: { keys: Keys; vaultId: string; metaBytes: ArrayBuffer };
+beforeAll(async () => {
+  const created = await createVault("pw");
+  const raw = new TextEncoder().encode(JSON.stringify(created.meta));
+  sharedV1 = {
+    keys: created.keys,
+    vaultId: created.meta.vaultId,
+    metaBytes: raw.buffer.slice(
+      raw.byteOffset,
+      raw.byteOffset + raw.byteLength
+    ),
+  };
+});
+
+async function seedSession(remote: FakeRemoteStore) {
+  if (!(await remote.head("wugan/vault.json"))) {
+    await remote.put(
+      "wugan/vault.json",
+      sharedV1.metaBytes,
+      "application/json"
+    );
+  }
+  return { keys: sharedV1.keys, vaultId: sharedV1.vaultId };
+}
 
 function memoryDisk() {
   const files = new Map<string, Uint8Array>();
@@ -50,7 +75,7 @@ function oldRemote() {
 
 async function oldDevice(remote: FakeRemoteStore, name: string) {
   const state = await StateStore.open(`${name}-${crypto.randomUUID()}`);
-  const session = await connect(remote, "pw");
+  const session = await seedSession(remote);
   const { files, disk } = memoryDisk();
   const engine = await SyncEngine.open(remote, state, session, disk);
   return { state, session, engine, files };
@@ -271,7 +296,7 @@ test("read-only old repository pulls via legacy fallback, then reads new head lo
   const engineRo = await SyncEngine.open(
     remote,
     stateRo,
-    await connect(remote, "pw"),
+    await seedSession(remote),
     disk
   );
   engineRo.writeBlockedReason = "OSS 只读";
@@ -293,7 +318,7 @@ test("read-only old repository pulls via legacy fallback, then reads new head lo
   const engineRo2 = await SyncEngine.open(
     remote,
     stateRo2,
-    await connect(remote, "pw"),
+    await seedSession(remote),
     files2.disk
   );
   engineRo2.writeBlockedReason = "OSS 只读";
@@ -423,7 +448,7 @@ test("partial migration read-only pull and export merge legacy heads per device"
   const engineRo = await SyncEngine.open(
     remote,
     stateRo,
-    await connect(remote, "pw"),
+    await seedSession(remote),
     {
       async apply(op, data) {
         if (op.kind === "put" && data) files.set(op.path, data);

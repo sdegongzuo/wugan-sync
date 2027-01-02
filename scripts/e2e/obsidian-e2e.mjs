@@ -1963,8 +1963,10 @@ export async function runObsidian({ scenario, settings = {}, only } = {}) {
           });
           copiedObjects += 1;
         }
-        assert(copiedObjects > 0, "Expected pre-seeded v2 S3 objects to copy to WebDAV");
-        assert(s3SecretKey, "Expected s3SecretKey from S3 v2 setup step");
+        assert(
+          copiedObjects > 0 && s3SecretKey,
+          "Expected pre-seeded v2 S3 objects and s3SecretKey from step 1 (run full E2E or --only 1,12)"
+        );
 
         await importConfigViaUI(dPageA, davBundle, "", null);
         await expandConnectionCard(dPageA);

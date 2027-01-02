@@ -1,5 +1,5 @@
 import { parse } from "valibot";
-import { afterAll, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 
 const kdfMock = vi.hoisted(() => ({ calls: 0 }));
 vi.mock("../src/crypto/pbkdf2", async () => {
@@ -12,6 +12,7 @@ afterAll(() => {
 
 import { DeviceHead } from "../src/core/schema";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
+import { createVault, type Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { resolveConflict } from "../src/sync/conflicts";
@@ -20,7 +21,20 @@ import { retireDevice } from "../src/sync/devices";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { archiveHead } from "../src/sync/gc-archive";
 import { commitKey, headKey } from "../src/sync/protocol";
-import { connect } from "../src/sync/vault";
+
+let sharedV1!: { keys: Keys; vaultId: string; metaBytes: ArrayBuffer };
+beforeAll(async () => {
+  const created = await createVault("pw");
+  const raw = new TextEncoder().encode(JSON.stringify(created.meta));
+  sharedV1 = {
+    keys: created.keys,
+    vaultId: created.meta.vaultId,
+    metaBytes: raw.buffer.slice(
+      raw.byteOffset,
+      raw.byteOffset + raw.byteLength
+    ),
+  };
+});
 
 function makeDisk(content: Map<string, Bytes>): Disk & CycleDisk {
   return {
@@ -59,17 +73,13 @@ async function readHead(remote: FakeRemoteStore, key: string) {
 async function setup(names: string[], oss = false) {
   const remote = new FakeRemoteStore();
   if (oss) remote.supportsPutIfMatch = false;
-  const session = await connect(remote, "pw");
+  await remote.put("wugan/vault.json", sharedV1.metaBytes, "application/json");
+  const session = { keys: sharedV1.keys, vaultId: sharedV1.vaultId };
   const states = await Promise.all(names.map((n) => StateStore.open(n)));
   const content = names.map(() => new Map<string, Bytes>());
   const engines = await Promise.all(
     states.map(async (state, i) =>
-      SyncEngine.open(
-        remote,
-        state,
-        i === 0 ? session : await connect(remote, "pw"),
-        makeDisk(content[i])
-      )
+      SyncEngine.open(remote, state, session, makeDisk(content[i]))
     )
   );
   return { remote, states, content, engines };

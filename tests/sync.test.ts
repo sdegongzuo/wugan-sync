@@ -1,13 +1,13 @@
 import { expect, test, vi } from "vitest";
 import { CHUNK_SIZE } from "../src/core/schema";
 import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
-import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { RemoteError } from "../src/remote/store";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import { commitKey, headKey } from "../src/sync/protocol";
 import { connect } from "../src/sync/vault";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 const disk: Disk = { async apply() {} };
 test("OSS resumes a committed update without conditional PUT on an existing head", async () => {
@@ -136,8 +136,8 @@ test("two vaults exchange encrypted notes and chunks, no-change probe only lists
 }, 10000);
 test("failed disk writes and gaps never advance seen", async () => {
   const r = new FakeRemoteStore();
-  const { keys, meta } = await createVault("pw");
-  const session = { keys, vaultId: meta.vaultId };
+  const keys = await createEnvelopeKeysOnly();
+  const session = { keys, vaultId: crypto.randomUUID() };
   const a = await StateStore.open("gapA");
   const b = await StateStore.open("gapB");
   const x = await SyncEngine.open(r, a, session, disk);
