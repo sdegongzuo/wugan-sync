@@ -1,9 +1,15 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import { build } from "esbuild";
 import type { RequestUrlParam } from "obsidian";
 import { parse } from "valibot";
 import { expect, test } from "vitest";
@@ -199,15 +205,9 @@ test("local HTTP S3 end-to-end sync, rekey, conditional write and export CLI", a
     const reopened = await connect(remoteB, "pw-next");
     expect(reopened.vaultId).toBe(sessionA.vaultId);
 
-    const exportScript = join(work, "export.mjs");
-    await build({
-      entryPoints: ["tools/export-cli.mjs"],
-      platform: "node",
-      format: "esm",
-      bundle: true,
-      target: "node22",
-      outfile: exportScript,
-      logLevel: "silent",
+    const exportScript = resolve("dist/export.mjs");
+    await access(exportScript).catch(() => {
+      throw new Error("缺少 dist/export.mjs，请先运行 pnpm build:export");
     });
     const configFile = join(work, "data.json");
     await writeFile(
@@ -484,3 +484,139 @@ test("local HTTP S3 end-to-end two-device v1 to v2 in-place upgrade with large f
     await server.close();
   }
 }, 45000);
+
+async function exportDirFiles(root: string, dir = root): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const out: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await exportDirFiles(root, full)));
+    else out.push(relative(root, full).replace(/\\/g, "/"));
+  }
+  return out.sort();
+}
+
+async function pathExists(path: string) {
+  try {
+    await readFile(path);
+    return true;
+  } catch (err) {
+    return (err as { code?: string } | null)?.code === "EISDIR";
+  }
+}
+
+async function runExportNode(
+  args: readonly string[],
+  env: Record<string, string | undefined>
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(process.execPath, args, { env }, (error, stdout, stderr) => {
+      if (error) reject(error);
+      else resolvePromise({ stdout, stderr });
+    });
+  });
+}
+
+test("dist/export.mjs subprocess E2E: --verify-only, --include-config, --config-dir and temp cleanup on failure", async () => {
+  const server = await startLocalWebDavServer({
+    username: "u",
+    password: "p",
+  });
+  const work = await mkdtemp(join(tmpdir(), "wugan-export-e2e-"));
+  const state = await StateStore.open(`export-e2e-${crypto.randomUUID()}`);
+  try {
+    const scriptPath = resolve("dist/export.mjs");
+    await access(scriptPath).catch(() => {
+      throw new Error("缺少 dist/export.mjs，请先运行 pnpm build:export");
+    });
+
+    const remote = new WebDavStore(
+      {
+        endpoint: server.endpoint,
+        root: "vault",
+        accessKeyId: "u",
+        secretAccessKey: "p",
+      },
+      httpTransport
+    );
+
+    const session = await connect(remote, "correct-pw");
+    const engine = await SyncEngine.open(remote, state, session, {
+      async apply() {},
+    });
+    await engine.push("note.md", utf8("# Hello"), 1_700_000_000_000);
+    await engine.push(
+      ".obsidian/plugins/foo/data.json",
+      utf8('{"k":"v"}'),
+      1_700_000_000_000
+    );
+    await engine.push(
+      ".obsidian/app.json",
+      utf8('{"vimMode":true}'),
+      1_700_000_000_000
+    );
+
+    const cfgPath = join(work, "data.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        provider: "webdav",
+        endpoint: server.endpoint,
+        root: "vault",
+      })
+    );
+    const env = {
+      ...process.env,
+      WUGAN_USER: "u",
+      WUGAN_SECRET: "p",
+      WUGAN_PASSWORD: "correct-pw",
+    };
+
+    const verifyOut = join(work, "should-not-exist");
+    const verifyRes = await runExportNode(
+      [scriptPath, "--verify-only", cfgPath, verifyOut],
+      env
+    );
+    expect(verifyRes.stdout).toMatch(/2/);
+    expect(await pathExists(verifyOut)).toBe(false);
+
+    const outDir = join(work, "restored");
+    await runExportNode(
+      [
+        scriptPath,
+        "--include-config",
+        "--config-dir",
+        "custom_cfg",
+        cfgPath,
+        outDir,
+      ],
+      env
+    );
+    const files = await exportDirFiles(outDir);
+    expect(files).toEqual([
+      "custom_cfg/app.json",
+      "custom_cfg/plugins/foo/data.json",
+      "note.md",
+    ]);
+    expect(
+      new TextDecoder().decode(await readFile(join(outDir, "note.md")))
+    ).toBe("# Hello");
+    expect(await pathExists(join(outDir, ".obsidian"))).toBe(false);
+
+    const failOut = join(work, "failed-out");
+    await expect(
+      execFileAsync(process.execPath, [scriptPath, cfgPath, failOut], {
+        env: { ...env, WUGAN_PASSWORD: "wrong-pw" },
+      })
+    ).rejects.toThrow();
+    expect(await pathExists(failOut)).toBe(false);
+    const siblings = await readdir(work, { withFileTypes: true });
+    expect(
+      siblings.map((e) => e.name).filter((n) => n.startsWith(".wugan-export-"))
+    ).toEqual([]);
+  } finally {
+    state.close();
+    await server.close();
+    await rm(work, { recursive: true, force: true });
+  }
+}, 30000);

@@ -379,6 +379,7 @@ export async function startLocalS3Server(options = {}) {
     requests,
     close: () =>
       new Promise((resolve, reject) => {
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };
@@ -623,6 +624,7 @@ export async function startLocalWebDavServer(options = {}) {
     requests,
     close: () =>
       new Promise((resolve, reject) => {
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

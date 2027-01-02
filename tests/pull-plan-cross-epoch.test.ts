@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { PULL_CURSOR, PULL_PLAN, StateStore } from "../src/local/state-store";
 import {
@@ -19,9 +19,8 @@ import {
 import { unlockVaultV2 } from "../src/sync/vault-v2";
 import {
   activateCutover,
+  createE2PairSnapshot,
   memDisk,
-  openFreshE2Device,
-  setupE1Vault,
 } from "./epoch-round2-helpers";
 
 const PW2 = "pw-e2-takeover";
@@ -75,36 +74,18 @@ async function conflictsContainExactBytes(
   return false;
 }
 
+let e2PairSnap: Awaited<ReturnType<typeof createE2PairSnapshot>>;
+beforeAll(async () => {
+  e2PairSnap = await createE2PairSnapshot(PW2);
+}, 120_000);
+
 async function setupE2Pair() {
-  const v = await setupE1Vault();
-  const cut2 = await activateCutover(v, PW2);
-  const x = await openFreshE2Device(v.remote, cut2.finalCardJson, PW2);
-  const yId = `pull-takeover-y-${crypto.randomUUID()}`;
-  const ySt = await StateStore.open(yId);
-  const yUnlock = await unlockVaultV2({
-    remote: v.remote,
-    state: ySt,
-    password: PW2,
-    recoveryCard: cut2.finalCardJson,
-  });
-  const yDisk = memDisk();
-  const yEngine = await SyncEngine.open(
-    v.remote,
-    ySt,
-    yUnlock.session,
-    yDisk as unknown as Disk,
-    false
-  );
-  await initFreshEpochDevice({
-    engine: yEngine,
-    verifyLocalDiskEmpty: async () => yDisk.files.size === 0,
-  });
-  return { v, cut2, x, yId, ySt, yUnlock, yDisk, yEngine };
+  return e2PairSnap.clone(`pull-takeover-y-${crypto.randomUUID()}`);
 }
 
 async function cutoverAndJoinY(args: {
-  v: Awaited<ReturnType<typeof setupE1Vault>>;
-  x: Awaited<ReturnType<typeof openFreshE2Device>>;
+  v: { remote: ReturnType<typeof import("./epoch-round2-helpers").ossRemote> };
+  x: Awaited<ReturnType<typeof setupE2Pair>>["x"];
   yId: string;
   yDisk: ReturnType<typeof memDisk>;
   priorSession?: Awaited<ReturnType<typeof unlockVaultV2>>["session"];

@@ -17,6 +17,7 @@ declare module "node:fs/promises" {
     name: string;
     isDirectory(): boolean;
   }
+  export function access(path: string): Promise<void>;
   export function mkdtemp(prefix: string): Promise<string>;
   export function readdir(
     path: string,
@@ -37,6 +38,7 @@ declare module "node:os" {
 declare module "node:path" {
   export function join(...paths: string[]): string;
   export function relative(from: string, to: string): string;
+  export function resolve(...paths: string[]): string;
 }
 
 declare module "node:util" {

@@ -19,6 +19,13 @@ import {
   prepareVaultV2Draft,
   unlockVaultV2,
 } from "../src/sync/vault-v2";
+import {
+  cloneVaultSession,
+  restoreFakeRemote,
+  restoreStateStore,
+  snapshotFakeRemote,
+  snapshotStateStore,
+} from "./helpers/v2-fixture";
 
 export type VersioningMode = "disabled" | "enabled" | "suspended" | "unknown";
 const versioningState = new WeakMap<object, { v: VersioningMode }>();
@@ -195,3 +202,79 @@ export async function openFreshE2Device(
 }
 
 export const textBytes = (s: string) => utf8(s);
+
+export async function createE2PairSnapshot(pw2: string) {
+  const v = await setupE1Vault();
+  const cut2 = await activateCutover(v, pw2);
+  const x = await openFreshE2Device(v.remote, cut2.finalCardJson, pw2);
+  const ySeedId = `e2-pair-y-seed-${crypto.randomUUID()}`;
+  const ySt = await StateStore.open(ySeedId);
+  const yUnlock = await unlockVaultV2({
+    remote: v.remote,
+    state: ySt,
+    password: pw2,
+    recoveryCard: cut2.finalCardJson,
+  });
+  const yDisk = memDisk();
+  const yEngine = await SyncEngine.open(
+    v.remote,
+    ySt,
+    yUnlock.session,
+    yDisk as unknown as Disk,
+    false
+  );
+  await initFreshEpochDevice({
+    engine: yEngine,
+    verifyLocalDiskEmpty: async () => yDisk.files.size === 0,
+  });
+  const remoteSnap = snapshotFakeRemote(v.remote);
+  const xStateSnap = await snapshotStateStore(x.st);
+  const xSessionSnap = cloneVaultSession(x.session);
+  const yStateSnap = await snapshotStateStore(ySt);
+  const ySessionSnap = cloneVaultSession(yUnlock.session);
+  const cut2Snap = {
+    skE: cut2.skE,
+    finalCardJson: cut2.finalCardJson,
+  };
+  v.st.close();
+  x.st.close();
+  ySt.close();
+  return {
+    async clone(yId: string) {
+      const remote = restoreFakeRemote(remoteSnap, ossRemote);
+      const xSt = await restoreStateStore(
+        xStateSnap,
+        `e2-pair-x-${crypto.randomUUID()}`
+      );
+      const xSession = cloneVaultSession(xSessionSnap);
+      const xDisk = memDisk();
+      const xEngine = await SyncEngine.open(
+        remote,
+        xSt,
+        xSession,
+        xDisk as unknown as Disk,
+        false
+      );
+      const yStCloned = await restoreStateStore(yStateSnap, yId);
+      const ySession = cloneVaultSession(ySessionSnap);
+      const yDiskCloned = memDisk();
+      const yEngineCloned = await SyncEngine.open(
+        remote,
+        yStCloned,
+        ySession,
+        yDiskCloned as unknown as Disk,
+        false
+      );
+      return {
+        v: { remote, password: v.password },
+        cut2: cut2Snap,
+        x: { st: xSt, session: xSession, disk: xDisk, engine: xEngine },
+        yId,
+        ySt: yStCloned,
+        yUnlock: { session: ySession },
+        yDisk: yDiskCloned,
+        yEngine: yEngineCloned,
+      };
+    },
+  };
+}

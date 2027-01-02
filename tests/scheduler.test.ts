@@ -145,6 +145,7 @@ test("manual sync waits for one shared replay during a probe", async () => {
     await Promise.all([first, second, third]);
     expect(releases).toHaveLength(2);
   } finally {
+    await scheduler.stop();
     vi.unstubAllGlobals();
     state.close();
   }

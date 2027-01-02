@@ -315,6 +315,7 @@ test("export handles synced .obsidian configs safely with skip reporting and iso
 
 test("scheduler.now(hooks) during active task or run waits until replay settles", async () => {
   const state = await StateStore.open(`audit-sched-${crypto.randomUUID()}`);
+  let sched: Scheduler | undefined;
   try {
     let runCount = 0;
     let releaseTask!: () => void;
@@ -340,6 +341,7 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
       },
       () => false
     );
+    sched = scheduler;
 
     const taskPromise = scheduler.task(async () => {
       markTaskEntered();
@@ -398,6 +400,7 @@ test("scheduler.now(hooks) during active task or run waits until replay settles"
     await scheduler2.stop();
     await Promise.all([active, waiting]);
   } finally {
+    await sched?.stop();
     state.close();
   }
 });
