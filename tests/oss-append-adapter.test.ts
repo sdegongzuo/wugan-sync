@@ -943,4 +943,21 @@ describe("OSS V4 accept-encoding 不纳入签名头（真实 HTTP 栈改写免�
       base.headers.authorization
     );
   });
+
+  test("OSS DELETE sets explicit content-type to avoid Android requestUrl form-urlencoded injection", async () => {
+    const sim = new OssSim();
+    const seen: Array<Record<string, string>> = [];
+    const store = new S3Store(ossConfig, async (req) => {
+      if (req.method === "DELETE") seen.push(req.headers ?? {});
+      return sim.transport(req);
+    });
+    await store.put(
+      "wugan/blobs/del-check",
+      new Uint8Array([1]).buffer,
+      "application/octet-stream"
+    );
+    await store.delete("wugan/blobs/del-check");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.["content-type"]).toBe("application/octet-stream");
+  });
 });

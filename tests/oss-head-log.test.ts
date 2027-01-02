@@ -635,3 +635,84 @@ test("concurrent readHeadLog cache updates for different devices do not overwrit
   }
   reader.close();
 });
+
+test("readHeadLog sends strong ETag ifNoneMatch and validates 304 fail-closed", async () => {
+  const remote = ossRemote();
+  const state = await StateStore.open(`head-304-${crypto.randomUUID()}`);
+  const e = { remote, state };
+  await appendHeadLog(e, "devA", entry("devA", 1), { allowCreate: true });
+  const ref = (await listHeadRefs(e))[0];
+  await readHeadLog(e, ref);
+
+  // Ref with weak/different ETag bypasses local short-circuit and triggers conditional GET -> 304
+  const spy = vi.spyOn(remote, "getRange");
+  const verified = await readHeadLog(e, { ...ref, etag: `W/${ref.etag}` });
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(spy.mock.calls[0]?.[1]).toBe(ref.size);
+  expect(spy.mock.calls[0]?.[2]?.ifNoneMatch).toBe(ref.etag);
+  expect(verified.head.latestSeq).toBe(1);
+  expect(verified.etag).toBe(ref.etag);
+  expect(verified.size).toBe(ref.size);
+
+  // Fail-closed: mismatched ETag on 304
+  spy.mockResolvedValueOnce({
+    status: 304,
+    bytes: new Uint8Array(0),
+    etag: '"different-etag"',
+    rangeStart: ref.size,
+    rangeEnd: ref.size - 1,
+    totalSize: ref.size,
+    nextAppendPosition: ref.size,
+  });
+  await expect(readHeadLog(e, { ...ref, etag: "" })).rejects.toThrow(
+    "304 ETag"
+  );
+
+  // Fail-closed: mismatched nextAppendPosition on 304
+  spy.mockResolvedValueOnce({
+    status: 304,
+    bytes: new Uint8Array(0),
+    etag: ref.etag,
+    rangeStart: ref.size,
+    rangeEnd: ref.size - 1,
+    totalSize: ref.size,
+    nextAppendPosition: ref.size + 10,
+  });
+  await expect(readHeadLog(e, { ...ref, etag: "" })).rejects.toThrow(
+    "304 追加位置"
+  );
+
+  // Fail-closed: when ref.size > cached offset, ifNoneMatch is NOT sent and unexpected 304 is rejected
+  spy.mockResolvedValueOnce({
+    status: 304,
+    bytes: new Uint8Array(0),
+    etag: ref.etag,
+    rangeStart: ref.size,
+    rangeEnd: ref.size - 1,
+    totalSize: ref.size,
+    nextAppendPosition: ref.size,
+  });
+  await expect(
+    readHeadLog(e, { ...ref, etag: "", size: ref.size + 20 })
+  ).rejects.toThrow("Range 响应不一致");
+  const lastCall = spy.mock.calls[spy.mock.calls.length - 1];
+  expect(lastCall?.[2]?.ifNoneMatch).toBeUndefined();
+
+  // Fail-closed: unexpected 304 without ifNoneMatch (cold read)
+  const coldState = await StateStore.open(
+    `head-304-cold-${crypto.randomUUID()}`
+  );
+  spy.mockResolvedValueOnce({
+    status: 304,
+    bytes: new Uint8Array(0),
+    etag: ref.etag,
+    rangeStart: 0,
+    rangeEnd: -1,
+    totalSize: ref.size,
+  });
+  await expect(readHeadLog({ remote, state: coldState }, ref)).rejects.toThrow(
+    "Range 响应不一致"
+  );
+  coldState.close();
+  state.close();
+});

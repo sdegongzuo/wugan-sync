@@ -277,4 +277,67 @@
 
 > **边界说明**：
 > - `Cycle.run()` 在 `report.commits > 0` 时确实触发第 2 次 `disk.list()`（`1 → 2`），但本测试使用内存 `CycleDisk` 仅反映 JS 列表遍历开销（`< 1%`），未包含真实 `Vault.getFiles()` 与移动文件系统 I/O；因此当前暂不改动 `src/sync/cycle.ts` 安全扫描逻辑。
-> - iOS / Android 真机内存峰值与长任务表现仍待实机验收。
+> - iOS 真机内存峰值与长任务表现仍待实机验收；Android 真机实测见 §12。
+
+---
+
+## 12. Android 真机与桌面 OSS 实测闭环（2027-01-02）
+
+- **Android 真机环境**：realme `RMX5200` / Android `17`（SDK `37`，Build `CP2A.260605.016`）/ `com.google.android.webview` `144.0.7559.132` / Obsidian `1.16.2`（`versionCode=438`），经 `adb forward` + WebView CDP 在真机 `window.requestUrl` 上使用临时 OSS 前缀与临时 IDB 执行（未触碰用户真实库 `ms`/`valley`）。
+- **临时前缀清理**：所有 Android/桌面临时 OSS 测试前缀均已删除并确认 `list("").length === 0` 及 `HEAD` 返回 `null`（404）。
+
+### 12.1 Android `S3Store.head()` 稳定性（决定保留 `lookupViaList`）
+
+使用 `mobile: false` 强制直发真实 `HEAD`（35 次：10 存在小对象 + 10 缺失 404 + 5 存在 4 MiB + 10 并发突发），并埋点拦截底层 `window.requestUrl` 异常：
+
+| 探测类型 | 次数 | `p50` | `p95` | 底层 `Stream closed` 拦截 | 最终误判 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 存在小对象（`HEAD 200`） | 10 | `60.7 ms` | `71.1 ms` | `0` | `0` |
+| 存在 4 MiB（`HEAD 200`） | 5 | `90.1 ms` | — | `0` | `0` |
+| **缺失对象（`HEAD 404`）** | **10** | **`2,158.4 ms`** | **`2,451.4 ms`** | **15 个 404 请求共 `60` 次（4× 重试）** | `0`（回退 List） |
+| 并发突发（5 存在 + 5 缺失） | 10 | — | `2,303.3 ms` | 计入上行 `60` 次 | `0` |
+| 对照：`mobile: true`（`lookupViaList`） | 5 | **`90.0 ms`** | **`90.7 ms`** | `0` | `0` |
+
+> **结论**：Android `17` + Obsidian `1.16.2` + WebView `144.0.7559.132` 下，**缺失对象的 `HEAD 404` 仍 100% 触发 `Stream closed`**（4 次重试后回退 `ListObjectsV2`，耗时约 `2.2 s`，比直接 `lookupViaList` 慢 **24×**）。因此 `src/remote/s3-store.ts` **继续保留**移动端 `lookupViaList` 绕过。
+
+### 12.2 新发现并修复的 Android OSS `DELETE` 403 缺陷
+
+- **现象**：Android 真机上通过 `window.requestUrl` 发起的 9 次 `S3Store.delete()` **全部返回 `403 SignatureDoesNotMatch`**。
+- **根因**：OSS `<CanonicalRequest>` 实证 Obsidian Android `requestUrl` 会对未指定 `content-type` 的 `DELETE` 请求静默注入 `content-type: application/x-www-form-urlencoded`；而 Aliyun OSS V4 无论 `AdditionalHeaders` 是否包含，均把 `content-type` 计入规范请求。
+- **修复**：在 `src/remote/s3-store.ts` 的 `delete()` 中对 `provider === "oss"` 显式设置 `content-type: application/octet-stream`（`tests/oss-append-adapter.test.ts` 已补回归测试）。
+- **真机复测**：Android `probeBucketVersioning()` = `"disabled"`、`head` 存在/缺失正确、`delete()` 单删验证 `HEAD === null`、`deleteMany()` 批量删除后剩余 `0`。
+
+### 12.3 Android 条件 `getRange`（304）、12 MiB 附件与生命周期/隔离
+
+- **OSS `AppendObject` + 条件 `getRange`**：无增长返回 **`304`（`0 B`、`etagMatched=true`、`x-oss-next-append-position=17`、`89.1 ms`）**；过期 ETag 返回 `206`（`17 B`）；追加后返回 `206`（`32 B`，内容逐字节一致）；二次无增长返回 **`304`（`0 B`）**。
+- **12 MiB 加密分片（`3 × 4 MiB`）**：
+
+| 并发 | 上传耗时 / 吞吐 | 上传 Long Tasks (max) | 上传堆增量 | 下载耗时 / 吞吐 | 下载 Long Tasks (max) | 下载堆增量 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `c2`（当前移动默认） | `2,440.9 ms` / **`4.92 MiB/s`** | `2`（`529 ms`） | `0 MB` | `5,022.5 ms` / **`2.39 MiB/s`** | `2`（`99 ms`） | `0 MB` |
+| `c4`（对照） | `1,917.1 ms` / **`6.26 MiB/s`** | `1`（`371 ms`） | `0 MB` | `2,459.5 ms` / **`4.88 MiB/s`** | `2`（`101 ms`） | `0 MB` |
+
+  > 注：移动端默认分片并发暂保持 `2`（兼顾低内存 Android/iOS 与后台压力），仅记录 `c4` 的吞吐收益；后续若按机型分级可独立评估。
+
+- **生命周期恢复**：后台 `11.9 s` 回前台后插件正常加载（`heap=35.57 MB`）；`am force-stop md.obsidian` 冷重启 `5.46 s` 后插件 `0.4.4` 正常恢复（`waitForPluginMs=5 ms`），双库 IndexedDB 完好。
+- **多 Vault 隔离与隐私审计**：`ms` 与 `valley` 的 IndexedDB（`wugan-sync-<appId>` v2）及临时测试库均精确保持 **5 张表**（`files`、`meta`、`outbox`、`pending`、`textBaseCache`）；`ms`/`valley` 的 `data.json` 键名检查均 **零凭据/零 `deviceId`/零子密钥**。
+
+### 12.4 桌面端 OSS 升级与闭环（`head-store` 304、32 MiB 并发、离线恢复演练）
+
+- **`readHeadLog` 强 ETag 条件读（`src/sync/head-store.ts`）**：
+  - 仅在 `incremental && start === incremental.offset && ref.size === start && isStrongEtag(incremental.etag)` 时发送 `ifNoneMatch`，`304` 响应按 ETag / `nextAppendPosition` / `totalSize` / `ref.size` 严格 fail-closed 校验；`ref.size > start` 时仍走增量 `206`（不发 `ifNoneMatch`）。
+  - 真实 OSS 烟测：`conditional304` → **`304` / `0 B` / `etagMatched=true`**；追加 seq 2 后 `incremental206` → **`206` / `153 B`**；冷库 `Range: bytes=0-` → **`206` / `306 B`**。
+- **桌面 `4 MiB` 分片并发对比（`8 × 4 MiB = 32 MiB`）**：
+
+| 并发 | 上传耗时 / 吞吐 | 下载耗时 / 吞吐 |
+| --- | ---: | ---: |
+| **`c4`（当前桌面默认）** | **`3,674.4 ms` / `8.71 MiB/s`** | **`6,436.0 ms` / `4.97 MiB/s`** |
+| `c6` | `6,208.8 ms` / `5.15 MiB/s` | `8,491.9 ms` / `3.77 MiB/s` |
+| `c8` | `3,840.3 ms` / `8.33 MiB/s` | `10,817.5 ms` / `2.96 MiB/s` |
+
+  > **结论**：`c4` 上传与下载综合最优（`c8` 下载慢 40%），**维持桌面分片并发为 `4`**。
+
+- **`dist/export.mjs` 真实 OSS 离线恢复演练（v2 `oss-append-log` 仓库）**：
+  - `--verify-only`：`校验通过：共 1 个文件（跳过 1 个 .obsidian 配置）`。
+  - `--include-config`：`已导出 2 个文件`（`notes/hello-oss.md` 与隔离目录 `_obsidian_config/app.json` 均逐字节一致）。
+  - 演练结束后删除全部 `31` 个临时对象，复核 `remainingCount=0` 且 `HEAD === null`。

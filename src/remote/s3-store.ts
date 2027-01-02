@@ -357,6 +357,7 @@ export class S3Store implements RemoteStore {
   }
   async head(key: string, signal?: AbortSignal) {
     if (!key) throw new Error("Empty object key");
+    // 1. Android WebView/Obsidian 1.16.2 实测缺少对象的 HEAD 404 仍 100% 触发 Stream closed（4 次重试约 2.2s），移动端维持 List 探测。
     if (this.config.mobile) return this.lookupViaList(key, signal);
     try {
       const r = await this.lookup("HEAD", key, { signal });
@@ -530,9 +531,15 @@ export class S3Store implements RemoteStore {
   }
   async delete(key: string, signal?: AbortSignal, etag?: string) {
     if (!key) throw new Error("Empty object key");
+    // 2. Android Obsidian requestUrl 会对无 content-type 的 DELETE 自动注入 application/x-www-form-urlencoded，导致 OSS V4 签名不匹配。
     await this.request("DELETE", key, {
       signal,
-      headers: etag ? { "if-match": etag } : {},
+      headers: {
+        ...(etag ? { "if-match": etag } : {}),
+        ...(this.config.provider === "oss"
+          ? { "content-type": "application/octet-stream" }
+          : {}),
+      },
     });
   }
   async deleteMany(keys: string[], signal?: AbortSignal) {

@@ -5,6 +5,7 @@ import type { HeadLogCacheEntry, StateStore } from "../local/state-store";
 import {
   checkAbort,
   isAppendPositionConflict,
+  isStrongEtag,
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
@@ -223,9 +224,41 @@ export async function readHeadLog(
     let previous = incremental?.head;
     for (;;) {
       checkAbort(signal);
-      const result = await remote.getRange(ref.key, start, { signal });
+      const ifNoneMatch =
+        incremental &&
+        start === incremental.offset &&
+        ref.size === start &&
+        isStrongEtag(incremental.etag)
+          ? incremental.etag
+          : undefined;
+      const result = await remote.getRange(ref.key, start, {
+        signal,
+        ...(ifNoneMatch ? { ifNoneMatch } : {}),
+      });
       if (!result) throw new Error("缺少 Head 日志对象");
-      if (result.status === 304) throw new Error("Head 日志 Range 响应不一致");
+      if (result.status === 304) {
+        if (!ifNoneMatch || !incremental)
+          throw new Error("Head 日志 Range 响应不一致");
+        if (!isStrongEtag(result.etag) || result.etag !== ifNoneMatch)
+          throw new Error("Head 日志 304 ETag 与已校验缓存不符");
+        if (
+          result.nextAppendPosition !== undefined &&
+          result.nextAppendPosition !== start
+        )
+          throw new Error("Head 日志 304 追加位置与已读游标不符");
+        if (result.totalSize !== undefined && result.totalSize !== start)
+          throw new Error("Head 日志 304 长度与已读游标不符");
+        if (ref.size !== start)
+          throw new Error("Head 日志 304 长度与远端元数据不符");
+        return {
+          head: incremental.head,
+          ref: { ...ref, etag: result.etag, size: start },
+          etag: result.etag,
+          size: start,
+          gen: ref.gen,
+          offset: start,
+        };
+      }
       if (result.status === 206) {
         if (
           result.rangeStart !== start ||

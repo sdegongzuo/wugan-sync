@@ -56,14 +56,14 @@
 
 ### 1. iOS / Android 实机验收（对应审计报告 §5.2.5）
 
-- [ ] 应用被系统杀掉/切后台后恢复，无挂死、无数据丢失、无重复推送。
+- [x] **Android 真机**（realme `RMX5200` / Android `17` / WebView `144` / Obsidian `1.16.2`）：后台 `11.9 s` 回前台与 `am force-stop` 冷重启均正常恢复（详见 [`docs/perf-baseline-0.4.4.md`](perf-baseline-0.4.4.md) §12）。*（iOS 真机待补测）*
 - [ ] Wi-Fi ↔ 蜂窝网络切换与断网重连下的自动恢复与幂等性。
-- [ ] 大附件上传/下载内存峰值与 OOM 表现（移动端分片并发 2）。
-- [ ] IndexedDB 持久化与多 Vault 隔离，`data.json` 不含 `deviceId` / S3 密钥 / 子密钥。
-- [ ] 移动端「生成配对二维码」在深色/浅色主题下的清晰度与另一台设备实扫成功率。
+- [x] **Android 真机** 12 MiB 加密分片上传/下载（`c2` 堆增量 `0 MB`，上传 `4.92 MiB/s`、下载 `2.39 MiB/s`；对照 `c4` 上传 `6.26 MiB/s`、下载 `4.88 MiB/s`，暂保留默认 `2`）。*（iOS 真机 OOM 峰值待补测）*
+- [x] **Android 真机** IndexedDB 持久化与多 Vault 隔离（`ms`/`valley` 与临时库均为精确 5 表，`data.json` 键名审计零 `deviceId` / S3 密钥 / 子密钥）。
+- [ ] 移动端「生成配对二维码」在深色/浅色主题下的清晰度与另一台设备实扫成功率（需实体双机摄像头）。
 - [ ] 移动端「扫码导入配对」在系统相机权限拒绝时的降级体验（相册选图 / 系统拍照 / 粘贴文本）。
 - [ ] 移动端 `obs://` / 分享导出配置兼容性与切前台对齐耗时（目标 < 1 秒）。
-- [ ] 使用真实桶完成一次离线 `dist/export.mjs` 完整恢复演练（含 `--verify-only` 与 `--include-config`）。
+- [x] 使用真实 OSS 桶完成一次离线 `dist/export.mjs` 完整恢复演练（含 `--verify-only` 与 `--include-config`，v2 `oss-append-log` 仓库，逐字节一致并已清理临时前缀）。
 
 ### 2. 性能与资源基准（对应审计报告 §3.6、§3.7）
 
@@ -82,9 +82,10 @@
 - [x] **`assertPublishingBeforeNewWrite` 与 OSS 路径（已完成真实桶验证与条件 `getRange` 优化）**：
   - 官方 `WebDavStore` 不支持写路径 admission（仅 OSS 激活增量可达），不给只读 WebDAV 补写能力，WebDAV 304 维持不做。
   - **真实 OSS 黑盒已确认**：无 `If-None-Match` 时精确/超界 EOF `Range: bytes=<size>-` 返回 **`200 OK` 全量对象**（每次无增长读取均全量下载 + 全量 HMAC 验签，1,000 行中位 `87.3 ms`）；携带强 `If-None-Match` 时未变化返回 **`304 Not Modified`（`0 B` + 强 `ETag` + `x-oss-next-append-position`）**，追加后返回 **`206` 仅含增量尾字节**，删除重建/覆盖均更换 ETag 返回 `200`。
-  - 已在 `S3Store.getRange` / `FakeRemoteStore.getRange` / `readAdmission` 合入强 ETag 条件读（保留实时探测，零下载零复验；弱/错位 ETag 与错位 `nextAppendPosition` 一律 fail-closed），并已通过真实 `S3Store` → 真实 OSS 烟测。
+  - 已在 `S3Store.getRange` / `FakeRemoteStore.getRange` / `readAdmission` / `readHeadLog` 合入强 ETag 条件读（保留实时探测，零下载零复验；弱/错位 ETag 与错位 `nextAppendPosition` 一律 fail-closed），并均已通过真实 `S3Store` → 真实 OSS 烟测（`304` / `0 B`）。
   - 核查确认 `bootstrapEpoch1Admission` 的 `2× bucketVersioning` 与 `2× scanInitialHeadAdmits` 均为一次性迁移的锁前/锁后安全屏障，不予合并裁剪。
-  - `0.4.4` 移动端 `ListObjectsV2` 替代 `HEAD`（100 次探测 `20.4 KiB` vs 桌面 `0 B`）属已知稳定性绕过（`7e03202`），保持不变。
+  - **Android `17` / Obsidian `1.16.2` / WebView `144.0.7559.132` 实测确认**：缺失对象的 `HEAD 404` 仍 100% 触发 `Stream closed`（`2.2 s` vs `lookupViaList` `90 ms`），移动端维持 `ListObjectsV2` 绕过；同期发现并修复 Android `requestUrl` 对 `DELETE` 注入 `application/x-www-form-urlencoded` 导致的 OSS V4 `403 SignatureDoesNotMatch`（`src/remote/s3-store.ts` 对 OSS `DELETE` 显式携带 `content-type: application/octet-stream`）。
+  - 桌面 `32 MiB` 并发对比实测 `c4` 最优（上传 `8.71 MiB/s`、下载 `4.97 MiB/s` vs `c6`/`c8` 下降），维持桌面分片并发 `4`。
 
 ---
 
