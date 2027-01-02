@@ -368,43 +368,66 @@ export class HistoryModal extends Modal {
         }
       }
     };
-    const shown = this.versions.slice(0, maxRows);
+    let shownLimit = maxRows;
     const buttons: HTMLButtonElement[] = [];
-    const selectItem = (index: number, tab: HistoryTab = "preview") => {
-      const targetBtn = buttons[index];
-      const v = shown[index];
-      if (!targetBtn || !v) return;
-      for (const child of Array.from(list.children))
-        child.classList.remove("mod-cta");
-      targetBtn.classList.add("mod-cta");
-      targetBtn.scrollIntoView?.({ block: "center" });
-      void renderDetail(v, index, tab);
+    const renderVersionList = () => {
+      list.empty();
+      buttons.length = 0;
+      const shown = this.versions.slice(0, shownLimit);
+      const selectItem = (index: number, tab: HistoryTab = "preview") => {
+        const targetBtn = buttons[index];
+        const v = shown[index];
+        if (!targetBtn || !v) return;
+        for (const child of Array.from(list.children))
+          child.classList.remove("mod-cta");
+        targetBtn.classList.add("mod-cta");
+        targetBtn.scrollIntoView?.({ block: "center" });
+        void renderDetail(v, index, tab);
+      };
+      for (let index = 0; index < shown.length; index++) {
+        const v = shown[index];
+        const item = list.createEl("button", {
+          text: this.describe(v),
+          cls: "wugan-history-item",
+        });
+        buttons.push(item);
+        item.onclick = () => selectItem(index, "preview");
+      }
+      if (this.versions.length > shown.length) {
+        const more = list.createEl("button", {
+          text: `加载更多（已显示 ${shown.length} / 共 ${this.versions.length}）`,
+          cls: "wugan-history-item",
+        });
+        more.onclick = () => {
+          shownLimit += maxRows;
+          renderVersionList();
+        };
+      }
+      return selectItem;
     };
+    const selectItem = renderVersionList();
     const selectByTarget = (
       target: { deviceId: string; seq: number },
       tab: HistoryTab = "blame"
     ) => {
-      const idx = shown.findIndex(
+      const idx = this.versions.findIndex(
         (v) => v.deviceId === target.deviceId && v.seq === target.seq
       );
-      if (idx >= 0) selectItem(idx, tab);
-      else new Notice("未在最近历史列表中找到对应版本");
+      if (idx >= 0) {
+        if (idx >= shownLimit) {
+          shownLimit = idx + 1;
+          renderVersionList()(idx, tab);
+        } else {
+          selectItem(idx, tab);
+        }
+      } else new Notice("未在最近历史列表中找到对应版本");
     };
-    for (let index = 0; index < shown.length; index++) {
-      const v = shown[index];
-      const item = list.createEl("button", {
-        text: this.describe(v),
-        cls: "wugan-history-item",
-      });
-      buttons.push(item);
-      item.onclick = () => selectItem(index, "preview");
-    }
     if (this.options?.initialTarget) {
       selectByTarget(
         this.options.initialTarget,
         this.options.initialTab ?? "preview"
       );
-    } else if (this.options?.initialTab && shown.length > 0) {
+    } else if (this.options?.initialTab && this.versions.length > 0) {
       selectItem(0, this.options.initialTab);
     }
   }

@@ -721,67 +721,91 @@ export class StatusPanel {
           badgeCls: string
         ) => {
           if (!items.length) return;
-          panel.createEl("p", {
+          const groupTitle = panel.createEl("p", {
             text: `${title}（${items.length}）`,
             cls: "wugan-attach-group-title",
           });
-          for (const item of items.slice(0, 50)) {
-            const row = new Setting(panel).setName(item.path);
-            row.settingEl.addClass("wugan-conflict-item");
-            row.descEl.createEl("span", {
-              text: badgeText,
-              cls: `wugan-attach-badge ${badgeCls}`,
-            });
-            row.descEl.createEl("span", {
-              text: formatBytes(item.size),
-            });
-            if (!item.localExists && a.downloadAttachment) {
-              row.addButton((b) =>
-                b
-                  .setButtonText("下载并打开")
-                  .setCta()
-                  .onClick(async () => {
+          const listWrap = panel.createDiv();
+          let limit = 50;
+          const draw = () => {
+            listWrap.empty();
+            const shown = items.slice(0, limit);
+            groupTitle.setText(
+              items.length > shown.length
+                ? `${title}（已显示前 ${shown.length} / 共 ${items.length} 条）`
+                : `${title}（${items.length}）`
+            );
+            for (const item of shown) {
+              const row = new Setting(listWrap).setName(item.path);
+              row.settingEl.addClass("wugan-conflict-item");
+              row.descEl.createEl("span", {
+                text: badgeText,
+                cls: `wugan-attach-badge ${badgeCls}`,
+              });
+              row.descEl.createEl("span", {
+                text: formatBytes(item.size),
+              });
+              if (!item.localExists && a.downloadAttachment) {
+                row.addButton((b) =>
+                  b
+                    .setButtonText("下载并打开")
+                    .setCta()
+                    .onClick(async () => {
+                      b.setDisabled(true);
+                      try {
+                        await a.downloadAttachment?.(item.path, {
+                          openAfter: true,
+                        });
+                        await refresh();
+                      } catch {
+                        b.setDisabled(false);
+                      }
+                    })
+                );
+              }
+              if (item.localExists && a.evictAttachment) {
+                row.addButton((b) =>
+                  b.setButtonText("释放本地空间").onClick(async () => {
                     b.setDisabled(true);
                     try {
-                      await a.downloadAttachment?.(item.path, {
-                        openAfter: true,
-                      });
+                      await a.evictAttachment?.(item.path);
                       await refresh();
                     } catch {
                       b.setDisabled(false);
                     }
                   })
-              );
+                );
+              }
+              if (a.pinAttachment) {
+                row.addButton((b) =>
+                  b
+                    .setButtonText(item.pinned ? "取消保留" : "离线保留")
+                    .onClick(async () => {
+                      b.setDisabled(true);
+                      try {
+                        await a.pinAttachment?.(item.path, !item.pinned);
+                        await refresh();
+                      } catch {
+                        b.setDisabled(false);
+                      }
+                    })
+                );
+              }
             }
-            if (item.localExists && a.evictAttachment) {
-              row.addButton((b) =>
-                b.setButtonText("释放本地空间").onClick(async () => {
-                  b.setDisabled(true);
-                  try {
-                    await a.evictAttachment?.(item.path);
-                    await refresh();
-                  } catch {
-                    b.setDisabled(false);
-                  }
-                })
-              );
-            }
-            if (a.pinAttachment) {
-              row.addButton((b) =>
+            if (items.length > shown.length) {
+              new Setting(listWrap).addButton((b) =>
                 b
-                  .setButtonText(item.pinned ? "取消保留" : "离线保留")
-                  .onClick(async () => {
-                    b.setDisabled(true);
-                    try {
-                      await a.pinAttachment?.(item.path, !item.pinned);
-                      await refresh();
-                    } catch {
-                      b.setDisabled(false);
-                    }
+                  .setButtonText(
+                    `加载更多（剩余 ${items.length - shown.length} 条）`
+                  )
+                  .onClick(() => {
+                    limit += 50;
+                    draw();
                   })
               );
             }
-          }
+          };
+          draw();
         };
 
         renderItems(
@@ -1082,8 +1106,8 @@ export class StatusPanel {
     const remaining = [...conflictItems];
     const remainingRetained = [...retainedGroups];
     const remainingArchives = [...archiveGroups];
-    const totalCount = () =>
-      remaining.length + remainingRetained.length + remainingArchives.length;
+    // 2. Actionable inbox count excludes pure material archives (which live in a separate collapsed section).
+    const totalCount = () => remaining.length + remainingRetained.length;
     let busy = false;
     let batchButton: ButtonComponent | undefined;
     const formatWho = (deviceId: string) =>
@@ -1094,7 +1118,7 @@ export class StatusPanel {
     const header = new Setting(box)
       .setName(`冲突收件箱（${totalCount()}）`)
       .setDesc(
-        "未在笔记目录生成多余文件，可逐条处理或一键全部采用云端版本；待裁决保全需明确选择保留本地或采用远端；纯材料归档不阻断同步，可独立查看导出或清除"
+        "未在笔记目录生成多余文件，可逐条处理或一键全部采用云端版本；待裁决保全需明确选择保留本地或采用远端"
       );
     if (remaining.length) {
       header.addButton((b) => {
@@ -1131,7 +1155,7 @@ export class StatusPanel {
     const updateCount = () => {
       const prefix = this.options?.compact ? "" : "当前状态：";
       const total = totalCount();
-      if (!total) {
+      if (!total && !remainingArchives.length) {
         box.remove();
         this.conflictsEl.addClass("is-hidden");
         if (this.snapshot.stateText.includes("冲突"))
@@ -1139,9 +1163,13 @@ export class StatusPanel {
         return;
       }
       header.setName(`冲突收件箱（${total}）`);
+      header.settingEl.toggleClass("is-hidden", total === 0);
       batchButton?.setDisabled(!remaining.length || busy);
-      if (this.snapshot.stateText.includes("冲突"))
-        this.stateTextEl?.setText(`${prefix}⚠ ${total} 个冲突`);
+      if (this.snapshot.stateText.includes("冲突")) {
+        this.stateTextEl?.setText(
+          total > 0 ? `${prefix}⚠ ${total} 个冲突` : `${prefix}冲突已处理`
+        );
+      }
     };
     for (const item of conflictItems) {
       const who = formatWho(item.other.deviceId);
@@ -1295,6 +1323,15 @@ export class StatusPanel {
           })
         );
     }
+    const archiveDetails = archiveGroups.length
+      ? box.createEl("details", { cls: "wugan-archive-details" })
+      : null;
+    if (archiveDetails) {
+      archiveDetails.createEl("summary", {
+        text: `历史对账纯材料归档（${archiveGroups.length}）· 不阻断同步，可随时查看导出或清理`,
+      });
+    }
+    const archiveContainer = archiveDetails ?? box;
     for (const group of archiveGroups) {
       const recordCount = group.records.length;
       const archiveConfirms = group.records.map(retainedConfirmationFor);
@@ -1304,7 +1341,7 @@ export class StatusPanel {
         group.remotePresent ? "远端存在版本" : "远端无版本",
         `${recordCount} 条归档记录`,
       ];
-      const row = new Setting(box)
+      const row = new Setting(archiveContainer)
         .setName(group.path)
         .setDesc(stateBits.join(" · "));
       row.settingEl.addClass("wugan-conflict-item");

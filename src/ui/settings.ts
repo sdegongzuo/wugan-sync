@@ -46,6 +46,7 @@ import {
   type PromptField,
 } from "./settings-modals";
 import { ConfirmOverwriteModal } from "./status-modal";
+import { CLOUD_PRESETS } from "./sync-status-presenter";
 
 export type { Credentials } from "./credentials";
 export { message } from "./messages";
@@ -1393,6 +1394,37 @@ export class SettingsTab extends PluginSettingTab {
                   `${this.connectionOpen ? "收起" : "展开"}连接与加密设置`
                 );
               });
+            },
+          },
+          {
+            id: "cloud-preset",
+            name: "云存储一键预设（按个人成本排序）",
+            desc: "个人推荐 Cloudflare R2（10 GB 免费 + 零流出流量费 + 原生 If-Match）；选择后自动填入模板，只需补全账户 ID 与桶名。",
+            visible: () => this.connectionOpen,
+            render: (setting) => {
+              const presetOptions: Record<string, string> = {
+                "": "选择预设以快速填充…",
+              };
+              for (const preset of CLOUD_PRESETS) {
+                presetOptions[preset.id] = preset.label;
+              }
+              setting.addDropdown((d) =>
+                d
+                  .addOptions(presetOptions)
+                  .setValue("")
+                  .onChange((id) => {
+                    const preset = CLOUD_PRESETS.find((p) => p.id === id);
+                    if (!preset) return;
+                    this.draft.provider = preset.provider;
+                    this.draft.endpoint = preset.endpoint;
+                    this.draft.region = preset.region;
+                    if (preset.virtualHost !== undefined) {
+                      this.draft.virtualHost = preset.virtualHost;
+                    }
+                    new Notice(`${preset.label}：${preset.hint}`, 8000);
+                    this.refresh();
+                  })
+              );
             },
           },
           {

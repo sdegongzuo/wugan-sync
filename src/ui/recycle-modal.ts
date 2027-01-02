@@ -45,6 +45,7 @@ export class RecycleModal extends Modal {
   private detailEl?: HTMLElement;
   private infoEl?: HTMLElement;
   private records: DeletedRecord[] = [];
+  private shownLimit = maxRows;
   private selected?: DeletedRecord;
   private loading = false;
   private searchController?: AbortController;
@@ -108,7 +109,13 @@ export class RecycleModal extends Modal {
     const list = this.listEl;
     if (!list) return;
     list.empty();
-    const shown = this.records.slice(0, maxRows);
+    const shown = this.records.slice(0, this.shownLimit);
+    if (this.infoEl && this.records.length) {
+      this.infoEl.textContent =
+        this.records.length > shown.length
+          ? `已显示前 ${shown.length} / 共 ${this.records.length} 条删除记录，按删除时间倒序。点击一条可预览并恢复。`
+          : `共找到 ${this.records.length} 条删除记录，按删除时间倒序。点击一条可预览并恢复。`;
+    }
     for (const record of shown) {
       const item = list.createEl("button", {
         text: this.describe(record),
@@ -119,6 +126,16 @@ export class RecycleModal extends Modal {
           child.classList.remove("mod-cta");
         item.classList.add("mod-cta");
         void this.renderDetail(record);
+      };
+    }
+    if (this.records.length > shown.length) {
+      const more = list.createEl("button", {
+        text: `加载更多（剩余 ${this.records.length - shown.length} 条）`,
+        cls: "wugan-history-item",
+      });
+      more.onclick = () => {
+        this.shownLimit += maxRows;
+        this.renderList();
       };
     }
   }

@@ -300,6 +300,7 @@ import {
 } from "./status-modal";
 import { type StatusViewHost, VIEW_TYPE_STATUS } from "./status-view";
 import { showStorage } from "./storage-modal";
+import { presentIdleStatus } from "./sync-status-presenter";
 
 const providerNames: Record<Settings["provider"], string> = {
   s3: "S3 / MinIO",
@@ -422,6 +423,9 @@ export class Controller implements Actions {
   private issue?: ClassifiedError;
   private lastSync?: { atMs: number; pushed: number; pulled: number };
   private sweepRemaining?: number;
+  private cachedSkippedCount = 0;
+  private pausedUntilMs?: number;
+  private pauseResumeTimer?: ReturnType<typeof setTimeout>;
   private log = new ActivityLog();
   private diagLog = new DiagnosticLog();
   private diagCleared = false;
@@ -1683,12 +1687,20 @@ export class Controller implements Actions {
         tone: "muted",
       };
     }
-    if (this.pausedByUser)
+    if (this.pausedByUser) {
+      const remainMin =
+        this.pausedUntilMs !== undefined
+          ? Math.max(1, Math.ceil((this.pausedUntilMs - Date.now()) / 60_000))
+          : undefined;
       return {
-        text: "⏸ 同步已暂停",
+        text:
+          remainMin !== undefined
+            ? `⏸ 已暂停（剩 ${remainMin}m）`
+            : "⏸ 同步已暂停",
         title: "已保留已完成分片，点击「继续」可断点续传",
         tone: "muted",
       };
+    }
     if (this.currentProgress?.transferState === "retrying")
       return {
         text: progressStatusBarText(this.currentProgress),
@@ -1733,39 +1745,24 @@ export class Controller implements Actions {
         tone: "pending",
       };
     const conflicts = this.state.getConflicts();
-    if (conflicts.length)
-      return {
-        text: `⚠ ${conflicts.length} 个冲突`,
-        title: "存在待处理冲突，点击打开冲突收件箱",
-        tone: "warn",
-      };
     const pending = this.cycle?.pending ?? 0;
-    if (pending > 0)
-      return {
-        text: `☁ 待同步 ${pending}`,
-        title: "有本地变更等待同步",
-        tone: "pending",
-      };
-    if (this.sweepRemaining !== undefined)
-      return {
-        text:
-          this.sweepRemaining > 0
-            ? `⟳ 核验本地（剩余 ${this.sweepRemaining}）`
-            : "⟳ 核验本地变更",
-        title: "正在校验本地文件内容，完成后才会显示已同步",
-        tone: "syncing",
-      };
-    const last = this.lastSync;
-    const idleLast = last && last.pushed === 0 && last.pulled === 0;
-    return {
-      text: "✓ 已同步",
-      title: last
-        ? idleLast
-          ? `上次检查 ${formatClock(last.atMs)} · 已是最新`
-          : `上次同步 ${formatClock(last.atMs)} · 推送 ${last.pushed} / 拉取 ${last.pulled}`
-        : "点击查看同步状态与日志",
-      tone: "ok",
-    };
+    const heldCount = this.state
+      .getRetainedUnrecovered()
+      .filter((r) => r.unrecovered !== false).length;
+    const skippedCount = this.cachedSkippedCount;
+    const cloudOnlyCount = Object.values(
+      this.state.getAttachmentStateSync().entries
+    ).filter((e) => e.status === "cloud-only" || e.status === "evicted").length;
+    return presentIdleStatus({
+      conflictCount: conflicts.length,
+      heldCount,
+      skippedCount,
+      cloudOnlyCount,
+      pendingCount: pending,
+      sweepRemaining: this.sweepRemaining,
+      lastSync: this.lastSync,
+      formatClock,
+    });
   }
   private renderStatus() {
     if (this.status) {
