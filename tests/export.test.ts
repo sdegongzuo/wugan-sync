@@ -166,7 +166,7 @@ test("read-only export allows v1->v2 migrated vault.json anchor and rejects tamp
     const origV1 = await remote.get("wugan/vault.json");
     if (!origV1) throw new Error("missing vault.json");
     const tampered = utf8(`${decode(new Uint8Array(origV1.body))} `);
-    await remote.put("wugan/vault.json", tampered.buffer, {
+    await remote.put("wugan/vault.json", tampered.buffer, "application/json", {
       ifMatch: origV1.etag,
     });
     await expect(
@@ -194,7 +194,11 @@ test("read-only export allows v1->v2 migrated vault.json anchor and rejects tamp
       state: mixedState,
       password: "pw-v2",
     });
-    await mixed.put("wugan/vault.json", utf8('{"formatVersion":1}').buffer);
+    await mixed.put(
+      "wugan/vault.json",
+      utf8('{"formatVersion":1}').buffer,
+      "application/json"
+    );
     await expect(
       restoreFiles(mixed, "pw-v2", {
         secretKeyText: draft.secretKeyEncoded,

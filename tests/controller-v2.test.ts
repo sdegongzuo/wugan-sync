@@ -464,7 +464,7 @@ describe("Controller 2SKD 生命周期", () => {
       );
       await controller.lock();
       state.close();
-    }, 60_000);
+    }, 30_000);
   }
 });
 

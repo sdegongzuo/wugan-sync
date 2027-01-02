@@ -416,7 +416,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const snapName = await createSnapshot(v.engine);
     const snapObj = await v.remote.get(snapName);
     expect(snapObj).toBeTruthy();
-  }, 60_000);
+  }, 30_000);
 
   it("P1-2 FROZEN 下已 admit 未落账 Outbox 零远端写确认、新写拒绝；open 后恢复", async () => {
     const v = await setupE1Vault("pw-p12-e1");
@@ -459,7 +459,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     );
     await v.engine.push("f4.md", utf8("v4"), 4);
     expect(c.put + c.append).toBeGreaterThan(0);
-  }, 60_000);
+  }, 30_000);
 
   it("P1-3a 已 admit put(B) 未本地落账（真 P=A/L=B），E2 合法删除后 join 不复活 B", async () => {
     const v = await setupE1Vault("pw-p13a-e1");
@@ -714,10 +714,10 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(jr.status).toBe("completed");
     const texts = new Set<string>();
     for (const c of stJ.getConflicts().filter((x) => x.path === "tri.md")) {
-      if (c.current?.inlineBase64)
-        texts.add(decode(from64(c.current.inlineBase64)));
-      if (c.other?.inlineBase64)
-        texts.add(decode(from64(c.other.inlineBase64)));
+      const curB = await stJ.readConflictVersionBytes(c.id, "current");
+      if (curB) texts.add(decode(curB));
+      const othB = await stJ.readConflictVersionBytes(c.id, "other");
+      if (othB) texts.add(decode(othB));
     }
     expect(texts.has("TRI-PLAIN-A")).toBe(true);
     expect(texts.has("TRI-PLAIN-B")).toBe(true);
@@ -762,15 +762,18 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     const foundOnDisk = [...v.disk.files.entries()].some(
       ([, val]) => decode(val.data) === "LOCAL-STRUCT-EDIT"
     );
-    const foundInConflicts = v.st
-      .getConflicts()
-      .some(
-        (c) =>
-          (c.current?.inlineBase64 &&
-            decode(from64(c.current.inlineBase64)) === "LOCAL-STRUCT-EDIT") ||
-          (c.other?.inlineBase64 &&
-            decode(from64(c.other.inlineBase64)) === "LOCAL-STRUCT-EDIT")
-      );
+    let foundInConflicts = false;
+    for (const c of v.st.getConflicts()) {
+      const curB = await v.st.readConflictVersionBytes(c.id, "current");
+      const othB = await v.st.readConflictVersionBytes(c.id, "other");
+      if (
+        (curB && decode(curB) === "LOCAL-STRUCT-EDIT") ||
+        (othB && decode(othB) === "LOCAL-STRUCT-EDIT")
+      ) {
+        foundInConflicts = true;
+        break;
+      }
+    }
     expect(foundOnDisk || foundInConflicts).toBe(true);
   }, 30_000);
 
@@ -967,7 +970,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(cursorsAfterFail).toEqual(before);
     await v.st.unbindRemote();
     expect(await v.st.getAdmissionCursors()).toEqual({});
-  }, 60_000);
+  }, 30_000);
 
   it("P1-7 manifestCache：分片被删/篡改后全量复核绕过缓存抛错，增量缓存读取仍可用", async () => {
     const v = await setupE1Vault("pw-p17m-e1");
@@ -1014,7 +1017,7 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
         { full: true }
       )
     ).rejects.toThrow(/清单/);
-  }, 60_000);
+  }, 30_000);
 
   it("P1-8 清扫本机 ready/fresh/join marker 门禁与批次全量复核后版控翻转 0 DELETE 拦截", async () => {
     const v = await setupE1Vault("pw-p18-e1");

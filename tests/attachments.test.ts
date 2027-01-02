@@ -27,7 +27,7 @@ function makeDevice(
   name: string,
   remote: FakeRemoteStore,
   session: {
-    keys: Awaited<ReturnType<typeof createVault>>["keys"];
+    keys: Awaited<ReturnType<typeof createEnvelopeKeysOnly>>;
     vaultId: string;
   },
   options: { mobile?: boolean; mobileMaxAttachmentMb?: number } = {}

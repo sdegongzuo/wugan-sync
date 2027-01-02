@@ -16,6 +16,6 @@
     "src/**/*.ts",
     "tools/**/*.ts",
     "tests/**/*.ts",
-    "vitest.config.ts"
+    "vitest.config.mts"
   ]
 }

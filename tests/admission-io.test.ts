@@ -294,7 +294,7 @@ describe("admission I/O and frontier authority", () => {
     );
     expect(admEnd.state.admittedSeq[eng2.deviceId]).toBe(1);
     st2.close();
-  }, 60_000);
+  }, 30_000);
 
   it("混合旧 Head（heads-log + legacy Head）bootstrap 不遗漏任何设备", async () => {
     const remote = ossRemote();

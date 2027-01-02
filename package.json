@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "test": "vitest run",
-    "test:e2e:http": "pnpm build:export && vitest run --config vitest.e2e.config.ts",
+    "test:e2e:http": "pnpm build:export && vitest run --config vitest.e2e.config.mts",
     "test:all": "pnpm test && pnpm test:e2e:http",
     "test:e2e:visual": "node scripts/e2e/visual-e2e.mjs",
     "test:e2e:obsidian": "node scripts/e2e/obsidian-e2e.mjs",

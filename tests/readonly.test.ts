@@ -11,6 +11,7 @@ import { type Disk, SyncEngine } from "../src/sync/engine";
 import { archiveHead } from "../src/sync/gc-archive";
 import { manualGC } from "../src/sync/gc-manager";
 import { createSnapshot } from "../src/sync/snapshot-manager";
+import type { VaultSession } from "../src/sync/vault";
 import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
 function makeDisk(content: Map<string, Bytes>): Disk & CycleDisk {
@@ -44,7 +45,7 @@ const reason = "OSS 只读：桶版本控制已开启，已暂停云端写入";
 async function setup(
   appId: string,
   remote: FakeRemoteStore,
-  session: Awaited<ReturnType<typeof connect>>
+  session: VaultSession
 ) {
   const state = await StateStore.open(appId);
   const content = new Map<string, Bytes>();

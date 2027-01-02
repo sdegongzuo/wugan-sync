@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const kdfMock = vi.hoisted(() => ({ calls: 0 }));
 vi.mock("../src/crypto/pbkdf2", async () => {
@@ -33,11 +33,91 @@ import {
 } from "../src/sync/epoch-join-guard";
 import { admissionKeyFor } from "../src/sync/epoch-ns";
 import { AdmissionSoftLimitReservedError } from "../src/sync/outbox";
-import { setupE1Vault } from "./epoch-round2-helpers";
+import { memDisk, ossRemote, setupE1Vault } from "./epoch-round2-helpers";
+import {
+  cloneVaultSession,
+  restoreFakeRemote,
+  restoreStateStore,
+  snapshotFakeRemote,
+  snapshotStateStore,
+} from "./helpers/v2-fixture";
+
+type SeedSnap = {
+  remote: ReturnType<typeof snapshotFakeRemote>;
+  state: Awaited<ReturnType<typeof snapshotStateStore>>;
+  session: Awaited<ReturnType<typeof setupE1Vault>>["session"];
+  diskFiles: Array<[string, { data: Uint8Array; mtimeMs: number }]>;
+  password: string;
+};
+
+let nearSoftLimitSnap: SeedSnap;
+
+async function cloneSeededVault() {
+  const remote = restoreFakeRemote(nearSoftLimitSnap.remote, ossRemote);
+  const st = await restoreStateStore(
+    nearSoftLimitSnap.state,
+    `r3-sl-${crypto.randomUUID()}`
+  );
+  const session = cloneVaultSession(nearSoftLimitSnap.session);
+  const disk = memDisk();
+  for (const [k, val] of nearSoftLimitSnap.diskFiles) {
+    disk.files.set(k, { data: val.data.slice(0), mtimeMs: val.mtimeMs });
+  }
+  const engine = await SyncEngine.open(
+    remote,
+    st,
+    session,
+    disk as never,
+    false
+  );
+  return {
+    remote,
+    st,
+    session,
+    engine,
+    disk,
+    password: nearSoftLimitSnap.password,
+  };
+}
 
 describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Outbox 保全（64 KiB mock 软限）", () => {
+  beforeAll(async () => {
+    const v = await setupE1Vault("pw-soft-seed");
+    for (let i = 0; i < 220; i++) {
+      const st = (
+        await readAdmission({
+          remote: v.remote,
+          state: v.st,
+          session: v.session,
+        })
+      ).state;
+      if (st.lastOffset >= 49500) break;
+      await v.engine.push(
+        "seed-" + i + ".md",
+        utf8("seed-body-" + i),
+        2000 + i
+      );
+    }
+    const afterOffset = (
+      await readAdmission({ remote: v.remote, state: v.st, session: v.session })
+    ).state.lastOffset;
+    expect(afterOffset).toBeGreaterThanOrEqual(49500);
+    expect(afterOffset).toBeLessThan(54000);
+    nearSoftLimitSnap = {
+      remote: snapshotFakeRemote(v.remote),
+      state: await snapshotStateStore(v.st),
+      session: cloneVaultSession(v.session),
+      diskFiles: [...v.disk.files.entries()].map(([k, val]) => [
+        k,
+        { data: val.data.slice(0), mtimeMs: val.mtimeMs },
+      ]),
+      password: v.password,
+    };
+    v.st.close();
+  }, 60_000);
+
   it("接近软限时新 push 在 Outbox 落盘前抛 AdmissionSoftLimitReservedError 且 Outbox 保持 0", async () => {
-    const v = await setupE1Vault("pw-soft-pre");
+    const v = await cloneSeededVault();
     let reached = false;
     for (let i = 0; i < 220; i++) {
       try {
@@ -55,25 +135,10 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
     ).state;
     expect(st.lastOffset).toBeLessThan(64 * 1024);
     expect(st.lastOffset).toBeGreaterThan(48 * 1024);
-  }, 60_000);
+  }, 30_000);
 
   it("软限临近（>= limit-16KiB）存在已冻结未 admit Outbox 时 C7 走保全例外不清零，切 E2 并 join 保全原文", async () => {
-    const v = await setupE1Vault("pw-soft-pres");
-    for (let i = 0; i < 220; i++) {
-      const st = (
-        await readAdmission({
-          remote: v.remote,
-          state: v.st,
-          session: v.session,
-        })
-      ).state;
-      if (st.lastOffset >= 49500) break;
-      await v.engine.push(
-        "seed-" + i + ".md",
-        utf8("seed-body-" + i),
-        2000 + i
-      );
-    }
+    const v = await cloneSeededVault();
     const beforeOffset = (
       await readAdmission({ remote: v.remote, state: v.st, session: v.session })
     ).state.lastOffset;
@@ -195,5 +260,5 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
     const onDiskMatch =
       onDisk && decode(onDisk.data) === "VICTIM-UNADMITTED-EXACT-BYTES";
     expect(Boolean(onDiskMatch || inRetained || inConflicts)).toBe(true);
-  }, 60_000);
+  }, 30_000);
 });

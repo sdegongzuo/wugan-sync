@@ -1,4 +1,12 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 const kdfMock = vi.hoisted(() => ({ calls: 0 }));
 vi.mock("../src/crypto/pbkdf2", async () => {
@@ -230,7 +238,19 @@ import {
   EpochCutoverWizardModal,
   EpochJoinWizardModal,
 } from "../src/ui/epoch-security-modal";
-import { activateCutover, memDisk, setupE1Vault } from "./epoch-round2-helpers";
+import {
+  activateCutover,
+  memDisk,
+  ossRemote,
+  setupE1Vault,
+} from "./epoch-round2-helpers";
+import {
+  cloneVaultSession,
+  restoreFakeRemote,
+  restoreStateStore,
+  snapshotFakeRemote,
+  snapshotStateStore,
+} from "./helpers/v2-fixture";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -355,8 +375,46 @@ function makeC(state: StateStore, disk: unknown, engine: unknown) {
   return c;
 }
 
-async function nearSoftLimitWorld(pwE1: string) {
-  const v = await setupE1Vault(pwE1);
+type SoftLimitBaseSnap = {
+  remote: ReturnType<typeof snapshotFakeRemote>;
+  state: Awaited<ReturnType<typeof snapshotStateStore>>;
+  session: VaultSession;
+  diskFiles: Array<[string, { data: Uint8Array; mtimeMs: number }]>;
+  password: string;
+};
+
+let baseNearSoftLimitSnap: SoftLimitBaseSnap;
+
+async function cloneBaseE1Vault() {
+  const remote = restoreFakeRemote(baseNearSoftLimitSnap.remote, ossRemote);
+  const st = await restoreStateStore(
+    baseNearSoftLimitSnap.state,
+    `r4-sl-${crypto.randomUUID()}`
+  );
+  const session = cloneVaultSession(baseNearSoftLimitSnap.session);
+  const disk = memDisk();
+  for (const [k, val] of baseNearSoftLimitSnap.diskFiles) {
+    disk.files.set(k, { data: val.data.slice(0), mtimeMs: val.mtimeMs });
+  }
+  const engine = await SyncEngine.open(
+    remote,
+    st,
+    session,
+    disk as unknown as Disk,
+    false
+  );
+  return {
+    remote,
+    st,
+    session,
+    engine,
+    disk,
+    password: baseNearSoftLimitSnap.password,
+  };
+}
+
+async function nearSoftLimitWorld(_pwE1: string) {
+  const v = await cloneBaseE1Vault();
   const A = utf8("SOFT-LIMIT-COMMITTED-A");
   v.disk.files.set("doc.md", { data: A, mtimeMs: 1 });
   await v.engine.push("doc.md", A, 1);
@@ -397,6 +455,43 @@ async function nearSoftLimitWorld(pwE1: string) {
 }
 
 describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保留（64 KiB mock 软限）", () => {
+  beforeAll(async () => {
+    const v = await setupE1Vault("pw-r4-sl-base-e1");
+    for (let i = 0; i < 400; i++) {
+      const st = (
+        await readAdmission({
+          remote: v.remote,
+          state: v.st,
+          session: v.session,
+        })
+      ).state;
+      if (st.lastOffset >= 47000) break;
+      const data = utf8("base-seed-" + i);
+      await v.engine.push("base-seed-" + i + ".md", data, 1000 + i);
+      v.disk.files.set("base-seed-" + i + ".md", { data, mtimeMs: 1000 + i });
+    }
+    const adm = (
+      await readAdmission({
+        remote: v.remote,
+        state: v.st,
+        session: v.session,
+      })
+    ).state;
+    expect(adm.lastOffset).toBeGreaterThanOrEqual(47000);
+    expect(adm.lastOffset).toBeLessThan(48500);
+    baseNearSoftLimitSnap = {
+      remote: snapshotFakeRemote(v.remote),
+      state: await snapshotStateStore(v.st),
+      session: cloneVaultSession(v.session),
+      diskFiles: [...v.disk.files.entries()].map(([k, val]) => [
+        k,
+        { data: val.data.slice(0), mtimeMs: val.mtimeMs },
+      ]),
+      password: v.password,
+    };
+    v.st.close();
+  }, 60_000);
+
   beforeEach(() => {
     h.controls.length = 0;
     h.notices.length = 0;
@@ -437,7 +532,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     ).rejects.toThrow(/请先执行普通同步/);
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
     expect(await v.st.outbox()).toHaveLength(0);
-  }, 60_000);
+  }, 30_000);
 
   it("真实 EpochCutoverWizardModal 显式保全切钥：Outbox=0、磁盘 B、切钥成功并可恢复 B", async () => {
     const pwE2 = "pw-r4-sl-ui-e2";
@@ -496,7 +591,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     textControl("确认新口令").change(pwE2);
     toggleControl("我已理解撤销范围").set(true);
     buttonControl("生成新纪元密钥草稿").click();
-    await waitIdle(modal as unknown, 60000);
+    await waitIdle(modal as unknown, 15_000);
     const recModal = modal as unknown as Record<string, unknown>;
     expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
       "draft"
@@ -519,7 +614,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
 
     toggleControl("已离线保存上述 SK_E 与 Recovery Key").set(true);
     buttonControl("冻结旧纪元并构建认证新根").click();
-    await waitIdle(modal as unknown, 120000);
+    await waitIdle(modal as unknown, 15_000);
     expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
       "final-card"
     );
@@ -528,11 +623,11 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     textControl("回填 16 位指纹核对").change(fp);
     toggleControl("我已离线备份最终恢复卡").set(true);
     buttonControl("确认最终恢复卡，进入撤销提交确认").click();
-    await waitIdle(modal as unknown, 60000);
+    await waitIdle(modal as unknown, 15_000);
     expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("c8");
     toggleControl("我已确认上述 C8 前置条件与不可逆后果").set(true);
     buttonControl("提交撤销并发送激活（不可逆）").click();
-    await waitIdle(modal as unknown, 120000);
+    await waitIdle(modal as unknown, 15_000);
     expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("done");
 
     const joinModal = h.modals.find((m) => m instanceof EpochJoinWizardModal) as
@@ -544,7 +639,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     textControl("新 Secret Key").change(String(skE));
     buttonControl("开始 / 继续数据对账").click();
     for (let i = 0; i < 6000 && startCalls === 0; i++) await sleep(15);
-    await waitIdle(joinModal as unknown, 120000);
+    await waitIdle(joinModal as unknown, 15_000);
     const jr = joinModal as unknown as Record<string, unknown>;
     expect(
       startCalls,
@@ -558,12 +653,11 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(B));
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
     expect(await v.st.outbox()).toHaveLength(0);
-  }, 60_000);
+  }, 30_000);
 
   it("P0-2 容量保全放弃后原子失效：普通同步确认 B、再次严格切钥后远端删除不复活且陈旧记录不消费", async () => {
-    const pwE1 = "pw-r5-p02-e1";
     const pwE2 = "pw-r5-p02-e2";
-    const v = await setupE1Vault(pwE1);
+    const v = await cloneBaseE1Vault();
     const A = utf8("P02-A");
     const D = utf8("P02-DEL");
     v.disk.files.set("doc.md", { data: A, mtimeMs: 1 });
@@ -676,14 +770,13 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
     expect(v.st.files.get("doc.md")).toBeUndefined();
     expect(v.disk.files.has("doc.md")).toBe(false);
     expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
-  }, 60_000);
+  }, 30_000);
 
   it.each(["original", "edited", "restart"])(
     "真实 UI 保全切钥、删除确认与零字节 %s",
     async (mode) => {
-      const pwE1 = "pw-r5-p11-ui-e1";
       const pwE2 = "pw-r5-p11-ui-e2";
-      const v = await setupE1Vault(pwE1);
+      const v = await cloneBaseE1Vault();
       const A = utf8("P11-A");
       const D = utf8("P11-DEL");
       const C = utf8("P11-CLEAR");
@@ -775,7 +868,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       textControl("确认新口令").change(pwE2);
       toggleControl("我已理解撤销范围").set(true);
       buttonControl("生成新纪元密钥草稿").click();
-      await waitIdle(modal as unknown, 60000);
+      await waitIdle(modal as unknown, 15_000);
       const recModal = modal as unknown as Record<string, unknown>;
       expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
         "draft"
@@ -804,7 +897,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       expect(emptyEntry?.localBytesBase64).toBe("");
       toggleControl("已离线保存上述 SK_E 与 Recovery Key").set(true);
       buttonControl("冻结旧纪元并构建认证新根").click();
-      await waitIdle(modal as unknown, 120000);
+      await waitIdle(modal as unknown, 15_000);
       expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
         "final-card"
       );
@@ -819,11 +912,11 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       textControl("回填 16 位指纹核对").change(fp);
       toggleControl("我已离线备份最终恢复卡").set(true);
       buttonControl("确认最终恢复卡，进入撤销提交确认").click();
-      await waitIdle(modal as unknown, 60000);
+      await waitIdle(modal as unknown, 15_000);
       expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe("c8");
       toggleControl("我已确认上述 C8 前置条件与不可逆后果").set(true);
       buttonControl("提交撤销并发送激活（不可逆）").click();
-      await waitIdle(modal as unknown, 120000);
+      await waitIdle(modal as unknown, 15_000);
       expect(recModal.stage, "notices=" + JSON.stringify(h.notices)).toBe(
         "done"
       );
@@ -850,7 +943,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       textControl("加入恢复卡对应的新密码").change(pwE2);
       textControl("新 Secret Key").change(String(skE));
       buttonControl("开始 / 继续数据对账").click();
-      await waitIdle(joinModal as unknown, 120000);
+      await waitIdle(joinModal as unknown, 15_000);
       const jrec = joinModal as unknown as Record<string, unknown>;
       const pending = Array.isArray(jrec.pendingDeletes)
         ? (jrec.pendingDeletes as string[])
@@ -859,7 +952,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
         expect(pending).toContain(mode === "original" ? "del.md" : "clear.md");
         toggleControl("我已核对并确认执行上述批量删除").set(true);
         buttonControl("确认删除并完成对账").click();
-        await waitIdle(joinModal as unknown, 120000);
+        await waitIdle(joinModal as unknown, 15_000);
       }
       for (let i = 0; i < 6000 && startCalls === 0; i++) await sleep(15);
       expect(
@@ -911,6 +1004,6 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
       expect(await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)).toBeUndefined();
       expect(await v.st.outbox()).toHaveLength(0);
     },
-    60_000
+    30_000
   );
 });
