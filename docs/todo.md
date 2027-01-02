@@ -68,14 +68,14 @@
 ### 2. 性能与资源基准（对应审计报告 §3.6、§3.7）
 
 - [x] **M1 方案刷新与基线建立**（`d252161`）：已刷新 [`docs/perf-benchmark-plan.md`](perf-benchmark-plan.md) 至 `0.4.4`，落地 Tier 0 零墙钟测试 [`tests/perf/invariants-budget.test.ts`](../tests/perf/invariants-budget.test.ts)、`pnpm bench:m1` 微基准与基线报告 [`docs/perf-baseline-0.4.4.md`](perf-baseline-0.4.4.md)。
-- [ ] **万级文件库基准（M2 代码已完成 / Tier 2 待验）**：
+- [x] **万级文件库基准（M2 代码已完成 / Tier 2 Electron 已实测）**：
   - M1 Node/`fake-indexeddb` 实测 `StateStore.open()` 线性健康（`α = 0.950`，10k 中位 `35.7 ms`），但 `rowsByFoldPath` 单例 `Set` 占比达 96.7%–99.9%（10k 分配 9,987 个 `Set`、仅 13 个真碰撞，留存 `~162 B/row`）→ **M2 已改为 `Map<string, string | Set<string>>`**，碰撞升/降格与删空清理回归通过。
-  - 待 Tier 2 复核：在隔离真实 Obsidian Electron Vault 中实测 10k `open()`、长任务（<50 ms 候选）及二次 `disk.list()` 占比。
+  - Tier 2 隔离真实 Obsidian Electron（`1.16.2` / Chromium `156`）实测：10,070 行 + 17.5 MiB 旁键库 `open()` 中位 **`47.4 ms`**（**0** 个 >=50 ms 长任务，`conflictBytesHits=0`，`retainedBytesHits=0`）；10 文件提交中位 **`4.5 ms`**（0 长任务）；`report.commits > 0` 时二次 `disk.list()` 调数 `1 → 2`、内存 `CycleDisk` 占比 `0.6%–0.7%`。iOS/Android 真机仍待实机验收。
 - [x] **内联二进制冲突体积（M3 方案 A1 已落地）**：
   - 决策记录：[`docs/adr-m3-inline-conflicts.md`](adr-m3-inline-conflicts.md)（保持 5 张 IDB 表、零 Vault 污染、零云端上传）。
   - 已落地 `conflict:<id>` 轻量元数据分键 + `conflict-bytes:<id>:<role>` 原始 `Uint8Array` 旁键 + 按需懒读 + 同事务防孤儿清理 + `open()` 一次性原子迁移（损坏项 fail-safe 保留旧键）。
   - 同 seed 基准：`mutate_1_conflict.k500` 从 `3,076,923 B`（`751.20×`）降至 **`4,803 B`（`1.17×`，-99.84%）**，耗时从 `3.619 ms` 降至 **`0.405 ms`（8.9×）**；4 MiB 冲突直写跳过 `encodeBytesBase64` 并消除 +33% 膨胀。
-  - Phase 2 已落地（`retained:<id>` + `retained-bytes:<id>:<inline|copy>` + `contentDigest` 兼容 + `resetSyncIndex()` 保留 + `RetainedMaterialModal` 按需懒读）：`mutate_1_retained.k500` 受影响记录数 **1**、写入 **`4,398 B (1.07×)`**、`open()` 零加载旁键字节。
+  - Phase 2 已落地（`retained:<id>` + `retained-bytes:<id>:<inline|copy>` + `contentDigest` 兼容 + `resetSyncIndex()` 保留 + `RetainedMaterialModal` 按需懒读）：`mutate_1_retained.k500` 受影响记录数 **1**、写入 **`4,398 B (1.07×)`**、`open()` 零加载旁键字节；Tier 2 隔离真实 Obsidian 实测 24 MiB 冲突库 `open()` 堆增量 **`0 B`**，4 MiB 懒读中位 **`8.5 ms`（0 长任务）**，对比旧版同步 base64 编码 **`67.1 ms`（1 个 `76 ms` 长任务）**。
 - [x] **WebDAV 往返开销（M2 已落地）**：
   - 已实现独立 `listLane` 有界并发 `PROPFIND`（桌面 4 / 移动 2，保留 `Depth: 1`、首错取消与收敛）、修复 `maxKeys` 字典序排序缺陷、新增会话级 `knownDirs` `MKCOL` 缓存与失效回退。同 seed 基准下列表提速 **3.12×–3.94×**，冷启动冗余 `MKCOL:405` 从 **28 降至 1（-96.4%）**。
   - `put` 后置 `HEAD` 继续保留（热目录占总请求 50%），未经服务商等价校验不默认裁剪。

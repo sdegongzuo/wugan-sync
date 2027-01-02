@@ -11,6 +11,7 @@
     "test:e2e:obsidian": "node scripts/e2e/obsidian-e2e.mjs",
     "test:e2e": "pnpm test:e2e:http && pnpm test:e2e:obsidian",
     "bench:m1": "node scripts/bench/run-m1.mjs",
+    "bench:tier2": "node scripts/bench/run-tier2-obsidian.mjs",
     "dev": "node esbuild.config.mjs --watch",
     "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production",
     "build:export": "esbuild tools/export-cli.mjs --platform=node --format=esm --bundle --target=node22 --outfile=dist/export.mjs",

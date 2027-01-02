@@ -244,3 +244,37 @@
 
 - `state.commit.mutate_1_conflict.k50 / k500`（Phase 1 复测）：`4,800 B (1.17×)` / `4,803 B (1.17×)`，`0.206 ms` / `0.364 ms`，无关提交 `conflictsMetaPuts = 0`。
 - 注：`k500` 中位 `4.202 ms` 主要来自单次传入完整 501 条数组时 `normalizeRetainedWritePlan` 逐条做 `JSON.stringify` 等值比较；已将实际 IDB 写放大严格控制在 `O(1)`（`1.07×`），且 `open()` 零加载 `retained-bytes:*`。
+
+## 11. Tier 2：隔离真实 Obsidian Electron Vault 实测
+
+- **运行方式**：`pnpm bench:tier2`（[`scripts/bench/run-tier2-obsidian.mjs`](../scripts/bench/run-tier2-obsidian.mjs) + [`scripts/bench/tier2-entry.ts`](../scripts/bench/tier2-entry.ts)），完全隔离在 `D:\Temp\wugan-tier2-*` 临时配置与临时库下（不触碰用户真实库），执行完毕自动结束进程并清理临时目录；原始结果落盘 `bench-results/tier2-latest.json`（已 gitignore）。
+- **环境**：Obsidian `1.16.2` / Electron `45.3.4` / Chromium `156.0.8078.100` / Node `24.22.3` / Win32 / 14 核 / 32 GB 内存；`PerformanceObserver(longtask)` 与 `performance.memory` 均可用。
+
+### 11.1 真实 Chromium IndexedDB `10k open()`、10 文件提交与主线程长任务
+
+预置 `10,000` 个文件行 + `50 × 256 KiB` 冲突 + `20 × 256 KiB` 保全记录（共 `17.5 MiB` 原始 `Uint8Array` 旁键；随后 7 轮 × 10 文件提交后共 `10,070` 行 `files` 元数据）：
+
+| 指标 | 实测值 | Long Tasks (`>=50 ms`) | 说明 |
+| --- | ---: | ---: | --- |
+| `StateStore.open()`（`n=5`） | min `45.8 ms` / median **`47.4 ms`** / max `62.3 ms` | **`0`**（`maxMs=0`） | IDB 读取异步化，主线程未出现 >=50 ms 长任务 |
+| `open()` 旁键读取探测 | `conflictBytesHits = 0`，`retainedBytesHits = 0` | — | 真实 Chromium IDB 实证 **零**旁键字节加载 |
+| 10 文件 `commit()`（`n=7`） | min `2.8 ms` / median **`4.5 ms`** / max `6.2 ms` | **`0`**（`maxMs=0`） | 存在 50 条冲突与 20 条保全记录下依然为 `O(1)` |
+
+### 11.2 大二进制冲突懒读与内存增量（`20 × 1 MiB + 1 × 4 MiB = 24 MiB`）
+
+| 指标 | 实测值 | Long Tasks (`>=50 ms`) | 备注 |
+| --- | ---: | ---: | --- |
+| `StateStore.open()`（24 MiB 旁键库） | **`2.0 ms`** | **`0`** | `heapDeltaOnOpenBytes = 0 B`（未将 24 MiB 载入堆） |
+| 懒读 4 MiB 冲突载荷（`n=5`） | min `7.9 ms` / median **`8.5 ms`** / max `9.8 ms` | **`0`** | `readConflictVersionBytes("big-4m", "current")` |
+| 对比：旧版同步 `encodeBytesBase64(4 MiB)` | **`67.1 ms`**（`5,592,408` 字符，+33.3%） | **`1`**（`76.0 ms`） | M3 已消除真实 Chromium 下的 >50 ms 长任务 |
+
+### 11.3 `Cycle.run()` 二次 `disk.list()` 占比
+
+| 规模 | 稳态无提交 `listCalls` / `listMs` / 总耗时 | 远端 1 提交（`report.commits > 0`）`listCalls` / `listMs` / 总耗时 | `disk.list()` 占比 |
+| --- | --- | --- | ---: |
+| `N = 1,000` | `1` / `0.1 ms` / `6.5 ms` | **`2`** / `0.1 ms` / `17.2 ms` | **`0.6%`** |
+| `N = 10,000` | `1` / `0.3 ms` / `6.0 ms` | **`2`** / `0.5 ms` / `67.0 ms` | **`0.7%`** |
+
+> **边界说明**：
+> - `Cycle.run()` 在 `report.commits > 0` 时确实触发第 2 次 `disk.list()`（`1 → 2`），但本测试使用内存 `CycleDisk` 仅反映 JS 列表遍历开销（`< 1%`），未包含真实 `Vault.getFiles()` 与移动文件系统 I/O；因此当前暂不改动 `src/sync/cycle.ts` 安全扫描逻辑。
+> - iOS / Android 真机内存峰值与长任务表现仍待实机验收。
