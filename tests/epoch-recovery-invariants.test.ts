@@ -1,3 +1,23 @@
+import * as outbox from "../src/sync/outbox";
+import type { Commit } from "../src/core/schema";
+import { decode, sha256, utf8, type Bytes } from "../src/crypto/bytes";
+import { from64 } from "../src/crypto/keys";
+import { StateStore } from "../src/local/state-store";
+import { EpochFrozenError, admissionChainOriginHex, buildAdmissionRow, computeAdmissionState, verifyAdmissionBytes } from "../src/sync/admission";
+import { confirmAndBootstrapAdmission, freezeAdmission, openAdmission, readAdmission } from "../src/sync/admission-io";
+import { expandAdmissionLines, initialManifestPartKey, uploadInitialAdmitsManifest } from "../src/sync/admission-manifest";
+import { resolveConflictWithRemote } from "../src/sync/conflicts";
+import { SyncEngine, type Disk } from "../src/sync/engine";
+import { joinEpoch, resumeEpochJoin } from "../src/sync/engine-join";
+import { buildEpochCutoverRoot, confirmEpochCutoverFinalCard, enterEpochCutoverCommitting, freezeEpochCutover, prepareEpochCutover, sendEpochCutoverActivation } from "../src/sync/epoch-cutover";
+import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
+import { EPOCH_FRESH_INIT_MARKER_META_KEY, EPOCH_SUPERSEDED_JOIN_BOX_META_KEY, getEpochFreshInitMarker, getEpochJoinMarker, type RetainedUnrecoveredRecord } from "../src/sync/epoch-join-guard";
+import { ADMISSION_BOOTSTRAP_LOCK_KEY, admissionKeyFor, commitKeyFor, headLogsRootFor } from "../src/sync/epoch-ns";
+import { EpochTreeConflictError, foldTreeFromCommits } from "../src/sync/epoch-root";
+import { EpochSweepGateError, authorizeEpochSweep, preSweepRecheck, prepareEpochSweepPlan, runEpochSweep } from "../src/sync/epoch-sweep";
+import { createSnapshot } from "../src/sync/snapshot-manager";
+import { commitPreparedVaultV2, derivePriorSessionForJoin, prepareVaultV2Draft, unlockVaultV2, vaultV2GenesisPath } from "../src/sync/vault-v2";
+import { activateCutover, memDisk, openFreshE2Device, ossRemote, setVersioning, setupE1Vault } from "./epoch-round2-helpers";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 const kdfMock = vi.hoisted(() => ({ calls: 0 }));
@@ -8,81 +28,7 @@ vi.mock("../src/crypto/pbkdf2", async () => {
 afterAll(() => {
   expect(kdfMock.calls).toBeGreaterThan(0);
 });
-
-import type { Commit } from "../src/core/schema";
-import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
-import { from64 } from "../src/crypto/keys";
-import { StateStore } from "../src/local/state-store";
-import {
-  admissionChainOriginHex,
-  buildAdmissionRow,
-  computeAdmissionState,
-  EpochFrozenError,
-  verifyAdmissionBytes,
-} from "../src/sync/admission";
-import {
-  confirmAndBootstrapAdmission,
-  freezeAdmission,
-  openAdmission,
-  readAdmission,
-} from "../src/sync/admission-io";
-import {
-  expandAdmissionLines,
-  initialManifestPartKey,
-  uploadInitialAdmitsManifest,
-} from "../src/sync/admission-manifest";
-import { resolveConflictWithRemote } from "../src/sync/conflicts";
-import { type Disk, SyncEngine } from "../src/sync/engine";
-import { joinEpoch, resumeEpochJoin } from "../src/sync/engine-join";
-import {
-  buildEpochCutoverRoot,
-  confirmEpochCutoverFinalCard,
-  enterEpochCutoverCommitting,
-  freezeEpochCutover,
-  prepareEpochCutover,
-  sendEpochCutoverActivation,
-} from "../src/sync/epoch-cutover";
-import { initFreshEpochDevice } from "../src/sync/epoch-fresh-init";
-import {
-  EPOCH_FRESH_INIT_MARKER_META_KEY,
-  EPOCH_SUPERSEDED_JOIN_BOX_META_KEY,
-  getEpochFreshInitMarker,
-  getEpochJoinMarker,
-  type RetainedUnrecoveredRecord,
-} from "../src/sync/epoch-join-guard";
-import {
-  ADMISSION_BOOTSTRAP_LOCK_KEY,
-  admissionKeyFor,
-  headLogsRootFor,
-} from "../src/sync/epoch-ns";
-import {
-  EpochTreeConflictError,
-  foldTreeFromCommits,
-} from "../src/sync/epoch-root";
-import {
-  authorizeEpochSweep,
-  EpochSweepGateError,
-  prepareEpochSweepPlan,
-  preSweepRecheck,
-  runEpochSweep,
-} from "../src/sync/epoch-sweep";
-import * as outbox from "../src/sync/outbox";
-import { createSnapshot } from "../src/sync/snapshot-manager";
-import {
-  commitPreparedVaultV2,
-  prepareVaultV2Draft,
-  unlockVaultV2,
-  vaultV2GenesisPath,
-} from "../src/sync/vault-v2";
-import {
-  activateCutover,
-  memDisk,
-  openFreshE2Device,
-  ossRemote,
-  setupE1Vault,
-  setVersioning,
-} from "./epoch-round2-helpers";
-
+describe("第 3 轮恢复不变量（原 round3）", () => {
 function toAB(b: Bytes): ArrayBuffer {
   return new Uint8Array(b).buffer as ArrayBuffer;
 }
@@ -1117,4 +1063,857 @@ describe("dot 第 3 轮复审：纯同步层真实链路与故障注入", () => 
     expect(flippedInBatchRecheck).toBe(true);
     expect(deleteCalls).toBe(0);
   }, 30_000);
+});
+});
+
+describe("第 4 轮恢复不变量（原 round4）", () => {
+async function cutoverDevice(
+  v: Awaited<ReturnType<typeof setupE1Vault>>,
+  label: string
+) {
+  const st = await StateStore.open(
+    "r4-cdev-" + label + "-" + crypto.randomUUID()
+  );
+  await st.commit({ vaultId: v.session.vaultId });
+  const disk = memDisk();
+  const engine = await SyncEngine.open(
+    v.remote,
+    st,
+    v.session,
+    disk as unknown as Disk,
+    false
+  );
+  await engine.pull();
+  return {
+    remote: v.remote,
+    st,
+    session: v.session,
+    engine,
+    disk,
+    password: v.password,
+  };
+}
+
+async function cutoverFromDevice(
+  device: {
+    remote: Awaited<ReturnType<typeof setupE1Vault>>["remote"];
+    st: StateStore;
+    session: Awaited<ReturnType<typeof setupE1Vault>>["session"];
+  },
+  newPw: string
+) {
+  const prep = await prepareEpochCutover({
+    remote: device.remote,
+    state: device.st,
+    session: device.session,
+    newPassword: newPw,
+    stage1SecretsConfirmed: true,
+  });
+  await freezeEpochCutover({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  const rb = await buildEpochCutoverRoot({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  await confirmEpochCutoverFinalCard({
+    state: device.st,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+    confirmedByUser: true,
+  });
+  await enterEpochCutoverCommitting({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+    confirmFinalCardBackedUp: true,
+  });
+  const act = await sendEpochCutoverActivation({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  return { cardJson: rb.finalCardJson, skE: prep.secretKeyEncoded, act };
+}
+
+async function runPutDeleteConcurrent(
+  mutatorId: string,
+  deleterId: string,
+  label: string
+) {
+  const pwE2 = "pw-r4-p01-" + label + "-e2";
+  const v = await setupE1Vault("pw-r4-p01-" + label + "-e1");
+  const dA = utf8("A-root-version");
+  await v.engine.push("doc.md", dA, 1);
+  v.disk.files.set("doc.md", { data: dA, mtimeMs: 1 });
+  const vc = await cutoverDevice(v, "p01-" + label);
+  const act = await activateCutover(vc, pwE2);
+  const e2B = await openFreshE2Device(v.remote, act.finalCardJson, pwE2);
+  const e2C = await openFreshE2Device(v.remote, act.finalCardJson, pwE2);
+  await e2B.st.commit({ metaPut: { deviceId: mutatorId } });
+  e2B.engine.deviceId = mutatorId;
+  await e2C.st.commit({ metaPut: { deviceId: deleterId } });
+  e2C.engine.deviceId = deleterId;
+  expect(decode((await e2B.disk.read("doc.md"))!.data)).toBe("A-root-version");
+  expect(decode((await e2C.disk.read("doc.md"))!.data)).toBe("A-root-version");
+  const bText = "B-modified-content-" + label;
+  const bBody = utf8(bText);
+  const shaB = await sha256(bBody);
+  e2B.disk.files.set("doc.md", { data: bBody, mtimeMs: 100 });
+  await e2B.engine.push("doc.md", bBody, 100);
+  e2C.disk.files.delete("doc.md");
+  await e2C.engine.change({ kind: "delete", path: "doc.md" });
+  await e2B.engine.pull();
+  expect(e2B.st.files.get("doc.md")?.blob.plainSha256).toBe(shaB);
+  expect(decode((await e2B.disk.read("doc.md"))!.data)).toBe(bText);
+  expect(e2C.st.files.get("doc.md")).toBeUndefined();
+  const uE2 = await unlockVaultV2({
+    remote: v.remote,
+    state: v.st,
+    password: pwE2,
+    recoveryCard: act.finalCardJson,
+  });
+  const engJoin = await SyncEngine.open(
+    v.remote,
+    v.st,
+    uE2.session,
+    v.disk as unknown as Disk,
+    false
+  );
+  const jr = await joinEpoch({
+    engine: engJoin,
+    password: pwE2,
+    secretKeyEncoded: act.skE,
+    priorSession: v.session,
+    confirmDeletes: true,
+  });
+  expect(jr.status).toBe("completed");
+  expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(shaB);
+  expect(decode((await v.disk.read("doc.md"))!.data)).toBe(bText);
+  expect(v.st.getConflicts().filter((c) => c.path === "doc.md")).toHaveLength(
+    0
+  );
+}
+
+async function runCrossEpochCleanAlignResume(
+  label: string,
+  userNewEdit: boolean
+) {
+  const pwE2 = "pw-r4-p02-" + label + "-e2";
+  const pwE3 = "pw-r4-p02-" + label + "-e3";
+  const v = await setupE1Vault("pw-r4-p02-" + label + "-e1");
+  const dA = utf8("A-old-local");
+  await v.engine.push("doc.md", dA, 1);
+  v.disk.files.set("doc.md", { data: dA, mtimeMs: 1 });
+  const c = await cutoverDevice(v, "p02-" + label);
+  expect(decode((await c.disk.read("doc.md"))!.data)).toBe("A-old-local");
+  const bText = "B-remote-confirmed-" + label;
+  const dB = utf8(bText);
+  const shaB = await sha256(dB);
+  c.disk.files.set("doc.md", { data: dB, mtimeMs: 2 });
+  await c.engine.push("doc.md", dB, 2);
+  const act2 = await activateCutover(c, pwE2);
+  const uE2 = await unlockVaultV2({
+    remote: v.remote,
+    state: v.st,
+    password: pwE2,
+    recoveryCard: act2.finalCardJson,
+  });
+  expect(decode((await v.disk.read("doc.md"))!.data)).toBe("A-old-local");
+  const origApply = v.disk.apply.bind(v.disk);
+  let crashInjected = false;
+  let applyProbe = 0;
+  v.disk.apply = async (op, content, _expected?: string | null) => {
+    if (op.kind === "put" && op.path === "doc.md") {
+      applyProbe++;
+      if (!crashInjected) {
+        crashInjected = true;
+        throw new Error("power-loss-before-clean-align-apply");
+      }
+    }
+    return origApply(op, content);
+  };
+  const engJoin2 = await SyncEngine.open(
+    v.remote,
+    v.st,
+    uE2.session,
+    v.disk as unknown as Disk,
+    false
+  );
+  await expect(
+    joinEpoch({
+      engine: engJoin2,
+      password: pwE2,
+      secretKeyEncoded: act2.skE,
+      priorSession: v.session,
+      confirmDeletes: true,
+    })
+  ).rejects.toThrow("power-loss-before-clean-align-apply");
+  expect(crashInjected).toBe(true);
+  expect(applyProbe).toBeGreaterThan(0);
+  expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(shaB);
+  expect(decode((await v.disk.read("doc.md"))!.data)).toBe("A-old-local");
+  let expectedText = bText;
+  let expectedSha = shaB;
+  if (userNewEdit) {
+    const dC = utf8("C-user-new-edit-" + label);
+    v.disk.files.set("doc.md", { data: dC, mtimeMs: 50 });
+    expectedText = "C-user-new-edit-" + label;
+    expectedSha = await sha256(dC);
+  }
+  const e2Clean = await openFreshE2Device(v.remote, act2.finalCardJson, pwE2);
+  expect(decode((await e2Clean.disk.read("doc.md"))!.data)).toBe(bText);
+  const cut3 = await cutoverFromDevice(
+    { remote: v.remote, st: e2Clean.st, session: e2Clean.session },
+    pwE3
+  );
+  const uE3 = await unlockVaultV2({
+    remote: v.remote,
+    state: v.st,
+    password: pwE3,
+    recoveryCard: cut3.cardJson,
+  });
+  const engJoin3 = await SyncEngine.open(
+    v.remote,
+    v.st,
+    uE3.session,
+    v.disk as unknown as Disk,
+    false
+  );
+  const admBefore = (
+    await readAdmission(
+      { remote: v.remote, state: v.st, session: uE3.session },
+      { full: true }
+    )
+  ).state;
+  const beforeSum = Object.values(admBefore.admittedSeq).reduce(
+    (a, b) => a + b,
+    0
+  );
+  const jr3 = await joinEpoch({
+    engine: engJoin3,
+    password: pwE3,
+    secretKeyEncoded: cut3.skE,
+    priorSession: uE2.session,
+    confirmDeletes: true,
+  });
+  expect(jr3.status).toBe("completed");
+  expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(
+    userNewEdit ? shaB : expectedSha
+  );
+  expect(decode((await v.disk.read("doc.md"))!.data)).toBe(expectedText);
+  if (userNewEdit)
+    expect(JSON.stringify(v.st.getConflicts())).toContain(
+      `"mode":"local-held"`
+    );
+  if (userNewEdit)
+    expect(JSON.stringify(v.st.getConflicts())).toContain(expectedSha);
+  expect(await v.st.getMeta(EPOCH_SUPERSEDED_JOIN_BOX_META_KEY)).toBeTruthy();
+  const admAfter = (
+    await readAdmission(
+      { remote: v.remote, state: v.st, session: uE3.session },
+      { full: true }
+    )
+  ).state;
+  const afterSum = Object.values(admAfter.admittedSeq).reduce(
+    (a, b) => a + b,
+    0
+  );
+  const newDev = await v.st.deviceId();
+  if (userNewEdit) {
+    expect(admAfter.admittedSeq[newDev] ?? 0).toBe(0);
+    expect(afterSum).toBe(beforeSum);
+  } else {
+    expect(admAfter.admittedSeq[newDev] ?? 0).toBe(0);
+    expect(afterSum).toBe(beforeSum);
+  }
+}
+
+async function setupAdmittedUnacked(pwE1: string) {
+  const v = await setupE1Vault(pwE1);
+  const dA = utf8("A-base");
+  v.disk.files.set("doc.md", { data: dA, mtimeMs: 1 });
+  await v.engine.push("doc.md", dA, 1);
+  const origCommit = v.st.commit.bind(v.st);
+  let crashInjected = false;
+  v.st.commit = async (batch) => {
+    if (!crashInjected && batch.removeOutbox?.length && batch.seen) {
+      crashInjected = true;
+      throw new Error("power-loss-before-outbox-ack");
+    }
+    return origCommit(batch);
+  };
+  const dB = utf8("B-admitted-unacked");
+  v.disk.files.set("doc.md", { data: dB, mtimeMs: 10 });
+  await expect(v.engine.push("doc.md", dB, 10)).rejects.toThrow(
+    "power-loss-before-outbox-ack"
+  );
+  v.st.commit = origCommit;
+  expect(crashInjected).toBe(true);
+  const rows = await v.st.outbox();
+  expect(rows).toHaveLength(1);
+  const row = rows[0];
+  expect(row.commitBytes).toBeTruthy();
+  expect(row.commitBytesSha256).toBe(
+    await sha256(new Uint8Array(row.commitBytes as Uint8Array))
+  );
+  return { v, row, dB };
+}
+
+describe("dot 第 4 轮复审：P0/P1 同步层真实链路", () => {
+  it("P0-1 新纪元 R 树并发 put/delete 按 Modify > Delete，两种 deviceId 顺序均与普通 E2 节点一致", async () => {
+    await runPutDeleteConcurrent(
+      "00000000-0000-4000-8000-000000000001",
+      "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "mutator-first"
+    );
+    await runPutDeleteConcurrent(
+      "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "00000000-0000-4000-8000-000000000001",
+      "deleter-first"
+    );
+  }, 30_000);
+
+  it("P0-2 断电停在 clean-align 落盘前跨 E3 join：E3 仍为 B 且无 A 新 admit，磁盘最终 B", async () => {
+    await runCrossEpochCleanAlignResume("unchanged", false);
+  }, 30_000);
+
+  it("P0-2 断电后用户真实新编辑跨 E3 join 保全新字节为 held 且不覆盖远端 B", async () => {
+    await runCrossEpochCleanAlignResume("newedit", true);
+  }, 30_000);
+
+  it("P1-2a 缺 priorSession 无法证明 admit 时挂起且不静默重推，补 priorSession 后恢复", async () => {
+    const pwE2 = "pw-r4-p12a-e2";
+    const { v, row, dB } = await setupAdmittedUnacked("pw-r4-p12a-e1");
+    const c = await cutoverDevice(v, "p12a");
+    const act = await activateCutover(c, pwE2);
+    const uE2 = await unlockVaultV2({
+      remote: v.remote,
+      state: v.st,
+      password: pwE2,
+      recoveryCard: act.finalCardJson,
+    });
+    const eng = await SyncEngine.open(
+      v.remote,
+      v.st,
+      uE2.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const adm0 = (
+      await readAdmission(
+        { remote: v.remote, state: v.st, session: uE2.session },
+        { full: true }
+      )
+    ).state;
+    await expect(
+      joinEpoch({
+        engine: eng,
+        password: pwE2,
+        secretKeyEncoded: act.skE,
+        confirmDeletes: true,
+      })
+    ).rejects.toThrow(/无法核实是否已在旧纪元 admit/);
+    const afterFail = await v.st.outbox();
+    expect(afterFail).toHaveLength(1);
+    expect(afterFail[0].seq).toBe(row.seq);
+    const adm1 = (
+      await readAdmission(
+        { remote: v.remote, state: v.st, session: uE2.session },
+        { full: true }
+      )
+    ).state;
+    expect(adm1.lastOffset).toBe(adm0.lastOffset);
+    expect(adm1.admittedSeq[eng.deviceId] ?? 0).toBe(
+      adm0.admittedSeq[eng.deviceId] ?? 0
+    );
+    const done = await joinEpoch({
+      engine: eng,
+      password: pwE2,
+      secretKeyEncoded: act.skE,
+      priorSession: v.session,
+      confirmDeletes: true,
+    });
+    expect(done.status).toBe("completed");
+    expect(await v.st.outbox()).toHaveLength(0);
+    expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(dB));
+    const adm2 = (
+      await readAdmission(
+        { remote: v.remote, state: v.st, session: uE2.session },
+        { full: true }
+      )
+    ).state;
+    expect(adm2.lastOffset).toBe(adm0.lastOffset);
+  }, 30_000);
+
+  it("P1-2b 远端旧 commit 对象被清扫后，本机冻结 commitBytes 仍恢复已 admit 的 P 基线", async () => {
+    const pwE2 = "pw-r4-p12b-e2";
+    const { v, row, dB } = await setupAdmittedUnacked("pw-r4-p12b-e1");
+    const c = await cutoverDevice(v, "p12b");
+    const act = await activateCutover(c, pwE2);
+    const ck = commitKeyFor(v.engine.deviceId, row.seq, v.session.epochId);
+    expect(await v.remote.get(ck)).toBeTruthy();
+    await v.remote.delete(ck);
+    expect(await v.remote.get(ck)).toBeNull();
+    const uE2 = await unlockVaultV2({
+      remote: v.remote,
+      state: v.st,
+      password: pwE2,
+      recoveryCard: act.finalCardJson,
+    });
+    const eng = await SyncEngine.open(
+      v.remote,
+      v.st,
+      uE2.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    let ckGets = 0;
+    const origGet = v.remote.get.bind(v.remote);
+    v.remote.get = (async (key: string, opts?: { signal?: AbortSignal }) => {
+      if (key === ck) ckGets++;
+      return origGet(key, opts);
+    }) as typeof v.remote.get;
+    const done = await joinEpoch({
+      engine: eng,
+      password: pwE2,
+      secretKeyEncoded: act.skE,
+      priorSession: v.session,
+      confirmDeletes: true,
+    });
+    v.remote.get = origGet;
+    expect(done.status).toBe("completed");
+    expect(ckGets).toBe(0);
+    expect(await v.st.outbox()).toHaveLength(0);
+    expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(await sha256(dB));
+    expect(decode((await v.disk.read("doc.md"))!.data)).toBe(
+      "B-admitted-unacked"
+    );
+  }, 30_000);
+});
+});
+
+describe("第 5 轮恢复不变量（原 round5）", () => {
+async function readDiskBytes(
+  disk: {
+    read?: (p: string) => Promise<{ data: Bytes; mtimeMs: number } | null>;
+  },
+  path: string
+): Promise<Bytes> {
+  const r = await disk.read?.(path);
+  if (!r) throw new Error("missing disk file " + path);
+  return r.data;
+}
+
+async function cutoverDevice(
+  v: Awaited<ReturnType<typeof setupE1Vault>>,
+  label: string
+) {
+  const st = await StateStore.open(
+    "r5-cdev-" + label + "-" + crypto.randomUUID()
+  );
+  await st.commit({ vaultId: v.session.vaultId });
+  const disk = memDisk();
+  const engine = await SyncEngine.open(
+    v.remote,
+    st,
+    v.session,
+    disk as unknown as Disk,
+    false
+  );
+  await engine.pull();
+  return {
+    remote: v.remote,
+    st,
+    session: v.session,
+    engine,
+    disk,
+    password: v.password,
+  };
+}
+
+async function cutoverFromDevice(
+  device: {
+    remote: Awaited<ReturnType<typeof setupE1Vault>>["remote"];
+    st: StateStore;
+    session: Awaited<ReturnType<typeof setupE1Vault>>["session"];
+  },
+  newPw: string
+) {
+  const prep = await prepareEpochCutover({
+    remote: device.remote,
+    state: device.st,
+    session: device.session,
+    newPassword: newPw,
+    stage1SecretsConfirmed: true,
+  });
+  await freezeEpochCutover({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  const rb = await buildEpochCutoverRoot({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  await confirmEpochCutoverFinalCard({
+    state: device.st,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+    confirmedByUser: true,
+  });
+  await enterEpochCutoverCommitting({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+    confirmFinalCardBackedUp: true,
+  });
+  const act = await sendEpochCutoverActivation({
+    remote: device.remote,
+    state: device.st,
+    sourceSession: device.session,
+    password: newPw,
+    secretKeyEncoded: prep.secretKeyEncoded,
+  });
+  return { cardJson: rb.finalCardJson, skE: prep.secretKeyEncoded, act };
+}
+
+describe("dot 第 5 轮复审：同步层反例回归", () => {
+  it.each([
+    ["planned", "unchanged"],
+    ["planned", "delete"],
+    ["planned", "modify"],
+    ["applied", "delete"],
+    ["applied", "modify"],
+    ["admitted", "delete"],
+    ["admitted", "modify"],
+    ["settled", "delete"],
+    ["settled", "modify"],
+  ])(
+    "三方合并 M 跨 E3 接续 %s → %s",
+    async (stage, action) => {
+      const pwE1 = "pw-r5-p01a-e1";
+      const pwE2 = "pw-r5-p01a-e2";
+      const pwE3 = "pw-r5-p01a-e3";
+      const v = await setupE1Vault(pwE1);
+      const baseText = "line1=A\nline2=A";
+      const base = utf8(baseText);
+      await v.engine.push("doc.md", base, 1);
+      v.disk.files.set("doc.md", { data: base, mtimeMs: 1 });
+      const c = await cutoverDevice(v, "p01a");
+      const rText = "line1=A\nline2=R";
+      const rBytes = utf8(rText);
+      c.disk.files.set("doc.md", { data: rBytes, mtimeMs: 2 });
+      await c.engine.push("doc.md", rBytes, 2);
+      const act2 = await activateCutover(c, pwE2);
+      const uE2 = await unlockVaultV2({
+        remote: v.remote,
+        state: v.st,
+        password: pwE2,
+        recoveryCard: act2.finalCardJson,
+      });
+      const lText = "line1=L\nline2=A";
+      const lBytes = utf8(lText);
+      v.disk.files.set("doc.md", { data: lBytes, mtimeMs: 50 });
+      const origApply = v.disk.apply.bind(v.disk);
+      let crashInjected = false;
+      let applyProbe = 0;
+      v.disk.apply = async (op, content) => {
+        if (op.kind === "put" && op.path === "doc.md") {
+          applyProbe++;
+          if (stage === "planned" && !crashInjected) {
+            crashInjected = true;
+            throw new Error("power-loss-before-merge-apply");
+          }
+        }
+        return origApply(op, content);
+      };
+      const commit = v.st.commit.bind(v.st);
+      const save = v.st.writeEpochJoinBoxMarker.bind(v.st);
+      v.st.commit = async (batch) => {
+        if (stage === "admitted" && batch.removeOutbox?.length && batch.seen) {
+          crashInjected = true;
+          throw new Error("power-loss-before-merge-apply");
+        }
+        return commit(batch);
+      };
+      v.st.writeEpochJoinBoxMarker = async (args) => {
+        const plan = (
+          args.planIndex as { paths: Record<string, { stage: string }> }
+        )?.paths["doc.md"];
+        if (
+          (stage === "applied" && plan?.stage === "replay-queued") ||
+          (stage === "settled" && plan?.stage === "done")
+        ) {
+          crashInjected = true;
+          throw new Error("power-loss-before-merge-apply");
+        }
+        return save(args);
+      };
+      const engJoin2 = await SyncEngine.open(
+        v.remote,
+        v.st,
+        uE2.session,
+        v.disk as unknown as Disk,
+        false
+      );
+      await expect(
+        joinEpoch({
+          engine: engJoin2,
+          password: pwE2,
+          secretKeyEncoded: act2.skE,
+          priorSession: v.session,
+          confirmDeletes: true,
+        })
+      ).rejects.toThrow("power-loss-before-merge-apply");
+      expect(crashInjected).toBe(true);
+      expect(applyProbe).toBeGreaterThan(0);
+      v.st.commit = commit;
+      v.st.writeEpochJoinBoxMarker = save;
+      const merged = "line1=L\nline2=R";
+      const published = stage === "admitted" || stage === "settled";
+      expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(
+        await sha256(stage === "settled" ? utf8(merged) : rBytes)
+      );
+      expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(
+        stage === "planned" ? lText : merged
+      );
+      const e2Clean = await openFreshE2Device(
+        v.remote,
+        act2.finalCardJson,
+        pwE2
+      );
+      expect(decode(await readDiskBytes(e2Clean.disk, "doc.md"))).toBe(
+        published ? merged : rText
+      );
+      const modified = "line1=" + (published ? "L" : "A") + "\nline2=E3";
+      if (action === "delete") {
+        e2Clean.disk.files.delete("doc.md");
+        await e2Clean.engine.change({ kind: "delete", path: "doc.md" });
+      } else if (action === "modify") {
+        e2Clean.disk.files.set("doc.md", {
+          data: utf8(modified),
+          mtimeMs: 100,
+        });
+        await e2Clean.engine.push("doc.md", utf8(modified), 100);
+      }
+      const cut3 = await cutoverFromDevice(
+        { remote: v.remote, st: e2Clean.st, session: e2Clean.session },
+        pwE3
+      );
+      const uE3 = await unlockVaultV2({
+        remote: v.remote,
+        state: v.st,
+        password: pwE3,
+        recoveryCard: cut3.cardJson,
+      });
+      const engJoin3 = await SyncEngine.open(
+        v.remote,
+        v.st,
+        uE3.session,
+        v.disk as unknown as Disk,
+        false
+      );
+      const jr3 = await joinEpoch({
+        engine: engJoin3,
+        password: pwE3,
+        secretKeyEncoded: cut3.skE,
+        priorSession: uE2.session,
+        confirmDeletes: true,
+      });
+      expect(jr3.status).toBe("completed");
+      if (published && action === "delete") {
+        expect(v.disk.files.has("doc.md")).toBe(false);
+        expect(v.st.files.has("doc.md")).toBe(false);
+        return;
+      }
+      const expectText =
+        action === "modify"
+          ? "line1=L\nline2=E3"
+          : stage === "planned" && action === "delete"
+            ? lText
+            : merged;
+      const expectSha = await sha256(utf8(expectText));
+      expect(v.st.files.get("doc.md")?.blob.plainSha256).toBe(expectSha);
+      expect(decode(await readDiskBytes(v.disk, "doc.md"))).toBe(expectText);
+    },
+    30_000
+  );
+
+  it("P0-1b clean-align 已 done 后用户改回旧内容跨 E3 接续不得静默覆盖", async () => {
+    const pwE1 = "pw-r5-p01b-e1";
+    const pwE2 = "pw-r5-p01b-e2";
+    const pwE3 = "pw-r5-p01b-e3";
+    const v = await setupE1Vault(pwE1);
+    const a1 = utf8("doc1-A");
+    const x2 = utf8("doc2-X");
+    await v.engine.push("doc1.md", a1, 1);
+    await v.engine.push("doc2.md", x2, 2);
+    v.disk.files.set("doc1.md", { data: a1, mtimeMs: 1 });
+    v.disk.files.set("doc2.md", { data: x2, mtimeMs: 2 });
+    const c = await cutoverDevice(v, "p01b");
+    const b1 = utf8("doc1-B");
+    const y2 = utf8("doc2-Y");
+    c.disk.files.set("doc1.md", { data: b1, mtimeMs: 3 });
+    c.disk.files.set("doc2.md", { data: y2, mtimeMs: 4 });
+    await c.engine.push("doc1.md", b1, 3);
+    await c.engine.push("doc2.md", y2, 4);
+    const act2 = await activateCutover(c, pwE2);
+    const uE2 = await unlockVaultV2({
+      remote: v.remote,
+      state: v.st,
+      password: pwE2,
+      recoveryCard: act2.finalCardJson,
+    });
+    const origApply = v.disk.apply.bind(v.disk);
+    let crashInjected = false;
+    let doc1Applied = 0;
+    v.disk.apply = async (op, content) => {
+      if (op.kind === "put" && op.path === "doc1.md") doc1Applied++;
+      if (op.kind === "put" && op.path === "doc2.md") {
+        if (!crashInjected) {
+          crashInjected = true;
+          throw new Error("power-loss-on-doc2-apply");
+        }
+      }
+      return origApply(op, content);
+    };
+    const engJoin2 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      uE2.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    await expect(
+      joinEpoch({
+        engine: engJoin2,
+        password: pwE2,
+        secretKeyEncoded: act2.skE,
+        priorSession: v.session,
+        confirmDeletes: true,
+      })
+    ).rejects.toThrow("power-loss-on-doc2-apply");
+    expect(crashInjected).toBe(true);
+    expect(doc1Applied).toBeGreaterThan(0);
+    expect(v.st.files.get("doc1.md")?.blob.plainSha256).toBe(await sha256(b1));
+    expect(decode(await readDiskBytes(v.disk, "doc1.md"))).toBe("doc1-B");
+    expect(decode(await readDiskBytes(v.disk, "doc2.md"))).toBe("doc2-X");
+    v.disk.files.set("doc1.md", { data: a1, mtimeMs: 999 });
+    const e2Clean = await openFreshE2Device(v.remote, act2.finalCardJson, pwE2);
+    expect(decode(await readDiskBytes(e2Clean.disk, "doc1.md"))).toBe("doc1-B");
+    const cut3 = await cutoverFromDevice(
+      { remote: v.remote, st: e2Clean.st, session: e2Clean.session },
+      pwE3
+    );
+    const uE3 = await unlockVaultV2({
+      remote: v.remote,
+      state: v.st,
+      password: pwE3,
+      recoveryCard: cut3.cardJson,
+    });
+    const engJoin3 = await SyncEngine.open(
+      v.remote,
+      v.st,
+      uE3.session,
+      v.disk as unknown as Disk,
+      false
+    );
+    const jr3 = await joinEpoch({
+      engine: engJoin3,
+      password: pwE3,
+      secretKeyEncoded: cut3.skE,
+      priorSession: uE2.session,
+      confirmDeletes: true,
+    });
+    expect(jr3.status).toBe("completed");
+    expect(v.st.files.get("doc1.md")?.blob.plainSha256).toBe(await sha256(a1));
+    expect(decode(await readDiskBytes(v.disk, "doc1.md"))).toBe("doc1-A");
+    expect(v.st.files.get("doc2.md")?.blob.plainSha256).toBe(await sha256(y2));
+    expect(decode(await readDiskBytes(v.disk, "doc2.md"))).toBe("doc2-Y");
+  }, 30_000);
+
+  it("P1-2 旧纪元只读取证得到只读 priorSession、不回退 pin/不安装旧密钥，错误凭据拒绝", async () => {
+    const pwE1 = "pw-r5-p12-e1";
+    const pwE2 = "pw-r5-p12-e2";
+    const v = await setupE1Vault(pwE1);
+    const doc = utf8("doc-p12");
+    await v.engine.push("doc.md", doc, 1);
+    v.disk.files.set("doc.md", { data: doc, mtimeMs: 1 });
+    const c = await cutoverDevice(v, "p12");
+    const act = await activateCutover(c, pwE2);
+    const pinOld = await v.st.getV2VaultPin();
+    const oldSk = await v.st.getV2SecretKey({
+      vaultId: pinOld!.vaultId,
+      genesisSha256: pinOld!.genesisSha256,
+    });
+    expect(oldSk).toBeTruthy();
+    const uE2 = await unlockVaultV2({
+      remote: v.remote,
+      state: v.st,
+      password: pwE2,
+      recoveryCard: act.finalCardJson,
+    });
+    const pin0 = await v.st.getV2VaultPin();
+    const pinBefore = JSON.stringify(await v.st.getV2VaultPin());
+    const skBefore = await v.st.getV2SecretKey({
+      vaultId: pin0!.vaultId,
+      genesisSha256: pin0!.genesisSha256,
+    });
+    expect(skBefore).toBe(act.skE);
+    const derived = await derivePriorSessionForJoin({
+      remote: v.remote,
+      state: v.st,
+      targetSession: uE2.session,
+      password: pwE1,
+      secretKeyText: oldSk,
+    });
+    expect(derived.epoch).toBe(1);
+    expect(derived.epochId).toBeUndefined();
+    expect(derived.vaultId).toBe(v.session.vaultId);
+    expect(derived.protocolVersion).toBe(2);
+    expect(derived.authKey).toBeTruthy();
+    expect(JSON.stringify(await v.st.getV2VaultPin())).toBe(pinBefore);
+    expect(
+      await v.st.getV2SecretKey({
+        vaultId: pin0!.vaultId,
+        genesisSha256: pin0!.genesisSha256,
+      })
+    ).toBe(skBefore);
+    await expect(
+      derivePriorSessionForJoin({
+        remote: v.remote,
+        state: v.st,
+        targetSession: uE2.session,
+        password: pwE1 + "-wrong",
+        secretKeyText: oldSk,
+      })
+    ).rejects.toThrow();
+    await expect(
+      derivePriorSessionForJoin({
+        remote: v.remote,
+        state: v.st,
+        targetSession: uE2.session,
+      })
+    ).rejects.toThrow();
+  }, 30_000);
+});
 });
