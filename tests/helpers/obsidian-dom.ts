@@ -246,6 +246,8 @@ export function createObsidianUiHarness(): ObsidianUiHarness {
           type: "text",
           value: "",
           style: {} as Record<string, string>,
+          focus: () => {},
+          addEventListener: () => {},
         },
         onChange(c: (v: string) => void) {
           onC = c;

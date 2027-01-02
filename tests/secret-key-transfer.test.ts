@@ -153,4 +153,54 @@ describe("E1/E2+ Secret Key 恢复卡回填与加密二维码载荷", () => {
     ).rejects.toThrow("纪元");
     st.close();
   });
+
+  test("P1-2 复审: Prompt 关闭后挂起的异步验证提交立即失效并清空输入值", async () => {
+    const { Prompt } = await import("../src/ui/settings-modals");
+    let resolveSubmit!: () => void;
+    let activeDuringResume = true;
+    let closeCallbacks = 0;
+    const prompt = new Prompt(
+      {} as never,
+      "验证当前同步口令",
+      ["当前同步口令"],
+      async (_values, ctx) => {
+        await new Promise<void>((resolve) => {
+          resolveSubmit = resolve;
+        });
+        activeDuringResume = ctx?.isActive() ?? false;
+      },
+      "",
+      undefined,
+      () => {
+        closeCallbacks++;
+      }
+    );
+    prompt.onOpen();
+    const internal = prompt as unknown as {
+      values: string[];
+      inputs: HTMLInputElement[];
+      contentEl: {
+        findAll?: () => unknown[];
+      };
+    };
+    internal.values[0] = "secret-pw";
+    const inputEl = internal.inputs[0];
+    if (inputEl) inputEl.value = "secret-pw";
+    const rawPrompt = prompt as unknown as {
+      submit: (v: string[], ctx?: { isActive: () => boolean }) => Promise<void>;
+      submitGen: number;
+      closed: boolean;
+    };
+    const submitPromise = rawPrompt.submit(["secret-pw"], {
+      isActive: () => !rawPrompt.closed && rawPrompt.submitGen === 0,
+    });
+    prompt.onClose();
+    expect(closeCallbacks).toBe(1);
+    if (inputEl) expect(inputEl.value).toBe("");
+    expect(internal.values).toEqual([]);
+    expect(internal.inputs).toEqual([]);
+    resolveSubmit();
+    await submitPromise;
+    expect(activeDuringResume).toBe(false);
+  });
 });

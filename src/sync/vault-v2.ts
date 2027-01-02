@@ -935,11 +935,14 @@ type EpochAuthMasterCtx = {
   pin: V2VaultPin | undefined;
 };
 
+export type ProofPolicy = "fresh" | "reuse";
+
 export type AuthenticateEpochArgs<T = undefined> = {
   remote: RemoteStore;
   state: StateStore;
   st: V2Effective;
   usage: EpochAuthUsage;
+  proofPolicy?: ProofPolicy;
   password?: string;
   secretKeyRaw?: Bytes;
   recoveryKeyRaw?: Bytes;
@@ -1035,7 +1038,7 @@ async function verifyActivationBoundPrefix<T>(
         positionInWrap: span.offset,
         sourceWrapPrefixBytes: raw.slice(0, span.offset),
         state: args.state,
-        bypassProofCache: args.usage !== "cached-restore",
+        bypassProofCache: args.proofPolicy !== "reuse",
         ...(args.signal ? { signal: args.signal } : {}),
       });
     } catch (err) {
@@ -1069,6 +1072,7 @@ export async function readAdmissionBoundEffectiveV2(args: {
       state: args.state,
       st,
       usage: args.usage === "cached-restore" ? "cached-restore" : "unlock",
+      proofPolicy: args.usage === "cached-restore" ? "reuse" : "fresh",
       ...(args.signal ? { signal: args.signal } : {}),
     },
     st
@@ -1602,9 +1606,11 @@ export async function verifyAndPinV2WithCachedKeys(args: {
   state: StateStore;
   keys: { contentKey: CryptoKey; metaKey: CryptoKey };
   st: V2Effective;
+  proofPolicy?: ProofPolicy;
   signal?: AbortSignal;
 }): Promise<V2Effective> {
   const { state, keys, st, signal } = args;
+  const proofPolicy: ProofPolicy = args.proofPolicy ?? "fresh";
   checkAbort(signal);
   if (!args.remote)
     return authenticateEpoch({
@@ -1620,6 +1626,7 @@ export async function verifyAndPinV2WithCachedKeys(args: {
       state,
       st,
       usage: "cached-restore",
+      proofPolicy,
       cachedKeys: keys,
       ...(signal ? { signal } : {}),
     }).then((r) => r.effective);
@@ -1629,6 +1636,7 @@ export async function verifyAndPinV2WithCachedKeys(args: {
       state,
       st,
       usage: "cached-restore",
+      proofPolicy,
       cachedKeys: keys,
       ...(signal ? { signal } : {}),
     })
@@ -1639,6 +1647,7 @@ export async function verifyV2WithCachedKeys(args: {
   remote: RemoteStore;
   state: StateStore;
   keys: { contentKey: CryptoKey; metaKey: CryptoKey };
+  proofPolicy?: ProofPolicy;
   signal?: AbortSignal;
 }): Promise<V2Effective> {
   const { remote, signal } = args;

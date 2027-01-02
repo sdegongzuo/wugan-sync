@@ -312,4 +312,38 @@ describe("Batch 1B 降本引擎与韧性守卫", () => {
     pair.x.st.close();
     pair.ySt.close();
   }, 30_000);
+
+  test("P1-1 复审: verifyV2WithCachedKeys 默认 proofPolicy=fresh，热缓存下仍实时重验 admission", async () => {
+    const snap = await createE2PairSnapshot("pw-e2-fresh");
+    const pair = await snap.clone(`e2-fresh-y-${crypto.randomUUID()}`);
+    const { verifyV2WithCachedKeys } = await import("../src/sync/vault-v2");
+    const { admissionKeyFor } = await import("../src/sync/epoch-ns");
+    const remote = pair.v.remote;
+    const origGet = remote.get.bind(remote);
+    let admissionGets = 0;
+    remote.get = async (key, opts) => {
+      if (key === admissionKeyFor(undefined)) admissionGets++;
+      return origGet(key, opts);
+    };
+
+    // First call warms proof cache (if any)
+    await verifyV2WithCachedKeys({
+      remote,
+      state: pair.x.st,
+      keys: pair.x.session.keys,
+    });
+    const afterFirst = admissionGets;
+    expect(afterFirst).toBeGreaterThan(0);
+
+    // Second call without proofPolicy (defaults to "fresh") must STILL hit remote admission
+    await verifyV2WithCachedKeys({
+      remote,
+      state: pair.x.st,
+      keys: pair.x.session.keys,
+    });
+    expect(admissionGets).toBeGreaterThan(afterFirst);
+
+    pair.x.st.close();
+    pair.ySt.close();
+  }, 30_000);
 });

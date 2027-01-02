@@ -32,20 +32,29 @@ type ResolvedField = {
 };
 
 export class Prompt extends Modal {
+  private values: string[] = [];
+  private inputs: HTMLInputElement[] = [];
+  private submitGen = 0;
+  private closed = false;
   constructor(
     app: App,
     private title: string,
     private fields: PromptField[],
-    private submit: (values: string[]) => Promise<void>,
+    private submit: (
+      values: string[],
+      ctx?: { isActive: () => boolean }
+    ) => Promise<void>,
     private warning = "",
     private auxActions?: Array<{
       label: string;
       onClick: (setValue: (index: number, value: string) => void) => void;
-    }>
+    }>,
+    private onCloseCallback?: () => void
   ) {
     super(app);
   }
   onOpen() {
+    this.closed = false;
     this.setTitle(this.title);
     const fields = this.fields.map(
       (field): ResolvedField =>
@@ -58,12 +67,14 @@ export class Prompt extends Modal {
               optional: field.optional === true,
             }
     );
-    const values = fields.map(() => "");
-    const inputs: HTMLInputElement[] = [];
+    this.values = fields.map(() => "");
+    this.inputs = [];
+    const values = this.values;
+    const inputs = this.inputs;
     let button: ButtonComponent | undefined;
     let busy = false;
     const submit = async () => {
-      if (busy) return;
+      if (busy || this.closed) return;
       const empty = fields.findIndex(
         (_, i) => !values[i] && !fields[i].optional
       );
@@ -73,11 +84,14 @@ export class Prompt extends Modal {
         return;
       }
       busy = true;
+      const gen = ++this.submitGen;
+      const isActive = () => !this.closed && this.submitGen === gen;
       button?.setDisabled(true).setButtonText("处理中…");
       try {
-        await this.submit(values);
-        this.close();
+        await this.submit([...values], { isActive });
+        if (isActive()) this.close();
       } catch (err) {
+        if (!isActive()) return;
         new Notice(message(err));
         busy = false;
         button?.setDisabled(false).setButtonText("确认");
@@ -125,7 +139,21 @@ export class Prompt extends Modal {
     inputs[0]?.focus();
   }
   onClose() {
+    if (this.closed) return;
+    this.closed = true;
+    this.submitGen++;
+    for (let i = 0; i < this.inputs.length; i++) {
+      this.inputs[i].value = "";
+    }
+    for (let i = 0; i < this.values.length; i++) {
+      this.values[i] = "";
+    }
+    this.inputs = [];
+    this.values = [];
     this.contentEl.empty();
+    const cb = this.onCloseCallback;
+    this.onCloseCallback = undefined;
+    cb?.();
   }
 }
 

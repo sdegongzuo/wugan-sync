@@ -1,5 +1,11 @@
 import type { EditorView } from "@codemirror/view";
-import { Notice, Platform, type Plugin, requestUrl } from "obsidian";
+import {
+  type Modal,
+  Notice,
+  Platform,
+  type Plugin,
+  requestUrl,
+} from "obsidian";
 import { parse } from "valibot";
 import {
   cleanLinkTarget,
@@ -433,7 +439,7 @@ export class Controller implements Actions {
   private pausedUntilMs?: number;
   private pauseResumeTimer?: ReturnType<typeof setTimeout>;
   private pendingTimedResume = false;
-  private activeSecretModals = new Set<SecretKeyExportModal>();
+  private activeSecretModals = new Set<Modal>();
   private log = new ActivityLog();
   private diagLog = new DiagnosticLog();
   private diagCleared = false;
@@ -2665,7 +2671,7 @@ export class Controller implements Actions {
         }
       )
       .finally(() => {
-        if (this.manual === controller) this.manual = undefined;
+        this.releaseManual(controller);
       });
   }
   confirmOverwriteFromRemote(path: string) {
@@ -2774,7 +2780,7 @@ export class Controller implements Actions {
       else this.manualFail(progress, err);
       throw err;
     } finally {
-      if (this.manual === controller) this.manual = undefined;
+      this.releaseManual(controller);
     }
   }
   private async pause() {
@@ -3423,10 +3429,14 @@ export class Controller implements Actions {
   resetLocalIndex = async () => {
     let owner: AbortController | undefined;
     try {
+      if (this.disposed) return;
       if (this.manual) throw new Error("操作进行中，请稍后再试");
+      const resetGen = this.lockGeneration;
       await this.state.assertResettable({ allowRetained: true });
+      if (this.disposed || this.lockGeneration !== resetGen) return;
       const vaultId = await this.state.getVaultId();
       const keys = await this.state.getKeys();
+      if (this.disposed || this.lockGeneration !== resetGen) return;
       if (!vaultId || !keys) throw new Error("请先解锁同步仓库");
       const remote = this.store();
       const prevSession = this.engine?.session;
@@ -3434,9 +3444,8 @@ export class Controller implements Actions {
         prevSession?.protocolVersion ??
         ((await this.state.getProtocolVersion()) === 2 ? 2 : 1);
       await this.pause();
-      if (this.disposed) return;
+      if (this.disposed || this.lockGeneration !== resetGen) return;
       if (this.manual) throw new Error("操作进行中，请稍后再试");
-      const resetGen = this.lockGeneration;
       owner = new AbortController();
       this.manual = owner;
       this.locked = true;
@@ -3904,7 +3913,7 @@ export class Controller implements Actions {
             this.renderStatus();
           }
         } finally {
-          if (this.manual === owner) this.manual = undefined;
+          this.releaseManual(owner);
           if (paused && !upgraded && this.engine === engine && !this.disposed) {
             await this.restart(engine);
           }
@@ -4070,7 +4079,7 @@ export class Controller implements Actions {
           new Notice(text, 10000);
           throw err;
         } finally {
-          if (this.manual === owner) this.manual = undefined;
+          this.releaseManual(owner);
         }
       },
       "恢复会用 Recovery Key + Secret Key 重置口令并递增密钥版本（不更换数据主密钥，其他已解锁设备仍可继续同步）。若恢复结果不确定，请保留新旧口令与恢复卡并稍后重新解锁核实。"
@@ -4210,7 +4219,7 @@ export class Controller implements Actions {
             });
           }
         } finally {
-          if (this.manual === owner) this.manual = undefined;
+          this.releaseManual(owner);
         }
       }
     };
@@ -4249,7 +4258,7 @@ export class Controller implements Actions {
       assertLive();
       return await work(owner, gen, assertLive);
     } finally {
-      if (!prevManual && this.manual === owner) this.manual = undefined;
+      if (!prevManual) this.releaseManual(owner);
     }
   }
 
@@ -4804,29 +4813,35 @@ export class Controller implements Actions {
       return;
     }
     const gen = this.lockGeneration;
-    const assertActive = () => {
+    let promptActive = true;
+    let handedOff = false;
+    let prompt: Prompt | undefined;
+    const assertActive = (ctx?: { isActive: () => boolean }) => {
       if (
+        !promptActive ||
+        handedOff ||
+        (ctx && !ctx.isActive()) ||
         this.disposed ||
         this.locked ||
         this.lockGeneration !== gen ||
         this.engine !== startEngine
       ) {
-        throw new Error("同步会话已锁定或变更，已中止查看 Secret Key");
+        throw new Error("验证窗口已关闭或会话已变更，已中止展示 Secret Key");
       }
     };
-    const prompt = new Prompt(
+    prompt = new Prompt(
       this.plugin.app,
       "验证当前同步口令",
       ["当前同步口令"],
-      async ([password]) => {
+      async ([password], ctx) => {
         if (!password) throw new Error("请输入当前同步口令");
-        assertActive();
+        assertActive(ctx);
         const st = await verifyV2WithCachedKeys({
           remote: startEngine.remote,
           state: this.state,
           keys: startEngine.session.keys,
         });
-        assertActive();
+        assertActive(ctx);
         if (
           st.vaultId !== startEngine.session.vaultId ||
           (st.epoch ?? 1) !== (startEngine.session.epoch ?? 1) ||
@@ -4843,7 +4858,7 @@ export class Controller implements Actions {
           vaultId: startEngine.session.vaultId,
           genesisSha256: st.genesisSha256,
         });
-        assertActive();
+        assertActive(ctx);
         if (!sk) {
           throw new Error("本机未保存当前纪元的 Secret Key");
         }
@@ -4862,7 +4877,9 @@ export class Controller implements Actions {
         } catch {
           throw new Error("当前同步口令不正确，已拒绝展示 Secret Key");
         }
-        assertActive();
+        assertActive(ctx);
+        handedOff = true;
+        promptActive = false;
         const modal = new SecretKeyExportModal(
           this.plugin.app,
           {
@@ -4883,8 +4900,15 @@ export class Controller implements Actions {
         this.activeSecretModals.add(modal);
         modal.open();
       },
-      "安全验证：展示或生成加密传输二维码前，必须重新验证当前同步口令。"
+      "安全验证：展示或生成加密传输二维码前，必须重新验证当前同步口令。",
+      undefined,
+      () => {
+        promptActive = false;
+        if (prompt) this.activeSecretModals?.delete(prompt);
+      }
     );
+    this.activeSecretModals ??= new Set();
+    this.activeSecretModals.add(prompt);
     prompt.open();
   };
   showEpochCard = async () => {
@@ -5091,7 +5115,7 @@ export class Controller implements Actions {
         }
       )
       .finally(() => {
-        if (this.manual === controller) this.manual = undefined;
+        this.releaseManual(controller);
       });
   }
   verify = () =>
@@ -5456,7 +5480,7 @@ export class Controller implements Actions {
         await fn(engine, signal);
       });
     } finally {
-      if (this.manual === controller) this.manual = undefined;
+      this.releaseManual(controller);
     }
   }
   private activeEditorCm(): EditorView | undefined {
@@ -5655,7 +5679,7 @@ export class Controller implements Actions {
         else this.manualFail(progress, err);
         return;
       } finally {
-        if (this.manual === controller) this.manual = undefined;
+        this.releaseManual(controller);
       }
       progress.close();
       new HistoryModal(
@@ -5770,7 +5794,7 @@ export class Controller implements Actions {
         else this.manualFail(progress, err);
       })
       .finally(() => {
-        if (this.manual === controller) this.manual = undefined;
+        this.releaseManual(controller);
       });
   };
   openDevices = () => {
@@ -5830,7 +5854,7 @@ export class Controller implements Actions {
         else this.manualFail(progress, err);
       })
       .finally(() => {
-        if (this.manual === controller) this.manual = undefined;
+        this.releaseManual(controller);
       });
   };
   private async previewHistory(version: HistoryVersion) {
