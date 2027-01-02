@@ -131,8 +131,8 @@ import {
 } from "../sync/snapshot-manager";
 import {
   changeVaultPassword,
-  connect,
   readEffectiveVaultMeta,
+  readEffectiveVaultMetaOptional,
   type VaultSession,
   verifyRunningPassword,
 } from "../sync/vault";
@@ -256,7 +256,6 @@ const connectionOnlyKeys = [
   "bucket",
   "root",
   "virtualHost",
-  "vaultMode",
 ] as const;
 
 import {
@@ -371,7 +370,6 @@ export class Controller implements Actions {
   private writeBlockReason?: string;
   private ossPending?: "unknown";
   private loggedWriteBlock?: string;
-  private v1UpgradeNoticed = false;
   private syncingText?: string;
   private currentProgress?: SyncProgress;
   private lastTransferProgress?: SyncProgress;
@@ -777,6 +775,17 @@ export class Controller implements Actions {
       );
       return;
     }
+    const pin = await this.state.getV2VaultPin();
+    const proto = await this.state.getProtocolVersion();
+    if (!pin && proto !== 2) {
+      this.locked = true;
+      this.explicitUserLock = false;
+      this.writeBlockReason =
+        "检测到经典单口令 v1 仓库：当前版本已停止 v1 常规同步。请点击「保存连接并解锁」输入原口令并原地升级到 2SKD（v2）后继续同步（升级前不会修改远端数据）。";
+      this.renderStatus();
+      new Notice(this.writeBlockReason, 10000);
+      return;
+    }
     const remote: RemoteStore = this.store();
     if (this.settings.provider === "oss") {
       const probe = await this.probeOssVersioning(remote, this.credentials);
@@ -808,9 +817,7 @@ export class Controller implements Actions {
         }
       }
     }
-    const pin = await this.state.getV2VaultPin();
-    const proto = await this.state.getProtocolVersion();
-    if (pin || proto === 2) {
+    {
       try {
         const st = await verifyV2WithCachedKeys({
           remote,
@@ -877,17 +884,6 @@ export class Controller implements Actions {
         this.renderStatus();
       }
       return;
-    }
-    await this.start(remote, { keys, vaultId, protocolVersion: 1 });
-    if (
-      !this.v1UpgradeNoticed &&
-      (remote.supportsPutIfMatch === true || this.settings.provider === "oss")
-    ) {
-      this.v1UpgradeNoticed = true;
-      new Notice(
-        "当前为经典单口令 v1 仓库，可在设置页点击「升级到 2SKD（v2）」原地无损升级（无需重传数据）",
-        8000
-      );
     }
   }
   private async start(
@@ -1113,7 +1109,6 @@ export class Controller implements Actions {
     const { remote, session } = target;
     let st: Awaited<ReturnType<typeof readEffectiveV2>> = null;
     let v1HasV2 = false;
-    let v1Meta: Awaited<ReturnType<typeof metadata>> | undefined;
     try {
       checkAbort(signal);
       if (session.protocolVersion === 2) {
@@ -1121,8 +1116,7 @@ export class Controller implements Actions {
         st = await readEffectiveV2(remote, signal);
       } else {
         v1HasV2 = await hasV2Genesis(remote, signal);
-        if (!v1HasV2) v1Meta = await metadata(remote, signal);
-        else {
+        if (v1HasV2) {
           const info = await inspectMigratedV1Genesis(remote, signal).catch(
             () => ({ migrated: false as const })
           );
@@ -1132,6 +1126,9 @@ export class Controller implements Actions {
             );
           }
         }
+        throw new Error(
+          "当前版本已停止 v1 常规同步，请先原地升级为 2SKD（v2）仓库"
+        );
       }
       checkAbort(signal);
     } catch (err) {
@@ -1163,11 +1160,9 @@ export class Controller implements Actions {
       } else {
         if (v1HasV2)
           throw new Error("远端存在 v2 创世对象，拒绝 v1 会话继续同步");
-        if (!v1Meta)
-          throw new Error("远端仓库元数据缺失，拒绝 v1 会话继续同步");
-        if (v1Meta.vaultId !== session.vaultId)
-          throw new Error("远端仓库标识与本机会话不一致");
-        await verifyKeys(v1Meta, session.keys);
+        throw new Error(
+          "当前版本已停止 v1 常规同步，请先原地升级为 2SKD（v2）仓库"
+        );
       }
       checkAbort(signal);
     } catch (err) {
@@ -2155,6 +2150,8 @@ export class Controller implements Actions {
         this.resolveRetainedHeldWithAction(path, action, confirmRecords),
       clearArchives: (confirm, paths) =>
         this.clearRetainedArchivesWithAction(confirm, paths),
+      loadRetainedBytes: (record, role) =>
+        this.state.readRetainedBytes(record, role),
       openDevices: () => this.openDevices(),
     };
   }
@@ -2729,7 +2726,7 @@ export class Controller implements Actions {
                 )
               );
             const target = await inspectTarget(remote, signal);
-            if (target === "existing") {
+            if (target === "existing" && !(v1Exists && !v2Exists)) {
               const ack = await this.state.getOssUnknownVersioningAck();
               if (!ack || ack.target !== ossTargetKey(settings))
                 await this.confirmUnknownVersioning(settings, signal);
@@ -2749,9 +2746,64 @@ export class Controller implements Actions {
           session = out.session;
           writeBlock = v2IfMatchReadOnlyReason(out.effective, remote);
         } else if (v1Exists) {
-          session = await connect(remote, password, signal);
-        } else if (settings.vaultMode === "password-only") {
-          session = await connect(remote, password, signal);
+          const v1Meta = await readEffectiveVaultMetaOptional(remote, signal);
+          if (!v1Meta) throw new Error("缺少仓库元数据");
+          await verifyRunningPassword(
+            v1Meta.meta,
+            v1Meta.meta.vaultId,
+            password,
+            signal
+          );
+          if (existing && v1Meta.meta.vaultId !== existing)
+            throw new Error("仓库标识不一致");
+          const updateMode =
+            settings.provider === "oss" || remote.supportsAppendObject === true
+              ? "oss-append-log"
+              : "if-match-object";
+          if (
+            updateMode === "if-match-object" &&
+            remote.supportsPutIfMatch !== true
+          )
+            throw new Error(
+              "检测到经典单口令 v1 仓库。当前版本已停止 v1 常规同步，且当前存储不支持原子条件写（If-Match），无法原地安全升级为 2SKD（v2）。请先使用只读导出工具备份数据，再在支持条件写的存储或新前缀创建 2SKD（v2）仓库"
+            );
+          if (settings.provider === "oss" && versioning !== "disabled")
+            throw new Error(
+              `检测到经典单口令 v1 仓库。当前版本已停止 v1 常规同步，原地升级为 2SKD（v2）要求 OSS 桶版本控制明确未开启（disabled），当前为 ${versioning ?? "unknown"}（未向远端写入任何数据）。请在 OSS 控制台确认版本控制未开启后重试，或先使用只读导出工具备份数据`
+            );
+          const { draft, reused } = await prepareV1ToV2UpgradeDraft({
+            remote,
+            state: this.state,
+            password,
+            updateMode,
+            deviceId: await this.state.deviceId(),
+            targetKey: ossTargetKey(settings),
+            signal,
+          });
+          const confirmed = await this.confirmV2RecoveryCard({
+            title: "升级老库到 2SKD（v2）：请备份恢复卡后确认升级",
+            vaultId: draft.vaultId,
+            genesisSha256: await sha256(utf8(draft.genesisJson)),
+            secretKey: draft.secretKeyEncoded,
+            recoveryKey: draft.recoveryKeyEncoded,
+          });
+          checkAbort(signal);
+          if (!confirmed) {
+            if (!reused) await this.state.clearV2InitDraft();
+            throw new Error(
+              reused
+                ? "已取消本次确认，未写入 vault-v2.json（当前版本已停止 v1 常规同步；保留原升级草稿与 Secret Key 供重试）"
+                : "已取消升级老库到 2SKD（v2），未向远端写入任何数据；当前版本已停止 v1 常规同步，升级完成后方可继续同步"
+            );
+          }
+          const out = await commitPreparedV1ToV2Upgrade({
+            remote,
+            state: this.state,
+            password,
+            signal,
+          });
+          session = out.session;
+          writeBlock = v2IfMatchReadOnlyReason(out.effective, remote);
         } else {
           if (existing)
             throw new Error(
@@ -3292,7 +3344,6 @@ export class Controller implements Actions {
             !this.disposed &&
             this.lockGeneration === upgradeGen
           ) {
-            this.v1UpgradeNoticed = true;
             await this.start(remote, nextSession, owner.signal, nextBlock, () =>
               this.assertEpochOwnerLive(owner, upgradeGen)
             );

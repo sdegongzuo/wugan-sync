@@ -376,7 +376,9 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
 
     const retained = st2.getRetainedUnrecovered().find((r) => r.path === P);
     expect(retained?.sourceKind).toBe("uncertain-materialization");
-    expect(decode(decodeBytesBase64(retained!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await st2.readRetainedBytes(retained!, "inline"))!)).toBe(
+      "C"
+    );
     const tx = await readEpochJoinTx({
       state: st2,
       password: pw(2),
@@ -409,7 +411,9 @@ describe("dot round10 持久保全生命周期与逻辑基线", () => {
     expect(await count(target3.engine)).toBe(before);
     expect((await getRetainedUnrecoveredPaths(st3)).has(P)).toBe(true);
     const carried = st3.getRetainedUnrecovered().find((r) => r.path === P);
-    expect(decode(decodeBytesBase64(carried!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await st3.readRetainedBytes(carried!, "inline"))!)).toBe(
+      "C"
+    );
     expect(decode((await v.disk.read(P))!.data)).toBe("C");
     expect(st3.files.has(P)).toBe(false);
     const freshE3 = await openFreshE2Device(

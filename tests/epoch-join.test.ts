@@ -480,11 +480,9 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     // 不可恢复的 badEntry 绝不写入新纪元 state.conflicts
     expect(v.st.getConflicts().some((c) => c.id === "bad-unrec-1")).toBe(false);
     // 已迁移到独立持久人工恢复记录
-    const retained = await v.st.getMeta<
-      { path: string; rawEntries: string[] }[]
-    >(RETAINED_UNRECOVERED_META_KEY);
+    const retained = v.st.getRetainedUnrecovered();
     expect(
-      retained?.some((r) => r.path === "unrec.md" && r.rawEntries.length > 0)
+      retained.some((r) => r.path === "unrec.md" && r.rawEntries.length > 0)
     ).toBe(true);
     // 普通 pull 不覆盖 unrec.md 本地磁盘文件（当前盘上不是 remote new unrec content）
     expect(txt(v.disk, "unrec.md")).toBe("orig-unrec");

@@ -1,6 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { utf8 } from "../../src/crypto/bytes";
-import { StateStore } from "../../src/local/state-store";
+import {
+  RETAINED_BYTES_PREFIX,
+  RETAINED_KEY_PREFIX,
+  StateStore,
+} from "../../src/local/state-store";
 import { FakeRemoteStore } from "../../src/remote/fake-store";
 import { S3Store } from "../../src/remote/s3-store";
 import type { RemoteStore } from "../../src/remote/store";
@@ -14,6 +18,12 @@ import {
   isAdmissionActive,
   readAdmission,
 } from "../../src/sync/admission-io";
+import { encodeBytesBase64 } from "../../src/sync/conflicts";
+import {
+  RETAINED_UNRECOVERED_META_KEY,
+  type RetainedUnrecoveredRecord,
+  retainedConfirmationFor,
+} from "../../src/sync/epoch-join-guard";
 import { admissionKeyFor } from "../../src/sync/epoch-ns";
 import { supportsHeadLog } from "../../src/sync/head-store";
 import type { VaultSession } from "../../src/sync/vault";
@@ -218,6 +228,209 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     expect(Array.isArray(await badReopen.getMeta("conflicts"))).toBe(true);
     expect(badReopen.conflicts.has("ok-1")).toBe(true);
     badReopen.close();
+  });
+
+  test("M3 Phase 2: retainedUnrecoveredConflicts 分键存储、O(1) 增量写、digest 兼容、零孤儿、迁移 fail-safe 与 resetSyncIndex 保留", async () => {
+    const prng = mulberry32(DEFAULT_BENCH_SEED + 3);
+    const dbId = `perf-m3-ret-${crypto.randomUUID()}`;
+    const idb = createIdbCounter();
+    const state = await idb.openWithCounter(() => StateStore.open(dbId));
+
+    const makeRec = (
+      i: number,
+      inlineLen: number,
+      sourceKind?: string
+    ): RetainedUnrecoveredRecord => ({
+      path: `docs/ret-${i}.bin`,
+      txId: `tx-${i}`,
+      recordedAtMs: 1700000000000 + i,
+      rawEntries: [`{"path":"docs/ret-${i}.bin","i":${i}}`],
+      inlineBytesBase64: encodeBytesBase64(
+        makeIncompressibleBytes(inlineLen, prng)
+      ),
+      copyInlineBase64: encodeBytesBase64(makeIncompressibleBytes(64, prng)),
+      copyPath: `docs/ret-${i}-copy.bin`,
+      unrecovered: false,
+      ...(sourceKind ? { sourceKind } : {}),
+    });
+
+    const initial: RetainedUnrecoveredRecord[] = Array.from(
+      { length: 50 },
+      (_, i) => makeRec(i, 1024, i === 0 ? "unpublishedOutbox-blob" : undefined)
+    );
+    const confirmBefore = retainedConfirmationFor(initial[1]);
+    await state.commit({
+      metaPut: { [RETAINED_UNRECOVERED_META_KEY]: initial },
+    });
+
+    const stored = state.getRetainedUnrecovered();
+    expect(stored).toHaveLength(50);
+    const stored1 = stored.find((r) => r.path === "docs/ret-1.bin");
+    expect(stored1?.inlineBytesBase64).toBeUndefined();
+    expect(stored1?.copyInlineBase64).toBeUndefined();
+    expect(stored1?.inlineBytesKey?.startsWith(RETAINED_BYTES_PREFIX)).toBe(
+      true
+    );
+    expect(stored1?.copyInlineBytesKey?.startsWith(RETAINED_BYTES_PREFIX)).toBe(
+      true
+    );
+    expect(stored1?.inlineByteLength).toBe(1024);
+    expect(stored1?.copyByteLength).toBe(64);
+    expect(retainedConfirmationFor(stored1!)).toEqual(confirmBefore);
+
+    const rawInDb = await state.getMeta<unknown>(stored1!.inlineBytesKey!);
+    expect(rawInDb).toBeInstanceOf(Uint8Array);
+    expect((rawInDb as Uint8Array).byteLength).toBe(1024);
+    expect(
+      await state.getMeta(RETAINED_UNRECOVERED_META_KEY)
+    ).toBeUndefined();
+
+    // 20 新增 1 条记录到已有 50 条中：仅写 1 个元数据键与 2 个字节键，其余 50 条零重写
+    idb.reset();
+    const added = makeRec(50, 2048);
+    await state.commit({
+      metaPut: { [RETAINED_UNRECOVERED_META_KEY]: [...stored, added] },
+    });
+    const addSnap = idb.snapshot();
+    expect(
+      Object.keys(addSnap.metaPutKeys).filter((k) =>
+        k.startsWith(RETAINED_KEY_PREFIX)
+      )
+    ).toHaveLength(1);
+    expect(
+      Object.keys(addSnap.metaPutKeys).filter((k) =>
+        k.startsWith(RETAINED_BYTES_PREFIX)
+      )
+    ).toHaveLength(2);
+    expect(addSnap.metaPutKeys[RETAINED_UNRECOVERED_META_KEY] ?? 0).toBe(0);
+
+    // 21 删除 1 条记录：同事务清除对应 retained:* 与 retained-bytes:*，无孤儿键
+    const removedKey = stored1!.inlineBytesKey!;
+    const removedCopyKey = stored1!.copyInlineBytesKey!;
+    const afterRemove = state
+      .getRetainedUnrecovered()
+      .filter((r) => r.path !== "docs/ret-1.bin");
+    await state.commit({
+      metaPut: { [RETAINED_UNRECOVERED_META_KEY]: afterRemove },
+    });
+    expect(await state.getMeta(removedKey)).toBeUndefined();
+    expect(await state.getMeta(removedCopyKey)).toBeUndefined();
+
+    // 22 resetSyncIndex() 保留 retained:* 与 retained-bytes:*
+    await state.resetSyncIndex();
+    expect(state.getRetainedUnrecovered()).toHaveLength(50);
+    const kept50 = state
+      .getRetainedUnrecovered()
+      .find((r) => r.path === "docs/ret-50.bin");
+    expect((await state.readRetainedBytes(kept50!, "inline"))?.byteLength).toBe(
+      2048
+    );
+
+    // 23 重新 open() 不读 retained-bytes:*，且数据完整
+    state.close();
+    const reopenCount = createIdbCounter();
+    const reopened = await reopenCount.openWithCounter(() =>
+      StateStore.open(dbId)
+    );
+    expect(reopened.getRetainedUnrecovered()).toHaveLength(50);
+    expect(
+      Object.keys(reopenCount.snapshot().metaPutKeys).filter((k) =>
+        k.startsWith(RETAINED_BYTES_PREFIX)
+      )
+    ).toEqual([]);
+    await reopened.unbindRemote();
+    expect(reopened.getRetainedUnrecovered()).toHaveLength(0);
+    expect(await reopened.getMeta(kept50!.inlineBytesKey!)).toBeUndefined();
+    reopened.close();
+
+    // 24 legacy 数组迁移：全合法时原子转存并删 legacy 键；含损坏项时保留 legacy 键
+    const migOkId = `perf-m3-ret-mig-ok-${crypto.randomUUID()}`;
+    const rawDbOk = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = indexedDB.open(`wugan-sync-${migOkId}`, 2);
+      r.onupgradeneeded = () => {
+        if (!r.result.objectStoreNames.contains("meta"))
+          r.result.createObjectStore("meta");
+        if (!r.result.objectStoreNames.contains("files"))
+          r.result.createObjectStore("files", { keyPath: "path" });
+        if (!r.result.objectStoreNames.contains("pending"))
+          r.result.createObjectStore("pending", { keyPath: "id" });
+        if (!r.result.objectStoreNames.contains("outbox"))
+          r.result.createObjectStore("outbox", { keyPath: "id" });
+        if (!r.result.objectStoreNames.contains("textBaseCache")) {
+          const s = r.result.createObjectStore("textBaseCache", {
+            keyPath: "blobId",
+          });
+          s.createIndex("used", ["used", "size"]);
+        }
+      };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    const legRec = makeRec(99, 512);
+    const legConfirm = retainedConfirmationFor(legRec);
+    await new Promise<void>((resolve, reject) => {
+      const tx = rawDbOk.transaction("meta", "readwrite");
+      tx.objectStore("meta").put([legRec], RETAINED_UNRECOVERED_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    rawDbOk.close();
+    const migrated = await StateStore.open(migOkId);
+    expect(
+      await migrated.getMeta(RETAINED_UNRECOVERED_META_KEY)
+    ).toBeUndefined();
+    expect(migrated.getRetainedUnrecovered()).toHaveLength(1);
+    expect(retainedConfirmationFor(migrated.getRetainedUnrecovered()[0])).toEqual(
+      legConfirm
+    );
+    expect(
+      (
+        await migrated.readRetainedBytes(
+          migrated.getRetainedUnrecovered()[0],
+          "inline"
+        )
+      )?.byteLength
+    ).toBe(512);
+    migrated.close();
+
+    const migBadId = `perf-m3-ret-mig-bad-${crypto.randomUUID()}`;
+    const rawDbBad = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = indexedDB.open(`wugan-sync-${migBadId}`, 2);
+      r.onupgradeneeded = () => {
+        if (!r.result.objectStoreNames.contains("meta"))
+          r.result.createObjectStore("meta");
+        if (!r.result.objectStoreNames.contains("files"))
+          r.result.createObjectStore("files", { keyPath: "path" });
+        if (!r.result.objectStoreNames.contains("pending"))
+          r.result.createObjectStore("pending", { keyPath: "id" });
+        if (!r.result.objectStoreNames.contains("outbox"))
+          r.result.createObjectStore("outbox", { keyPath: "id" });
+        if (!r.result.objectStoreNames.contains("textBaseCache")) {
+          const s = r.result.createObjectStore("textBaseCache", {
+            keyPath: "blobId",
+          });
+          s.createIndex("used", ["used", "size"]);
+        }
+      };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = rawDbBad.transaction("meta", "readwrite");
+      tx.objectStore("meta").put(
+        [{ broken: true }, legRec],
+        RETAINED_UNRECOVERED_META_KEY
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    rawDbBad.close();
+    const badMigrated = await StateStore.open(migBadId);
+    expect(
+      Array.isArray(await badMigrated.getMeta(RETAINED_UNRECOVERED_META_KEY))
+    ).toBe(true);
+    expect(badMigrated.getRetainedUnrecovered()).toHaveLength(1);
+    badMigrated.close();
   });
 
   test("WebDavStore.put() 缺失父目录时走 PUT(409)->MKCOL->PUT(201)->HEAD(200)", async () => {

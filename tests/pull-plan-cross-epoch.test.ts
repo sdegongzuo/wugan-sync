@@ -43,6 +43,7 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 async function retainedContainsExactBytes(
+  st: StateStore,
   records: RetainedUnrecoveredRecord[],
   path: string,
   expected: Bytes,
@@ -52,16 +53,20 @@ async function retainedContainsExactBytes(
   for (const r of records) {
     if (r.path !== path) continue;
     if (sourceKind && r.sourceKind !== sourceKind) continue;
-    if (r.inlineBytesBase64) {
-      const got = decodeBytesBase64(r.inlineBytesBase64) as Bytes;
-      if (bytesEqual(got, expected) && (await sha256(got)) === expectedSha)
-        return true;
-    }
-    if (r.copyInlineBase64) {
-      const got = decodeBytesBase64(r.copyInlineBase64) as Bytes;
-      if (bytesEqual(got, expected) && (await sha256(got)) === expectedSha)
-        return true;
-    }
+    const inlineGot = await st.readRetainedBytes(r, "inline");
+    if (
+      inlineGot &&
+      bytesEqual(inlineGot, expected) &&
+      (await sha256(inlineGot)) === expectedSha
+    )
+      return true;
+    const copyGot = await st.readRetainedBytes(r, "copy");
+    if (
+      copyGot &&
+      bytesEqual(copyGot, expected) &&
+      (await sha256(copyGot)) === expectedSha
+    )
+      return true;
   }
   return false;
 }
@@ -252,6 +257,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       const retained = st.getRetainedUnrecovered();
       expect(
         await retainedContainsExactBytes(
+          st,
           retained,
           "q.dat",
           L,
@@ -282,6 +288,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
         );
         expect(
           await retainedContainsExactBytes(
+            st,
             retained,
             "q.dat",
             THIRD,
@@ -315,6 +322,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       );
       expect(
         await retainedContainsExactBytes(
+          st,
           st.getRetainedUnrecovered(),
           "q.dat",
           L,
@@ -371,6 +379,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     });
     expect(
       await retainedContainsExactBytes(
+        st,
         st.getRetainedUnrecovered(),
         "q.dat",
         L,
@@ -484,6 +493,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       const retained = st.getRetainedUnrecovered();
       expect(
         await retainedContainsExactBytes(
+          st,
           retained,
           "p.md",
           MERGED,
@@ -494,6 +504,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
         expect(bytesEqual(yDisk.files.get("p.md")!.data, THIRD)).toBe(true);
         expect(
           await retainedContainsExactBytes(
+            st,
             retained,
             "p.md",
             THIRD,
@@ -590,10 +601,10 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     const note1 = [...yDisk.files.values()].some((f) => bytesEqual(f.data, V1));
     const note2 = [...yDisk.files.values()].some((f) => bytesEqual(f.data, V2));
     expect(
-      note1 || (await retainedContainsExactBytes(retained, "Note.md", V1))
+      note1 || (await retainedContainsExactBytes(st, retained, "Note.md", V1))
     ).toBe(true);
     expect(
-      note2 || (await retainedContainsExactBytes(retained, "note.md", V2))
+      note2 || (await retainedContainsExactBytes(st, retained, "note.md", V2))
     ).toBe(true);
     st.close();
   }, 240000);
@@ -690,6 +701,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     const retained = reopened.getRetainedUnrecovered();
     expect(
       await retainedContainsExactBytes(
+        reopened,
         retained,
         "m.md",
         THIRD,
@@ -698,6 +710,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     ).toBe(true);
     expect(
       await retainedContainsExactBytes(
+        reopened,
         retained,
         "m.md",
         MERGED,
@@ -981,6 +994,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
         if (rel === "diff") {
           expect(
             await retainedContainsExactBytes(
+              activeSt,
               retained,
               "p.md",
               MERGED,
@@ -999,6 +1013,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
           ).toBe(true);
           expect(
             await retainedContainsExactBytes(
+              activeSt,
               retained,
               "p.md",
               THIRD,
@@ -1029,6 +1044,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
           ).toBe(true);
           expect(
             await retainedContainsExactBytes(
+              activeSt,
               retained,
               "p.md",
               utf8(LOCAL),
@@ -1079,6 +1095,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
             .filter((r) => r.path === "p.md");
           expect(
             await retainedContainsExactBytes(
+              st4,
               held4,
               "p.md",
               utf8(LOCAL),

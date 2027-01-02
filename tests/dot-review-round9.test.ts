@@ -168,10 +168,7 @@ async function crashJoin(opts: {
 }
 
 async function retainedRecord(st: StateStore) {
-  const raw = await st.getMeta<RetainedUnrecoveredRecord[]>(
-    RETAINED_UNRECOVERED_META_KEY
-  );
-  return (raw ?? []).find((r) => r.path === P);
+  return st.getRetainedUnrecovered().find((r) => r.path === P);
 }
 
 async function resumeSameOrCross(opts: {
@@ -234,7 +231,9 @@ async function expectUnknownHeld(opts: {
   expect(rec?.sourceKind).toBe("uncertain-materialization");
   if (opts.action === "edit") {
     expect(rec?.deleted).toBeUndefined();
-    expect(decode(decodeBytesBase64(rec!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await opts.st.readRetainedBytes(rec!, "inline"))!)).toBe(
+      "C"
+    );
     expect(decode((await opts.disk.read(P))!.data)).toBe("C");
     expect(
       opts.st
@@ -244,6 +243,7 @@ async function expectUnknownHeld(opts: {
   } else {
     expect(rec?.deleted).toBe(true);
     expect(rec?.inlineBytesBase64).toBeUndefined();
+    expect(rec?.inlineBytesKey).toBeUndefined();
     expect(await opts.disk.read(P)).toBeNull();
     expect(
       opts.st
@@ -558,7 +558,7 @@ describe("dot round9 物化未知与持久 held", () => {
     expect(h.st.files.get(P)?.blob.plainSha256).toBe(await sha256(utf8("D")));
     const rec4 = await retainedRecord(h.st);
     expect(rec4?.sourceKind).toBe("uncertain-materialization");
-    expect(decode(decodeBytesBase64(rec4!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await h.st.readRetainedBytes(rec4!, "inline"))!)).toBe("C");
     await t4.engine.pull();
     expect(decode(h.disk.files.get(P)!.data)).toBe("C");
 
@@ -588,7 +588,7 @@ describe("dot round9 物化未知与持久 held", () => {
     expect(h.st.files.get(P)?.blob.plainSha256).toBe(await sha256(utf8("E")));
     const rec5 = await retainedRecord(h.st);
     expect(rec5?.sourceKind).toBe("uncertain-materialization");
-    expect(decode(decodeBytesBase64(rec5!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await h.st.readRetainedBytes(rec5!, "inline"))!)).toBe("C");
     await t5.engine.pull();
     expect(decode(h.disk.files.get(P)!.data)).toBe("C");
   }, 180000);
@@ -621,7 +621,7 @@ describe("dot round9 物化未知与持久 held", () => {
     expect(decode(h.disk.files.get(P)!.data)).toBe("C");
     expect(h.st.files.get(P)?.blob.plainSha256).toBe(await sha256(utf8("E")));
     const rec4 = await retainedRecord(h.st);
-    expect(decode(decodeBytesBase64(rec4!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await h.st.readRetainedBytes(rec4!, "inline"))!)).toBe("C");
     await t4.engine.pull();
     expect(decode(h.disk.files.get(P)!.data)).toBe("C");
 
@@ -652,7 +652,7 @@ describe("dot round9 物化未知与持久 held", () => {
     expect(h.st.files.get(P)).toBeUndefined();
     const rec5 = await retainedRecord(h.st);
     expect(rec5?.sourceKind).toBe("uncertain-materialization");
-    expect(decode(decodeBytesBase64(rec5!.inlineBytesBase64!))).toBe("C");
+    expect(decode((await h.st.readRetainedBytes(rec5!, "inline"))!)).toBe("C");
     await t5.engine.pull();
     expect(decode(h.disk.files.get(P)!.data)).toBe("C");
   }, 180000);

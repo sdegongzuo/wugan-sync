@@ -74,10 +74,10 @@ async function collectRecoverableDigests(
   }
   for (const r of st.getRetainedUnrecovered()) {
     if (r.path !== path) continue;
-    if (r.inlineBytesBase64)
-      out.add(await shaOf(decodeBytesBase64(r.inlineBytesBase64) as Bytes));
-    if (r.copyInlineBase64)
-      out.add(await shaOf(decodeBytesBase64(r.copyInlineBase64) as Bytes));
+    const inlineBytes = await st.readRetainedBytes(r, "inline");
+    if (inlineBytes) out.add(await shaOf(inlineBytes));
+    const copyBytes = await st.readRetainedBytes(r, "copy");
+    if (copyBytes) out.add(await shaOf(copyBytes));
   }
   for (const c of st.getConflicts()) {
     if (c.path !== path) continue;

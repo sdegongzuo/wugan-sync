@@ -224,4 +224,23 @@
 | 4 MiB 二进制冲突落盘体积 | 5.59 MB（base64 +33.3%） | **4.19 MB**（原始 `Uint8Array`） | **-25.0%** |
 | `StateStore.open()` 是否载入大二进制载荷 | 全量载入（20×1 MiB = 26.7 MiB） | **不加载 `conflict-bytes:*`** | 按需懒读 |
 
-> 范围说明：以上时间与写字节来自 Node + `fake-indexeddb`；`meta["retainedUnrecoveredConflicts"]` 仍按 ADR 留作 Phase 2 独立跟进；真实 Obsidian Electron Vault 的 Tier 2 基准待补测。
+> 范围说明：以上时间与写字节来自 Node + `fake-indexeddb`；`meta["retainedUnrecoveredConflicts"]` 详见 §10；真实 Obsidian Electron Vault 的 Tier 2 基准详见 §11。
+
+## 10. M3 Phase 2 实施结果（`retainedUnrecoveredConflicts` 方案 A1，同 seed `20270101`）
+
+已将 `meta["retainedUnrecoveredConflicts"]`（`RetainedUnrecoveredRecord[]`）升级为 **5 表内分键 + 原始 `Uint8Array` 旁键 + 一次性原子迁移**：
+
+- 元数据键：`retained:<id>`（按内容/身份确定性哈希 + 同批重复后缀 `#n`；剥离 `inlineBytesBase64` / `copyInlineBase64`，保留 `inlineBytesKey` / `copyInlineBytesKey` / `inlineByteLength` / `copyByteLength` / `inlineDigest` / `copyDigest` / `contentDigest`）。
+- 载荷键：`retained-bytes:<id>:<inline|copy>`（原生结构化克隆 `Uint8Array`，`state.readRetainedBytes(record, role)` 按需懒读）。
+- 摘要与去重兼容：`retainedRecordDigest()` 在 base64 剥离后回退持久化 `contentDigest`，与未分键前 `retainedConfirmationFor()` 逐字节一致；`mergeRetainedForTx` 使用 `inlineDigest` / `copyDigest`（缺失时按 `retainedFingerprint` 即时计算），无需同步读盘字节。
+- `RetainedMaterialModal`（`src/ui/status-modal.ts`）：仅在存在未内联旁键且传入 `loadRetainedBytes` 时按需异步读取；无旁键记录保持同步渲染。
+- `resetSyncIndex()` 显式保留 `retained:*` 与 `retained-bytes:*`（与原 `retainedUnrecoveredConflicts` 语义一致）；`unbindRemote()` 一并清除；`open()` 遇旧 `meta["retainedUnrecoveredConflicts"]` 时仅在全部条目合法且写事务成功后删除旧键（含损坏项时 fail-safe 保留）。
+- **增量 diff 与写放大实测**（`pnpm bench:m1`，Node + `fake-indexeddb`，4 KiB 原始不可压缩载荷）：
+
+| 场景 | 受影响记录数 | `legacy` 键写入 | 分键 `retained:*` 写入 | 字节键 `retained-bytes:*` 写入 | 实际写入字节（相对 4 KiB） | 中位耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `state.commit.mutate_1_retained.k50` | **1**（其余 50 条零重写） | **0** | **1** | **1** | **4,394 B (`1.07×`)** | `0.514 ms` |
+| `state.commit.mutate_1_retained.k500` | **1**（其余 500 条零重写） | **0** | **1** | **1** | **4,398 B (`1.07×`)** | `4.202 ms` |
+
+- `state.commit.mutate_1_conflict.k50 / k500`（Phase 1 复测）：`4,800 B (1.17×)` / `4,803 B (1.17×)`，`0.206 ms` / `0.364 ms`，无关提交 `conflictsMetaPuts = 0`。
+- 注：`k500` 中位 `4.202 ms` 主要来自单次传入完整 501 条数组时 `normalizeRetainedWritePlan` 逐条做 `JSON.stringify` 等值比较；已将实际 IDB 写放大严格控制在 `O(1)`（`1.07×`），且 `open()` 零加载 `retained-bytes:*`。

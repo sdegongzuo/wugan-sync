@@ -582,6 +582,8 @@ describe("dot round11 统一逻辑归约、裁决恢复与归档/held 分离", (
     panel.actions = {
       resolveRetained,
       clearArchives,
+      loadRetainedBytes: (r: RetainedUnrecoveredRecord, role: "inline" | "copy") =>
+        held2.st.readRetainedBytes(r, role),
       openFile: vi.fn(),
     };
     panel.snapshot = snapshot;
@@ -606,6 +608,7 @@ describe("dot round11 统一逻辑归约、裁决恢复与归档/held 分离", (
       click: () => void;
     };
     viewBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(h.modals).toHaveLength(1);
     const contentText = h.modals[0].contentEl.allText();
     expect(contentText).toContain(longArchive);

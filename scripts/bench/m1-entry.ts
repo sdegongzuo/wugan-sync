@@ -7,6 +7,11 @@ import { performance } from "node:perf_hooks";
 import { normalizeSyncPath } from "../../src/core/path";
 import { sha256, utf8 } from "../../src/crypto/bytes";
 import { StateStore } from "../../src/local/state-store";
+import { encodeBytesBase64 } from "../../src/sync/conflicts";
+import {
+  RETAINED_UNRECOVERED_META_KEY,
+  type RetainedUnrecoveredRecord,
+} from "../../src/sync/epoch-join-guard";
 import { FakeRemoteStore } from "../../src/remote/fake-store";
 import { S3Store } from "../../src/remote/s3-store";
 import { WebDavStore } from "../../src/remote/webdav-store";
@@ -385,7 +390,77 @@ async function benchTopic1(scenarios: ScenarioResult[]) {
           writeAmpRatio: Number((actualWriteBytes / 4096).toFixed(2)),
         })
       );
+      store.close();
+    } else {
+      store.close();
     }
+  }
+
+  // 5b 共享 retained  fixture：新增 1 条 4 KiB 保全记录到已有 k=50/500 条中
+  for (const k of [50, 500]) {
+    const prng = mulberry32(seed + 3000 + k);
+    const dbId = `m1-s5r-${k}-${crypto.randomUUID()}`;
+    const idb = createIdbCounter();
+    const store = await idb.openWithCounter(() => StateStore.open(dbId));
+    const initial: RetainedUnrecoveredRecord[] = Array.from(
+      { length: k },
+      (_, i) => ({
+        path: `docs/ret-${i}.bin`,
+        txId: `tx-${i}`,
+        recordedAtMs: 1700000000000 + i,
+        rawEntries: [`{"path":"docs/ret-${i}.bin","i":${i}}`],
+        inlineBytesBase64: encodeBytesBase64(
+          makeIncompressibleBytes(4096, prng)
+        ),
+        unrecovered: false,
+      })
+    );
+    await store.commit({
+      metaPut: { [RETAINED_UNRECOVERED_META_KEY]: initial },
+    });
+    const existing = store.getRetainedUnrecovered();
+
+    idb.reset();
+    const extraBytes = makeIncompressibleBytes(4096, prng);
+    const extra: RetainedUnrecoveredRecord = {
+      path: `docs/ret-${k}.bin`,
+      txId: `tx-${k}`,
+      recordedAtMs: 1700000000000 + k,
+      rawEntries: [`{"path":"docs/ret-${k}.bin","i":${k}}`],
+      inlineBytesBase64: encodeBytesBase64(extraBytes),
+      unrecovered: false,
+    };
+    const t0 = performance.now();
+    await store.commit({
+      metaPut: { [RETAINED_UNRECOVERED_META_KEY]: [...existing, extra] },
+    });
+    const mutMs = performance.now() - t0;
+    const mutOps = idb.snapshot();
+    const metaPutKeys = Object.keys(mutOps.metaPutKeys);
+    const retainedShardMetaPuts = metaPutKeys.filter((x) =>
+      x.startsWith("retained:")
+    ).length;
+    const retainedBytePuts = metaPutKeys.filter((x) =>
+      x.startsWith("retained-bytes:")
+    ).length;
+    const storedExtra = store
+      .getRetainedUnrecovered()
+      .find((r) => r.path === extra.path);
+    const actualWriteBytes =
+      (storedExtra ? jsonUtf8Bytes(storedExtra) : 0) + extraBytes.length;
+    scenarios.push(
+      makeScenario(`state.commit.mutate_1_retained.k${k}`, "ms", 0, [mutMs], {
+        existingRetained: k,
+        affectedRecords: retainedShardMetaPuts,
+        legacyRetainedMetaPuts: mutOps.metaPutKeys[RETAINED_UNRECOVERED_META_KEY] ?? 0,
+        retainedShardMetaPuts,
+        retainedBytePuts,
+        actualWriteBytes,
+        newEntryRawBytes: 4096,
+        writeAmpRatio: Number((actualWriteBytes / 4096).toFixed(2)),
+      })
+    );
+    store.close();
   }
 }
 

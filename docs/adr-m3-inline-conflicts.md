@@ -73,9 +73,12 @@ M1 基线（`docs/perf-baseline-0.4.4.md`，Node + `fake-indexeddb`）实测出�
    - 写入端在一次原子事务里将旧数组迁为分键并删除旧键 `meta["conflicts"]`（仅在逐条校验无丢字后删除）。
    - **回滚提醒**：迁移删除旧键后，旧版插件（`< 0.4.5`）将无法识别新分键格式；如需保留跨版本回退窗口，可先双写一个版本或仅在确认不降级后启用删除（待确认）。
 
-### 4.3 不纳入 M3 第一步的内容（Phase 2）
+### 4.3 Phase 2：`meta["retainedUnrecoveredConflicts"]`（已落地）
 
-- `meta["retainedUnrecoveredConflicts"]`（`RetainedUnrecoveredRecord`）与 `epochJoinPlanIndexV1` 保持不变，避免单次改动同时触碰 `epoch-join-guard` 摘要算法与恢复盒协议；待方案 A 在冲突收件箱稳定并经 Tier 0/Tier 2 验证后，再按同样分键模式单独推进 Phase 2。
+- 已按同一方案 A1 模式落地 `retained:<id>`（轻量元数据 + 持久化 `contentDigest` / `inlineDigest` / `copyDigest` / `inlineByteLength` / `copyByteLength`）+ `retained-bytes:<id>:<inline|copy>`（原始 `Uint8Array` 结构化克隆旁键）。
+- `retainedRecordDigest()` 在 `inlineBytesBase64`/`copyInlineBase64` 被剥离后回退持久化 `contentDigest`，保持与原始记录的确认摘要比特级一致；`RetainedMaterialModal` 在打开时按需懒读字节（无旁键时保持同步零闪烁渲染）。
+- `open()` 仅扫描 `retained:*` 元数据游标，不加载 `retained-bytes:*`；遇旧 `meta["retainedUnrecoveredConflicts"]` 仅在全部合法且写事务成功后删除旧键（含损坏项时 fail-safe 保留）。
+- `resetSyncIndex()` 保留 `retained:*` 与 `retained-bytes:*`，`unbindRemote()` 一并清除。
 
 ## 5. 验证计划（批准后执行）
 

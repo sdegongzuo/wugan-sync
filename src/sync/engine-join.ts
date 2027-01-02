@@ -70,8 +70,8 @@ import {
   isDurableHeldConflict,
   isRetainedHeldRecord,
   parseEpochJoinMarker,
-  RETAINED_UNRECOVERED_META_KEY,
   type RetainedUnrecoveredRecord,
+  retainedFingerprint,
 } from "./epoch-join-guard";
 import {
   diskOrigin,
@@ -118,11 +118,17 @@ type JoinPlanIndexRecord = {
 // 10-1 全局保全记录按内容键去重：同一 txId 整体替换，跨事务相同材料不重复
 function retainedRecordKey(r: RetainedUnrecoveredRecord): string {
   const raw = [...(r.rawEntries ?? [])].sort().join("\u0001");
+  const inlineFp =
+    r.inlineDigest ??
+    (r.inlineBytesBase64 ? retainedFingerprint(r.inlineBytesBase64) : "");
+  const copyFp =
+    r.copyDigest ??
+    (r.copyInlineBase64 ? retainedFingerprint(r.copyInlineBase64) : "");
   return JSON.stringify([
     normalizeSyncPath(r.path).path,
     r.sourceKind ?? "",
-    r.inlineBytesBase64 ?? "",
-    r.copyInlineBase64 ?? "",
+    inlineFp,
+    copyFp,
     r.deleted ? 1 : 0,
     r.unrecovered ? 1 : 0,
     raw,
@@ -3538,17 +3544,7 @@ async function runEpochJoin(
   }
 
   // 迁移 unresolvedConflictsRaw 到独立持久人工恢复记录（绝不随盒删除而丢失）
-  const prevRetainedRaw = await state.getMeta<unknown>(
-    RETAINED_UNRECOVERED_META_KEY
-  );
-  const prevRetained = Array.isArray(prevRetainedRaw)
-    ? (prevRetainedRaw.filter(
-        (x) =>
-          x &&
-          typeof x === "object" &&
-          typeof (x as { path?: unknown }).path === "string"
-      ) as RetainedUnrecoveredRecord[])
-    : [];
+  const prevRetained = state.getRetainedUnrecovered();
   const rawByPath = new Map<string, string[]>();
   for (const raw of tx.unresolvedConflictsRaw) {
     try {

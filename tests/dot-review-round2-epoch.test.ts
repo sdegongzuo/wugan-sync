@@ -622,10 +622,7 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
     });
     expect(jres.status).toBe("completed");
 
-    const retained =
-      (await v.st.getMeta<RetainedUnrecoveredRecord[]>(
-        RETAINED_UNRECOVERED_META_KEY
-      )) ?? [];
+    const retained = v.st.getRetainedUnrecovered();
     const pendRec = retained.find(
       (r) => r.sourceKind === "oldPending" && r.path === "pending-held.md"
     );
@@ -634,15 +631,15 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
     );
     expect(pendRec).toBeTruthy();
     expect(pendRec!.unrecovered).toBe(false);
-    expect(decode(decodeBytesBase64(pendRec!.inlineBytesBase64!))).toBe(
-      "PENDING-REAL-BYTES-XYZ"
-    );
+    expect(
+      decode((await v.st.readRetainedBytes(pendRec!, "inline"))!)
+    ).toBe("PENDING-REAL-BYTES-XYZ");
     expect(resRec).toBeTruthy();
-    expect(decode(decodeBytesBase64(resRec!.inlineBytesBase64!))).toBe(
+    expect(decode((await v.st.readRetainedBytes(resRec!, "inline"))!)).toBe(
       "RESOLUTION-REAL-BYTES-ABC"
     );
-    expect(resRec!.copyInlineBase64).toBeTruthy();
-    expect(decode(decodeBytesBase64(resRec!.copyInlineBase64!))).toBe(
+    expect(resRec!.copyInlineBytesKey).toBeTruthy();
+    expect(decode((await v.st.readRetainedBytes(resRec!, "copy"))!)).toBe(
       "COPY-BYTES-DEF"
     );
 

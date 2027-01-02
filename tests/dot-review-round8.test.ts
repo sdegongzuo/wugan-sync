@@ -133,10 +133,13 @@ it.each([
     );
     if (remote)
       expect(reopened.getConflicts().some((c) => c.path === path)).toBe(true);
-    else
-      expect(
-        JSON.stringify(await reopened.getMeta("retainedUnrecoveredConflicts"))
-      ).toContain("Qw==");
+    else {
+      const rec = reopened.getRetainedUnrecovered().find((r) => r.path === path);
+      expect(rec).toBeTruthy();
+      expect(decode((await reopened.readRetainedBytes(rec!, "inline"))!)).toBe(
+        "C"
+      );
+    }
   },
   180000
 );
@@ -256,9 +259,11 @@ it.each([
     );
     if (editFirst) {
       expect(reopened.files.get(path)).toBeUndefined();
-      expect(
-        JSON.stringify(await reopened.getMeta("retainedUnrecoveredConflicts"))
-      ).toContain("Qw==");
+      const rec = reopened.getRetainedUnrecovered().find((r) => r.path === path);
+      expect(rec).toBeTruthy();
+      expect(decode((await reopened.readRetainedBytes(rec!, "inline"))!)).toBe(
+        "C"
+      );
     } else {
       expect(reopened.files.get(path)?.blob.plainSha256).toBe(
         result && (await sha256(result))

@@ -75,7 +75,7 @@
   - 决策记录：[`docs/adr-m3-inline-conflicts.md`](adr-m3-inline-conflicts.md)（保持 5 张 IDB 表、零 Vault 污染、零云端上传）。
   - 已落地 `conflict:<id>` 轻量元数据分键 + `conflict-bytes:<id>:<role>` 原始 `Uint8Array` 旁键 + 按需懒读 + 同事务防孤儿清理 + `open()` 一次性原子迁移（损坏项 fail-safe 保留旧键）。
   - 同 seed 基准：`mutate_1_conflict.k500` 从 `3,076,923 B`（`751.20×`）降至 **`4,803 B`（`1.17×`，-99.84%）**，耗时从 `3.619 ms` 降至 **`0.405 ms`（8.9×）**；4 MiB 冲突直写跳过 `encodeBytesBase64` 并消除 +33% 膨胀。
-  - Phase 2 待跟进：`meta["retainedUnrecoveredConflicts"]` 复用同款分键存储；Tier 2 隔离真实 Obsidian Vault 复核待测。
+  - Phase 2 已落地（`retained:<id>` + `retained-bytes:<id>:<inline|copy>` + `contentDigest` 兼容 + `resetSyncIndex()` 保留 + `RetainedMaterialModal` 按需懒读）：`mutate_1_retained.k500` 受影响记录数 **1**、写入 **`4,398 B (1.07×)`**、`open()` 零加载旁键字节。
 - [x] **WebDAV 往返开销（M2 已落地）**：
   - 已实现独立 `listLane` 有界并发 `PROPFIND`（桌面 4 / 移动 2，保留 `Depth: 1`、首错取消与收敛）、修复 `maxKeys` 字典序排序缺陷、新增会话级 `knownDirs` `MKCOL` 缓存与失效回退。同 seed 基准下列表提速 **3.12×–3.94×**，冷启动冗余 `MKCOL:405` 从 **28 降至 1（-96.4%）**。
   - `put` 后置 `HEAD` 继续保留（热目录占总请求 50%），未经服务商等价校验不默认裁剪。

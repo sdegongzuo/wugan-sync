@@ -17,8 +17,9 @@ import {
   transferStateLabel,
 } from "../core/progress";
 import type { ConflictEntry } from "../core/schema";
+import type { Bytes } from "../crypto/bytes";
 import type { AttachmentOverview } from "../sync/attachments";
-import { remoteOverwritePlan } from "../sync/conflicts";
+import { encodeBytesBase64, remoteOverwritePlan } from "../sync/conflicts";
 import { formatDeviceLabel } from "../sync/devices";
 import {
   type RetainedRecordConfirmation,
@@ -102,6 +103,10 @@ export interface StatusActions {
     confirm: RetainedRecordConfirmation[],
     paths: string[]
   ) => Promise<void>;
+  loadRetainedBytes?: (
+    record: RetainedUnrecoveredRecord,
+    role: "inline" | "copy"
+  ) => Promise<Bytes | undefined>;
   openDevices?: () => void;
 }
 
@@ -135,7 +140,7 @@ function groupSignature(groups: RetainedHeldGroup[]) {
         `${group.path}:${group.localPresent ? 1 : 0}:${group.remotePresent ? 1 : 0}:${group.records
           .map(
             (r) =>
-              `${r.txId}:${r.sourceKind ?? ""}:${r.recordedAtMs}:${r.deleted ? 1 : 0}:${r.inlineBytesBase64?.length ?? 0}:${r.copyInlineBase64?.length ?? 0}`
+              `${r.txId}:${r.sourceKind ?? ""}:${r.recordedAtMs}:${r.deleted ? 1 : 0}:${r.contentDigest ?? ""}:${r.inlineByteLength ?? r.inlineBytesBase64?.length ?? 0}:${r.copyByteLength ?? r.copyInlineBase64?.length ?? 0}`
           )
           .join(",")}`
     )
@@ -177,8 +182,16 @@ function decodeInlineFull(b64?: string): string | null {
     return null;
   }
 }
+function decodeBytesText(bytes?: Bytes): string | null {
+  if (!bytes) return null;
+  try {
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
 // 11-14 归档/保全材料完整内容载荷：包含原始条目与完整解码文本，供查看与导出
-function retainedMaterialPayload(r: RetainedUnrecoveredRecord) {
+function retainedMaterialPayloadSync(r: RetainedUnrecoveredRecord) {
   return {
     path: r.path,
     txId: r.txId,
@@ -196,13 +209,37 @@ function retainedMaterialPayload(r: RetainedUnrecoveredRecord) {
     rawEntries: r.rawEntries ?? [],
   };
 }
+async function loadRetainedMaterialPayload(
+  r: RetainedUnrecoveredRecord,
+  loadBytes?: (
+    record: RetainedUnrecoveredRecord,
+    role: "inline" | "copy"
+  ) => Promise<Bytes | undefined>
+) {
+  const base = retainedMaterialPayloadSync(r);
+  if (base.inlineBytesBase64 === null && loadBytes && r.inlineBytesKey) {
+    const raw = await loadBytes(r, "inline");
+    if (raw) {
+      base.inlineBytesBase64 = encodeBytesBase64(raw);
+      base.inlineText = decodeBytesText(raw);
+    }
+  }
+  if (base.copyInlineBase64 === null && loadBytes && r.copyInlineBytesKey) {
+    const raw = await loadBytes(r, "copy");
+    if (raw) {
+      base.copyInlineBase64 = encodeBytesBase64(raw);
+      base.copyText = decodeBytesText(raw);
+    }
+  }
+  return base;
+}
 function retainedRecordLine(r: RetainedUnrecoveredRecord, index: number) {
   const parts = [`记录 #${index + 1}`];
-  const size = base64ByteLength(r.inlineBytesBase64);
+  const size = r.inlineByteLength ?? base64ByteLength(r.inlineBytesBase64);
   if (r.deleted) parts.push("删除意图");
   else if (size !== null) parts.push(`保全内容 ${size} 字节`);
   else parts.push("无字节记录");
-  const copySize = base64ByteLength(r.copyInlineBase64);
+  const copySize = r.copyByteLength ?? base64ByteLength(r.copyInlineBase64);
   if (copySize !== null) parts.push(`另存副本 ${copySize} 字节`);
   if (r.copyPath) parts.push(`副本路径：${r.copyPath}`);
   parts.push(`来源：${r.sourceKind ?? "未标注"}`);
@@ -312,74 +349,110 @@ export class ConfirmOverwriteModal extends Modal {
 
 // 11-15 完整查看并导出保全/归档材料，不再受 80 字预览限制
 export class RetainedMaterialModal extends Modal {
+  private closed = false;
   constructor(
     app: App,
     private config: {
       title: string;
       path: string;
       records: RetainedUnrecoveredRecord[];
+      loadBytes?: (
+        record: RetainedUnrecoveredRecord,
+        role: "inline" | "copy"
+      ) => Promise<Bytes | undefined>;
     }
   ) {
     super(app);
   }
   onOpen() {
     const c = this.config;
+    this.closed = false;
     this.setTitle(c.title);
     const root = this.contentEl;
     root.createEl("p", {
       text: `路径：${c.path}（共 ${c.records.length} 条记录）`,
     });
-    const payloads = c.records.map(retainedMaterialPayload);
-    for (const [index, payload] of payloads.entries()) {
-      root.createEl("h4", {
-        text: `记录 #${index + 1} · 来源：${payload.sourceKind ?? "未标注"} · 身份：${payload.confirmation.key} · 摘要：${payload.confirmation.digest}`,
-      });
-      const body =
-        payload.inlineText ??
-        payload.inlineBytesBase64 ??
-        (payload.deleted ? "（删除意图，无内联字节）" : "（无内联字节）");
-      root.createEl("pre", { text: body });
-      if (payload.copyText || payload.copyInlineBase64 || payload.copyPath)
-        root.createEl("pre", {
-          text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${payload.copyText ?? payload.copyInlineBase64 ?? "（无字节）"}`,
+    const renderPayloads = (
+      payloads: ReturnType<typeof retainedMaterialPayloadSync>[]
+    ) => {
+      for (const [index, payload] of payloads.entries()) {
+        root.createEl("h4", {
+          text: `记录 #${index + 1} · 来源：${payload.sourceKind ?? "未标注"} · 身份：${payload.confirmation.key} · 摘要：${payload.confirmation.digest}`,
         });
-      if (payload.rawEntries.length)
-        root.createEl("pre", {
-          text: `原始条目：${JSON.stringify(payload.rawEntries)}`,
-        });
-    }
-    new Setting(root)
-      .addButton((b) =>
-        b.setButtonText("导出全部材料").onClick(() => {
-          const safePath = c.path.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
-          void exportText(
-            JSON.stringify(
-              { path: c.path, exportedAtMs: Date.now(), records: payloads },
-              null,
-              2
-            ),
-            `wugan-retained-${safePath || "records"}.json`,
-            Platform.isMobile
-          ).then((result) => {
-            new Notice(
-              result === "cancelled"
-                ? "已取消"
-                : result === "manual"
-                  ? "导出失败"
-                  : result === "copied"
-                    ? "已复制到剪贴板"
-                    : "已导出，请确认保存位置"
-            );
+        const body =
+          payload.inlineText ??
+          payload.inlineBytesBase64 ??
+          (payload.deleted ? "（删除意图，无内联字节）" : "（无内联字节）");
+        root.createEl("pre", { text: body });
+        if (payload.copyText || payload.copyInlineBase64 || payload.copyPath)
+          root.createEl("pre", {
+            text: `副本${payload.copyPath ? `（${payload.copyPath}）` : ""}：${payload.copyText ?? payload.copyInlineBase64 ?? "（无字节）"}`,
           });
-        })
-      )
-      .addButton((b) =>
-        b.setButtonText("关闭").onClick(() => {
-          this.close();
-        })
+        if (payload.rawEntries.length)
+          root.createEl("pre", {
+            text: `原始条目：${JSON.stringify(payload.rawEntries)}`,
+          });
+      }
+      new Setting(root)
+        .addButton((b) =>
+          b.setButtonText("导出全部材料").onClick(() => {
+            const safePath = c.path.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
+            void exportText(
+              JSON.stringify(
+                { path: c.path, exportedAtMs: Date.now(), records: payloads },
+                null,
+                2
+              ),
+              `wugan-retained-${safePath || "records"}.json`,
+              Platform.isMobile
+            ).then((result) => {
+              new Notice(
+                result === "cancelled"
+                  ? "已取消"
+                  : result === "manual"
+                    ? "导出失败"
+                    : result === "copied"
+                      ? "已复制到剪贴板"
+                      : "已导出，请确认保存位置"
+              );
+            });
+          })
+        )
+        .addButton((b) =>
+          b.setButtonText("关闭").onClick(() => {
+            this.close();
+          })
+        );
+    };
+    const needsLazyLoad =
+      !!c.loadBytes &&
+      c.records.some(
+        (r) =>
+          (r.inlineBytesBase64 === undefined && !!r.inlineBytesKey) ||
+          (r.copyInlineBase64 === undefined && !!r.copyInlineBytesKey)
       );
+    if (!needsLazyLoad) {
+      renderPayloads(c.records.map(retainedMaterialPayloadSync));
+      return;
+    }
+    const loadingEl = root.createEl("p", { text: "正在按需读取保全内容…" });
+    void Promise.all(
+      c.records.map((r) => loadRetainedMaterialPayload(r, c.loadBytes))
+    ).then(
+      (payloads) => {
+        if (this.closed) return;
+        if (typeof loadingEl.remove === "function") loadingEl.remove();
+        else loadingEl.setText("");
+        renderPayloads(payloads);
+      },
+      (err) => {
+        if (this.closed) return;
+        loadingEl.setText(`读取保全内容失败：${message(err)}`);
+      }
+    );
   }
   onClose() {
+    this.closed = true;
     this.contentEl.empty();
   }
 }
@@ -1225,6 +1298,7 @@ export class StatusPanel {
             title: "待裁决保全完整内容",
             path: group.path,
             records: group.records,
+            loadBytes: a.loadRetainedBytes,
           }).open();
         })
       );
@@ -1257,6 +1331,7 @@ export class StatusPanel {
             title: "归档材料完整内容",
             path: group.path,
             records: group.records,
+            loadBytes: a.loadRetainedBytes,
           }).open();
         })
       );

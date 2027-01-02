@@ -237,15 +237,15 @@ describe("dot 第 3 轮 P1-2：准入软限预留前置与残余容量受限 Out
     });
     expect(jr.status).toBe("completed");
     const onDisk = v.disk.files.get("victim.md");
-    const retained =
-      (await v.st.getMeta<RetainedUnrecoveredRecord[]>(
-        RETAINED_UNRECOVERED_META_KEY
-      )) ?? [];
-    const inRetained = retained.some(
-      (r) =>
-        r.inlineBytesBase64 &&
-        decode(from64(r.inlineBytesBase64)) === "VICTIM-UNADMITTED-EXACT-BYTES"
-    );
+    const retained = v.st.getRetainedUnrecovered();
+    let inRetained = false;
+    for (const r of retained) {
+      const bytes = await v.st.readRetainedBytes(r, "inline");
+      if (bytes && decode(bytes) === "VICTIM-UNADMITTED-EXACT-BYTES") {
+        inRetained = true;
+        break;
+      }
+    }
     const inConflicts = v.st
       .getConflicts()
       .some(

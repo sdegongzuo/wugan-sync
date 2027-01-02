@@ -39,7 +39,13 @@ import {
   utf8,
 } from "../crypto/bytes";
 import type { Keys } from "../crypto/keys";
-import type { RetainedUnrecoveredRecord } from "../sync/epoch-join-guard";
+import {
+  RETAINED_UNRECOVERED_META_KEY as RETAINED_META_KEY,
+  type RetainedUnrecoveredRecord,
+  retainedFingerprint,
+  retainedRecordDigest,
+  retainedRecordKey,
+} from "../sync/epoch-join-guard";
 
 export type SecretStore = {
   getSecret(id: string): string | null;
@@ -545,15 +551,190 @@ type Batch = {
   replaceFiles?: boolean;
   clearTextBaseCache?: boolean;
 };
-const RETAINED_META_KEY = "retainedUnrecoveredConflicts";
+export const RETAINED_KEY_PREFIX = "retained:";
+export const RETAINED_BYTES_PREFIX = "retained-bytes:";
+export type RetainedByteRole = "inline" | "copy";
+export function retainedMetaKey(id: string) {
+  return `${RETAINED_KEY_PREFIX}${id}`;
+}
+export function retainedBytesKey(id: string, role: RetainedByteRole) {
+  return `${RETAINED_BYTES_PREFIX}${id}:${role}`;
+}
+function isRetainedRecordLike(v: unknown): v is RetainedUnrecoveredRecord {
+  return (
+    !!v &&
+    typeof v === "object" &&
+    typeof (v as { path?: unknown }).path === "string"
+  );
+}
 function parseRetainedRows(v: unknown): RetainedUnrecoveredRecord[] {
   if (!Array.isArray(v)) return [];
-  return v.filter(
-    (x): x is RetainedUnrecoveredRecord =>
-      !!x &&
-      typeof x === "object" &&
-      typeof (x as { path?: unknown }).path === "string"
-  );
+  return v.filter(isRetainedRecordLike);
+}
+type RetainedWritePlan = {
+  metaPuts: [string, RetainedUnrecoveredRecord][];
+  bytePuts: [string, Bytes][];
+  deletes: string[];
+  clearAll: boolean;
+  deleteLegacy: boolean;
+  nextEntries: Map<string, RetainedUnrecoveredRecord>;
+};
+function retainedMetaEqual(
+  a: RetainedUnrecoveredRecord,
+  b: RetainedUnrecoveredRecord
+) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+function normalizeRetainedWritePlan(args: {
+  existing: ReadonlyMap<string, RetainedUnrecoveredRecord>;
+  next: RetainedUnrecoveredRecord[];
+  deleteLegacy?: boolean;
+}): RetainedWritePlan {
+  const metaPuts: [string, RetainedUnrecoveredRecord][] = [];
+  const bytePuts: [string, Bytes][] = [];
+  const deleteSet = new Set<string>();
+  const preservedByteKeys = new Set<string>();
+  const nextEntries = new Map<string, RetainedUnrecoveredRecord>();
+  const dupCounts = new Map<string, number>();
+
+  for (const raw of args.next) {
+    if (!isRetainedRecordLike(raw)) continue;
+    const contentDigest = retainedRecordDigest(raw);
+    const baseId = retainedFingerprint(
+      JSON.stringify([
+        retainedRecordKey(raw),
+        contentDigest,
+        raw.rawEntries ?? [],
+      ])
+    );
+    const dup = dupCounts.get(baseId) ?? 0;
+    dupCounts.set(baseId, dup + 1);
+    const id = dup === 0 ? baseId : `${baseId}#${dup}`;
+    const prev = args.existing.get(id);
+    const {
+      inlineBytesBase64: rawInlineB64,
+      copyInlineBase64: rawCopyB64,
+      ...rest
+    } = raw;
+    const nextEntry: RetainedUnrecoveredRecord = {
+      ...rest,
+      rawEntries: [...(raw.rawEntries ?? [])],
+      contentDigest,
+    };
+
+    if (typeof rawInlineB64 === "string") {
+      const inlineKey = retainedBytesKey(id, "inline");
+      const inlineDigest = retainedFingerprint(rawInlineB64);
+      preservedByteKeys.add(inlineKey);
+      if (
+        prev?.inlineBytesKey === inlineKey &&
+        prev.inlineDigest === inlineDigest &&
+        prev.inlineByteLength !== undefined
+      ) {
+        nextEntry.inlineBytesKey = inlineKey;
+        nextEntry.inlineByteLength = prev.inlineByteLength;
+        nextEntry.inlineDigest = inlineDigest;
+      } else {
+        const bytes = decodeBase64ToBytes(rawInlineB64);
+        bytePuts.push([inlineKey, bytes]);
+        nextEntry.inlineBytesKey = inlineKey;
+        nextEntry.inlineByteLength = bytes.length;
+        nextEntry.inlineDigest = inlineDigest;
+      }
+      if (prev?.inlineBytesKey && prev.inlineBytesKey !== inlineKey)
+        deleteSet.add(prev.inlineBytesKey);
+    } else if (nextEntry.inlineBytesKey) {
+      preservedByteKeys.add(nextEntry.inlineBytesKey);
+      if (
+        prev?.inlineBytesKey &&
+        prev.inlineBytesKey !== nextEntry.inlineBytesKey
+      )
+        deleteSet.add(prev.inlineBytesKey);
+    } else {
+      const defInline = retainedBytesKey(id, "inline");
+      deleteSet.add(defInline);
+      if (prev?.inlineBytesKey) deleteSet.add(prev.inlineBytesKey);
+    }
+
+    if (typeof rawCopyB64 === "string") {
+      const copyKey = retainedBytesKey(id, "copy");
+      const copyDigest = retainedFingerprint(rawCopyB64);
+      preservedByteKeys.add(copyKey);
+      if (
+        prev?.copyInlineBytesKey === copyKey &&
+        prev.copyDigest === copyDigest &&
+        prev.copyByteLength !== undefined
+      ) {
+        nextEntry.copyInlineBytesKey = copyKey;
+        nextEntry.copyByteLength = prev.copyByteLength;
+        nextEntry.copyDigest = copyDigest;
+      } else {
+        const bytes = decodeBase64ToBytes(rawCopyB64);
+        bytePuts.push([copyKey, bytes]);
+        nextEntry.copyInlineBytesKey = copyKey;
+        nextEntry.copyByteLength = bytes.length;
+        nextEntry.copyDigest = copyDigest;
+      }
+      if (prev?.copyInlineBytesKey && prev.copyInlineBytesKey !== copyKey)
+        deleteSet.add(prev.copyInlineBytesKey);
+    } else if (nextEntry.copyInlineBytesKey) {
+      preservedByteKeys.add(nextEntry.copyInlineBytesKey);
+      if (
+        prev?.copyInlineBytesKey &&
+        prev.copyInlineBytesKey !== nextEntry.copyInlineBytesKey
+      )
+        deleteSet.add(prev.copyInlineBytesKey);
+    } else {
+      const defCopy = retainedBytesKey(id, "copy");
+      deleteSet.add(defCopy);
+      if (prev?.copyInlineBytesKey) deleteSet.add(prev.copyInlineBytesKey);
+    }
+
+    nextEntries.set(id, nextEntry);
+    if (!prev || !retainedMetaEqual(prev, nextEntry))
+      metaPuts.push([retainedMetaKey(id), nextEntry]);
+  }
+
+  for (const key of preservedByteKeys) deleteSet.delete(key);
+
+  if (nextEntries.size > 0) {
+    for (const [oldId, oldEntry] of args.existing) {
+      if (!nextEntries.has(oldId)) deleteSet.add(retainedMetaKey(oldId));
+      const oldInline =
+        oldEntry.inlineBytesKey ?? retainedBytesKey(oldId, "inline");
+      if (!preservedByteKeys.has(oldInline)) deleteSet.add(oldInline);
+      const oldCopy =
+        oldEntry.copyInlineBytesKey ?? retainedBytesKey(oldId, "copy");
+      if (!preservedByteKeys.has(oldCopy)) deleteSet.add(oldCopy);
+      const defInline = retainedBytesKey(oldId, "inline");
+      if (!preservedByteKeys.has(defInline)) deleteSet.add(defInline);
+      const defCopy = retainedBytesKey(oldId, "copy");
+      if (!preservedByteKeys.has(defCopy)) deleteSet.add(defCopy);
+    }
+  }
+
+  return {
+    metaPuts,
+    bytePuts,
+    deletes: [...deleteSet],
+    clearAll: nextEntries.size === 0,
+    deleteLegacy: args.deleteLegacy ?? true,
+    nextEntries,
+  };
+}
+function applyRetainedWritePlanInTx(
+  m: IDBObjectStore,
+  plan: RetainedWritePlan
+) {
+  if (plan.deleteLegacy) m.delete(RETAINED_META_KEY);
+  if (plan.clearAll) {
+    m.delete(conflictKeyRange(RETAINED_KEY_PREFIX));
+    m.delete(conflictKeyRange(RETAINED_BYTES_PREFIX));
+    return;
+  }
+  for (const key of plan.deletes) m.delete(key);
+  for (const [key, bytes] of plan.bytePuts) m.put(bytes, key);
+  for (const [key, entry] of plan.metaPuts) m.put(entry, key);
 }
 type Cached = { blobId: string; bytes: Bytes; used: number };
 type Lease = { owner: string; until: number };
@@ -849,6 +1030,10 @@ export class StateStore {
   // 13 紧凑折叠索引：无碰撞时内联单路径字符串，消除 >96% 单例 Set 分配
   private readonly rowsByFoldPath = new Map<string, string | Set<string>>();
   private readonly conflictRows = new Map<string, ConflictEntry>();
+  private readonly retainedEntries = new Map<
+    string,
+    RetainedUnrecoveredRecord
+  >();
   private retainedRows: RetainedUnrecoveredRecord[] = [];
   private attachmentStateCache: AttachmentState = emptyAttachmentState();
   private volatileKeys?: Keys;
@@ -966,6 +1151,29 @@ export class StateStore {
   getRetainedUnrecovered(): RetainedUnrecoveredRecord[] {
     return [...this.retainedRows];
   }
+  async readRetainedBytes(
+    record: RetainedUnrecoveredRecord,
+    role: RetainedByteRole
+  ): Promise<Bytes | undefined> {
+    const key =
+      role === "inline" ? record.inlineBytesKey : record.copyInlineBytesKey;
+    if (key) {
+      const raw = await request<unknown>(
+        this.db.transaction("meta").objectStore("meta").get(key)
+      );
+      if (raw instanceof Uint8Array) return new Uint8Array(raw);
+      if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+    }
+    const fallback =
+      role === "inline" ? record.inlineBytesBase64 : record.copyInlineBase64;
+    if (typeof fallback === "string") return decodeBase64ToBytes(fallback);
+    return undefined;
+  }
+  private setRetainedEntries(entries: Map<string, RetainedUnrecoveredRecord>) {
+    this.retainedEntries.clear();
+    for (const [id, entry] of entries) this.retainedEntries.set(id, entry);
+    this.retainedRows = [...this.retainedEntries.values()];
+  }
   static async open(
     appId: string,
     limit = 32 * 1024 * 1024,
@@ -1055,10 +1263,83 @@ export class StateStore {
           } catch {}
         }
       }
+      const loadedRetained = new Map<string, RetainedUnrecoveredRecord>();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction("meta", "readonly");
+        const reqCursor = tx
+          .objectStore("meta")
+          .openCursor(conflictKeyRange(RETAINED_KEY_PREFIX));
+        reqCursor.onsuccess = () => {
+          const cursor = reqCursor.result;
+          if (!cursor) {
+            resolve();
+            return;
+          }
+          const key = String(cursor.key);
+          const id = key.slice(RETAINED_KEY_PREFIX.length);
+          if (id && isRetainedRecordLike(cursor.value))
+            loadedRetained.set(id, cursor.value);
+          cursor.continue();
+        };
+        reqCursor.onerror = () =>
+          reject(toError(reqCursor.error, "Failed to read retained entries"));
+      });
+      store.setRetainedEntries(loadedRetained);
       const savedRetained = await request<unknown>(
         db.transaction("meta").objectStore("meta").get(RETAINED_META_KEY)
       );
-      store.retainedRows = parseRetainedRows(savedRetained);
+      if (Array.isArray(savedRetained)) {
+        const legacyValid: RetainedUnrecoveredRecord[] = [];
+        let allRetainedMigrated = true;
+        for (const item of savedRetained) {
+          if (isRetainedRecordLike(item)) legacyValid.push(item);
+          else allRetainedMigrated = false;
+        }
+        if (allRetainedMigrated && legacyValid.length === 0) {
+          try {
+            await write(db, ["meta"], (tx) => {
+              tx.objectStore("meta").delete(RETAINED_META_KEY);
+            });
+          } catch {}
+        } else if (legacyValid.length) {
+          let retainedPlan: RetainedWritePlan | undefined;
+          try {
+            const combined = [
+              ...store.retainedEntries.values(),
+              ...legacyValid,
+            ];
+            retainedPlan = normalizeRetainedWritePlan({
+              existing: store.retainedEntries,
+              next: combined,
+              // 14-9 仅当旧 retainedUnrecoveredConflicts 数组全部合法且成功转存分键后才删除 legacy 键
+              deleteLegacy: allRetainedMigrated,
+            });
+          } catch {
+            allRetainedMigrated = false;
+          }
+          if (retainedPlan) {
+            try {
+              await write(db, ["meta"], (tx) => {
+                applyRetainedWritePlanInTx(
+                  tx.objectStore("meta"),
+                  retainedPlan
+                );
+              });
+              store.setRetainedEntries(retainedPlan.nextEntries);
+            } catch {
+              store.retainedRows = [
+                ...store.retainedEntries.values(),
+                ...legacyValid,
+              ];
+            }
+          } else {
+            store.retainedRows = [
+              ...store.retainedEntries.values(),
+              ...legacyValid,
+            ];
+          }
+        }
+      }
       const savedAttachmentState = await request<unknown>(
         db.transaction("meta").objectStore("meta").get("attachmentState")
       );
@@ -1554,7 +1835,10 @@ export class StateStore {
       tx.oncomplete = () => {
         this.clearRows();
         this.conflictRows.clear();
-        if (!keepMeta.has(RETAINED_META_KEY)) this.retainedRows = [];
+        if (!keepMeta.has(RETAINED_META_KEY)) {
+          this.retainedEntries.clear();
+          this.retainedRows = [];
+        }
         resolve();
       };
       tx.onabort = () =>
@@ -1573,7 +1857,11 @@ export class StateStore {
           const current = cursor.result;
           if (!current) return;
           const key = String(current.key);
-          if (!keepMeta.has(key)) {
+          const keepRetainedShard =
+            keepMeta.has(RETAINED_META_KEY) &&
+            (key.startsWith(RETAINED_KEY_PREFIX) ||
+              key.startsWith(RETAINED_BYTES_PREFIX));
+          if (!keepMeta.has(key) && !keepRetainedShard) {
             const reason = clearBlockReason(key, current.value);
             if (reason) {
               failure = new Error(reason);
@@ -2512,19 +2800,36 @@ export class StateStore {
           inlineBytes: args.conflictInlineBytes,
         })
       : undefined;
+    const retainedInput =
+      args.retainedUnrecovered !== undefined
+        ? args.retainedUnrecovered
+        : args.extraMetaDelete?.includes(RETAINED_META_KEY)
+          ? []
+          : args.extraMetaPut && RETAINED_META_KEY in args.extraMetaPut
+            ? parseRetainedRows(args.extraMetaPut[RETAINED_META_KEY])
+            : undefined;
+    const retainedPlan =
+      retainedInput !== undefined
+        ? normalizeRetainedWritePlan({
+            existing: this.retainedEntries,
+            next: retainedInput,
+          })
+        : undefined;
     await write(this.db, ["meta"], (tx) => {
       const m = tx.objectStore("meta");
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
       if (args.planIndex !== undefined)
         m.put(args.planIndex, "epochJoinPlanIndexV1");
-      if (args.retainedUnrecovered !== undefined) {
-        if (args.retainedUnrecovered.length)
-          m.put(args.retainedUnrecovered, RETAINED_META_KEY);
-        else m.delete(RETAINED_META_KEY);
+      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) {
+        if (k === RETAINED_META_KEY) continue;
+        m.put(v, k);
       }
-      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) m.put(v, k);
-      for (const k of args.extraMetaDelete ?? []) m.delete(k);
+      for (const k of args.extraMetaDelete ?? []) {
+        if (k === RETAINED_META_KEY) continue;
+        m.delete(k);
+      }
+      if (retainedPlan) applyRetainedWritePlanInTx(m, retainedPlan);
       if (conflictPlan) applyConflictWritePlanInTx(m, conflictPlan, false);
     });
     if (conflictPlan) {
@@ -2532,8 +2837,7 @@ export class StateStore {
       for (const [id, entry] of conflictPlan.nextRows)
         this.conflictRows.set(id, entry);
     }
-    if (args.retainedUnrecovered !== undefined)
-      this.retainedRows = parseRetainedRows(args.retainedUnrecovered);
+    if (retainedPlan) this.setRetainedEntries(retainedPlan.nextEntries);
     await this.verifyEpochJoinBoxPersisted(
       args.boxMetaKey,
       args.markerMetaKey,
@@ -2581,6 +2885,21 @@ export class StateStore {
       inlineBytes: args.conflictInlineBytes,
       replaceAll: true,
     });
+    const joinRetainedInput =
+      args.retainedUnrecovered !== undefined
+        ? args.retainedUnrecovered
+        : args.extraMetaDelete?.includes(RETAINED_META_KEY)
+          ? []
+          : args.extraMetaPut && RETAINED_META_KEY in args.extraMetaPut
+            ? parseRetainedRows(args.extraMetaPut[RETAINED_META_KEY])
+            : undefined;
+    const joinRetainedPlan =
+      joinRetainedInput !== undefined
+        ? normalizeRetainedWritePlan({
+            existing: this.retainedEntries,
+            next: joinRetainedInput,
+          })
+        : undefined;
     await write(this.db, stores, (tx) => {
       const files = tx.objectStore("files");
       files.clear();
@@ -2616,13 +2935,15 @@ export class StateStore {
         applyCursorMergeInTx(m, args.admissionCursorPut);
       if (args.planIndex !== undefined)
         m.put(args.planIndex, "epochJoinPlanIndexV1");
-      if (args.retainedUnrecovered !== undefined) {
-        if (args.retainedUnrecovered.length)
-          m.put(args.retainedUnrecovered, RETAINED_META_KEY);
-        else m.delete(RETAINED_META_KEY);
+      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) {
+        if (k === RETAINED_META_KEY) continue;
+        m.put(v, k);
       }
-      for (const [k, v] of Object.entries(args.extraMetaPut ?? {})) m.put(v, k);
-      for (const k of args.extraMetaDelete ?? []) m.delete(k);
+      for (const k of args.extraMetaDelete ?? []) {
+        if (k === RETAINED_META_KEY) continue;
+        m.delete(k);
+      }
+      if (joinRetainedPlan) applyRetainedWritePlanInTx(m, joinRetainedPlan);
       m.put(args.boxVal, args.boxMetaKey);
       m.put(args.marker, args.markerMetaKey);
     });
@@ -2635,14 +2956,7 @@ export class StateStore {
     this.conflictRows.clear();
     for (const [id, entry] of conflictPlan.nextRows)
       this.conflictRows.set(id, entry);
-    if (args.retainedUnrecovered !== undefined)
-      this.retainedRows = parseRetainedRows(args.retainedUnrecovered);
-    else if (args.extraMetaDelete?.includes(RETAINED_META_KEY))
-      this.retainedRows = [];
-    else if (args.extraMetaPut && RETAINED_META_KEY in args.extraMetaPut)
-      this.retainedRows = parseRetainedRows(
-        args.extraMetaPut[RETAINED_META_KEY]
-      );
+    if (joinRetainedPlan) this.setRetainedEntries(joinRetainedPlan.nextEntries);
     await this.verifyEpochJoinBoxPersisted(
       args.boxMetaKey,
       args.markerMetaKey,
@@ -2668,19 +2982,23 @@ export class StateStore {
           replaceAll: true,
         })
       : undefined;
+    const completeRetainedPlan =
+      args.retainedUnrecovered !== undefined
+        ? normalizeRetainedWritePlan({
+            existing: this.retainedEntries,
+            next: parseRetainedRows(args.retainedUnrecovered),
+          })
+        : undefined;
     await write(this.db, ["meta"], (tx) => {
       const m = tx.objectStore("meta");
       m.delete(args.markerMetaKey);
       m.delete(args.boxMetaKey);
-      for (const k of args.extraMetaDelete ?? []) m.delete(k);
-      if (args.retainedUnrecovered !== undefined) {
-        if (
-          Array.isArray(args.retainedUnrecovered) &&
-          args.retainedUnrecovered.length
-        )
-          m.put(args.retainedUnrecovered, "retainedUnrecoveredConflicts");
-        else m.delete("retainedUnrecoveredConflicts");
+      for (const k of args.extraMetaDelete ?? []) {
+        if (k === RETAINED_META_KEY) continue;
+        m.delete(k);
       }
+      if (completeRetainedPlan)
+        applyRetainedWritePlanInTx(m, completeRetainedPlan);
       if (conflictPlan) applyConflictWritePlanInTx(m, conflictPlan, true);
       if (args.ready !== undefined) m.put(args.ready, "epochReadyForSync");
       if (args.admissionCursorPut)
@@ -2691,8 +3009,8 @@ export class StateStore {
       for (const [id, entry] of conflictPlan.nextRows)
         this.conflictRows.set(id, entry);
     }
-    if (args.retainedUnrecovered !== undefined)
-      this.retainedRows = parseRetainedRows(args.retainedUnrecovered);
+    if (completeRetainedPlan)
+      this.setRetainedEntries(completeRetainedPlan.nextEntries);
   }
 
   async commit(batch: Batch) {
@@ -2715,10 +3033,19 @@ export class StateStore {
           inlineBytes: batch.conflictInlineBytes,
         })
       : undefined;
-    let nextRetained: RetainedUnrecoveredRecord[] | undefined;
-    if (batch.metaDelete?.includes(RETAINED_META_KEY)) nextRetained = [];
-    if (batch.metaPut && RETAINED_META_KEY in batch.metaPut)
-      nextRetained = parseRetainedRows(batch.metaPut[RETAINED_META_KEY]);
+    const commitRetainedInput =
+      batch.metaPut && RETAINED_META_KEY in batch.metaPut
+        ? parseRetainedRows(batch.metaPut[RETAINED_META_KEY])
+        : batch.metaDelete?.includes(RETAINED_META_KEY)
+          ? []
+          : undefined;
+    const retainedPlan =
+      commitRetainedInput !== undefined
+        ? normalizeRetainedWritePlan({
+            existing: this.retainedEntries,
+            next: commitRetainedInput,
+          })
+        : undefined;
     const touchedStores = batch.clearTextBaseCache
       ? [...stores]
       : stores.slice(0, 4);
@@ -2762,8 +3089,15 @@ export class StateStore {
         else m.put(normalized, "attachmentState");
       }
       if (batch.clearTextBaseCache) tx.objectStore("textBaseCache").clear();
-      for (const key of batch.metaDelete ?? []) m.delete(key);
-      for (const [k, v] of Object.entries(batch.metaPut ?? {})) m.put(v, k);
+      for (const key of batch.metaDelete ?? []) {
+        if (key === RETAINED_META_KEY) continue;
+        m.delete(key);
+      }
+      for (const [k, v] of Object.entries(batch.metaPut ?? {})) {
+        if (k === RETAINED_META_KEY) continue;
+        m.put(v, k);
+      }
+      if (retainedPlan) applyRetainedWritePlanInTx(m, retainedPlan);
       if (conflictPlan) applyConflictWritePlanInTx(m, conflictPlan, false);
       if (batch.admissionCursorPut)
         applyCursorMergeInTx(m, batch.admissionCursorPut);
@@ -2781,7 +3115,7 @@ export class StateStore {
       for (const [id, entry] of conflictPlan.nextRows)
         this.conflictRows.set(id, entry);
     }
-    if (nextRetained !== undefined) this.retainedRows = nextRetained;
+    if (retainedPlan) this.setRetainedEntries(retainedPlan.nextEntries);
   }
   private touch(fn: (cache: IDBObjectStore, used: number) => void) {
     return write(this.db, ["textBaseCache", "meta"], (tx) => {

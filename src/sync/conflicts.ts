@@ -335,14 +335,7 @@ async function retainedRecordsForPath(
   state: SyncEngine["state"],
   path: string
 ): Promise<RetainedUnrecoveredRecord[]> {
-  const raw = await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY);
-  if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (x): x is RetainedUnrecoveredRecord =>
-      !!x &&
-      typeof x === "object" &&
-      (x as RetainedUnrecoveredRecord).path === path
-  );
+  return state.getRetainedUnrecovered().filter((r) => r.path === path);
 }
 // 11-9 清理仅移除被 confirmation 精确绑定的 held 记录；纯归档与其他未确认记录不动
 async function removeRetainedRecords(
@@ -350,15 +343,13 @@ async function removeRetainedRecords(
   confirmed: RetainedRecordConfirmation[]
 ) {
   if (!confirmed.length) return {};
-  const raw = await state.getMeta<unknown>(RETAINED_UNRECOVERED_META_KEY);
-  if (!Array.isArray(raw)) return {};
-  const remaining = raw.filter((x) => {
-    if (!x || typeof x !== "object") return true;
-    const r = x as RetainedUnrecoveredRecord;
+  const all = state.getRetainedUnrecovered();
+  if (!all.length) return {};
+  const remaining = all.filter((r) => {
     if (!isRetainedHeldRecord(r)) return true;
     return !confirmed.some((c) => matchesRetainedConfirmation(r, c));
   });
-  if (remaining.length === raw.length) return {};
+  if (remaining.length === all.length) return {};
   return remaining.length
     ? { metaPut: { [RETAINED_UNRECOVERED_META_KEY]: remaining } }
     : { metaDelete: [RETAINED_UNRECOVERED_META_KEY] };
@@ -1664,16 +1655,9 @@ export async function clearRetainedArchiveRecords(
   await engine.guardWrite?.(signal);
   if (!confirm.length) throw new Error("未指定要清除的归档记录");
   checkAbort(signal);
-  const raw = await engine.state.getMeta<unknown>(
-    RETAINED_UNRECOVERED_META_KEY
-  );
-  if (!Array.isArray(raw)) throw new Error("归档记录已不存在");
-  const archives = raw.filter(
-    (x): x is RetainedUnrecoveredRecord =>
-      !!x &&
-      typeof x === "object" &&
-      !isRetainedHeldRecord(x as { sourceKind?: string })
-  );
+  const all = engine.state.getRetainedUnrecovered();
+  if (!all.length) throw new Error("归档记录已不存在");
+  const archives = all.filter((r) => !isRetainedHeldRecord(r));
   const used = new Set<number>();
   for (const c of confirm) {
     const idx = archives.findIndex(
@@ -1683,12 +1667,9 @@ export async function clearRetainedArchiveRecords(
       throw new Error("归档记录身份或内容摘要不一致，请重新查看后确认");
     used.add(idx);
   }
-  const remaining = raw.filter((x) => {
-    if (!x || typeof x !== "object") return true;
-    if (isRetainedHeldRecord(x as { sourceKind?: string })) return true;
-    return !confirm.some((c) =>
-      matchesRetainedConfirmation(x as RetainedUnrecoveredRecord, c)
-    );
+  const remaining = all.filter((r) => {
+    if (isRetainedHeldRecord(r)) return true;
+    return !confirm.some((c) => matchesRetainedConfirmation(r, c));
   });
   await engine.state.commit(
     remaining.length

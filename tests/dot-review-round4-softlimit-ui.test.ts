@@ -973,20 +973,20 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
           await sha256(later)
         );
         expect(v.st.files.has("clear.md")).toBe(false);
-        const retained = await v.st.getMeta<
-          {
-            path: string;
-            inlineBytesBase64?: string;
-            copyInlineBase64?: string;
-          }[]
-        >("retainedUnrecoveredConflicts");
+        const retained = v.st.getRetainedUnrecovered();
+        const docRec = retained.find((r) => r.path === "doc.md");
+        const docBytes = docRec
+          ? await v.st.readRetainedBytes(docRec, "inline")
+          : undefined;
         expect(
-          retained?.find((r) => r.path === "doc.md")?.inlineBytesBase64
+          docBytes ? Buffer.from(docBytes).toString("base64") : undefined
         ).toBe(
           preserve!.entries.find((e) => e.path === "doc.md")?.localBytesBase64
         );
+        const delRec = retained.find((r) => r.path === "del.md");
+        expect(delRec?.copyInlineBytesKey).toBeTruthy();
         expect(
-          retained?.find((r) => r.path === "del.md")?.copyInlineBase64
+          delRec ? await v.st.readRetainedBytes(delRec, "copy") : undefined
         ).toBeTruthy();
         expect(
           await v.st.getMeta(CAPACITY_C7_PRESERVE_META_KEY)
