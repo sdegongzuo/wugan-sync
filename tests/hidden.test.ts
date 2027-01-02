@@ -46,7 +46,7 @@ function memoryIsolations(initial: Record<string, string> = {}) {
   };
 }
 
-function lowLevelApp(initial: Record<string, string>) {
+function lowLevelApp(initial: Record<string, string>, configDir = ".obsidian") {
   type File = { data: Uint8Array; mtime: number };
   const files = new Map<string, File>();
   for (const [path, text] of Object.entries(initial)) {
@@ -120,7 +120,7 @@ function lowLevelApp(initial: Record<string, string>) {
   };
   const app = {
     vault: {
-      configDir: ".obsidian",
+      configDir,
       adapter,
       getFiles: () => [],
       getAbstractFileByPath: () => null,
@@ -910,4 +910,177 @@ test("hidden snapshot exposes ignored concealed files for diagnostics", async ()
   adapter.list = list;
   await disk.refreshHidden();
   expect(disk.hiddenStatus().trusted).toBe(true);
+});
+
+test("custom configDir maps canonical sync keys to local hidden adapter", async () => {
+  const { app, files } = lowLevelApp(
+    {
+      ".custom/app.json": "{}",
+      ".custom/community-plugins.json": '["alpha"]',
+      ".custom/plugins/alpha/main.js": "code",
+      ".custom/plugins/alpha/data.json": '{"v":1}',
+      ".custom/plugins/wugan-sync/data.json": "secret",
+      ".custom/workspace.json": "{}",
+      ".custom/snippets/a.css": "body{}",
+    },
+    ".custom"
+  );
+  const disk = new VaultAdapter(app);
+  disk.setScope(
+    createScopePolicy({ configDir: ".custom", syncObsidianConfig: true })
+  );
+  await disk.scanHidden();
+  expect(
+    disk
+      .list()
+      .map((file) => file.path)
+      .sort()
+  ).toEqual([
+    ".obsidian/.platform/desktop/community-plugins.json",
+    ".obsidian/.platform/desktop/plugins/alpha/data.json",
+    ".obsidian/.platform/desktop/plugins/alpha/main.js",
+    ".obsidian/app.json",
+    ".obsidian/snippets/a.css",
+  ]);
+  expect(storedText((await disk.read(".obsidian/app.json"))?.data)).toBe("{}");
+  expect(
+    storedText(
+      (await disk.read(".obsidian/.platform/desktop/plugins/alpha/main.js"))
+        ?.data
+    )
+  ).toBe("code");
+  await disk.apply(
+    {
+      kind: "put",
+      blob: {} as never,
+      path: ".obsidian/app.json",
+      mtimeMs: 20,
+    },
+    utf8('{"theme":"dark"}'),
+    await sha256(utf8("{}"))
+  );
+  expect(storedText(files.get(".custom/app.json")?.data)).toBe(
+    '{"theme":"dark"}'
+  );
+  expect(files.has(".obsidian/app.json")).toBe(false);
+  await disk.apply(
+    {
+      kind: "put",
+      blob: {} as never,
+      path: ".obsidian/.platform/desktop/plugins/alpha/main.js",
+      mtimeMs: 21,
+    },
+    utf8("code-2"),
+    await sha256(utf8("code"))
+  );
+  expect(storedText(files.get(".custom/plugins/alpha/main.js")?.data)).toBe(
+    "code-2"
+  );
+  await expect(
+    disk.apply(
+      {
+        kind: "put",
+        blob: {} as never,
+        path: ".obsidian/.platform/mobile/plugins/alpha/main.js",
+        mtimeMs: 22,
+      },
+      utf8("mobile")
+    )
+  ).rejects.toThrow("Protected");
+  expect(files.has(".custom/plugins/wugan-sync/data.json")).toBe(true);
+  expect(files.has(".custom/workspace.json")).toBe(true);
+});
+
+test("custom desktop config stays out of disabled mobile and shares only common config when enabled", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const expectedDesktop = [
+    ".obsidian/.platform/desktop/community-plugins.json",
+    ".obsidian/.platform/desktop/plugins/alpha/data.json",
+    ".obsidian/.platform/desktop/plugins/alpha/main.js",
+    ".obsidian/.platform/desktop/plugins/beta/data.json",
+    ".obsidian/app.json",
+    ".obsidian/snippets/a.css",
+  ].sort();
+  const desktop = lowLevelApp(
+    {
+      ".custom/app.json": '{"base":"d1"}',
+      ".custom/community-plugins.json": '["alpha","beta"]',
+      ".custom/plugins/alpha/main.js": "alpha-code",
+      ".custom/plugins/alpha/data.json": '{"v":1}',
+      ".custom/plugins/beta/data.json": '{"v":2}',
+      ".custom/snippets/a.css": "body{}",
+      ".custom/workspace.json": "{}",
+      ".custom/plugins/wugan-sync/data.json": "secret",
+    },
+    ".custom"
+  );
+  const diskD = new VaultAdapter(desktop.app);
+  diskD.setScope(
+    createScopePolicy({ configDir: ".custom", syncObsidianConfig: true })
+  );
+  await diskD.scanHidden();
+  const stateD = await StateStore.open(`cfg-d-${crypto.randomUUID()}`);
+  const engineD = await SyncEngine.open(remote, stateD, session, diskD);
+  await new Cycle(engineD, diskD).run(new AbortController().signal);
+  expect([...stateD.files.keys()].sort()).toEqual(expectedDesktop);
+
+  const mobileOff = lowLevelApp({}, ".obsidian");
+  const diskM0 = new VaultAdapter(mobileOff.app);
+  diskM0.setScope(
+    createScopePolicy({ mobile: true, syncObsidianConfig: false })
+  );
+  await diskM0.scanHidden();
+  const stateM0 = await StateStore.open(`cfg-m0-${crypto.randomUUID()}`);
+  const engineM0 = await SyncEngine.open(remote, stateM0, session, diskM0);
+  await new Cycle(engineM0, diskM0).run(new AbortController().signal);
+  expect(mobileOff.files.size).toBe(0);
+  expect(diskM0.list()).toEqual([]);
+
+  const mobileOn = lowLevelApp({}, ".obsidian");
+  const diskM1 = new VaultAdapter(mobileOn.app);
+  diskM1.setScope(
+    createScopePolicy({ mobile: true, syncObsidianConfig: true })
+  );
+  await diskM1.scanHidden();
+  const stateM1 = await StateStore.open(`cfg-m1-${crypto.randomUUID()}`);
+  const engineM1 = await SyncEngine.open(remote, stateM1, session, diskM1);
+  await new Cycle(engineM1, diskM1).run(new AbortController().signal);
+  expect([...mobileOn.files.keys()].sort()).toEqual([
+    ".obsidian/app.json",
+    ".obsidian/snippets/a.css",
+  ]);
+  expect(storedText(mobileOn.files.get(".obsidian/app.json")?.data)).toBe(
+    '{"base":"d1"}'
+  );
+
+  mobileOn.files.set(".obsidian/app.json", {
+    data: utf8('{"base":"m1"}'),
+    mtime: mobileOn.touch(),
+  });
+  mobileOn.files.set(".obsidian/community-plugins.json", {
+    data: utf8('["mobile-only"]'),
+    mtime: mobileOn.touch(),
+  });
+  mobileOn.files.set(".obsidian/plugins/beta/main.js", {
+    data: utf8("mobile-code"),
+    mtime: mobileOn.touch(),
+  });
+  await diskM1.scanHidden();
+  await new Cycle(engineM1, diskM1).run(new AbortController().signal);
+  await new Cycle(engineD, diskD).run(new AbortController().signal);
+  expect(storedText(desktop.files.get(".custom/app.json")?.data)).toBe(
+    '{"base":"m1"}'
+  );
+  expect(
+    storedText(desktop.files.get(".custom/community-plugins.json")?.data)
+  ).toBe('["alpha","beta"]');
+  expect(desktop.files.has(".custom/plugins/beta/main.js")).toBe(false);
+  expect(
+    [...desktop.files.keys()].some((path) => path.includes(".platform"))
+  ).toBe(false);
+  stateD.close();
+  stateM0.close();
+  stateM1.close();
 });

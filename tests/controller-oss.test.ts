@@ -513,3 +513,110 @@ test("unknown versioning race after empty probe still requires confirmation and 
   expect(h.calls.some((call) => call.method === "PUT")).toBe(false);
   state.close();
 }, 15000);
+
+test("OSS restore with missing credentials locks explicitly without probing versioning", async () => {
+  const appId = `ctrl-oss-missing-cred-${crypto.randomUUID()}`;
+  const state = await StateStore.open(appId);
+  await seedSession(state);
+  const { controller, internal } = makeController(state, appId, ossSettings);
+  internal.credentials = { accessKeyId: "", secretAccessKey: "" };
+  await internal.restore();
+  expect(h.calls).toEqual([]);
+  expect(h.notices.join("")).toContain("未读取到存储凭据");
+  expect(controller.statusSummary()).toContain("缺少存储凭据");
+  expect(controller.statusSummary()).toContain("未读取到存储凭据");
+  expect(controller.statusSummary()).not.toContain("需确认 OSS 版本控制");
+  expect(internal.engine).toBeUndefined();
+  expect(await state.getKeys()).toBeDefined();
+  expect(await state.getVaultId()).toBeDefined();
+  state.close();
+}, 15000);
+
+test("OSS testConnection and enable reject missing credentials without network requests", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-test-missing-${crypto.randomUUID()}`
+  );
+  const { controller, internal, plugin } = makeController(
+    state,
+    "ctrl-oss-test-missing",
+    ossSettings
+  );
+  const result = await controller.testConnection(ossSettings, {
+    accessKeyId: "",
+    secretAccessKey: "",
+  });
+  expect(result.ok).toBe(false);
+  expect(result.message).toContain("未读取到存储凭据");
+  expect(controller.getLastProbeReport?.()?.errorCode).toBe(
+    "missing-credentials"
+  );
+  await expect(
+    controller.enable(
+      ossSettings,
+      { accessKeyId: "", secretAccessKey: "" },
+      "pw"
+    )
+  ).rejects.toThrow("未读取到存储凭据");
+  expect(h.calls).toEqual([]);
+  expect(plugin.saveData).not.toHaveBeenCalled();
+  expect(internal.engine).toBeUndefined();
+  state.close();
+}, 15000);
+
+test.each([
+  [
+    "InvalidAccessKeyId 401",
+    async () => response(401, "<Error><Code>InvalidAccessKeyId</Code></Error>"),
+    "AccessKey ID 无效",
+  ],
+  [
+    "SignatureDoesNotMatch 403",
+    async () =>
+      response(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"),
+    "AccessKey Secret 不正确",
+  ],
+  [
+    "RequestTimeTooSkewed 403",
+    async () =>
+      response(403, "<Error><Code>RequestTimeTooSkewed</Code></Error>"),
+    "校准系统时间",
+  ],
+  [
+    "network timeout",
+    async () => {
+      throw new Error("Failed to fetch");
+    },
+    "网络异常",
+  ],
+  [
+    "malformed 200 XML",
+    async () => response(200, "<NotVersioning/>"),
+    "响应格式异常",
+  ],
+] as const)(
+  "OSS restore classifies versioning failure %s without unknown acknowledgement path",
+  async (_label, reply, expected) => {
+    const appId = `ctrl-oss-ver-fail-${crypto.randomUUID()}`;
+    const state = await StateStore.open(appId);
+    await seedSession(state);
+    h.request = async (req) => {
+      if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+      if (req.method === "GET" && req.url.includes("versioning"))
+        return await reply();
+      throw new Error(`Unexpected request ${req.url}`);
+    };
+    const { controller, internal } = makeController(state, appId, ossSettings);
+    await internal.restore();
+    expect(h.calls.length).toBeGreaterThan(0);
+    expect(h.calls.every((call) => call.url.includes("versioning"))).toBe(true);
+    expect(controller.statusSummary()).toContain("需处理");
+    expect(controller.statusSummary()).toContain(expected);
+    expect(controller.statusSummary()).not.toContain("需确认 OSS 版本控制");
+    expect(h.notices.join("")).toContain(expected);
+    expect(internal.engine).toBeUndefined();
+    expect(await state.getKeys()).toBeDefined();
+    expect(await state.getVaultId()).toBeDefined();
+    state.close();
+  },
+  15000
+);

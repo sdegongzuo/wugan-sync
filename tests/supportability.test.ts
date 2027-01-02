@@ -425,7 +425,8 @@ test("diagnoseTarget captures partial capabilities, error Date clock skew and OS
     }
   );
   const ossSkewReport = await diagnoseTarget(ossSkewStore, { nowMs });
-  expect(ossSkewReport.capabilities.versioning).toBe("denied");
+  expect(ossSkewReport.versioningFailure).toBe("clock-skew");
+  expect(ossSkewReport.capabilities.versioning).toBe("error");
   expect(ossSkewReport.advice.some((a) => a.includes("系统时间"))).toBe(true);
   expect(writeOrDeleteCalls).toBe(0);
 });

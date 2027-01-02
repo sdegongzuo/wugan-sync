@@ -12,7 +12,7 @@ import type {
   ConflictVersion,
   Op,
 } from "../core/schema";
-import { compareStamp } from "../core/vector";
+import { compareStamp, versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import { checkAbort } from "../remote/store";
@@ -143,6 +143,8 @@ export async function applyCommit(
   };
   const pending: Pending[] = [];
   const mergedPaths = new Set<string>();
+  const dirtyPaths = new Set<string>();
+  const canPush = !engine.writeBlockedReason;
   const conflicts = new Map<string, ConflictEntry>();
   const removeConflicts = new Set<string>();
   const load = (blob: BlobRef, path?: string) => {
@@ -237,6 +239,12 @@ export async function applyCommit(
       if (
         !state.files.has(name) &&
         !state.findByFoldPath(fold) &&
+        !pending.some((row) =>
+          paths(row.op).some((p) => p.toLowerCase() === fold)
+        ) &&
+        !accepted.some((op) =>
+          paths(op).some((p) => p.toLowerCase() === fold)
+        ) &&
         !(await disk.read?.(name))
       )
         return name;
@@ -542,32 +550,36 @@ export async function applyCommit(
       acceptApplied(op);
       continue;
     }
-    const actual = await readDisk(path);
-    const digest = actual
+    let actual = await readDisk(path);
+    let digest = actual
       ? await sha256(actual.data)
       : disk.read
         ? null
         : undefined;
-    const localCommitted = !!prior && digest === prior.blob.plainSha256;
+    let localCommitted = !!prior && digest === prior.blob.plainSha256;
     // 1. A remote commit whose seen vector covers our local committed version is a causal fast-forward.
-    const remoteSupersedesLocal =
+    let remoteSupersedesLocal =
       localCommitted &&
-      (c.seen[prior.lastCommit.deviceId] ?? 0) >= prior.lastCommit.seq;
-    const changed = remoteSupersedesLocal
+      (c.seen[prior!.lastCommit.deviceId] ?? 0) >= prior!.lastCommit.seq;
+    let changed = remoteSupersedesLocal
       ? false
       : digest !== undefined
         ? digest !== (op.baseBlob?.plainSha256 ?? null)
         : blobId(prior?.blob) !== blobId(op.baseBlob);
     checkAbort(signal);
     if (op.kind === "delete") {
-      if (changed && digest !== null) continue;
+      if (changed && digest !== null && digest !== undefined) {
+        dirtyPaths.add(path);
+        continue;
+      }
+      if (changed && digest === undefined) continue;
       await disk.apply(op, undefined, digest);
       clearSuperseded(path, null);
       if (digest !== null || prior)
         changes.push({ direction: "pull", action: "delete", path });
     } else if (op.kind === "rename") {
       const base = op.baseBlob ?? prior?.blob;
-      const targetRow = state.files.get(op.to);
+      let targetRow = state.files.get(op.to);
       if (await oversizedLocal(op.to)) {
         recordSkip(
           op.from,
@@ -587,11 +599,97 @@ export async function applyCommit(
         accepted.push(op);
         continue;
       }
-      const targetActual = await readDisk(op.to);
       const materializedRename = () => {
         clearSkipped(op.to);
         if (!scopeIgnored(op.from)) clearSkipped(op.from);
       };
+      const sameFold = op.from.toLowerCase() === op.to.toLowerCase();
+      if (!sameFold) {
+        const foldRow = state.findByFoldPath(op.to);
+        if (foldRow && foldRow.path !== op.to && foldRow.path !== op.from) {
+          const decision = caseCollision(
+            {
+              path: foldRow.path,
+              deviceId: foldRow.lastCommit.deviceId,
+              createdAtMs: foldRow.lastCommit.createdAtMs ?? foldRow.mtimeMs,
+            },
+            { path: op.to, deviceId: c.deviceId, createdAtMs: c.createdAtMs }
+          );
+          const conflictPath = await available(decision.rename.to);
+          if (decision.loser.path === op.to) {
+            if (actual) {
+              await disk.apply(
+                {
+                  kind: "rename",
+                  from: op.from,
+                  to: conflictPath,
+                  baseBlob: base,
+                },
+                undefined,
+                digest
+              );
+            } else if (base) {
+              const bytes = await load(base, conflictPath);
+              finishDownloadProgress(base, conflictPath);
+              checkAbort(signal);
+              await disk.apply(
+                {
+                  kind: "put",
+                  path: conflictPath,
+                  blob: base,
+                  mtimeMs: c.createdAtMs,
+                },
+                bytes,
+                null
+              );
+              await cacheMd(engine, conflictPath, base, bytes);
+            } else continue;
+            clearAttachmentEntry(op.from);
+            clearAttachmentEntry(conflictPath);
+            materializedRename();
+            changes.push({
+              direction: "pull",
+              action: "create",
+              path: conflictPath,
+            });
+            accepted.push({
+              kind: "rename",
+              from: op.from,
+              to: conflictPath,
+              baseBlob: base,
+            });
+            continue;
+          }
+          await disk.apply(
+            {
+              kind: "rename",
+              from: foldRow.path,
+              to: conflictPath,
+              baseBlob: foldRow.blob,
+            },
+            undefined,
+            foldRow.blob.plainSha256
+          );
+          clearAttachmentEntry(foldRow.path);
+          clearAttachmentEntry(conflictPath);
+          changes.push({
+            direction: "pull",
+            action: "rename",
+            from: foldRow.path,
+            path: conflictPath,
+          });
+          if (canPush) queueRename(foldRow.path, conflictPath, foldRow.blob);
+          else
+            accepted.push({
+              kind: "rename",
+              from: foldRow.path,
+              to: conflictPath,
+              baseBlob: foldRow.blob,
+            });
+          targetRow = state.files.get(op.to);
+        }
+      }
+      const targetActual = sameFold ? null : await readDisk(op.to);
       if (targetActual) {
         const targetHash = await sha256(targetActual.data);
         const keep =
@@ -601,53 +699,170 @@ export async function applyCommit(
           const targetCommitted =
             !!targetRow && targetHash === targetRow.blob.plainSha256;
           if (targetCommitted)
-            await cacheMd(engine, op.to, targetRow.blob, targetActual.data);
-          const otherVer: ConflictVersion = targetCommitted
-            ? {
-                blob: targetRow.blob,
-                deviceId: targetRow.lastCommit.deviceId,
-                ...(targetRow.lastCommit.seq > 0
-                  ? { seq: targetRow.lastCommit.seq }
-                  : {}),
-                createdAtMs:
-                  targetRow.lastCommit.createdAtMs ?? targetActual.mtimeMs,
-                plainSha256: targetHash,
-                plainSize: targetActual.data.length,
-              }
-            : {
-                inlineBase64: encodeBytesBase64(targetActual.data),
-                deviceId: engine.deviceId,
-                createdAtMs: targetActual.mtimeMs,
-                plainSha256: targetHash,
-                plainSize: targetActual.data.length,
-              };
-          const currentVer: ConflictVersion = {
+            await cacheMd(engine, op.to, targetRow!.blob, targetActual.data);
+          const remoteVer: ConflictVersion = {
             ...(base ? { blob: base } : {}),
             deviceId: c.deviceId,
             ...commitSeq,
             createdAtMs: c.createdAtMs,
             plainSha256: base?.plainSha256 ?? digest ?? targetHash,
-            plainSize: base?.plainSize ?? actual?.data.length ?? 0,
+            plainSize:
+              base?.plainSize ??
+              actual?.data.length ??
+              targetActual.data.length,
           };
-          const entry: ConflictEntry = {
-            id: conflictId(op.to, otherVer.deviceId, "rename-target"),
-            path: op.to,
-            kind: "rename-target",
-            mode: "converged",
-            baseBlob: base,
-            current: currentVer,
-            other: otherVer,
-            detectedAtMs: Date.now(),
-          };
-          recordConflict(entry);
-          checkAbort(signal);
-          if (!staged) await state.commit({ conflicts: [entry] });
+          if (targetCommitted) {
+            const localVer: ConflictVersion = {
+              blob: targetRow!.blob,
+              deviceId: targetRow!.lastCommit.deviceId,
+              ...(targetRow!.lastCommit.seq > 0
+                ? { seq: targetRow!.lastCommit.seq }
+                : {}),
+              createdAtMs:
+                targetRow!.lastCommit.createdAtMs ?? targetActual.mtimeMs,
+              plainSha256: targetHash,
+              plainSize: targetActual.data.length,
+            };
+            const localStamp = {
+              deviceId: localVer.deviceId,
+              createdAtMs: localVer.createdAtMs,
+            };
+            const covered = versionCovered(
+              c,
+              targetRow!.lastCommit.deviceId,
+              targetRow!.lastCommit.seq
+            );
+            if (!covered) {
+              const localWins = compareStamp(localStamp, c) >= 0;
+              const entry: ConflictEntry = {
+                id: conflictId(
+                  op.to,
+                  localWins ? remoteVer.deviceId : localVer.deviceId,
+                  "rename-target"
+                ),
+                path: op.to,
+                kind: "rename-target",
+                mode: "converged",
+                baseBlob: base,
+                current: localWins ? localVer : remoteVer,
+                other: localWins ? remoteVer : localVer,
+                detectedAtMs: Date.now(),
+              };
+              recordConflict(entry);
+              checkAbort(signal);
+              if (!staged) await state.commit({ conflicts: [entry] });
+              if (localWins) {
+                const expected =
+                  base?.plainSha256 ?? prior?.blob.plainSha256 ?? null;
+                if (actual && (expected === null || digest === expected)) {
+                  await disk.apply(
+                    { kind: "delete", path: op.from, baseBlob: prior?.blob },
+                    undefined,
+                    digest
+                  );
+                  clearAttachmentEntry(op.from);
+                  materializedRename();
+                  changes.push({
+                    direction: "pull",
+                    action: "delete",
+                    path: op.from,
+                  });
+                  accepted.push({
+                    kind: "delete",
+                    path: op.from,
+                    baseBlob: prior?.blob ?? base,
+                  });
+                } else if (actual) dirtyPaths.add(op.from);
+                continue;
+              }
+            }
+          } else {
+            const localVer: ConflictVersion = {
+              inlineBase64: encodeBytesBase64(targetActual.data),
+              deviceId: engine.deviceId,
+              createdAtMs: targetActual.mtimeMs,
+              plainSha256: targetHash,
+              plainSize: targetActual.data.length,
+            };
+            const entry: ConflictEntry = {
+              id: conflictId(op.to, c.deviceId, "rename-target"),
+              path: op.to,
+              kind: "rename-target",
+              mode: "local-held",
+              baseBlob: base,
+              current: localVer,
+              other: remoteVer,
+              detectedAtMs: Date.now(),
+            };
+            recordConflict(entry);
+            checkAbort(signal);
+            if (!staged) await state.commit({ conflicts: [entry] });
+            const expected =
+              base?.plainSha256 ?? prior?.blob.plainSha256 ?? null;
+            if (actual && (expected === null || digest === expected)) {
+              await disk.apply(
+                { kind: "delete", path: op.from, baseBlob: prior?.blob },
+                undefined,
+                digest
+              );
+              clearAttachmentEntry(op.from);
+              materializedRename();
+              changes.push({
+                direction: "pull",
+                action: "delete",
+                path: op.from,
+              });
+              accepted.push({
+                kind: "delete",
+                path: op.from,
+                baseBlob: prior?.blob ?? base,
+              });
+            } else if (actual) dirtyPaths.add(op.from);
+            else if (prior) {
+              clearAttachmentEntry(op.from);
+              accepted.push({
+                kind: "delete",
+                path: op.from,
+                baseBlob: prior.blob,
+              });
+            }
+            continue;
+          }
         }
         await disk.apply(
           { kind: "delete", path: op.to, baseBlob: targetRow?.blob },
           undefined,
           targetHash
         );
+      }
+      if (actual && changed && base) {
+        dirtyPaths.add(op.from);
+        const bytes = await load(base, op.to);
+        finishDownloadProgress(base, op.to);
+        checkAbort(signal);
+        await disk.apply(
+          { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+          bytes,
+          null
+        );
+        clearAttachmentEntry(op.to);
+        materializedRename();
+        changes.push({
+          direction: "pull",
+          action: "rename",
+          from: op.from,
+          path: op.to,
+        });
+        await cacheMd(engine, op.to, base, bytes);
+        if (prior)
+          accepted.push({ kind: "delete", path, baseBlob: prior.blob });
+        accepted.push({
+          kind: "put",
+          path: op.to,
+          blob: base,
+          mtimeMs: c.createdAtMs,
+        });
+        continue;
       }
       if (actual) {
         await disk.apply(op, undefined, digest);
@@ -660,15 +875,7 @@ export async function applyCommit(
           from: op.from,
           path: op.to,
         });
-        if (prior && base && changed) {
-          accepted.push({ kind: "delete", path, baseBlob: prior.blob });
-          accepted.push({
-            kind: "put",
-            path: op.to,
-            blob: base,
-            mtimeMs: c.createdAtMs,
-          });
-        } else if (prior) {
+        if (prior) {
           accepted.push(op);
         } else if (base) {
           accepted.push({
@@ -773,8 +980,10 @@ export async function applyCommit(
         if (decision.loser.path === path) {
           await disk.apply({ ...op, path: to }, incoming, null);
           changes.push({ direction: "pull", action: "create", path: to });
-          acceptApplied(op);
-          queueRename(path, to, op.blob);
+          if (canPush) {
+            acceptApplied(op);
+            queueRename(path, to, op.blob);
+          } else accepted.push({ ...op, path: to });
           continue;
         }
         await disk.apply(
@@ -782,14 +991,33 @@ export async function applyCommit(
           undefined,
           collision.blob.plainSha256
         );
-        queueRename(collision.path, to, collision.blob);
+        if (canPush) queueRename(collision.path, to, collision.blob);
+        else
+          accepted.push({
+            kind: "rename",
+            from: collision.path,
+            to,
+            baseBlob: collision.blob,
+          });
+        actual = await readDisk(path);
+        digest = actual
+          ? await sha256(actual.data)
+          : disk.read
+            ? null
+            : undefined;
+        localCommitted = false;
+        remoteSupersedesLocal = false;
+        changed =
+          digest !== undefined
+            ? digest !== (op.baseBlob?.plainSha256 ?? null)
+            : false;
       }
       let output = incoming;
       if (changed && actual) {
         const localStamp = localCommitted
           ? {
-              deviceId: prior.lastCommit.deviceId,
-              createdAtMs: prior.lastCommit.createdAtMs ?? 0,
+              deviceId: prior!.lastCommit.deviceId,
+              createdAtMs: prior!.lastCommit.createdAtMs ?? 0,
             }
           : { deviceId: engine.deviceId, createdAtMs: actual.mtimeMs };
         let merged: string | undefined;
@@ -840,14 +1068,16 @@ export async function applyCommit(
             });
             continue;
           }
-          await cacheMd(engine, path, prior.blob, actual.data);
+          await cacheMd(engine, path, prior!.blob, actual.data);
           const localVer: ConflictVersion = {
-            blob: prior.blob,
-            deviceId: prior.lastCommit.deviceId,
-            ...(prior.lastCommit.seq > 0 ? { seq: prior.lastCommit.seq } : {}),
+            blob: prior!.blob,
+            deviceId: prior!.lastCommit.deviceId,
+            ...(prior!.lastCommit.seq > 0
+              ? { seq: prior!.lastCommit.seq }
+              : {}),
             createdAtMs: localStamp.createdAtMs,
-            plainSha256: prior.blob.plainSha256,
-            plainSize: prior.blob.plainSize,
+            plainSha256: prior!.blob.plainSha256,
+            plainSize: prior!.blob.plainSize,
           };
           if (compareStamp(localStamp, c) < 0) {
             recordConflict({
@@ -875,12 +1105,18 @@ export async function applyCommit(
           }
         } else {
           output = utf8(merged);
-          mergedPaths.add(path);
+          if ((await sha256(output)) !== op.blob.plainSha256) {
+            mergedPaths.add(path);
+            dirtyPaths.add(path);
+          }
         }
       } else if (changed && !disk.read)
         throw new Error("Conflict requires local read");
       checkAbort(signal);
-      await disk.apply(op, output, digest);
+      const outputSha = await sha256(output);
+      const writeOp =
+        outputSha === op.blob.plainSha256 ? op : { ...op, mtimeMs: Date.now() };
+      await disk.apply(writeOp, output, digest);
       clearAttachmentEntry(path);
       changes.push({
         direction: "pull",
@@ -888,7 +1124,7 @@ export async function applyCommit(
         path,
       });
       await cacheMd(engine, path, op.blob, incoming);
-      clearSuperseded(path, await sha256(output));
+      clearSuperseded(path, outputSha);
     }
     acceptApplied(op);
   }
@@ -899,6 +1135,7 @@ export async function applyCommit(
     merged: [...mergedPaths],
     conflicts: [...conflicts.values()],
     removeConflicts: [...removeConflicts],
+    dirtyPaths: [...dirtyPaths],
     ...(skippedDirty ? { scopeSkipped: Object.fromEntries(skipped) } : {}),
     ...(attachmentDirty ? { attachmentState } : {}),
   };

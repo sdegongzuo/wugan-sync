@@ -55,6 +55,29 @@ type FileRow = {
 type Pending = { opId: string; op: Op; retries: number; createdAtMs: number };
 type Credentials = { accessKeyId: string; secretAccessKey: string };
 type EncryptedCredentials = { v: 1; iv: Bytes; data: Bytes };
+export type StoredCredBundleV2 = {
+  v: 2;
+  rev: number;
+  updatedAtMs: number;
+  deleted?: true;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+};
+export type StoredV2SecretBundle = {
+  v: 2;
+  rev: number;
+  updatedAtMs: number;
+  deleted?: true;
+  vaultId?: string;
+  genesisSha256?: string;
+  encoded?: string;
+};
+export class CredentialPersistError extends Error {
+  constructor(message = "凭据未能持久化，请检查存储空间或系统密钥库后重试") {
+    super(message);
+    this.name = "CredentialPersistError";
+  }
+}
 export type SalvageState = { affected: string[]; oldSeqs: number[] };
 export type OssRiskAck = { version: 1; atMs: number };
 export type OssUnknownVersioningAck = {
@@ -166,6 +189,27 @@ function applyCursorMergeInTx(m: IDBObjectStore, put: AdmissionCursorPut) {
   const req = m.get("admissionCursors") as IDBRequest<unknown>;
   req.onsuccess = () => {
     m.put(mergeAdmissionCursorMaps(req.result, put), "admissionCursors");
+  };
+}
+function applyDirtyPathsInTx(
+  m: IDBObjectStore,
+  add?: string[],
+  remove?: string[]
+) {
+  if (!add?.length && !remove?.length) return;
+  const req = m.get("dirtyPaths") as IDBRequest<unknown>;
+  req.onsuccess = () => {
+    const set = new Set<string>(
+      Array.isArray(req.result)
+        ? (req.result as unknown[]).filter(
+            (item): item is string => typeof item === "string"
+          )
+        : []
+    );
+    for (const p of remove ?? []) set.delete(p);
+    for (const p of add ?? []) set.add(p);
+    if (set.size) m.put([...set].sort(), "dirtyPaths");
+    else m.delete("dirtyPaths");
   };
 }
 export type V2InitDraft = {
@@ -324,6 +368,8 @@ type Batch = {
   attachmentState?: AttachmentState;
   metaPut?: Record<string, unknown>;
   metaDelete?: string[];
+  addDirtyPaths?: string[];
+  removeDirtyPaths?: string[];
   admissionCursorPut?: AdmissionCursorPut;
   replaceFiles?: boolean;
   clearTextBaseCache?: boolean;
@@ -416,6 +462,139 @@ function isAesKey(value: unknown): value is CryptoKey {
     key.algorithm?.name === "AES-GCM"
   );
 }
+function bundleBase(value: unknown):
+  | {
+      rev: number;
+      updatedAtMs: number;
+      deleted?: true;
+    }
+  | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const r = value as Record<string, unknown>;
+  if (r.v !== 2) return undefined;
+  if (
+    typeof r.rev !== "number" ||
+    !Number.isSafeInteger(r.rev) ||
+    r.rev < 1 ||
+    typeof r.updatedAtMs !== "number" ||
+    !Number.isFinite(r.updatedAtMs) ||
+    r.updatedAtMs < 0
+  )
+    return undefined;
+  if (r.deleted !== undefined && r.deleted !== true) return undefined;
+  return {
+    rev: r.rev,
+    updatedAtMs: r.updatedAtMs,
+    ...(r.deleted === true ? { deleted: true as const } : {}),
+  };
+}
+function parseCredBundlePayload(
+  value: unknown
+): { bundle: StoredCredBundleV2; isV2: boolean } | undefined {
+  const base = bundleBase(value);
+  if (base) {
+    const r = value as Record<string, unknown>;
+    if (base.deleted) return { bundle: { v: 2, ...base }, isV2: true };
+    if (
+      typeof r.accessKeyId === "string" &&
+      typeof r.secretAccessKey === "string"
+    )
+      return {
+        bundle: {
+          v: 2,
+          ...base,
+          accessKeyId: r.accessKeyId,
+          secretAccessKey: r.secretAccessKey,
+        },
+        isV2: true,
+      };
+    return undefined;
+  }
+  const legacy = parseCredentials(value);
+  if (!legacy) return undefined;
+  return {
+    bundle: { v: 2, rev: 1, updatedAtMs: 0, ...legacy },
+    isV2: false,
+  };
+}
+function parseV2SecretBundlePayload(
+  value: unknown,
+  pin: { vaultId: string; genesisSha256: string }
+): { bundle: StoredV2SecretBundle; isV2: boolean } | undefined {
+  if (typeof value === "object" && value !== null) {
+    const r = value as Record<string, unknown>;
+    const base = bundleBase(value);
+    if (base) {
+      if (r.vaultId !== pin.vaultId || r.genesisSha256 !== pin.genesisSha256)
+        return undefined;
+      if (base.deleted) return { bundle: { v: 2, ...base }, isV2: true };
+      if (typeof r.encoded !== "string") return undefined;
+      return {
+        bundle: {
+          v: 2,
+          ...base,
+          vaultId: pin.vaultId,
+          genesisSha256: pin.genesisSha256,
+          encoded: r.encoded,
+        },
+        isV2: true,
+      };
+    }
+    if (
+      r.v === 1 &&
+      r.vaultId === pin.vaultId &&
+      r.genesisSha256 === pin.genesisSha256 &&
+      typeof r.encoded === "string"
+    )
+      return {
+        bundle: {
+          v: 2,
+          rev: 1,
+          updatedAtMs: 0,
+          vaultId: pin.vaultId,
+          genesisSha256: pin.genesisSha256,
+          encoded: r.encoded,
+        },
+        isV2: false,
+      };
+  }
+  return undefined;
+}
+function compareBundleVersion(
+  a: { rev: number; updatedAtMs: number },
+  b: { rev: number; updatedAtMs: number }
+) {
+  return a.rev !== b.rev ? a.rev - b.rev : a.updatedAtMs - b.updatedAtMs;
+}
+function sameCredBundle(a: StoredCredBundleV2, b: StoredCredBundleV2) {
+  return (
+    a.v === b.v &&
+    a.rev === b.rev &&
+    a.updatedAtMs === b.updatedAtMs &&
+    a.deleted === b.deleted &&
+    a.accessKeyId === b.accessKeyId &&
+    a.secretAccessKey === b.secretAccessKey
+  );
+}
+function sameV2SecretBundle(a: StoredV2SecretBundle, b: StoredV2SecretBundle) {
+  return (
+    a.v === b.v &&
+    a.rev === b.rev &&
+    a.updatedAtMs === b.updatedAtMs &&
+    a.deleted === b.deleted &&
+    a.vaultId === b.vaultId &&
+    a.genesisSha256 === b.genesisSha256 &&
+    a.encoded === b.encoded
+  );
+}
+function legacyCredentialFieldIds(appId: string): [string, string] {
+  const key =
+    appId
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "")
+      .slice(0, 24) || "vault";
+  return [`wugan-${key}-access-key-id`, `wugan-${key}-secret-access-key`];
+}
 function clearBlockReason(key: string, value: unknown): string | undefined {
   if ((key === PULL_PLAN || key === PULL_CURSOR) && value != null)
     return "存在未完成的拉取物化计划，请先恢复未完成的拉取物化后再重置或解绑";
@@ -506,6 +685,9 @@ export class StateStore {
   private volatileV2AuthKey?: CryptoKey;
   private v2SkKeyResolved?: CryptoKey;
   private volatileCredentials?: Credentials;
+  private idbCredBoxUnsupported = false;
+  private volatileV2SkKey?: CryptoKey;
+  private v2SkKeyUnsupported = false;
   private constructor(
     private db: IDBDatabase,
     private limit: number,
@@ -622,6 +804,7 @@ export class StateStore {
     this.volatileV2AuthKey = undefined;
     this.volatileV2SecretKey = undefined;
     this.volatileDraft = undefined;
+    this.volatileV2SkKey = undefined;
     this.db.close();
   }
   async lease(owner: string, ttlMs: number, renew = false) {
@@ -873,62 +1056,17 @@ export class StateStore {
   async snapshotTrusted() {
     return (await this.meta<string>("snapshotGuard")) === "strict-v1";
   }
-  private clearIdbCredentials() {
-    return write(this.db, ["meta"], (tx) => {
-      const m = tx.objectStore("meta");
-      m.delete("credentials");
-      m.delete("credKey");
-    });
-  }
-  private async writeIdbCredentials(
-    c: Credentials
-  ): Promise<"persistent" | "memory"> {
-    const pair: Credentials = {
-      accessKeyId: c.accessKeyId,
-      secretAccessKey: c.secretAccessKey,
-    };
-    const existing = await this.meta<unknown>("credKey");
-    const key = isAesKey(existing)
-      ? existing
-      : await crypto.subtle.generateKey(
-          { name: "AES-GCM", length: 256 },
-          false,
-          ["encrypt", "decrypt"]
-        );
-    const iv = random(12);
-    const data = new Uint8Array(
-      await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv, additionalData: credAad(this.appId) },
-        key,
-        utf8(JSON.stringify(pair))
-      )
-    );
-    const box: EncryptedCredentials = { v: 1, iv, data };
-    try {
-      await write(this.db, ["meta"], (tx) => {
-        const m = tx.objectStore("meta");
-        if (!isAesKey(existing)) m.put(key, "credKey");
-        m.put(box, "credentials");
-      });
-      this.volatileCredentials = undefined;
-      return "persistent";
-    } catch (e) {
-      if ((e as { name?: unknown } | null)?.name !== "DataCloneError") throw e;
-      await this.clearIdbCredentials();
-      this.volatileCredentials = pair;
-      return "memory";
-    }
-  }
-  private async readIdbCredentials(): Promise<{
-    credentials?: Credentials;
-    legacy: boolean;
+  private async readIdbCredentialSource(): Promise<{
+    bundle?: StoredCredBundleV2;
+    isV2?: boolean;
   }> {
-    const raw = await this.meta<unknown>("credentials");
-    if (!raw) return { legacy: false };
+    let raw = await this.meta<unknown>("credentials");
+    if (raw === undefined) raw = await this.meta<unknown>("credentialsBox");
+    if (raw === undefined || raw === null) return {};
     const box = parseEncryptedCredentials(raw);
     if (box) {
       const key = await this.meta<unknown>("credKey");
-      if (!isAesKey(key)) return { legacy: false };
+      if (!isAesKey(key)) return {};
       try {
         const plain = new Uint8Array(
           await crypto.subtle.decrypt(
@@ -941,69 +1079,198 @@ export class StateStore {
             box.data
           )
         );
-        return {
-          credentials: parseCredentials(JSON.parse(decode(plain))),
-          legacy: false,
-        };
+        const parsed = parseCredBundlePayload(JSON.parse(decode(plain)));
+        return parsed ?? {};
       } catch {
-        return { legacy: false };
+        return {};
       }
     }
-    const plain = parseCredentials(raw);
-    return plain ? { credentials: plain, legacy: true } : { legacy: false };
+    const plain = parseCredBundlePayload(raw);
+    return plain ?? {};
+  }
+  private readSecretCredentialSource(id: string): {
+    bundle?: StoredCredBundleV2;
+    isV2?: boolean;
+  } {
+    if (!this.secrets) return {};
+    try {
+      const raw = this.secrets.getSecret(id);
+      if (!raw) return {};
+      const parsed = parseCredBundlePayload(JSON.parse(raw));
+      return parsed ?? {};
+    } catch {
+      return {};
+    }
+  }
+  private readLegacyCredentialFields(): {
+    bundle?: StoredCredBundleV2;
+    isV2?: boolean;
+  } {
+    if (!this.secrets) return {};
+    try {
+      const [idKey, secretKey] = legacyCredentialFieldIds(this.appId);
+      const accessKeyId = this.secrets.getSecret(idKey);
+      const secretAccessKey = this.secrets.getSecret(secretKey);
+      if (!accessKeyId || !secretAccessKey) return {};
+      return {
+        bundle: {
+          v: 2,
+          rev: 1,
+          updatedAtMs: 0,
+          accessKeyId,
+          secretAccessKey,
+        },
+        isV2: false,
+      };
+    } catch {
+      return {};
+    }
+  }
+  private async writeIdbCredBundle(
+    bundle: StoredCredBundleV2
+  ): Promise<"persistent" | "unsupported" | "failed"> {
+    if (this.idbCredBoxUnsupported) return "unsupported";
+    try {
+      const existing = await this.meta<unknown>("credKey");
+      const key = isAesKey(existing)
+        ? existing
+        : await crypto.subtle.generateKey(
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["encrypt", "decrypt"]
+          );
+      const iv = random(12);
+      const data = new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv, additionalData: credAad(this.appId) },
+          key,
+          utf8(JSON.stringify(bundle))
+        )
+      );
+      const box: EncryptedCredentials = { v: 1, iv, data };
+      await write(this.db, ["meta"], (tx) => {
+        const m = tx.objectStore("meta");
+        if (!isAesKey(existing)) m.put(key, "credKey");
+        m.put(box, "credentials");
+        m.delete("credentialsBox");
+      });
+      return "persistent";
+    } catch (e) {
+      if ((e as { name?: unknown } | null)?.name === "DataCloneError") {
+        this.idbCredBoxUnsupported = true;
+        return "unsupported";
+      }
+      return "failed";
+    }
+  }
+  private writeSecretCredBundle(
+    id: string,
+    bundle: StoredCredBundleV2
+  ): boolean {
+    if (!this.secrets) return false;
+    try {
+      this.secrets.setSecret(id, JSON.stringify(bundle));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  private async healCredentialBundle(
+    id: string,
+    chosen: { bundle: StoredCredBundleV2; isV2: boolean },
+    secret: { bundle?: StoredCredBundleV2; isV2?: boolean },
+    idb: { bundle?: StoredCredBundleV2; isV2?: boolean }
+  ) {
+    const matches = (source: { bundle?: StoredCredBundleV2; isV2?: boolean }) =>
+      chosen.isV2 &&
+      source.isV2 === true &&
+      !!source.bundle &&
+      sameCredBundle(source.bundle, chosen.bundle);
+    if (!matches(idb)) {
+      try {
+        await this.writeIdbCredBundle(chosen.bundle);
+      } catch {}
+    }
+    if (!matches(secret)) this.writeSecretCredBundle(id, chosen.bundle);
   }
   async getCredentials(): Promise<Credentials | undefined> {
-    if (this.volatileCredentials) return { ...this.volatileCredentials };
-    if (this.secrets) {
+    return this.serializeSecretOp(async () => {
+      if (this.volatileCredentials) return { ...this.volatileCredentials };
       const id = await secretId(this.appId);
-      try {
-        const raw = this.secrets.getSecret(id);
-        if (raw) {
-          const parsed = parseCredentials(JSON.parse(raw));
-          if (parsed) return parsed;
-        }
-      } catch {}
-      const { credentials } = await this.readIdbCredentials();
-      if (credentials) {
-        try {
-          this.secrets.setSecret(id, JSON.stringify(credentials));
-          await this.clearIdbCredentials();
-        } catch {}
-      }
-      return credentials;
-    }
-    const { credentials, legacy } = await this.readIdbCredentials();
-    if (credentials && legacy)
-      await this.writeIdbCredentials(credentials).catch(() => undefined);
-    return credentials;
+      const [secret, idb] = await Promise.all([
+        Promise.resolve(this.readSecretCredentialSource(id)),
+        this.readIdbCredentialSource(),
+      ]);
+      const legacyFields = this.readLegacyCredentialFields();
+      const s = secret.bundle
+        ? { bundle: secret.bundle, isV2: secret.isV2 === true }
+        : undefined;
+      const i = idb.bundle
+        ? { bundle: idb.bundle, isV2: idb.isV2 === true }
+        : undefined;
+      const l = legacyFields.bundle
+        ? { bundle: legacyFields.bundle, isV2: false }
+        : undefined;
+      let chosen: { bundle: StoredCredBundleV2; isV2: boolean } | undefined;
+      if (s?.isV2 && i?.isV2)
+        chosen = compareBundleVersion(s.bundle, i.bundle) >= 0 ? s : i;
+      else if (s?.isV2) chosen = s;
+      else if (i?.isV2) chosen = i;
+      else if (s) chosen = s;
+      else if (i) chosen = i;
+      else chosen = l;
+      if (!chosen) return undefined;
+      await this.healCredentialBundle(id, chosen, secret, idb);
+      if (chosen.bundle.deleted) return undefined;
+      return {
+        accessKeyId: chosen.bundle.accessKeyId ?? "",
+        secretAccessKey: chosen.bundle.secretAccessKey ?? "",
+      };
+    });
   }
   async setCredentials(c: Credentials | null) {
-    if (!c) {
-      this.volatileCredentials = undefined;
-      if (this.secrets) {
-        try {
-          this.secrets.setSecret(await secretId(this.appId), "");
-        } catch {}
-      }
-      await this.clearIdbCredentials();
-      return;
-    }
-    const pair: Credentials = {
-      accessKeyId: c.accessKeyId,
-      secretAccessKey: c.secretAccessKey,
-    };
-    if (this.secrets) {
-      try {
-        this.secrets.setSecret(
-          await secretId(this.appId),
-          JSON.stringify(pair)
-        );
-        this.volatileCredentials = undefined;
-        await this.clearIdbCredentials();
+    return this.serializeSecretOp(async () => {
+      const id = await secretId(this.appId);
+      const [secret, idb] = await Promise.all([
+        Promise.resolve(this.readSecretCredentialSource(id)),
+        this.readIdbCredentialSource(),
+      ]);
+      const legacyFields = this.readLegacyCredentialFields();
+      const maxRev = Math.max(
+        0,
+        secret.bundle?.rev ?? 0,
+        idb.bundle?.rev ?? 0,
+        legacyFields.bundle?.rev ?? 0
+      );
+      const bundle: StoredCredBundleV2 = c
+        ? {
+            v: 2,
+            rev: maxRev + 1,
+            updatedAtMs: Date.now(),
+            accessKeyId: c.accessKeyId,
+            secretAccessKey: c.secretAccessKey,
+          }
+        : {
+            v: 2,
+            rev: maxRev + 1,
+            updatedAtMs: Date.now(),
+            deleted: true,
+          };
+      const idbResult = await this.writeIdbCredBundle(bundle);
+      const secretOk = this.writeSecretCredBundle(id, bundle);
+      if (!c) this.volatileCredentials = undefined;
+      if (idbResult === "persistent" || secretOk) {
+        if (c) this.volatileCredentials = undefined;
         return;
-      } catch {}
-    }
-    await this.writeIdbCredentials(pair);
+      }
+      if (idbResult === "unsupported" && !this.secrets && c) {
+        this.volatileCredentials = { ...c };
+        return;
+      }
+      if (idbResult === "unsupported" && !this.secrets && !c) return;
+      if (c) this.volatileCredentials = { ...c };
+      throw new CredentialPersistError();
+    });
   }
   private async clearLocalState(
     keepMeta: Set<string>,
@@ -1272,6 +1539,7 @@ export class StateStore {
     );
   }
   private async v2SkBoxKey(create: boolean): Promise<CryptoKey | undefined> {
+    if (this.volatileV2SkKey) return this.volatileV2SkKey;
     const existing = await this.meta<unknown>("v2SkKey");
     if (isAesKey(existing)) return existing;
     if (!create) return undefined;
@@ -1298,8 +1566,11 @@ export class StateStore {
       });
       return this.v2SkKeyResolved ?? key;
     } catch (e) {
-      if ((e as { name?: unknown } | null)?.name === "DataCloneError")
+      if ((e as { name?: unknown } | null)?.name === "DataCloneError") {
+        this.v2SkKeyUnsupported = true;
+        this.volatileV2SkKey = key;
         return key;
+      }
       throw e;
     }
   }
@@ -1334,70 +1605,26 @@ export class StateStore {
       `wugan-v2-sk-box-v1:${this.appId}:${vaultId}:${genesisSha256}:sk`
     );
   }
-  async setV2SecretKey(
-    encoded: string,
+  private readSecretV2SecretSource(
+    id: string,
     pin: { vaultId: string; genesisSha256: string }
-  ): Promise<void> {
-    const payload = JSON.stringify({ v: 1, ...pin, encoded });
-    if (this.secrets) {
-      try {
-        this.secrets.setSecret(await v2SecretStoreId(this.appId), payload);
-        await write(this.db, ["meta"], (tx) =>
-          tx.objectStore("meta").delete("v2SecretKeyBox")
-        );
-        this.volatileV2SecretKey = undefined;
-        return;
-      } catch {}
-    }
+  ): { bundle?: StoredV2SecretBundle; isV2?: boolean } {
+    if (!this.secrets) return {};
     try {
-      const box = await this.encryptV2Text(
-        this.skAad(pin.vaultId, pin.genesisSha256),
-        payload
-      );
-      await write(this.db, ["meta"], (tx) =>
-        tx
-          .objectStore("meta")
-          .put({ v: 1, vaultId: pin.vaultId, ...box }, "v2SecretKeyBox")
-      );
-      this.volatileV2SecretKey = undefined;
+      const raw = this.secrets.getSecret(id);
+      if (!raw) return {};
+      const parsed = parseV2SecretBundlePayload(JSON.parse(raw), pin);
+      return parsed ?? {};
     } catch {
-      this.volatileV2SecretKey = { ...pin, encoded };
+      return {};
     }
   }
-  async getV2SecretKey(pin: {
+  private async readIdbV2SecretSource(pin: {
     vaultId: string;
     genesisSha256: string;
-  }): Promise<string | undefined> {
-    if (
-      this.volatileV2SecretKey &&
-      this.volatileV2SecretKey.vaultId === pin.vaultId &&
-      this.volatileV2SecretKey.genesisSha256 === pin.genesisSha256
-    )
-      return this.volatileV2SecretKey.encoded;
-    const validPayload = (text: string) => {
-      try {
-        const o = JSON.parse(text) as Record<string, unknown>;
-        if (
-          o.v === 1 &&
-          o.vaultId === pin.vaultId &&
-          o.genesisSha256 === pin.genesisSha256 &&
-          typeof o.encoded === "string"
-        )
-          return o.encoded;
-      } catch {}
-      return undefined;
-    };
-    if (this.secrets) {
-      try {
-        const raw = this.secrets.getSecret(await v2SecretStoreId(this.appId));
-        if (raw) {
-          const hit = validPayload(raw);
-          if (hit) return hit;
-        }
-      } catch {}
-    }
+  }): Promise<{ bundle?: StoredV2SecretBundle; isV2?: boolean }> {
     const rawBox = await this.meta<unknown>("v2SecretKeyBox");
-    if (typeof rawBox !== "object" || rawBox === null) return undefined;
+    if (typeof rawBox !== "object" || rawBox === null) return {};
     const r = rawBox as Record<string, unknown>;
     if (
       r.v !== 1 ||
@@ -1405,7 +1632,7 @@ export class StateStore {
       !(r.iv instanceof Uint8Array) ||
       !(r.data instanceof Uint8Array)
     )
-      return undefined;
+      return {};
     try {
       const text = await this.decryptV2Text(
         this.skAad(pin.vaultId, pin.genesisSha256),
@@ -1414,10 +1641,140 @@ export class StateStore {
           data: new Uint8Array(r.data as Uint8Array),
         }
       );
-      return validPayload(text);
+      const parsed = parseV2SecretBundlePayload(JSON.parse(text), pin);
+      return parsed ?? {};
     } catch {
-      return undefined;
+      return {};
     }
+  }
+  private async writeIdbV2SecretBundle(
+    pin: { vaultId: string; genesisSha256: string },
+    bundle: StoredV2SecretBundle
+  ): Promise<"persistent" | "unsupported" | "failed"> {
+    if (this.v2SkKeyUnsupported) return "unsupported";
+    try {
+      const box = await this.encryptV2Text(
+        this.skAad(pin.vaultId, pin.genesisSha256),
+        JSON.stringify(bundle)
+      );
+      if (this.v2SkKeyUnsupported) return "unsupported";
+      await write(this.db, ["meta"], (tx) =>
+        tx
+          .objectStore("meta")
+          .put({ v: 1, vaultId: pin.vaultId, ...box }, "v2SecretKeyBox")
+      );
+      return "persistent";
+    } catch (e) {
+      if ((e as { name?: unknown } | null)?.name === "DataCloneError") {
+        this.v2SkKeyUnsupported = true;
+        return "unsupported";
+      }
+      return "failed";
+    }
+  }
+  private writeSecretV2SecretBundle(
+    id: string,
+    bundle: StoredV2SecretBundle
+  ): boolean {
+    if (!this.secrets) return false;
+    try {
+      this.secrets.setSecret(id, JSON.stringify(bundle));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  private async healV2SecretBundle(
+    id: string,
+    pin: { vaultId: string; genesisSha256: string },
+    chosen: { bundle: StoredV2SecretBundle; isV2: boolean },
+    secret: { bundle?: StoredV2SecretBundle; isV2?: boolean },
+    idb: { bundle?: StoredV2SecretBundle; isV2?: boolean }
+  ) {
+    const matches = (source: {
+      bundle?: StoredV2SecretBundle;
+      isV2?: boolean;
+    }) =>
+      chosen.isV2 &&
+      source.isV2 === true &&
+      !!source.bundle &&
+      sameV2SecretBundle(source.bundle, chosen.bundle);
+    if (!matches(idb)) {
+      try {
+        await this.writeIdbV2SecretBundle(pin, chosen.bundle);
+      } catch {}
+    }
+    if (!matches(secret)) this.writeSecretV2SecretBundle(id, chosen.bundle);
+  }
+  async setV2SecretKey(
+    encoded: string,
+    pin: { vaultId: string; genesisSha256: string }
+  ): Promise<void> {
+    return this.serializeSecretOp(async () => {
+      const id = await v2SecretStoreId(this.appId);
+      const [secret, idb] = await Promise.all([
+        Promise.resolve(this.readSecretV2SecretSource(id, pin)),
+        this.readIdbV2SecretSource(pin),
+      ]);
+      const maxRev = Math.max(0, secret.bundle?.rev ?? 0, idb.bundle?.rev ?? 0);
+      const bundle: StoredV2SecretBundle = {
+        v: 2,
+        rev: maxRev + 1,
+        updatedAtMs: Date.now(),
+        vaultId: pin.vaultId,
+        genesisSha256: pin.genesisSha256,
+        encoded,
+      };
+      const idbResult = await this.writeIdbV2SecretBundle(pin, bundle);
+      const secretOk = this.writeSecretV2SecretBundle(id, bundle);
+      if (idbResult === "persistent" || secretOk) {
+        this.volatileV2SecretKey = undefined;
+        return;
+      }
+      if (idbResult === "unsupported" && !this.secrets) {
+        this.volatileV2SecretKey = { ...pin, encoded };
+        return;
+      }
+      this.volatileV2SecretKey = { ...pin, encoded };
+      throw new CredentialPersistError(
+        "密钥材料未能持久化，请检查存储空间或系统密钥库后重试"
+      );
+    });
+  }
+  async getV2SecretKey(pin: {
+    vaultId: string;
+    genesisSha256: string;
+  }): Promise<string | undefined> {
+    return this.serializeSecretOp(async () => {
+      if (
+        this.volatileV2SecretKey &&
+        this.volatileV2SecretKey.vaultId === pin.vaultId &&
+        this.volatileV2SecretKey.genesisSha256 === pin.genesisSha256
+      )
+        return this.volatileV2SecretKey.encoded;
+      const id = await v2SecretStoreId(this.appId);
+      const [secret, idb] = await Promise.all([
+        Promise.resolve(this.readSecretV2SecretSource(id, pin)),
+        this.readIdbV2SecretSource(pin),
+      ]);
+      const s = secret.bundle
+        ? { bundle: secret.bundle, isV2: secret.isV2 === true }
+        : undefined;
+      const i = idb.bundle
+        ? { bundle: idb.bundle, isV2: idb.isV2 === true }
+        : undefined;
+      let chosen: { bundle: StoredV2SecretBundle; isV2: boolean } | undefined;
+      if (s?.isV2 && i?.isV2)
+        chosen = compareBundleVersion(s.bundle, i.bundle) >= 0 ? s : i;
+      else if (s?.isV2) chosen = s;
+      else if (i?.isV2) chosen = i;
+      else if (s) chosen = s;
+      else if (i) chosen = i;
+      if (!chosen) return undefined;
+      await this.healV2SecretBundle(id, pin, chosen, secret, idb);
+      if (chosen.bundle.deleted) return undefined;
+      return chosen.bundle.encoded;
+    });
   }
   async setV2InitDraft(draft: V2InitDraft): Promise<void> {
     try {
@@ -1508,14 +1865,55 @@ export class StateStore {
   async getV2AuthKey(): Promise<CryptoKey | undefined> {
     return this.volatileV2AuthKey ?? this.meta<CryptoKey>("v2AuthKey");
   }
-  private async clearV2LocalSecrets() {
+  private async currentV2SecretPin(): Promise<
+    { vaultId: string; genesisSha256: string } | undefined
+  > {
+    const pin = await this.getV2VaultPin();
+    if (pin) return { vaultId: pin.vaultId, genesisSha256: pin.genesisSha256 };
+    if (!this.secrets) return undefined;
+    try {
+      const id = await v2SecretStoreId(this.appId);
+      const raw = this.secrets.getSecret(id);
+      if (!raw) return undefined;
+      const o = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof o.vaultId === "string" && typeof o.genesisSha256 === "string")
+        return { vaultId: o.vaultId, genesisSha256: o.genesisSha256 };
+    } catch {}
+    return undefined;
+  }
+  private async clearV2LocalSecrets(pin?: {
+    vaultId: string;
+    genesisSha256: string;
+  }) {
     this.volatileV2SecretKey = undefined;
     this.volatileDraft = undefined;
-    if (this.secrets) {
-      try {
-        this.secrets.setSecret(await v2SecretStoreId(this.appId), "");
-      } catch {}
+    const id = await v2SecretStoreId(this.appId);
+    const effectivePin = pin ?? (await this.currentV2SecretPin());
+    if (!effectivePin) {
+      if (this.secrets) {
+        try {
+          this.secrets.setSecret(id, "");
+        } catch {}
+      }
+      return;
     }
+    await this.serializeSecretOp(async () => {
+      const [secret, idb] = await Promise.all([
+        Promise.resolve(this.readSecretV2SecretSource(id, effectivePin)),
+        this.readIdbV2SecretSource(effectivePin),
+      ]);
+      const maxRev = Math.max(0, secret.bundle?.rev ?? 0, idb.bundle?.rev ?? 0);
+      const tombstone: StoredV2SecretBundle = {
+        v: 2,
+        rev: maxRev + 1,
+        updatedAtMs: Date.now(),
+        deleted: true,
+        vaultId: effectivePin.vaultId,
+        genesisSha256: effectivePin.genesisSha256,
+      };
+      await this.writeIdbV2SecretBundle(effectivePin, tombstone);
+      this.writeSecretV2SecretBundle(id, tombstone);
+    });
   }
   async resetSyncIndex() {
     if (await this.getMeta(PULL_PLAN))
@@ -1549,6 +1947,7 @@ export class StateStore {
     );
   }
   async unbindRemote() {
+    const v2Pin = await this.currentV2SecretPin();
     await this.clearLocalState(new Set(["schemaVersion", "snapshotGuard"]), {
       requireEmptyOutbox: true,
     });
@@ -1556,7 +1955,8 @@ export class StateStore {
     this.volatileKeys = undefined;
     this.volatileCredentials = undefined;
     this.volatileV2AuthKey = undefined;
-    await this.clearV2LocalSecrets();
+    await this.clearV2LocalSecrets(v2Pin);
+    await this.setCredentials(null);
   }
   async deviceId() {
     let id: string = "";
@@ -1618,6 +2018,155 @@ export class StateStore {
     return request<Pending[]>(
       this.db.transaction("pending").objectStore("pending").getAll()
     );
+  }
+  async getDirtyPaths(): Promise<string[]> {
+    const raw = await this.meta<unknown>("dirtyPaths");
+    return Array.isArray(raw)
+      ? raw.filter((item): item is string => typeof item === "string")
+      : [];
+  }
+  async migrateConfigPaths(
+    localConfigDir: string,
+    platform: "desktop" | "mobile"
+  ): Promise<number> {
+    const rawConfigDir =
+      localConfigDir
+        .trim()
+        .replace(/^\/+|\/+$/g, "")
+        .normalize("NFC") || ".obsidian";
+    const configDir = rawConfigDir.toLowerCase();
+    if (configDir === ".obsidian") return 0;
+    const marker = await this.getMeta<{
+      configDir?: string;
+      platform?: string;
+    }>("configCanonicalMigrated");
+    if (marker?.configDir === rawConfigDir && marker?.platform === platform)
+      return 0;
+    const cfgParts = configDir.split("/");
+    const mapPath = (path: string): string => {
+      let normalized: ReturnType<typeof normalizeSyncPath>;
+      try {
+        normalized = normalizeSyncPath(path);
+      } catch {
+        return path;
+      }
+      const foldParts = normalized.foldPath.split("/");
+      if (
+        foldParts.length <= cfgParts.length ||
+        !cfgParts.every((part, idx) => foldParts[idx] === part)
+      )
+        return path;
+      const origParts = normalized.path.split("/");
+      const relOrig = origParts.slice(cfgParts.length);
+      const relFold = foldParts.slice(cfgParts.length);
+      if (relFold[0] === ".platform")
+        return [".obsidian", ...relOrig].join("/");
+      if (
+        (relFold.length === 1 && relFold[0] === "community-plugins.json") ||
+        relFold[0] === "plugins"
+      )
+        return [".obsidian", ".platform", platform, ...relOrig].join("/");
+      return [".obsidian", ...relOrig].join("/");
+    };
+    const mapOp = (op: Op): Op => {
+      if (op.kind === "rename") {
+        const from = mapPath(op.from);
+        const to = mapPath(op.to);
+        return from === op.from && to === op.to ? op : { ...op, from, to };
+      }
+      const path = mapPath(op.path);
+      return path === op.path ? op : ({ ...op, path } as Op);
+    };
+    const removeFiles: string[] = [];
+    const mappedFiles: Omit<FileRow, "foldPath">[] = [];
+    const mappedFilePaths = new Set<string>();
+    const dirtyAdditions = new Set<string>();
+    let migrated = 0;
+    const pendingRows: Pending[] = [];
+    for (const row of await this.pending()) {
+      const op = mapOp(row.op);
+      if (op !== row.op) {
+        pendingRows.push({ ...row, op });
+        const paths = op.kind === "rename" ? [op.from, op.to] : [op.path];
+        for (const path of paths) dirtyAdditions.add(path);
+        migrated++;
+      }
+    }
+    for (const row of [...this.rows.values()]) {
+      const mapped = mapPath(row.path);
+      if (mapped === row.path) continue;
+      removeFiles.push(row.path);
+      if (!this.rows.has(mapped) && !mappedFilePaths.has(mapped)) {
+        mappedFilePaths.add(mapped);
+        mappedFiles.push({
+          path: normalizeSyncPath(mapped).path,
+          mtimeMs: row.mtimeMs,
+          blob: row.blob,
+          lastCommit: row.lastCommit,
+        });
+        dirtyAdditions.add(mapped);
+      }
+      migrated++;
+    }
+    const mappedPending = pendingRows.length ? pendingRows : undefined;
+    const originalConflicts = this.getConflicts();
+    const conflicts = originalConflicts.map((entry) => {
+      const path = mapPath(entry.path);
+      return path === entry.path ? entry : { ...entry, path };
+    });
+    const conflictChanged = conflicts.some(
+      (entry, idx) => entry !== originalConflicts[idx]
+    );
+    const skipped = await this.getScopeSkipped();
+    const nextSkipped: ScopeSkipped = {};
+    let skippedChanged = false;
+    for (const [path, entry] of Object.entries(skipped)) {
+      const mapped = mapPath(path);
+      if (mapped !== path || entry.target) {
+        const target = entry.target ? mapPath(entry.target) : undefined;
+        const next = { ...entry, ...(target ? { target } : {}) };
+        nextSkipped[mapped] = next;
+        if (mapped !== path || target !== entry.target) skippedChanged = true;
+      } else nextSkipped[path] = entry;
+    }
+    const attachmentRaw = await this.getAttachmentState();
+    const attachmentState = {
+      ...attachmentRaw,
+      entries: Object.fromEntries(
+        Object.entries(attachmentRaw.entries).map(([path, entry]) => [
+          mapPath(path),
+          entry,
+        ])
+      ),
+    };
+    const attachmentChanged = Object.keys(attachmentRaw.entries).some(
+      (path) => mapPath(path) !== path
+    );
+    const dirtyRaw = await this.getDirtyPaths();
+    const dirtySet = new Set(dirtyRaw.map(mapPath));
+    for (const p of dirtyAdditions) dirtySet.add(p);
+    const dirtyList = [...dirtySet].sort();
+    const priorLegacy =
+      (await this.getMeta<string[]>("legacyConfigPrefixes")) ?? [];
+    const legacyPrefixes = [...new Set([...priorLegacy, rawConfigDir])];
+    await this.commit({
+      ...(removeFiles.length ? { removeFiles } : {}),
+      ...(mappedFiles.length ? { files: mappedFiles } : {}),
+      ...(mappedPending ? { pending: mappedPending } : {}),
+      ...(conflictChanged ? { conflicts } : {}),
+      ...(skippedChanged ? { scopeSkipped: nextSkipped } : {}),
+      ...(attachmentChanged ? { attachmentState } : {}),
+      metaPut: {
+        configCanonicalMigrated: {
+          configDir: rawConfigDir,
+          platform,
+          migratedAtMs: Date.now(),
+        },
+        legacyConfigPrefixes: legacyPrefixes,
+        dirtyPaths: dirtyList,
+      },
+    });
+    return migrated;
   }
   async outbox(): Promise<OutboxEntry[]> {
     return request<OutboxEntry[]>(
@@ -1766,6 +2315,7 @@ export class StateStore {
       m.delete("salvage");
       m.delete("resolution");
       m.put(nextConflicts, "conflicts");
+      m.delete("dirtyPaths");
       m.put(args.rootRecordSha256, "appliedRootSha256");
       m.put(true, "admissionEnabled");
       m.delete("admissionCursor");
@@ -1928,6 +2478,7 @@ export class StateStore {
       if (nextConflicts) m.put([...nextConflicts.values()], "conflicts");
       if (batch.admissionCursorPut)
         applyCursorMergeInTx(m, batch.admissionCursorPut);
+      applyDirtyPathsInTx(m, batch.addDirtyPaths, batch.removeDirtyPaths);
     });
     if (batch.replaceFiles) this.clearRows();
     for (const path of remove) this.deleteRow(path);

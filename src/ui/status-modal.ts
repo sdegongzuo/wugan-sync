@@ -1078,7 +1078,7 @@ export class StatusPanel {
         box.remove();
         this.conflictsEl.addClass("is-hidden");
         if (this.snapshot.stateText.includes("冲突"))
-          this.stateTextEl?.setText(`${prefix}✓ 已同步`);
+          this.stateTextEl?.setText(`${prefix}冲突已处理`);
         return;
       }
       header.setName(`冲突收件箱（${total}）`);

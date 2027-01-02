@@ -73,6 +73,10 @@ const covers = (a: Seen, b: Seen) =>
 // 25-1 先在覆盖层规划整个提交，包含改名两端、冲突副本、文本合并的实际输出。普通远端内容只持久化 BlobRef。
 export class PullWrites {
   private readonly staged = new Map<string, Local | null>();
+  private readonly folded = new Map<
+    string,
+    { path: string; value: Local | null }
+  >();
   private readonly steps: Step[] = [];
   readonly disk: Disk;
   constructor(
@@ -81,18 +85,25 @@ export class PullWrites {
     private readonly trigger: Commit
   ) {
     const base = engine.disk;
-    const read = async (p: string) =>
-      this.staged.has(p)
-        ? (this.staged.get(p) ?? null)
-        : ((await base.read?.(p)) ?? null);
+    const foldKey = (p: string) => p.toLowerCase();
+    const setStaged = (p: string, value: Local | null) => {
+      this.staged.set(p, value);
+      this.folded.set(foldKey(p), { path: p, value });
+    };
+    const read = async (p: string) => {
+      if (this.staged.has(p)) return this.staged.get(p) ?? null;
+      const folded = this.folded.get(foldKey(p));
+      if (folded) return folded.value;
+      return (await base.read?.(p)) ?? null;
+    };
     this.disk = {
       read,
       ignored: base.ignored?.bind(base),
       exceedsLimit: base.exceedsLimit?.bind(base),
       size: base.size
         ? async (p) =>
-            this.staged.has(p)
-              ? (this.staged.get(p)?.data.length ?? null)
+            this.staged.has(p) || this.folded.has(foldKey(p))
+              ? ((await read(p))?.data.length ?? null)
               : await base.size!(p)
         : undefined,
       apply: async (op, data, expected) => {
@@ -103,7 +114,9 @@ export class PullWrites {
         if (expected !== undefined && expected !== before)
           throw Error("Local file changed");
         if (op.kind === "rename") {
-          if (!local || (await read(op.to))) throw Error("重命名前像已变化");
+          const sameFold = op.from.toLowerCase() === op.to.toLowerCase();
+          const dst = await read(op.to);
+          if (!local || (dst && !sameFold)) throw Error("重命名前像已变化");
           this.steps.push({
             op,
             edges: [
@@ -111,8 +124,11 @@ export class PullWrites {
               { path: op.to, before: null, target: before },
             ],
           });
-          this.staged.set(path, null);
-          this.staged.set(op.to, local);
+          if (!sameFold) {
+            this.staged.set(path, null);
+            this.folded.set(foldKey(path), { path, value: null });
+          } else this.staged.set(path, null);
+          setStaged(op.to, local);
         } else {
           if (op.kind === "put" && !data) throw Error("缺少物化内容");
           const target = data ? await sha256(data) : null;
@@ -123,7 +139,7 @@ export class PullWrites {
               ? { merged: data }
               : {}),
           });
-          this.staged.set(
+          setStaged(
             path,
             op.kind === "put" && data ? { data, mtimeMs: op.mtimeMs } : null
           );
@@ -848,6 +864,59 @@ export async function takeoverPullPlanForJoin(args: {
     }
     heldPaths.add(path);
     retained.push(uncertainEntry());
+  }
+
+  // 26-13 冲突路径盘面发生用户编辑/删除时，同时保全当前盘面字节或删除意图。
+  const summaryPaths = new Set(summary.keys());
+  const pendingPaths = new Set(
+    pending.flatMap((item) =>
+      paths(item.op).map((x) => normalizeSyncPath(x).path)
+    )
+  );
+  const conflictHashes = new Map<string, Set<string>>();
+  for (const entry of [...existingConflicts, ...conflicts]) {
+    const path = normalizeSyncPath(entry.path).path;
+    let hashes = conflictHashes.get(path);
+    if (!hashes) {
+      hashes = new Set<string>();
+      conflictHashes.set(path, hashes);
+    }
+    for (const v of [entry.current, entry.other, entry.baseVersion])
+      if (v?.plainSha256) hashes.add(v.plainSha256);
+  }
+  for (const path of heldPaths) {
+    if (summaryPaths.has(path) || pendingPaths.has(path)) continue;
+    const hashes = conflictHashes.get(path);
+    if (!hashes) continue;
+    if (
+      retained.some(
+        (r) => r.path === path && r.sourceKind === "uncertain-materialization"
+      )
+    )
+      continue;
+    const ignored = disk.ignored?.(path) === true;
+    const local = ignored ? null : ((await disk.read?.(path)) ?? null);
+    const curSha = local ? await sha256(local.data) : null;
+    if (!ignored && curSha && hashes.has(curSha)) continue;
+    retained.push({
+      path,
+      txId: plan.id,
+      recordedAtMs: nowMs,
+      sourceKind: "uncertain-materialization",
+      deleted: !ignored && !local,
+      ...(local ? { inlineBytesBase64: encodeBytesBase64(local.data) } : {}),
+      unrecovered: false,
+      rawEntries: [
+        JSON.stringify({
+          planId: plan.id,
+          epoch: plan.epochId ?? null,
+          deviceId: plan.deviceId,
+          seq: plan.seq,
+          origin: "conflict-path-disk",
+          local: curSha,
+        }),
+      ],
+    });
   }
 
   for (const path of protectedPaths) {

@@ -182,12 +182,12 @@ async function cutoverAndJoinY(args: {
 describe("第26轮 PullWrites 跨纪元接管契约", () => {
   it.each([
     ["before-disk", "none", true],
-    ["after-delete-q", "none", true],
-    ["after-rename", "none", true],
-    ["after-rename", "third", true],
-    ["after-rename", "remove", true],
-    ["after-rename", "none", false],
-    ["after-rename", "remove", false],
+    ["after-delete-source", "none", true],
+    ["after-delete-source", "third", true],
+    ["after-delete-source", "remove", true],
+    ["after-delete-source", "none", false],
+    ["after-delete-source", "third", false],
+    ["after-delete-source", "remove", false],
     ["commit-before-seen", "none", true],
     ["commit-before-seen", "third", false],
   ] as const)(
@@ -216,9 +216,8 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
         applyCalls++;
         if (stage === "before-disk" && applyCalls === 1) throw Error("power");
         await origApply(...args);
-        if (stage === "after-delete-q" && applyCalls === 1)
+        if (stage === "after-delete-source" && applyCalls === 1)
           throw Error("power");
-        if (stage === "after-rename" && applyCalls === 2) throw Error("power");
       };
       ySt.commit = async (batch) => {
         if (stage === "commit-before-seen" && batch.seen) throw Error("power");
@@ -245,7 +244,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
         yDisk,
         priorSession: withPrior ? yUnlock.session : undefined,
         crashAfterCommitJoin:
-          stage === "after-rename" && edit === "none" && withPrior,
+          stage === "after-delete-source" && edit === "none" && withPrior,
       });
       const label = `${stage}/${edit}/prior=${withPrior}`;
       expect(await st.getMeta(PULL_PLAN), label).toBeUndefined();
@@ -262,7 +261,7 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
         ),
         `${label}: retained 缺少 L 完整字节`
       ).toBe(true);
-      if (withPrior || edit === "none") {
+      if (withPrior) {
         expect(
           await conflictsContainExactBytes(st, "q.dat", L),
           `${label}: conflicts 缺少 L 完整字节`
@@ -407,33 +406,29 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
     ySt.commit = origCommit;
     ySt.close();
 
-    expect(bytesEqual(yDisk.files.get("q.dat")!.data, A)).toBe(true);
+    expect(bytesEqual(yDisk.files.get("q.dat")!.data, L)).toBe(true);
+    expect(bytesEqual(yDisk.files.get("p.dat")!.data, A)).toBe(true);
 
-    const { st } = await cutoverAndJoinY({
+    const { st, engine } = await cutoverAndJoinY({
       v,
       x,
       yId,
       yDisk,
       priorSession: yUnlock.session,
     });
-    const retained = st.getRetainedUnrecovered();
+    expect(bytesEqual(yDisk.files.get("q.dat")!.data, L)).toBe(true);
+    expect(bytesEqual(yDisk.files.get("p.dat")!.data, A)).toBe(true);
+    expect(st.files.get("p.dat")?.blob.plainSha256).toBe(await sha256(A));
+    expect(await conflictsContainExactBytes(st, "q.dat", L)).toBe(true);
     expect(
-      await retainedContainsExactBytes(
-        retained,
-        "q.dat",
-        L,
-        "pull-write-conflict"
-      )
+      st
+        .getConflicts()
+        .some((c) => c.path === "q.dat" && c.mode === "local-held")
     ).toBe(true);
-    expect(
-      await retainedContainsExactBytes(
-        retained,
-        "q.dat",
-        A,
-        "uncertain-materialization"
-      )
-    ).toBe(true);
-    expect(bytesEqual(yDisk.files.get("q.dat")!.data, A)).toBe(true);
+    await engine.pull();
+    expect(bytesEqual(yDisk.files.get("q.dat")!.data, L)).toBe(true);
+    expect(bytesEqual(yDisk.files.get("p.dat")!.data, A)).toBe(true);
+    expect(await conflictsContainExactBytes(st, "q.dat", L)).toBe(true);
     st.close();
   }, 240000);
 

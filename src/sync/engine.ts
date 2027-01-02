@@ -1014,6 +1014,9 @@ export class SyncEngine {
             ...(applied.attachmentState
               ? { attachmentState: applied.attachmentState }
               : {}),
+            ...(applied.dirtyPaths.length
+              ? { addDirtyPaths: applied.dirtyPaths }
+              : {}),
             seen,
           });
         }
@@ -1267,6 +1270,9 @@ export class SyncEngine {
         ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
         ...(applied.attachmentState
           ? { attachmentState: applied.attachmentState }
+          : {}),
+        ...(applied.dirtyPaths.length
+          ? { addDirtyPaths: applied.dirtyPaths }
           : {}),
         seen: { ...seen },
         admissionCursorPut: cursorPut,

@@ -52,9 +52,10 @@ import {
   type V2VaultPin,
 } from "../local/state-store";
 import {
-  type BucketVersioning,
+  bucketVersioningFailureMessage,
   checkAbort,
   isAppendPositionConflict,
+  probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
@@ -1648,16 +1649,25 @@ async function assertOssGenesisVersioningDisabled(
   remote: RemoteStore,
   signal?: AbortSignal
 ): Promise<void> {
-  if (typeof remote.bucketVersioning !== "function")
+  const probe = await probeRemoteBucketVersioning(remote, signal);
+  if (!probe)
     throw new Error(
       "当前适配器不支持查询 OSS 桶版本控制，无法保证创世防覆盖，拒绝新建 v2 创世"
     );
-  const v = await remote.bucketVersioning(signal);
   checkAbort(signal);
-  if (v !== "disabled")
+  const v = probe.state;
+  if (v !== "disabled") {
+    const detail = probe.failure
+      ? bucketVersioningFailureMessage(
+          probe.failure,
+          probe.httpStatus,
+          probe.errorCode
+        )
+      : `当前为 ${v}`;
     throw new Error(
-      `新建 v2 创世要求 OSS 桶版本控制明确为未开启（disabled），当前为 ${v}；enabled/suspended/unknown 一律拒绝`
+      `新建 v2 创世要求 OSS 桶版本控制明确为未开启（disabled），${detail}；enabled/suspended/unknown 一律拒绝`
     );
+  }
 }
 
 export async function commitPreparedVaultV2(args: {
@@ -1912,35 +1922,33 @@ async function commitV2EntryUpdate(args: {
       typeof remote.appendObject !== "function"
     )
       throw new Error("缺少 AppendObject 写能力，拒绝写入 v2 密钥日志");
-    let versioning: BucketVersioning = "unknown";
-    if (typeof remote.bucketVersioning === "function") {
-      try {
-        versioning = (await remote.bucketVersioning(signal)) ?? "unknown";
-      } catch (err) {
-        if (
-          signal?.aborted ||
-          (err as { name?: string })?.name === "AbortError"
-        )
-          checkAbort(signal);
-        versioning = "unknown";
-      }
-    }
+    const probe = await probeRemoteBucketVersioning(remote, signal);
+    const versioning = probe?.state ?? "unknown";
     if (versioning === "enabled" || versioning === "suspended")
       throw new Error(
         `OSS 桶版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，当前仓库为只读，拒绝写入密钥日志`
       );
-    if (
-      versioning === "unknown" &&
-      !(
-        args.expectedTargetKey &&
-        args.ossWriteAuth?.targetKey &&
-        args.ossWriteAuth.allowUnknown === true &&
-        args.ossWriteAuth.targetKey === args.expectedTargetKey
+    if (versioning === "unknown") {
+      if (probe?.failure && probe.failure !== "permission-denied")
+        throw new Error(
+          `${bucketVersioningFailureMessage(
+            probe.failure,
+            probe.httpStatus,
+            probe.errorCode
+          )}，拒绝写入密钥日志`
+        );
+      if (
+        !(
+          args.expectedTargetKey &&
+          args.ossWriteAuth?.targetKey &&
+          args.ossWriteAuth.allowUnknown === true &&
+          args.ossWriteAuth.targetKey === args.expectedTargetKey
+        )
       )
-    )
-      throw new Error(
-        "无法核实 OSS 桶版本控制状态（unknown），且当前目标未提供匹配的明确风险授权，拒绝写入密钥日志"
-      );
+        throw new Error(
+          "无法核实 OSS 桶版本控制状态（unknown），且当前目标未提供匹配的明确风险授权，拒绝写入密钥日志"
+        );
+    }
     const body = args.rawBodyOverride ?? utf8(`${JSON.stringify(entry)}\n`);
     assertWrapLogAppendCapacity(
       st.position,

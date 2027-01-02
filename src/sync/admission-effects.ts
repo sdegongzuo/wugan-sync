@@ -168,6 +168,7 @@ export async function applySurvivors(
     applied.conflicts.push(...part.conflicts);
     applied.removeConflicts.push(...part.removeConflicts);
     applied.merged.push(...part.merged);
+    applied.dirtyPaths.push(...part.dirtyPaths);
   }
 }
 

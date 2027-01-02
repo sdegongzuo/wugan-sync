@@ -72,6 +72,7 @@ export class Scheduler {
   private running?: Promise<void>;
   private taskQueue: Promise<void> = Promise.resolve();
   private replay = false;
+  private sweepPending = false;
   private replayHooks?: RunHooks;
   private replayWaiters: Array<() => void> = [];
   onRetryState?: (
@@ -159,6 +160,7 @@ export class Scheduler {
     this.backoff = 0;
     if (
       this.pending ||
+      this.sweepPending ||
       this.blurredSinceFocus ||
       Date.now() - this.last >= 500
     ) {
@@ -245,7 +247,7 @@ export class Scheduler {
     if (
       this.stopped ||
       this.pausedByUser ||
-      (this.hidden && (this.mobile || !this.pending))
+      (this.hidden && (this.mobile || (!this.pending && !this.sweepPending)))
     )
       return;
     const deadline = Date.now() + ms;
@@ -379,9 +381,13 @@ export class Scheduler {
       .then((result) => {
         this.retryAttempt = 0;
         this.onRetryState?.(undefined);
+        this.sweepPending =
+          ((result as { sweepRemaining?: number } | undefined)
+            ?.sweepRemaining ?? 0) > 0;
         hooks?.onSuccess?.(result);
       })
       .catch((error) => {
+        this.sweepPending = false;
         if (!controller.signal.aborted) {
           hooks?.onFailure?.(error);
           const retry = this.failure(error, hooks);
@@ -409,7 +415,10 @@ export class Scheduler {
         }
         if (this.replay) return this.dispatchReplay();
         if (!this.pending) {
-          this.idle();
+          if (this.sweepPending && !(this.hidden && this.mobile)) {
+            this.clear();
+            this.schedule(this.hidden ? 0 : this.mobile ? 3000 : 1500);
+          } else this.idle();
           if (!this.focused) this.backoff = Math.min(2, this.backoff + 1);
         }
       });

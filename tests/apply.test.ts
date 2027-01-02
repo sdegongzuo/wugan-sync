@@ -62,6 +62,54 @@ async function device(
   const engine = await SyncEngine.open(remote, state, session, disk);
   return { state, disk, engine, files };
 }
+function winDiskOf(files: Map<string, string>): Disk & {
+  files: Map<string, string>;
+  list: () => { path: string; size: number; mtimeMs: number }[];
+  read: NonNullable<Disk["read"]>;
+} {
+  const find = (path: string) =>
+    [...files.keys()].find((key) => key.toLowerCase() === path.toLowerCase());
+  const base = diskOf(files);
+  return {
+    ...base,
+    async read(path) {
+      const key = find(path);
+      if (key === undefined) return null;
+      return { data: utf8(files.get(key)!), mtimeMs: 1 };
+    },
+    async apply(op, content) {
+      if (op.kind === "put") {
+        if (!content) throw new Error("missing content");
+        for (const key of [...files.keys()])
+          if (key.toLowerCase() === op.path.toLowerCase() && key !== op.path)
+            files.delete(key);
+        files.set(op.path, decode(content));
+      } else if (op.kind === "delete") {
+        const key = find(op.path);
+        if (key !== undefined) files.delete(key);
+      } else {
+        const from = find(op.from);
+        if (from === undefined) throw new Error("missing rename source");
+        const to = find(op.to);
+        if (to !== undefined && to !== from)
+          throw new Error("Destination file already exists!");
+        const text = files.get(from)!;
+        files.delete(from);
+        files.set(op.to, text);
+      }
+    },
+  };
+}
+async function winDevice(
+  remote: FakeRemoteStore,
+  session: Session,
+  files = new Map<string, string>()
+) {
+  const state = await StateStore.open(crypto.randomUUID());
+  const disk = winDiskOf(files);
+  const engine = await SyncEngine.open(remote, state, session, disk);
+  return { state, disk, engine, files };
+}
 test("rename onto an existing target preserves displaced content in conflict inbox without vault pollution", async () => {
   const remote = new FakeRemoteStore();
   const { keys, meta } = await createVault("pw");
@@ -215,21 +263,24 @@ test("rename-target conflict is persisted before disk changes and survives crash
   const original = a.disk.apply;
   let crashed = false;
   a.disk.apply = async (op, content, expected) => {
-    if (!crashed && op.kind === "delete" && op.path === "B.md") {
+    if (!crashed && op.kind === "delete" && op.path === "A.md") {
       crashed = true;
       throw new Error("crash");
     }
     return original(op, content, expected);
   };
   await expect(a.engine.pull()).rejects.toThrow("crash");
+  expect(crashed).toBe(true);
   const inbox = a.state.getConflicts();
   expect(inbox).toHaveLength(1);
   expect(inbox[0].kind).toBe("rename-target");
-  expect(inbox[0].other.inlineBase64).toBeTruthy();
+  expect(inbox[0].mode).toBe("local-held");
+  expect(inbox[0].current.inlineBase64).toBeTruthy();
+  expect(inbox[0].other.blob).toBeTruthy();
   expect(a.files.get("B.md")).toBe("b");
   expect(a.files.get("A.md")).toBe("a");
   await a.engine.pull();
-  expect(a.files.get("B.md")).toBe("a");
+  expect(a.files.get("B.md")).toBe("b");
   expect(a.files.has("A.md")).toBe(false);
   expect(a.state.getConflicts()).toHaveLength(1);
   a.state.close();
@@ -895,6 +946,197 @@ test("overwriteFileFromRemote pulls latest remote content, resolves active confl
     overwriteFileFromRemote(b.engine, "only-local.md")
   ).rejects.toThrow("云端暂无此文件");
   expect(b.files.get("only-local.md")).toBe("do not delete me");
+  a.state.close();
+  b.state.close();
+});
+
+test("concurrent case-variant rename targets on fold-colliding disk do not block and converge", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await winDevice(
+    remote,
+    session,
+    new Map([
+      ["甲.md", "甲"],
+      ["乙.md", "乙"],
+    ])
+  );
+  const b = await winDevice(remote, session);
+  await a.engine.push("甲.md", utf8("甲"), 1);
+  await a.engine.push("乙.md", utf8("乙"), 2);
+  await b.engine.pull();
+  a.files.delete("甲.md");
+  a.files.set("Shared.md", "甲");
+  await a.engine.change({ kind: "rename", from: "甲.md", to: "Shared.md" });
+  b.files.delete("乙.md");
+  b.files.set("shared.md", "乙");
+  await b.engine.change({ kind: "rename", from: "乙.md", to: "shared.md" });
+  for (let round = 0; round < 3; round++) {
+    await new Cycle(a.engine, a.disk).run(new AbortController().signal);
+    await new Cycle(b.engine, b.disk).run(new AbortController().signal);
+  }
+  const snapshot = (files: Map<string, string>) =>
+    [...files.entries()].sort(([left], [right]) => left.localeCompare(right));
+  expect(snapshot(b.files)).toEqual(snapshot(a.files));
+  expect([...a.files.values()].sort()).toEqual(["乙", "甲"].sort());
+  expect(a.files.size).toBe(2);
+  expect(await a.state.pending()).toEqual([]);
+  expect(await b.state.pending()).toEqual([]);
+  expect(a.state.getConflicts()).toEqual([]);
+  expect(b.state.getConflicts()).toEqual([]);
+  a.state.close();
+  b.state.close();
+});
+
+test("concurrent different files renamed to the same path expose symmetric current and other versions", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(
+    remote,
+    session,
+    new Map([
+      ["甲.md", "甲"],
+      ["乙.md", "乙"],
+    ])
+  );
+  const b = await device(remote, session);
+  let now = 1000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    await a.engine.push("甲.md", utf8("甲"), 1);
+    await a.engine.push("乙.md", utf8("乙"), 2);
+    await b.engine.pull();
+    a.files.delete("甲.md");
+    a.files.set("共同目标.md", "甲");
+    now = 2000;
+    await a.engine.change({
+      kind: "rename",
+      from: "甲.md",
+      to: "共同目标.md",
+    });
+    b.files.delete("乙.md");
+    b.files.set("共同目标.md", "乙");
+    now = 3000;
+    await b.engine.change({
+      kind: "rename",
+      from: "乙.md",
+      to: "共同目标.md",
+    });
+    await a.engine.pull();
+    await b.engine.pull();
+  } finally {
+    clock.mockRestore();
+  }
+  expect([...a.files.keys()]).toEqual(["共同目标.md"]);
+  expect([...b.files.keys()]).toEqual(["共同目标.md"]);
+  expect(a.files.get("共同目标.md")).toBe("乙");
+  expect(b.files.get("共同目标.md")).toBe("乙");
+  const conflictsA = a.state.getConflicts();
+  const conflictsB = b.state.getConflicts();
+  expect(conflictsA).toHaveLength(1);
+  expect(conflictsB).toHaveLength(1);
+  expect(conflictsA[0].kind).toBe("rename-target");
+  expect(conflictsB[0].kind).toBe("rename-target");
+  const hashA = await sha256(utf8("甲"));
+  const hashB = await sha256(utf8("乙"));
+  expect(conflictsA[0].current.plainSha256).toBe(hashB);
+  expect(conflictsA[0].other.plainSha256).toBe(hashA);
+  expect(conflictsB[0].current.plainSha256).toBe(hashB);
+  expect(conflictsB[0].other.plainSha256).toBe(hashA);
+  await resolveConflict(b.engine, conflictsB[0].id, { kind: "concat" });
+  expect(b.files.get("共同目标.md")).toContain("乙");
+  expect(b.files.get("共同目标.md")).toContain("甲");
+  await a.engine.pull();
+  expect(a.files.get("共同目标.md")).toBe(b.files.get("共同目标.md"));
+  expect(a.state.getConflicts()).toEqual([]);
+  expect(b.state.getConflicts()).toEqual([]);
+  a.state.close();
+  b.state.close();
+});
+
+test("staggered rename collision holds local content on the later device and resolves with save-copy", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(
+    remote,
+    session,
+    new Map([
+      ["甲.md", "甲"],
+      ["乙.md", "乙"],
+    ])
+  );
+  const b = await device(remote, session);
+  await a.engine.push("甲.md", utf8("甲"), 1);
+  await a.engine.push("乙.md", utf8("乙"), 2);
+  await b.engine.pull();
+  a.files.delete("甲.md");
+  a.files.set("共同目标.md", "甲");
+  await a.engine.change({ kind: "rename", from: "甲.md", to: "共同目标.md" });
+  b.files.delete("乙.md");
+  b.files.set("共同目标.md", "乙");
+  await b.engine.pull();
+  expect(b.files.get("共同目标.md")).toBe("乙");
+  expect(a.files.get("共同目标.md")).toBe("甲");
+  const held = b.state.getConflicts();
+  expect(held).toHaveLength(1);
+  expect(held[0].kind).toBe("rename-target");
+  expect(held[0].mode).toBe("local-held");
+  expect(held[0].current.inlineBase64).toBeTruthy();
+  expect(held[0].other.blob).toBeTruthy();
+  const loaded = await loadConflict(b.engine, held[0]);
+  expect(loaded.currentText).toBe("乙");
+  expect(loaded.otherText).toBe("甲");
+  expect(a.state.getConflicts()).toEqual([]);
+  const resolved = await resolveConflict(b.engine, held[0].id, {
+    kind: "save-copy",
+  });
+  expect(resolved.path).toBe("共同目标.md");
+  expect(b.files.get("共同目标.md")).toBe("乙");
+  expect(resolved.copyPath).toBeTruthy();
+  expect(b.files.get(resolved.copyPath!)).toBe("甲");
+  await a.engine.pull();
+  expect(a.files.get("共同目标.md")).toBe("乙");
+  expect(a.files.get(resolved.copyPath!)).toBe("甲");
+  expect(a.state.getConflicts()).toEqual([]);
+  expect(b.state.getConflicts()).toEqual([]);
+  a.state.close();
+  b.state.close();
+});
+
+test("rename with locally modified source and absent target keeps edit at source and materializes remote target", async () => {
+  const remote = new FakeRemoteStore();
+  const { keys, meta } = await createVault("pw");
+  const session = { keys, vaultId: meta.vaultId };
+  const a = await device(remote, session);
+  const b = await device(remote, session);
+  a.files.set("p.md", "base");
+  await a.engine.push("p.md", utf8("base"), 1);
+  await b.engine.pull();
+  expect(b.files.get("p.md")).toBe("base");
+  b.files.set("p.md", "local edit");
+  a.files.delete("p.md");
+  a.files.set("q.md", "base");
+  await a.engine.change({ kind: "rename", from: "p.md", to: "q.md" });
+  await b.engine.pull();
+  expect(b.files.get("q.md")).toBe("base");
+  expect(b.files.get("p.md")).toBe("local edit");
+  expect(b.state.files.get("q.md")?.blob.plainSha256).toBe(
+    await sha256(utf8("base"))
+  );
+  expect(b.state.files.has("p.md")).toBe(false);
+  for (let round = 0; round < 3; round++) {
+    await new Cycle(a.engine, a.disk).run(new AbortController().signal);
+    await new Cycle(b.engine, b.disk).run(new AbortController().signal);
+  }
+  expect(a.files.get("q.md")).toBe("base");
+  expect(a.files.get("p.md")).toBe("local edit");
+  expect(b.files.get("q.md")).toBe("base");
+  expect(b.files.get("p.md")).toBe("local edit");
+  expect(a.state.getConflicts()).toEqual([]);
+  expect(b.state.getConflicts()).toEqual([]);
   a.state.close();
   b.state.close();
 });

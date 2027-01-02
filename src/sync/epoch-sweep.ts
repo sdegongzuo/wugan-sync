@@ -3,7 +3,12 @@ import type { BlobRef, Op } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, sha256, utf8 } from "../crypto/bytes";
 import type { StateStore } from "../local/state-store";
-import { checkAbort, type RemoteStore } from "../remote/store";
+import {
+  bucketVersioningFailureMessage,
+  checkAbort,
+  probeRemoteBucketVersioning,
+  type RemoteStore,
+} from "../remote/store";
 import { readAdmission } from "./admission-io";
 import {
   getEpochFreshInitMarker,
@@ -234,20 +239,23 @@ async function assertBucketDisabled(
   signal?: AbortSignal
 ): Promise<void> {
   checkAbort(signal);
-  if (typeof remote.bucketVersioning !== "function")
+  const probe = await probeRemoteBucketVersioning(remote, signal);
+  if (!probe)
     throw new EpochSweepGateError(
       "远端不支持 bucketVersioning 查询，拒绝执行手动清扫"
     );
-  let v: string | undefined;
-  try {
-    v = await remote.bucketVersioning(signal);
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw new EpochSweepGateError("查询桶版本控制状态失败，立即停止清扫");
-  }
+  if (probe.failure && probe.failure !== "permission-denied")
+    throw new EpochSweepGateError(
+      `查询桶版本控制状态失败，立即停止清扫：${bucketVersioningFailureMessage(
+        probe.failure,
+        probe.httpStatus,
+        probe.errorCode
+      )}`
+    );
+  const v = probe.state;
   if (v !== "disabled")
     throw new EpochSweepGateError(
-      `桶版本控制状态非严格 disabled（实际 ${String(v ?? "null")}），停止清扫`
+      `桶版本控制状态非严格 disabled（实际 ${String(v)}），停止清扫`
     );
 }
 

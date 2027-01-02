@@ -5,8 +5,17 @@ export type RemoteObject = {
   modifiedAtMs: number;
 };
 export type BucketVersioning = "enabled" | "suspended" | "disabled" | "unknown";
+export type BucketVersioningFailure =
+  | "missing-credentials"
+  | "auth-error"
+  | "permission-denied"
+  | "clock-skew"
+  | "network-error"
+  | "parse-error"
+  | "unknown";
 export type BucketVersioningProbe = {
   state: BucketVersioning;
+  failure?: BucketVersioningFailure;
   errorCode?: string;
   httpStatus?: number;
 };
@@ -80,6 +89,95 @@ export class RemoteError extends Error {
       Object.entries(headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
     );
   }
+}
+export function classifyBucketVersioningFailure(
+  err: unknown,
+  context: { credentialsPresent?: boolean; listAuthFailed?: boolean } = {}
+): BucketVersioningFailure {
+  if (context.credentialsPresent === false) return "missing-credentials";
+  const message = err instanceof Error ? err.message : "";
+  if (/Invalid storage configuration/i.test(message))
+    return "missing-credentials";
+  if (err instanceof RemoteError) {
+    const code = err.code || "";
+    if (code === "RequestTimeTooSkewed") return "clock-skew";
+    if (err.status === 401) return "auth-error";
+    if (
+      [
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "InvalidToken",
+        "SecurityTokenExpired",
+        "AccessKeyDisabled",
+      ].includes(code)
+    )
+      return "auth-error";
+    if (err.status === 403)
+      return code === "AccessDenied" && !context.listAuthFailed
+        ? "permission-denied"
+        : "auth-error";
+    if (err.status === 408) return "network-error";
+    if (err.status === 429 || err.status >= 500) return "network-error";
+    return "unknown";
+  }
+  if (err instanceof Error && err.name === "AbortError") return "network-error";
+  if (/parse|xml|unexpected token|invalid character/i.test(message))
+    return "parse-error";
+  return "network-error";
+}
+export function bucketVersioningFailureMessage(
+  failure: BucketVersioningFailure,
+  httpStatus?: number,
+  errorCode?: string
+): string {
+  if (failure === "missing-credentials")
+    return "未读取到存储凭据，请在设置中重新填写或解锁";
+  if (failure === "auth-error") {
+    const detail =
+      errorCode === "InvalidAccessKeyId"
+        ? "AccessKey ID 无效或已被禁用"
+        : errorCode === "SignatureDoesNotMatch"
+          ? "AccessKey Secret 不正确，或区域与 Endpoint 不匹配"
+          : errorCode === "SecurityTokenExpired"
+            ? "临时安全令牌已过期，请更新存储服务凭据"
+            : `认证失败${httpStatus ? `（${httpStatus}）` : ""}`;
+    return `云存储凭据认证失败：${detail}，请检查 AccessKey 与凭据权限`;
+  }
+  if (failure === "permission-denied")
+    return "已连接 OSS，但缺少 oss:GetBucketVersioning 权限，请在控制台核实未开启版本控制";
+  if (failure === "clock-skew")
+    return "本机时间与服务器偏差过大，请校准系统时间后重试";
+  if (failure === "network-error")
+    return "网络异常或服务暂不可用，暂无法核实 OSS 版本控制状态，请稍后重试";
+  if (failure === "parse-error")
+    return "OSS 版本控制响应格式异常，请检查服务地址或控制台状态";
+  return `未能核实 OSS 版本控制状态${httpStatus ? `（状态码 ${httpStatus}）` : ""}`;
+}
+export async function probeRemoteBucketVersioning(
+  remote: RemoteStore,
+  signal?: AbortSignal
+): Promise<BucketVersioningProbe | undefined> {
+  if (remote.probeBucketVersioning) return remote.probeBucketVersioning(signal);
+  if (remote.bucketVersioning) {
+    try {
+      const state = await remote.bucketVersioning(signal);
+      return state === undefined ? undefined : { state };
+    } catch (err) {
+      checkAbort(signal);
+      if (err instanceof Error && err.name === "AbortError") throw err;
+      return {
+        state: "unknown",
+        failure: classifyBucketVersioningFailure(err),
+        ...(err instanceof RemoteError
+          ? {
+              ...(err.code ? { errorCode: err.code } : {}),
+              httpStatus: err.status,
+            }
+          : {}),
+      };
+    }
+  }
+  return undefined;
 }
 export function isAppendPositionConflict(err: unknown): err is RemoteError {
   return (

@@ -26,8 +26,10 @@ import {
 } from "../crypto/two-secret";
 import type { StateStore } from "../local/state-store";
 import {
+  bucketVersioningFailureMessage,
   checkAbort,
   isAppendPositionConflict,
+  probeRemoteBucketVersioning,
   type RemoteStore,
 } from "../remote/store";
 import {
@@ -278,15 +280,24 @@ export async function assertStrictVersioningDisabled(
     typeof remote.appendObject !== "function"
   )
     throw new EpochCutoverGateError("远端不支持 AppendObject，拒绝撤销写入");
-  if (typeof remote.bucketVersioning !== "function")
+  const probe = await probeRemoteBucketVersioning(remote, signal);
+  if (!probe)
     throw new EpochCutoverGateError(
       "无法核实桶版本控制状态（缺少 bucketVersioning），拒绝撤销写入"
     );
-  const v = (await remote.bucketVersioning(signal)) ?? "unknown";
-  if (v !== "disabled")
+  const v = probe.state;
+  if (v !== "disabled") {
+    const detail = probe.failure
+      ? bucketVersioningFailureMessage(
+          probe.failure,
+          probe.httpStatus,
+          probe.errorCode
+        )
+      : `桶版本控制状态为 ${v}`;
     throw new EpochCutoverGateError(
-      `桶版本控制状态为 ${v}，撤销与清扫写入要求版控严格 disabled`
+      `${detail}，撤销与清扫写入要求版控严格 disabled`
     );
+  }
 }
 
 // 版控与 AppendObject 门禁包裹 RemoteStore 的全部真实写方法，每次写请求前实时校验

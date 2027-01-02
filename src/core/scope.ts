@@ -14,7 +14,19 @@ export type ConfigGroup = (typeof configGroups)[number];
 export type PlatformLists<T> = { desktop: T[]; mobile: T[] };
 
 const PLATFORM_DIR = ".platform";
+const CANONICAL_CONFIG_DIR = ".obsidian";
 const PLATFORM_SPLIT_FILES = new Set(["community-plugins.json"]);
+const LEGACY_FOREIGN_CONFIG_RE =
+  /^\.[^/]+\/\.platform\/(desktop|mobile)\/(app\.json|appearance\.json|hotkeys\.json|core-plugins\.json|core-plugins-migration\.json|community-plugins\.json|graph\.json|types\.json|bookmarks\.json|themes\/.+|snippets\/.+|plugins\/[^/]+\/(manifest\.json|main\.js|styles\.css|data\.json))$/;
+const LEGACY_CUSTOM_SHARED_CONFIG_RE =
+  /^\.custom\/(app\.json|appearance\.json|hotkeys\.json|core-plugins\.json|community-plugins\.json|snippets\/.+|themes\/.+|plugins\/.+)$/;
+export function isLegacyForeignConfigPath(path: string) {
+  const foldPath = path.toLowerCase();
+  return (
+    LEGACY_FOREIGN_CONFIG_RE.test(foldPath) ||
+    LEGACY_CUSTOM_SHARED_CONFIG_RE.test(foldPath)
+  );
+}
 
 export function validPluginId(id: string) {
   if (
@@ -261,12 +273,12 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
   const allowedPaths = new Set(
     normalizeIgnoreList(settings.allowPaths, normalizeIgnorePrefix)
   );
-  const configDir =
-    (settings.configDir ?? ".obsidian")
+  const localConfigDir =
+    (settings.configDir ?? CANONICAL_CONFIG_DIR)
       .trim()
       .replace(/^\/+|\/+$/g, "")
-      .normalize("NFC")
-      .toLowerCase() || ".obsidian";
+      .normalize("NFC") || CANONICAL_CONFIG_DIR;
+  const configDir = localConfigDir.toLowerCase();
   const configDirParts = configDir.split("/");
   const selection = configSelection(settings);
   const platform = settings.mobile ? "mobile" : "desktop";
@@ -313,44 +325,59 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
       relFold[0] === "plugins"
     );
   }
-  function splitConfig(input: string) {
+  function toSyncPath(input: string) {
     try {
       const normalized = normalizeSyncPath(input);
       const origParts = normalized.path.split("/");
       const foldParts = normalized.foldPath.split("/");
+      if (foldParts[0] === CANONICAL_CONFIG_DIR) {
+        const relOrig = origParts.slice(1);
+        const relFold = foldParts.slice(1);
+        if (!relOrig.length || relFold[0] === PLATFORM_DIR)
+          return normalized.path;
+        if (isPlatformSplitRel(relFold))
+          return `${CANONICAL_CONFIG_DIR}/${PLATFORM_DIR}/${platform}/${relOrig.join("/")}`;
+        return normalized.path;
+      }
       if (
-        foldParts.length <= configDirParts.length ||
-        !configDirParts.every((part, idx) => foldParts[idx] === part)
-      )
-        return null;
-      return {
-        path: normalized.path,
-        localPrefix: origParts.slice(0, configDirParts.length).join("/"),
-        relOrig: origParts.slice(configDirParts.length),
-        relFold: foldParts.slice(configDirParts.length),
-      };
+        foldParts.length > configDirParts.length &&
+        configDirParts.every((part, idx) => foldParts[idx] === part)
+      ) {
+        const relOrig = origParts.slice(configDirParts.length);
+        const relFold = foldParts.slice(configDirParts.length);
+        if (relFold[0] === PLATFORM_DIR)
+          return `${CANONICAL_CONFIG_DIR}/${relOrig.join("/")}`;
+        if (isPlatformSplitRel(relFold))
+          return `${CANONICAL_CONFIG_DIR}/${PLATFORM_DIR}/${platform}/${relOrig.join("/")}`;
+        return `${CANONICAL_CONFIG_DIR}/${relOrig.join("/")}`;
+      }
+      return normalized.path;
     } catch {
-      return null;
+      return input;
     }
   }
-  function toSyncPath(input: string) {
-    const info = splitConfig(input);
-    if (!info) return input;
-    if (isPlatformSplitRel(info.relFold))
-      return `${info.localPrefix}/${PLATFORM_DIR}/${platform}/${info.relOrig.join("/")}`;
-    return info.path;
-  }
   function toLocalPath(input: string) {
-    const info = splitConfig(input);
-    if (!info) return input;
-    if (
-      info.relFold[0] === PLATFORM_DIR &&
-      info.relFold[1] === platform &&
-      info.relFold.length >= 3 &&
-      isPlatformSplitRel(info.relFold.slice(2))
-    )
-      return `${info.localPrefix}/${info.relOrig.slice(2).join("/")}`;
-    return info.path;
+    try {
+      const normalized = normalizeSyncPath(input);
+      const origParts = normalized.path.split("/");
+      const foldParts = normalized.foldPath.split("/");
+      if (foldParts[0] !== CANONICAL_CONFIG_DIR) return normalized.path;
+      const relOrig = origParts.slice(1);
+      const relFold = foldParts.slice(1);
+      if (!relOrig.length) return localConfigDir;
+      if (relFold[0] === PLATFORM_DIR) {
+        if (
+          relFold.length >= 3 &&
+          relFold[1] === platform &&
+          isPlatformSplitRel(relFold.slice(2))
+        )
+          return [localConfigDir, ...relOrig.slice(2)].join("/");
+        return normalized.path;
+      }
+      return [localConfigDir, ...relOrig].join("/");
+    } catch {
+      return input;
+    }
   }
   function ignored(input: string, protectedOnly = false) {
     const foldPath = fold(input);
@@ -369,12 +396,19 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
     for (let i = 0; i + 1 < segments.length; i++)
       if (segments[i] === "plugins" && segments[i + 1] === "wugan-sync")
         return true;
-    if (top.startsWith(".obsidian") && top !== configDir) return true;
+    if (top.startsWith(CANONICAL_CONFIG_DIR) && top !== CANONICAL_CONFIG_DIR)
+      return true;
     if (
-      configDir &&
-      (foldPath === configDir || foldPath.startsWith(`${configDir}/`))
+      top !== CANONICAL_CONFIG_DIR &&
+      (LEGACY_FOREIGN_CONFIG_RE.test(foldPath) ||
+        LEGACY_CUSTOM_SHARED_CONFIG_RE.test(foldPath))
+    )
+      return true;
+    if (
+      foldPath === CANONICAL_CONFIG_DIR ||
+      foldPath.startsWith(`${CANONICAL_CONFIG_DIR}/`)
     ) {
-      const rel = foldPath.slice(configDir.length + 1);
+      const rel = foldPath.slice(CANONICAL_CONFIG_DIR.length + 1);
       if (!rel) return true;
       if (!rel.includes("/") && /^workspace.*\.json$/.test(rel)) return true;
       const relParts = rel.split("/");
@@ -449,7 +483,7 @@ export function createScopePolicy(settings: ScopeSettings = {}) {
     mayDescend(dir: string) {
       const syncDir = toSyncPath(dir);
       const path = fold(syncDir);
-      const pluginRoot = `${configDir}/${PLATFORM_DIR}/${platform}/plugins`;
+      const pluginRoot = `${CANONICAL_CONFIG_DIR}/${PLATFORM_DIR}/${platform}/plugins`;
       if (path === pluginRoot)
         return syncConfig && (groups.has("plugins") || plugins.size > 0);
       if (path.startsWith(`${pluginRoot}/`)) {

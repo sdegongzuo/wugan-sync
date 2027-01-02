@@ -10,6 +10,7 @@ import {
   type BucketVersioning,
   type BucketVersioningProbe,
   checkAbort,
+  classifyBucketVersioningFailure,
   isTransientNetworkMessage,
   type Options,
   type PutOptions,
@@ -22,6 +23,11 @@ import {
   withTimeout,
 } from "./store";
 import { isRecord, parseXml, xmlText } from "./xml";
+
+export {
+  classifyBucketVersioningFailure,
+  probeRemoteBucketVersioning,
+} from "./store";
 
 type Response = Pick<RequestUrlResponse, "status" | "headers" | "arrayBuffer">;
 export type Transport = (req: RequestUrlParam) => Promise<Response>;
@@ -66,8 +72,11 @@ export class S3Store implements RemoteStore {
     signal?: AbortSignal
   ): Promise<BucketVersioningProbe | undefined> {
     if (this.config.provider !== "oss") return;
+    if (!this.config.accessKeyId || !this.config.secretAccessKey)
+      return { state: "unknown", failure: "missing-credentials" };
+    let response: Response;
     try {
-      const response = await this.request("GET", "", {
+      response = await this.request("GET", "", {
         query: { versioning: "" },
         headers: {
           "cache-control": "no-cache",
@@ -75,11 +84,33 @@ export class S3Store implements RemoteStore {
         },
         signal,
       });
+    } catch (err) {
+      checkAbort(signal);
+      const failure = classifyBucketVersioningFailure(err, {
+        credentialsPresent: Boolean(
+          this.config.accessKeyId && this.config.secretAccessKey
+        ),
+      });
+      return {
+        state: "unknown",
+        failure,
+        ...(err instanceof RemoteError
+          ? {
+              ...(err.code ? { errorCode: err.code } : {}),
+              httpStatus: err.status,
+            }
+          : {}),
+      };
+    }
+    try {
       const root = xml(response).VersioningConfiguration;
       if (!isRecord(root))
         return {
           state:
             typeof root === "string" && !root.trim() ? "disabled" : "unknown",
+          ...(typeof root === "string" && !root.trim()
+            ? {}
+            : { failure: "parse-error" as const }),
         };
       if (
         Object.keys(root).some(
@@ -92,9 +123,11 @@ export class S3Store implements RemoteStore {
             )
         )
       )
-        return { state: "unknown" };
+        return { state: "unknown", failure: "parse-error" };
       if (!("Status" in root))
-        return { state: Object.keys(root).length ? "unknown" : "disabled" };
+        return Object.keys(root).length
+          ? { state: "unknown", failure: "parse-error" }
+          : { state: "disabled" };
       const status = xmlText(root.Status)?.trim();
       return {
         state:
@@ -103,17 +136,13 @@ export class S3Store implements RemoteStore {
             : status === "Suspended"
               ? "suspended"
               : "unknown",
+        ...(status === "Enabled" || status === "Suspended"
+          ? {}
+          : { failure: "parse-error" as const }),
       };
-    } catch (err) {
+    } catch {
       checkAbort(signal);
-      if (err instanceof RemoteError) {
-        return {
-          state: "unknown",
-          ...(err.code ? { errorCode: err.code } : {}),
-          httpStatus: err.status,
-        };
-      }
-      return { state: "unknown" };
+      return { state: "unknown", failure: "parse-error" };
     }
   }
   async bucketVersioning(

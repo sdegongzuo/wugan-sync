@@ -3,8 +3,10 @@ import type { KeyWrapV2Entry } from "../core/schema-v2";
 import { type Bytes, concat, randomUUID, sha256, utf8 } from "../crypto/bytes";
 import type { AdmissionCursorMeta, StateStore } from "../local/state-store";
 import {
+  bucketVersioningFailureMessage,
   checkAbort,
   isAppendPositionConflict,
+  probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
@@ -375,19 +377,39 @@ async function assertOssWritePreconditions(
   if (!supportsHeadLog(ctx.remote) || !ctx.remote.appendObject)
     throw new Error("admission 需要支持 AppendObject 与 getRange 的远端存储");
   if (opts.strictVersioning) {
-    if (typeof ctx.remote.bucketVersioning !== "function")
-      throw new Error("无法核实桶版本控制状态，拒绝关键撤销写入");
-    const v = (await ctx.remote.bucketVersioning(opts.signal)) ?? "unknown";
-    if (v !== "disabled")
-      throw new Error(
-        `桶版本控制状态为 ${v}，撤销与 bootstrap 要求版控严格 disabled`
-      );
-  } else if (typeof ctx.remote.bucketVersioning === "function") {
-    const v = (await ctx.remote.bucketVersioning(opts.signal)) ?? "unknown";
-    if (v !== "disabled" && !(v === "unknown" && opts.allowUnknownVersioning))
-      throw new Error(
-        `桶版本控制状态为 ${v}，admission 迁移与写入要求版控 disabled`
-      );
+    const probe = await probeRemoteBucketVersioning(ctx.remote, opts.signal);
+    if (!probe) throw new Error("无法核实桶版本控制状态，拒绝关键撤销写入");
+    const v = probe.state;
+    if (v !== "disabled") {
+      const detail = probe.failure
+        ? bucketVersioningFailureMessage(
+            probe.failure,
+            probe.httpStatus,
+            probe.errorCode
+          )
+        : `桶版本控制状态为 ${v}`;
+      throw new Error(`${detail}，撤销与 bootstrap 要求版控严格 disabled`);
+    }
+  } else if (
+    typeof ctx.remote.bucketVersioning === "function" ||
+    typeof ctx.remote.probeBucketVersioning === "function"
+  ) {
+    const probe = await probeRemoteBucketVersioning(ctx.remote, opts.signal);
+    const v = probe?.state ?? "unknown";
+    const unknownAllowed =
+      v === "unknown" &&
+      opts.allowUnknownVersioning === true &&
+      (!probe?.failure || probe.failure === "permission-denied");
+    if (v !== "disabled" && !unknownAllowed) {
+      const detail = probe?.failure
+        ? bucketVersioningFailureMessage(
+            probe.failure,
+            probe.httpStatus,
+            probe.errorCode
+          )
+        : `桶版本控制状态为 ${v}`;
+      throw new Error(`${detail}，admission 迁移与写入要求版控 disabled`);
+    }
   }
 }
 

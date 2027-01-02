@@ -307,15 +307,7 @@ test("platform config choices keep plugin code, workspace, self and other platfo
       desktop: ["Example", "wugan-sync", "../other", "bad/foo"],
       mobile: [],
     },
-    allowPaths: [
-      "plugins/example/main.js",
-      ".platform/desktop/plugins/example/main.js",
-      ".platform/mobile/community-plugins.json",
-      "workspace.json",
-      "plugins/wugan-sync/data.json",
-      ".platform/desktop/plugins/wugan-sync/data.json",
-      "hotkeys.json",
-    ].map((p) => `${root}/${p}`),
+    allowPaths: [`${root}/snippets/allowed.css`].map((p) => p),
   };
   const desktop = createScopePolicy(options);
   const mobile = createScopePolicy({ ...options, mobile: true });
@@ -323,18 +315,22 @@ test("platform config choices keep plugin code, workspace, self and other platfo
     "app.json",
     ".platform/desktop/plugins/example/data.json",
   ]) {
-    const path = `${root}/${relative}`;
+    const local = `${root}/${relative}`;
+    const path = desktop.toSyncPath(local);
+    expect(path.startsWith(".obsidian/")).toBe(true);
     expect(desktop.ignored(path)).toBe(false);
     expect(mobile.ignored(path)).toBe(true);
     expect(
       createScopePolicy({ ...options, syncObsidianConfig: false }).ignored(path)
     ).toBe(true);
   }
-  expect(mobile.ignored(`${root}/themes/a/theme.css`)).toBe(false);
-  expect(desktop.ignored(`${root}/themes/a/theme.css`)).toBe(true);
+  const theme = mobile.toSyncPath(`${root}/themes/a/theme.css`);
+  expect(mobile.ignored(theme)).toBe(false);
+  expect(
+    desktop.ignored(desktop.toSyncPath(`${root}/themes/a/theme.css`))
+  ).toBe(true);
   for (const p of [
     "community-plugins.json",
-    "plugins/example/data.json",
     "plugins/wugan-sync/data.json",
     ".platform/desktop/plugins/wugan-sync/data.json",
     ".platform/desktop/plugins/example/main.js",
@@ -345,7 +341,7 @@ test("platform config choices keep plugin code, workspace, self and other platfo
     "workspace.json",
     "hotkeys.json",
   ])
-    expect(desktop.ignored(`${root}/${p}`)).toBe(true);
+    expect(desktop.ignored(desktop.toSyncPath(`${root}/${p}`))).toBe(true);
 });
 
 test("scope permanently protects obsidian roots, plugin secrets and custom config privacy", () => {
@@ -353,17 +349,70 @@ test("scope permanently protects obsidian roots, plugin secrets and custom confi
     configDir: ".obsidian-mobile",
     syncObsidianConfig: true,
   });
-  expect(custom.ignored(".obsidian/app.json")).toBe(true);
-  expect(custom.ignored(".obsidian/plugins/wugan-sync/data.json")).toBe(true);
-  expect(custom.ignored(".obsidian-mobile/app.json")).toBe(false);
+  expect(custom.toSyncPath(".obsidian-mobile/app.json")).toBe(
+    ".obsidian/app.json"
+  );
+  expect(custom.ignored(".obsidian/app.json")).toBe(false);
+  expect(custom.ignored(".obsidian-mobile/app.json")).toBe(true);
   expect(custom.ignored(".obsidian-mobile/plugins/wugan-sync/data.json")).toBe(
     true
   );
+  expect(
+    custom.ignored(".obsidian/.platform/desktop/plugins/wugan-sync/data.json")
+  ).toBe(true);
   expect(custom.ignored(".obsidian-tablet/app.json")).toBe(true);
+  expect(custom.ignored(".obsidian-alt/app.json")).toBe(true);
+  expect(custom.ignored(".custom/app.json")).toBe(true);
+  expect(
+    custom.ignored(".obsidian-mobile/.platform/desktop/plugins/alpha/data.json")
+  ).toBe(true);
+  expect(custom.ignored(".notes/app.json")).toBe(false);
+  expect(custom.ignored(".foo/.platform/mobile/x")).toBe(false);
+  expect(custom.ignored(".foo/.platform/desktop/plugins/alpha/main.js")).toBe(
+    true
+  );
   expect(custom.ignored("notes/plugins/wugan-sync/data.json")).toBe(true);
   const standard = createScopePolicy({ syncObsidianConfig: true });
   expect(standard.ignored(".obsidian-other/app.json")).toBe(true);
   expect(standard.ignored("plugins/wugan-sync/data.json")).toBe(true);
+});
+
+test("non-config dot paths round-trip unchanged across platforms", async () => {
+  const { keys, meta } = await createVault("pw");
+  const remote = new FakeRemoteStore();
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map<string, string>([
+    [".notes/app.json", "{}"],
+    [".foo/.platform/mobile/x", "x"],
+    ["n.md", "n"],
+  ]);
+  const aLocal = scopedDisk(
+    filesA,
+    createScopePolicy({ syncObsidianConfig: true })
+  );
+  const stateA = await StateStore.open("scope-dotpaths-a");
+  const a = await SyncEngine.open(remote, stateA, session, aLocal.disk);
+  await new Cycle(a, aLocal.disk).run(new AbortController().signal);
+  expect([...stateA.files.keys()].sort()).toEqual([
+    ".foo/.platform/mobile/x",
+    ".notes/app.json",
+    "n.md",
+  ]);
+  const filesB = new Map<string, string>();
+  const bLocal = scopedDisk(
+    filesB,
+    createScopePolicy({ mobile: true, syncObsidianConfig: false })
+  );
+  const stateB = await StateStore.open("scope-dotpaths-b");
+  const b = await SyncEngine.open(remote, stateB, session, bLocal.disk);
+  await new Cycle(b, bLocal.disk).run(new AbortController().signal);
+  expect([...filesB.keys()].sort()).toEqual([
+    ".foo/.platform/mobile/x",
+    ".notes/app.json",
+    "n.md",
+  ]);
+  stateA.close();
+  stateB.close();
 });
 
 test("scope re-enable applies remote updates and deletions to stale local copies without republishing", async () => {

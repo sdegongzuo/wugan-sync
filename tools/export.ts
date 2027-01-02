@@ -1,4 +1,5 @@
 import { normalizeSyncPath } from "../src/core/path";
+import { isLegacyForeignConfigPath } from "../src/core/scope";
 import type { Bytes } from "../src/crypto/bytes";
 import { sha256 } from "../src/crypto/bytes";
 import { unlock } from "../src/crypto/keys";
@@ -200,14 +201,17 @@ export async function exportToSink(
   const liveFiles = new Set<string>();
   const liveConfigs = new Set<string>();
   const ignored = (path: string) =>
-    !includeConfig && isObsidianConfigPath(path);
+    isLegacyForeignConfigPath(path) ||
+    (!includeConfig && isObsidianConfigPath(path));
   try {
     const start = await generation();
     const engine = await SyncEngine.open(remote, state, session, {
       ignored,
       async read(path) {
         if (!sink.read || ignored(path)) return null;
-        return sink.read(mapPath(path).mapped);
+        const mapped = mapPath(path).mapped;
+        if (!liveFiles.has(mapped)) return null;
+        return sink.read(mapped);
       },
       async apply(op, data) {
         if (op.kind === "rename") {
@@ -246,7 +250,7 @@ export async function exportToSink(
     const skippedConfigPaths = Object.entries(skippedMeta)
       .filter(
         ([path, entry]) =>
-          isObsidianConfigPath(path) &&
+          (isObsidianConfigPath(path) || isLegacyForeignConfigPath(path)) &&
           entry.kind !== "delete" &&
           entry.kind !== "rename-source"
       )

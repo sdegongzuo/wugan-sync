@@ -413,6 +413,7 @@ export async function catchup(
     retries: number;
     createdAtMs: number;
   }[] = [];
+  const dirtyPaths = new Set<string>();
   const allPaths = [...new Set([...target.keys(), ...e.state.files.keys()])];
   const attachmentState = e.state.getAttachmentStateSync();
   let pullProgress:
@@ -508,6 +509,7 @@ export async function catchup(
     activity.push(...changes.changes);
     removeFiles.push(...changes.removeFiles);
     pending.push(...changes.pending);
+    for (const p of changes.dirtyPaths) dirtyPaths.add(p);
     conflicts.push(...changes.conflicts);
     removeConflicts.push(...changes.removeConflicts);
     if (changes.scopeSkipped || changes.attachmentState)
@@ -526,6 +528,7 @@ export async function catchup(
     ...(pending.length ? { pending } : {}),
     ...(conflicts.length ? { conflicts } : {}),
     ...(removeConflicts.length ? { removeConflicts } : {}),
+    ...(dirtyPaths.size ? { addDirtyPaths: [...dirtyPaths] } : {}),
     seen: mergeMax(seen, picked.seen),
     headEtags: {},
     ...(admission

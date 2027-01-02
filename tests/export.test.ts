@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { utf8 } from "../src/crypto/bytes";
+import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { SyncEngine } from "../src/sync/engine";
@@ -49,4 +49,73 @@ test("read-only export never initializes, replays snapshot, rename and removal",
   expect([...files.keys()]).toEqual(["目录/新.md"]);
   expect(files.get("目录/新.md")?.data).toEqual(utf8("你好"));
   state.close();
+});
+
+test("repeated read-only exports retain both contents after concurrent case-variant renames", async () => {
+  const remote = new FakeRemoteStore();
+  const session = await connect(remote, "pw");
+  const disk = (files: Map<string, string>) => ({
+    list: () =>
+      [...files].map(([path, text]) => ({
+        path,
+        size: text.length,
+        mtimeMs: 1,
+      })),
+    async read(path: string) {
+      const text = files.get(path);
+      return text === undefined ? null : { data: utf8(text), mtimeMs: 1 };
+    },
+    async apply(
+      op:
+        | { kind: "put"; path: string }
+        | { kind: "delete"; path: string }
+        | { kind: "rename"; from: string; to: string },
+      content?: Bytes
+    ) {
+      if (op.kind === "put") {
+        if (!content) throw new Error("missing content");
+        files.set(op.path, decode(content));
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const text = files.get(op.from);
+        if (text === undefined) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, text);
+      }
+    },
+  });
+  const filesA = new Map([
+    ["甲.md", "甲"],
+    ["乙.md", "乙"],
+  ]);
+  const filesB = new Map<string, string>();
+  const stateA = await StateStore.open("export-case-a");
+  const stateB = await StateStore.open("export-case-b");
+  const a = await SyncEngine.open(remote, stateA, session, disk(filesA));
+  const b = await SyncEngine.open(remote, stateB, session, disk(filesB));
+  await a.push("甲.md", utf8("甲"), 1);
+  await a.push("乙.md", utf8("乙"), 2);
+  await b.pull();
+  filesA.delete("甲.md");
+  filesA.set("Shared.md", "甲");
+  await a.change({ kind: "rename", from: "甲.md", to: "Shared.md" });
+  filesB.delete("乙.md");
+  filesB.set("shared.md", "乙");
+  await b.change({ kind: "rename", from: "乙.md", to: "shared.md" });
+  const writes: string[] = [];
+  remote.before = (call) => {
+    if (call.method === "put" || call.method === "delete")
+      writes.push(call.key);
+  };
+  for (let i = 0; i < 3; i++) {
+    const files = await restoreFiles(remote, "pw");
+    expect(files.size).toBe(2);
+    expect([...files.values()].map((file) => decode(file.data)).sort()).toEqual(
+      ["乙", "甲"].sort()
+    );
+  }
+  expect(writes).toEqual([]);
+  stateA.close();
+  stateB.close();
 });

@@ -4,6 +4,8 @@ import {
 } from "../core/diagnostics";
 import {
   type BucketVersioning,
+  type BucketVersioningFailure,
+  probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
@@ -16,6 +18,7 @@ export type ProbeCapabilityState = "ok" | "not-needed" | "denied" | "error";
 export type TargetProbeReport = {
   target: TargetState;
   versioning?: BucketVersioning;
+  versioningFailure?: BucketVersioningFailure;
   clockSkewMs?: number;
   clockSkewWarning: boolean;
   capabilities: DiagnosticCapabilities;
@@ -26,6 +29,7 @@ export type TargetDiagnosticReport = {
   durationMs: number;
   target?: TargetState;
   versioning?: BucketVersioning;
+  versioningFailure?: BucketVersioningFailure;
   serverDateMs?: number;
   clockSkewMs?: number;
   clockSkewWarning: boolean;
@@ -124,9 +128,30 @@ function classifyProbeError(err: unknown): {
   return { code: sanitizeErrorCode("unknown") ?? "unknown" };
 }
 
+function versioningFailureWarning(
+  failure: BucketVersioningFailure | undefined,
+  httpStatus?: number
+): string | undefined {
+  if (failure === "missing-credentials")
+    return "未读取到存储凭据，请在设置中重新填写或解锁。";
+  if (failure === "auth-error")
+    return "云存储凭据认证失败，请检查 AccessKey、签名区域与凭据权限。";
+  if (failure === "permission-denied")
+    return "已连接 OSS，但缺少 oss:GetBucketVersioning 权限，请在控制台核实未开启版本控制。";
+  if (failure === "clock-skew")
+    return "本机时间与服务器偏差过大，请校准系统时间后重试。";
+  if (failure === "network-error")
+    return "网络异常或服务暂不可用，暂无法核实 OSS 版本控制状态。";
+  if (failure === "parse-error")
+    return "OSS 版本控制响应格式异常，请检查服务地址或控制台状态。";
+  if (failure === "unknown")
+    return `OSS 版本控制状态未知${httpStatus ? `（状态码 ${httpStatus}）` : ""}，请先在控制台核实或检查网络权限。`;
+  return undefined;
+}
 function buildProbeAdvice(input: {
   capabilities: DiagnosticCapabilities;
   versioning?: BucketVersioning;
+  versioningFailure?: BucketVersioningFailure;
   versioningErrorCode?: string;
   versioningHttpStatus?: number;
   clockSkewWarning: boolean;
@@ -180,12 +205,19 @@ function buildProbeAdvice(input: {
     input.capabilities.versioning === "error" ||
     input.versioning === "unknown"
   ) {
-    const suffix = input.versioningHttpStatus
-      ? `（状态码 ${input.versioningHttpStatus}）`
-      : "";
-    advice.push(
-      `OSS 版本控制状态未知${suffix}，请先在控制台核实或检查网络权限。`
+    const warning = versioningFailureWarning(
+      input.versioningFailure,
+      input.versioningHttpStatus
     );
+    if (warning) advice.push(warning);
+    else {
+      const suffix = input.versioningHttpStatus
+        ? `（状态码 ${input.versioningHttpStatus}）`
+        : "";
+      advice.push(
+        `OSS 版本控制状态未知${suffix}，请先在控制台核实或检查网络权限。`
+      );
+    }
   }
   if (input.errorCode === "timeout") {
     advice.push("连接超时，请检查网络连通性、代理设置与服务地址。");
@@ -262,26 +294,32 @@ export async function probeTarget(
       throw err;
     }
   }
-  const versioning = remote.bucketVersioning
-    ? await remote.bucketVersioning(signal)
-    : undefined;
+  const probe = await probeRemoteBucketVersioning(remote, signal);
+  const versioning = probe?.state;
+  const versioningFailure = probe?.failure;
   const { clockSkewMs, clockSkewWarning } = clockSkewFrom(serverDateMs, nowMs);
   const warnings: string[] = [];
   if (clockSkewWarning && clockSkewMs !== undefined) {
     warnings.push(clockSkewWarningText(clockSkewMs));
   }
   if (versioning === "unknown") {
-    warnings.push("未能核实 OSS 版本控制状态，请在控制台核实。");
+    warnings.push(
+      versioningFailureWarning(versioningFailure, probe?.httpStatus) ??
+        "未能核实 OSS 版本控制状态，请在控制台核实。"
+    );
   }
   const versioningCap: DiagnosticCapabilities["versioning"] =
     versioning === undefined
       ? "not-applicable"
       : versioning === "unknown"
-        ? "error"
+        ? versioningFailure === "permission-denied"
+          ? "denied"
+          : "error"
         : "ok";
   return {
     target,
     ...(versioning !== undefined ? { versioning } : {}),
+    ...(versioningFailure !== undefined ? { versioningFailure } : {}),
     ...(clockSkewMs !== undefined ? { clockSkewMs } : {}),
     clockSkewWarning,
     capabilities: {
@@ -317,6 +355,7 @@ export async function diagnoseTarget(
   const warnings: string[] = [];
   let target: TargetState | undefined;
   let versioning: BucketVersioning | undefined;
+  let versioningFailure: BucketVersioningFailure | undefined;
   let versioningErrorCode: string | undefined;
   let versioningHttpStatus: number | undefined;
   let fatalError: unknown;
@@ -368,25 +407,17 @@ export async function diagnoseTarget(
     fatalError === undefined &&
     (remote.probeBucketVersioning || remote.bucketVersioning)
   ) {
-    if (remote.probeBucketVersioning) {
-      const probe = await remote.probeBucketVersioning(signal);
-      if (probe) {
-        versioning = probe.state;
-        versioningErrorCode = probe.errorCode;
-        versioningHttpStatus = probe.httpStatus;
-        if (probe.state === "unknown") {
-          capabilities.versioning =
-            probe.httpStatus === 401 || probe.httpStatus === 403
-              ? "denied"
-              : "error";
-        } else {
-          capabilities.versioning = "ok";
-        }
-      }
-    } else if (remote.bucketVersioning) {
-      versioning = await remote.bucketVersioning(signal);
-      if (versioning !== undefined) {
-        capabilities.versioning = versioning === "unknown" ? "error" : "ok";
+    const probe = await probeRemoteBucketVersioning(remote, signal);
+    if (probe) {
+      versioning = probe.state;
+      versioningFailure = probe.failure;
+      versioningErrorCode = probe.errorCode;
+      versioningHttpStatus = probe.httpStatus;
+      if (probe.state === "unknown") {
+        capabilities.versioning =
+          probe.failure === "permission-denied" ? "denied" : "error";
+      } else {
+        capabilities.versioning = "ok";
       }
     }
   }
@@ -396,7 +427,10 @@ export async function diagnoseTarget(
     warnings.push(clockSkewWarningText(clockSkewMs));
   }
   if (versioning === "unknown") {
-    warnings.push("未能核实 OSS 版本控制状态，请在控制台核实。");
+    warnings.push(
+      versioningFailureWarning(versioningFailure, versioningHttpStatus) ??
+        "未能核实 OSS 版本控制状态，请在控制台核实。"
+    );
   }
   if (versioning === "enabled" || versioning === "suspended") {
     warnings.push(
@@ -409,6 +443,7 @@ export async function diagnoseTarget(
   const advice = buildProbeAdvice({
     capabilities,
     versioning,
+    versioningFailure,
     versioningErrorCode,
     versioningHttpStatus,
     clockSkewWarning,
@@ -422,6 +457,7 @@ export async function diagnoseTarget(
     durationMs: Math.max(0, Date.now() - startedAt),
     ...(target !== undefined ? { target } : {}),
     ...(versioning !== undefined ? { versioning } : {}),
+    ...(versioningFailure !== undefined ? { versioningFailure } : {}),
     ...(serverDateMs !== undefined ? { serverDateMs } : {}),
     ...(clockSkewMs !== undefined ? { clockSkewMs } : {}),
     clockSkewWarning,

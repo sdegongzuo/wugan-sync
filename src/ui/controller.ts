@@ -37,8 +37,13 @@ import { VaultAdapter } from "../local/vault-adapter";
 import { S3Store, type Transport } from "../remote/s3-store";
 import {
   type BucketVersioning,
+  type BucketVersioningFailure,
+  type BucketVersioningProbe,
+  bucketVersioningFailureMessage,
   checkAbort,
+  classifyBucketVersioningFailure,
   isTransientNetworkMessage,
+  probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
 } from "../remote/store";
@@ -375,6 +380,7 @@ export class Controller implements Actions {
   private waiting = false;
   private issue?: ClassifiedError;
   private lastSync?: { atMs: number; pushed: number; pulled: number };
+  private sweepRemaining?: number;
   private log = new ActivityLog();
   private diagLog = new DiagnosticLog();
   private diagCleared = false;
@@ -592,9 +598,24 @@ export class Controller implements Actions {
     try {
       this.lastSync = await this.state.getLastSync();
     } catch {}
+    try {
+      if ((await this.state.getMeta<unknown>("sweepCursor")) != null)
+        this.sweepRemaining = -1;
+    } catch {}
     const stored = (await this.plugin.loadData()) as Partial<Settings> | null;
     this.settings = publicSettings(stored ?? {});
     this.applyDiskScope();
+    try {
+      await this.state.migrateConfigPaths(
+        this.plugin.app.vault.configDir,
+        Platform.isMobile ? "mobile" : "desktop"
+      );
+    } catch (e) {
+      this.recordLog({
+        level: "warn",
+        summary: `配置路径规范化迁移未完成：${actionError(e)}`,
+      });
+    }
     this.disk.setPinnedMatcher((path) =>
       isAttachmentFilePinned(this.state.getAttachmentStateSync(), path)
     );
@@ -675,23 +696,107 @@ export class Controller implements Actions {
       send
     );
   }
+  private async probeOssVersioning(
+    remote: RemoteStore,
+    credentials: Credentials = this.credentials,
+    signal?: AbortSignal
+  ): Promise<BucketVersioningProbe | undefined> {
+    if (!credentials.accessKeyId || !credentials.secretAccessKey)
+      return { state: "unknown", failure: "missing-credentials" };
+    try {
+      const probe = await probeRemoteBucketVersioning(remote, signal);
+      return probe;
+    } catch (err) {
+      checkAbort(signal);
+      const failure = classifyBucketVersioningFailure(err, {
+        credentialsPresent: true,
+      });
+      return {
+        state: "unknown",
+        failure,
+        ...(err instanceof RemoteError
+          ? {
+              ...(err.code ? { errorCode: err.code } : {}),
+              httpStatus: err.status,
+            }
+          : {}),
+      };
+    }
+  }
+  private lockForVersioningFailure(
+    code: string,
+    failure: BucketVersioningFailure,
+    userMessage: string,
+    httpStatus?: number
+  ) {
+    this.locked = true;
+    this.explicitUserLock = false;
+    this.issue =
+      failure === "network-error"
+        ? {
+            kind: "offline",
+            code,
+            userMessage,
+            action: "retry",
+            notifyInBackground: false,
+          }
+        : failure === "auth-error"
+          ? {
+              kind: "auth",
+              code,
+              userMessage,
+              action: "open-settings",
+              notifyInBackground: true,
+            }
+          : {
+              kind: "fatal",
+              code,
+              userMessage,
+              action: "open-settings",
+              notifyInBackground: true,
+            };
+    this.recordLog({
+      level: "warn",
+      summary: userMessage,
+      ...(httpStatus !== undefined ? { detail: `HTTP ${httpStatus}` } : {}),
+    });
+    new Notice(userMessage, 10000);
+    this.renderStatus();
+  }
   private async restore() {
     const keys = await this.state.getKeys();
     const vaultId = await this.state.getVaultId();
     if (!keys || !vaultId || !this.settings.endpoint || this.disposed) return;
-    const remote: RemoteStore = this.store();
     this.writeBlockReason = undefined;
     this.ossPending = undefined;
+    if (!this.credentials.accessKeyId || !this.credentials.secretAccessKey) {
+      this.lockForVersioningFailure(
+        "missing-credentials",
+        "missing-credentials",
+        "未读取到存储凭据，请在设置中重新填写或解锁"
+      );
+      return;
+    }
+    const remote: RemoteStore = this.store();
     if (this.settings.provider === "oss") {
-      let versioning: BucketVersioning | undefined;
-      try {
-        versioning = (await remote.bucketVersioning?.()) ?? "unknown";
-      } catch {
-        versioning = "unknown";
-      }
+      const probe = await this.probeOssVersioning(remote, this.credentials);
+      const versioning = probe?.state ?? "unknown";
       if (versioning === "enabled" || versioning === "suspended")
         this.writeBlockReason = ossReadOnlyReason(versioning);
       else if (versioning === "unknown") {
+        if (probe?.failure && probe.failure !== "permission-denied") {
+          this.lockForVersioningFailure(
+            `oss-versioning-${probe.failure}`,
+            probe.failure,
+            bucketVersioningFailureMessage(
+              probe.failure,
+              probe.httpStatus,
+              probe.errorCode
+            ),
+            probe.httpStatus
+          );
+          return;
+        }
         const ack = await this.state.getOssUnknownVersioningAck();
         if (!ack || ack.target !== ossTargetKey(this.settings)) {
           this.ossPending = "unknown";
@@ -901,6 +1006,10 @@ export class Controller implements Actions {
           pushed: summary.pushed,
           pulled: summary.pulled,
         };
+        this.sweepRemaining =
+          (summary.sweepRemaining ?? 0) > 0
+            ? (summary.sweepRemaining ?? 0)
+            : undefined;
         if (summary.pushed > 0 || summary.pulled > 0)
           this.persistLastSync(this.lastSync);
         if (summary.merged.length)
@@ -1095,26 +1204,29 @@ export class Controller implements Actions {
       this.settings.provider === "oss" ||
       remote.supportsAppendObject === true
     ) {
-      let versioning: BucketVersioning = "unknown";
-      if (typeof remote.bucketVersioning === "function") {
-        try {
-          versioning = (await remote.bucketVersioning(signal)) ?? "unknown";
-        } catch (err) {
-          if (
-            signal?.aborted ||
-            (err as { name?: string })?.name === "AbortError"
-          )
-            checkAbort(signal);
-          versioning = "unknown";
-        }
-      }
+      const probe = await this.probeOssVersioning(
+        remote,
+        this.credentials,
+        signal
+      );
       checkAbort(signal);
+      const versioning = probe?.state ?? "unknown";
       if (versioning === "enabled" || versioning === "suspended")
         throw new Error(ossReadOnlyReason(versioning));
-      if (versioning === "unknown" && !allowUnknown)
-        throw new Error(
-          "无法核实 OSS 桶版本控制状态且当前目标尚无明确风险授权，拒绝密钥元数据写入"
-        );
+      if (versioning === "unknown") {
+        if (probe?.failure && probe.failure !== "permission-denied")
+          throw new Error(
+            bucketVersioningFailureMessage(
+              probe.failure,
+              probe.httpStatus,
+              probe.errorCode
+            )
+          );
+        if (!allowUnknown)
+          throw new Error(
+            "无法核实 OSS 桶版本控制状态且当前目标尚无明确风险授权，拒绝密钥元数据写入"
+          );
+      }
     }
     return { targetKey, allowUnknown };
   }
@@ -1300,6 +1412,18 @@ export class Controller implements Actions {
           title: "无法核实 OSS 桶版本控制，已暂停同步写入",
           tone: "warn",
         };
+      if (this.issue?.code === "missing-credentials")
+        return {
+          text: "⚠ 缺少存储凭据",
+          title: this.issue.userMessage,
+          tone: "error",
+        };
+      if (this.issue && !this.explicitUserLock)
+        return {
+          text: "⚠ 需处理",
+          title: this.issue.userMessage,
+          tone: "error",
+        };
       return {
         text: "🔒 同步已锁定",
         title: "点击解锁或打开设置",
@@ -1369,6 +1493,15 @@ export class Controller implements Actions {
         title: "有本地变更等待同步",
         tone: "pending",
       };
+    if (this.sweepRemaining !== undefined)
+      return {
+        text:
+          this.sweepRemaining > 0
+            ? `⟳ 核验本地（剩余 ${this.sweepRemaining}）`
+            : "⟳ 核验本地变更",
+        title: "正在校验本地文件内容，完成后才会显示已同步",
+        tone: "syncing",
+      };
     const last = this.lastSync;
     const idleLast = last && last.pushed === 0 && last.pulled === 0;
     return {
@@ -1392,7 +1525,13 @@ export class Controller implements Actions {
   }
   statusSummary = () => {
     const info = this.statusInfo();
-    if (this.locked && !this.ossPending) return "状态：🔒 已锁定";
+    if (this.locked && !this.ossPending) {
+      if (this.issue?.code === "missing-credentials")
+        return `状态：⚠ 缺少存储凭据（${this.issue.userMessage}）`;
+      if (this.issue && !this.explicitUserLock)
+        return `状态：⚠ 需处理（${this.issue.userMessage}）`;
+      return "状态：🔒 已锁定";
+    }
     const time = this.lastSync ? formatClock(this.lastSync.atMs) : "";
     const suffix = this.engine?.writeBlockedReason
       ? "（只读，已暂停云端写入）"
@@ -2318,6 +2457,38 @@ export class Controller implements Actions {
     }
   }
   async testConnection(settings: Settings, credentials: Credentials) {
+    if (!credentials.accessKeyId || !credentials.secretAccessKey) {
+      const message = "未读取到存储凭据，请在设置中重新填写或解锁";
+      this.lastProbeReport = {
+        status: "error",
+        durationMs: 0,
+        clockSkewWarning: false,
+        capabilities: {
+          list: "error",
+          head: "not-needed",
+          putIfMatch: settings.provider !== "oss",
+          appendObject: settings.provider === "oss",
+          versioning: "not-applicable",
+        },
+        errorCode: "missing-credentials",
+        warnings: [message],
+        advice: [message],
+      };
+      this.recordDiagnostic({
+        kind: "probe",
+        stage: "probe",
+        provider: settings.provider,
+        errorCode: "missing-credentials",
+        capabilities: {
+          list: "error",
+          head: "not-needed",
+          putIfMatch: settings.provider !== "oss",
+          appendObject: settings.provider === "oss",
+          versioning: "not-applicable",
+        },
+      });
+      return { ok: false, message };
+    }
     let serverDateMs: number | undefined;
     const recordDate = (headers: Record<string, string> | undefined) => {
       const dateHeader = captureDateHeader(headers);
@@ -2416,7 +2587,14 @@ export class Controller implements Actions {
       const versioning = report.versioning;
       const versionNotice =
         versioning === "unknown"
-          ? " 未能核实 OSS 版本控制状态，请在控制台核实。"
+          ? ` ${
+              report.versioningFailure
+                ? bucketVersioningFailureMessage(
+                    report.versioningFailure,
+                    report.httpStatus
+                  )
+                : "未能核实 OSS 版本控制状态，请在控制台核实。"
+            }。`
           : "";
       const capSummary = ` 能力：list=${report.capabilities.list}, head=${report.capabilities.head}, If-Match=${report.capabilities.putIfMatch ? "支持" : "不支持"}${report.capabilities.appendObject ? ", AppendObject=支持" : ""}。`;
       if (versioning === "enabled" || versioning === "suspended")
@@ -2434,10 +2612,15 @@ export class Controller implements Actions {
           ok: false,
           message: `远端前缀下已有无关对象但缺少仓库文件，请更换前缀或清空后重试${skewNotice}`,
         };
-      if (versioning === "unknown")
+      if (versioning === "unknown" && !report.versioningFailure)
         return {
           ok: false,
           message: `已连接到 OSS，但未能核实桶版本控制状态，无法确认防覆盖保护有效。首次创建仓库需要 oss:GetBucketVersioning 权限，或在 OSS 控制台确认版本控制未开启后重试${skewNotice}${capSummary}${adviceNotice}`,
+        };
+      if (versioning === "unknown")
+        return {
+          ok: false,
+          message: `已连接到 OSS，但${versionNotice}${skewNotice}${capSummary}${adviceNotice}`,
         };
       return {
         ok: true,
@@ -2465,6 +2648,8 @@ export class Controller implements Actions {
       : {};
     if (this.manual || this.disposed || this.enabling)
       throw new Error("操作进行中");
+    if (!credentials.accessKeyId || !credentials.secretAccessKey)
+      throw new Error("未读取到存储凭据，请在设置中重新填写或解锁");
     this.enabling = true;
     this.lockGeneration++;
     this.settingsGeneration++;
@@ -2528,8 +2713,21 @@ export class Controller implements Actions {
           );
         let versioning: BucketVersioning | undefined;
         if (settings.provider === "oss") {
-          versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
+          const probe = await this.probeOssVersioning(
+            remote,
+            credentials,
+            signal
+          );
+          versioning = probe?.state ?? "unknown";
           if (versioning === "unknown") {
+            if (probe?.failure && probe.failure !== "permission-denied")
+              throw new Error(
+                bucketVersioningFailureMessage(
+                  probe.failure,
+                  probe.httpStatus,
+                  probe.errorCode
+                )
+              );
             const target = await inspectTarget(remote, signal);
             if (target === "existing") {
               const ack = await this.state.getOssUnknownVersioningAck();
@@ -2561,7 +2759,7 @@ export class Controller implements Actions {
             );
           if (settings.provider === "oss" && versioning !== "disabled")
             throw new Error(
-              `新建 2SKD 仓库要求 OSS 桶版本控制明确未开启（disabled），当前为 ${versioning ?? "unknown"}（开启、暂停或无法核实均拒绝新建，防止防覆盖失效导致双设备创世覆盖）`
+              `新建 2SKD 仓库要求 OSS 桶版本控制明确未开启（disabled），当前为 ${versioning ?? "unknown"}（开启、暂停或无法核实均拒绝新建，防止防覆盖失效导致双设备创世覆盖）。请检查凭据与权限，并在 OSS 控制台确认版本控制未开启后重试`
             );
           const updateMode =
             settings.provider === "oss" || remote.supportsAppendObject === true
@@ -2609,8 +2807,21 @@ export class Controller implements Actions {
         if (existing && session.vaultId !== existing)
           throw new Error("仓库标识不一致");
         if (settings.provider === "oss") {
-          versioning = (await remote.bucketVersioning?.(signal)) ?? "unknown";
+          const probe = await this.probeOssVersioning(
+            remote,
+            credentials,
+            signal
+          );
+          versioning = probe?.state ?? "unknown";
           if (versioning === "unknown") {
+            if (probe?.failure && probe.failure !== "permission-denied")
+              throw new Error(
+                bucketVersioningFailureMessage(
+                  probe.failure,
+                  probe.httpStatus,
+                  probe.errorCode
+                )
+              );
             const ack = await this.state.getOssUnknownVersioningAck();
             if (!ack || ack.target !== ossTargetKey(settings))
               await this.confirmUnknownVersioning(settings, signal);
@@ -2853,7 +3064,11 @@ export class Controller implements Actions {
     this.pausedByUser = false;
     if (!this.scheduler) {
       new Notice(
-        this.locked ? "请先在无感同步设置中解锁" : "同步尚未就绪，请稍后再试"
+        this.locked
+          ? this.issue?.code === "missing-credentials"
+            ? "未读取到存储凭据，请在设置中重新填写或解锁"
+            : "请先在无感同步设置中解锁"
+          : "同步尚未就绪，请稍后再试"
       );
       return;
     }
@@ -3007,12 +3222,24 @@ export class Controller implements Actions {
         let paused = false;
         try {
           if (settings.provider === "oss") {
-            const versioning =
-              (await remote.bucketVersioning?.(owner.signal)) ?? "unknown";
-            if (versioning !== "disabled")
+            const probe = await this.probeOssVersioning(
+              remote,
+              this.credentials,
+              owner.signal
+            );
+            const versioning = probe?.state ?? "unknown";
+            if (versioning !== "disabled") {
+              const detail = probe?.failure
+                ? bucketVersioningFailureMessage(
+                    probe.failure,
+                    probe.httpStatus,
+                    probe.errorCode
+                  )
+                : `当前为 ${versioning}`;
               throw new Error(
-                `升级到 2SKD 仓库要求 OSS 桶版本控制明确未开启（disabled），当前为 ${versioning}`
+                `升级到 2SKD 仓库要求 OSS 桶版本控制明确未开启（disabled），${detail}`
               );
+            }
           }
           const { draft, reused } = await prepareV1ToV2UpgradeDraft({
             remote,
@@ -3194,28 +3421,40 @@ export class Controller implements Actions {
               ? "当前存储不支持原子条件写（If-Match），2SKD 密钥元数据仅允许只读"
               : this.writeBlockReason;
           let holdLockedForUnknown = false;
+          let holdLockedVersioningFailure: string | undefined;
           if (settings.provider === "oss") {
-            let versioning: BucketVersioning = "unknown";
-            try {
-              versioning =
-                (await remote.bucketVersioning?.(owner.signal)) ?? "unknown";
-            } catch (err) {
-              if (
-                owner.signal.aborted ||
-                (err as { name?: string })?.name === "AbortError"
-              )
-                checkAbort(owner.signal);
-              versioning = "unknown";
-            }
+            const probe = await this.probeOssVersioning(
+              remote,
+              this.credentials,
+              owner.signal
+            );
+            const versioning: BucketVersioning = probe?.state ?? "unknown";
             if (versioning === "enabled" || versioning === "suspended")
               writeBlock = writeBlock ?? ossReadOnlyReason(versioning);
             else if (versioning === "unknown") {
-              const ack = await this.state.getOssUnknownVersioningAck();
-              if (!ack || ack.target !== targetKey) holdLockedForUnknown = true;
+              if (probe?.failure && probe.failure !== "permission-denied")
+                holdLockedVersioningFailure = bucketVersioningFailureMessage(
+                  probe.failure,
+                  probe.httpStatus,
+                  probe.errorCode
+                );
+              else {
+                const ack = await this.state.getOssUnknownVersioningAck();
+                if (!ack || ack.target !== targetKey)
+                  holdLockedForUnknown = true;
+              }
             }
           }
           if (owner.signal.aborted || this.disposed || this.manual !== owner)
             throw new Error(cancelledMsg);
+          if (holdLockedVersioningFailure) {
+            this.locked = true;
+            this.explicitUserLock = true;
+            await this.state.lock();
+            throw new Error(
+              `口令已在远端重置（新口令已生效），但${holdLockedVersioningFailure}，已保持锁定、未启动任何云端写入；请处理后用新口令解锁`
+            );
+          }
           if (holdLockedForUnknown) {
             this.locked = true;
             this.explicitUserLock = true;

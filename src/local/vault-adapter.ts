@@ -192,18 +192,27 @@ export class VaultAdapter implements Disk {
   setPinnedMatcher(matcher?: (path: string) => boolean) {
     this.pinnedMatcher = matcher;
   }
-  private baseIgnored(path: string) {
-    if (this.scope) return this.scope.ignored(path);
+  private fallbackIgnored(path: string) {
     const root = path.split("/")[0].toLowerCase();
     return (
-      [".trash", this.app.vault.configDir.toLowerCase()].includes(root) ||
-      path.endsWith(".__wugan_case_tmp__")
+      [".trash", ".obsidian", this.app.vault.configDir.toLowerCase()].includes(
+        root
+      ) || path.endsWith(".__wugan_case_tmp__")
     );
   }
   ignored(path: string) {
-    if (this.baseIgnored(path)) return true;
-    const resolved = resolveIn(this.isolations, path);
-    return resolved !== path && this.baseIgnored(resolved);
+    if (this.scope ? this.scope.ignored(path) : this.fallbackIgnored(path))
+      return true;
+    const local = this.toLocalPath(path);
+    const resolved = resolveIn(this.isolations, local);
+    if (resolved === local) return false;
+    const resolvedSync = this.toSyncPath(resolved);
+    return this.scope
+      ? this.scope.ignored(resolvedSync)
+      : this.fallbackIgnored(resolvedSync);
+  }
+  private ignoredLocal(path: string) {
+    return this.ignored(this.toSyncPath(path));
   }
   exceedsLimit(size: number, path = "") {
     if (!this.scope) return false;
@@ -226,7 +235,7 @@ export class VaultAdapter implements Disk {
       const stat = await this.hiddenStat(local);
       return stat?.type === "file" ? stat.size : null;
     }
-    const file = this.file(local);
+    const file = this.fileLocal(local);
     return file ? file.stat.size : null;
   }
   private mayDescend(dir: string) {
@@ -401,7 +410,8 @@ export class VaultAdapter implements Disk {
       true
     );
     const outOfScope = (p: string, size?: number) =>
-      this.ignored(p) || (size !== undefined && this.exceedsLimit(size, p));
+      this.ignoredLocal(p) ||
+      (size !== undefined && this.exceedsLimit(size, p));
     const send = (
       p: string,
       structural: boolean,
@@ -411,14 +421,14 @@ export class VaultAdapter implements Disk {
       if (this.isolationPersistFailed || this.isolationIntegrityFailed) return;
       if (!outOfScope(p, size))
         notify(
-          normalizeSyncPath(p).path,
+          normalizeSyncPath(this.toSyncPath(p)).path,
           structural,
           old && !outOfScope(old, size)
-            ? normalizeSyncPath(old).path
+            ? normalizeSyncPath(this.toSyncPath(old)).path
             : undefined
         );
       else if (old && !outOfScope(old, size))
-        notify(normalizeSyncPath(old).path, true);
+        notify(normalizeSyncPath(this.toSyncPath(old)).path, true);
     };
     this.hiddenNotify = notify;
     plugin.registerDomEvent(window, "focus", () => {
@@ -472,21 +482,21 @@ export class VaultAdapter implements Disk {
       throw new Error("Hidden scan incomplete");
     const listed = this.app.vault
       .getFiles()
-      .filter((f) => !this.ignored(f.path) && !this.concealed(f.path))
+      .filter((f) => !this.ignoredLocal(f.path) && !this.concealed(f.path))
       .map((f) => ({
-        path: normalizeSyncPath(f.path).path,
+        path: normalizeSyncPath(this.toSyncPath(f.path)).path,
         mtimeMs: f.stat.mtime,
         size: f.stat.size,
       }));
     for (const [path, stat] of this.hiddenSnapshot ?? []) {
-      const syncPath = this.toSyncPath(path);
+      const syncPath = normalizeSyncPath(this.toSyncPath(path)).path;
       if (!this.ignored(syncPath)) listed.push({ path: syncPath, ...stat });
     }
     return listed;
   }
   hiddenFiles() {
     return [...(this.hiddenSnapshot ?? [])].map(([path, stat]) => ({
-      path: this.toSyncPath(path),
+      path: normalizeSyncPath(this.toSyncPath(path)).path,
       size: stat.size,
     }));
   }
@@ -495,8 +505,8 @@ export class VaultAdapter implements Disk {
       trusted: !this.hasHiddenAdapter() || this.hiddenTrusted,
     };
   }
-  private file(path: string) {
-    if (this.ignored(path) || normalizeSyncPath(path).path !== path)
+  private fileLocal(path: string) {
+    if (this.ignoredLocal(path) || normalizeSyncPath(path).path !== path)
       throw new Error("Protected local path");
     const f = this.app.vault.getAbstractFileByPath(path);
     if (f && !("stat" in f)) return null;
@@ -620,7 +630,7 @@ export class VaultAdapter implements Disk {
     let dir = "";
     for (const p of parts) {
       dir = dir ? `${dir}/${p}` : p;
-      if (this.concealed(path)) {
+      if (this.concealed(dir)) {
         if (!(await this.hiddenStat(dir)))
           await this.app.vault.adapter.mkdir(dir);
       } else if (!this.app.vault.getAbstractFileByPath(dir))
@@ -645,7 +655,7 @@ export class VaultAdapter implements Disk {
       if (
         !dir ||
         this.concealed(dir) ||
-        this.ignored(dir) ||
+        this.ignoredLocal(dir) ||
         this.insideIsolation(dir) ||
         [...this.isolations.keys()].some(
           (key) => key === dir || key.startsWith(`${dir}/`)
@@ -779,7 +789,7 @@ export class VaultAdapter implements Disk {
     const local = this.toLocalPath(path);
     if (this.concealed(local))
       return (await this.hiddenStat(local))?.type === "file";
-    return !!this.file(local);
+    return !!this.fileLocal(local);
   }
   async evictLocal(path: string, expectedSha256: string) {
     if (this.ignored(path) || normalizeSyncPath(path).path !== path)
@@ -794,7 +804,7 @@ export class VaultAdapter implements Disk {
       await this.refreshHiddenSnapshotEntry(local);
       return true;
     }
-    const file = this.file(local);
+    const file = this.fileLocal(local);
     if (!file) return false;
     const current = await this.readLocal(local);
     if (!current) return false;
@@ -833,11 +843,11 @@ export class VaultAdapter implements Disk {
       return;
     }
     if (op.kind !== "delete") {
-      await this.prepareTarget(target);
-      await this.folders(target);
+      await this.prepareTarget(localTarget);
+      await this.folders(localTarget);
     }
     const current = await this.read(path);
-    const file = this.file(path);
+    const file = this.fileLocal(localPath);
     const digest = current ? await sha256(current.data) : null;
     guard();
     if (
@@ -848,13 +858,13 @@ export class VaultAdapter implements Disk {
     if (op.kind === "delete") {
       if (file) {
         await this.app.fileManager.trashFile(file);
-        await this.pruneEmptyParents(path);
+        await this.pruneEmptyParents(localPath);
       }
       return;
     }
     if (op.kind === "rename") {
       if (!file) throw new Error("Missing rename source");
-      const steps = renameSteps(path, target);
+      const steps = renameSteps(localPath, localTarget);
       for (const dest of steps) {
         const other = vault.getAbstractFileByPath(dest);
         if (other && other !== file) throw new Error("Rename collision");
@@ -866,16 +876,17 @@ export class VaultAdapter implements Disk {
         }
       } catch (e) {
         if (file.path === steps[0] && steps.length === 2)
-          await vault.rename(file, path);
+          await vault.rename(file, localPath);
         throw e;
       }
-      await this.pruneEmptyParents(path, target);
+      await this.pruneEmptyParents(localPath, localTarget);
       return;
     }
     if (!content) throw new Error("Missing content");
     const options = { mtime: op.mtimeMs };
-    if (!file) await vault.createBinary(path, toArrayBuffer(content), options);
-    else if (path.toLowerCase().endsWith(".md") && current) {
+    if (!file)
+      await vault.createBinary(localPath, toArrayBuffer(content), options);
+    else if (localPath.toLowerCase().endsWith(".md") && current) {
       const before = decode(current.data);
       const next = decode(content);
       await vault.process(

@@ -25,6 +25,7 @@ export interface CycleSummary {
   merged: string[];
   conflicts: ConflictEntry[];
   durationMs: number;
+  sweepRemaining?: number;
 }
 
 export type { SyncProgress };
@@ -44,6 +45,8 @@ export class Cycle {
   private carriedMerged = new Set<string>();
   private carriedConflicts = new Map<string, ConflictEntry>();
   private sweepCursor = "";
+  private fullContentVerify = false;
+  private resetSweep = false;
   get pending() {
     return this.dirty.size;
   }
@@ -52,6 +55,8 @@ export class Cycle {
   }
   rescan() {
     this.initial = true;
+    this.fullContentVerify = true;
+    this.resetSweep = true;
   }
   prioritize(path: string) {
     this.dirty = new Set([path, ...this.dirty]);
@@ -141,6 +146,10 @@ export class Cycle {
     held: Set<string>,
     skipped: Set<string>
   ) {
+    const saved = await this.e.state.getMeta<unknown>("sweepCursor");
+    const reset = this.resetSweep;
+    this.resetSweep = false;
+    const cursor = !reset && typeof saved === "string" ? saved : "";
     const candidates = this.disk
       .list()
       .filter((file) => {
@@ -164,27 +173,29 @@ export class Cycle {
         );
       })
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    if (!candidates.length) {
+    const pendingCandidates = cursor
+      ? candidates.filter((file) => file.path > cursor)
+      : candidates;
+    if (!pendingCandidates.length) {
+      if (saved != null)
+        await this.e.state.commit({ metaDelete: ["sweepCursor"] });
       this.sweepCursor = "";
-      return;
-    }
-    let start = 0;
-    if (this.sweepCursor) {
-      const index = candidates.findIndex((c) => c.path > this.sweepCursor);
-      start = Math.max(index, 0);
+      return 0;
     }
     const maxFiles = 128;
     const maxBytes = 8 * 1024 * 1024;
     let count = 0;
     let bytes = 0;
-    for (let step = 0; step < candidates.length; step++) {
-      const file = candidates[(start + step) % candidates.length];
+    let lastCursor = cursor;
+    let index = 0;
+    for (; index < pendingCandidates.length; index++) {
+      const file = pendingCandidates[index];
       if (count && (count >= maxFiles || bytes + file.size > maxBytes)) break;
       checkAbort(signal);
       const actual = await this.disk.read(file.path);
       bytes += actual?.data.length ?? file.size;
       count++;
-      this.sweepCursor = file.path;
+      lastCursor = file.path;
       if (!actual) {
         dirty.add(file.path);
         continue;
@@ -193,6 +204,16 @@ export class Cycle {
       const base = this.e.state.files.get(file.path);
       if (!base || base.blob.plainSha256 !== digest) dirty.add(file.path);
     }
+    const remaining = pendingCandidates.length - index;
+    if (remaining > 0) {
+      await this.e.state.commit({ metaPut: { sweepCursor: lastCursor } });
+      this.sweepCursor = lastCursor;
+    } else {
+      if (saved != null)
+        await this.e.state.commit({ metaDelete: ["sweepCursor"] });
+      this.sweepCursor = "";
+    }
+    return remaining;
   }
   async run(
     signal: AbortSignal,
@@ -275,14 +296,17 @@ export class Cycle {
     }
     if (autoCleared.length)
       await e.state.commit({ removeConflicts: autoCleared });
+    const persistedDirty = await e.state.getDirtyPaths();
     const dirty = this.dirty;
     const renames = this.renames;
     this.dirty = new Set();
     this.renames = new Map();
+    for (const p of persistedDirty) dirty.add(p);
+    for (const p of report.merged) dirty.add(p);
+    let sweepRemaining = 0;
     try {
       await this.flushPending(signal, skipped, held, protectedLocal);
       const force = new Set(dirty);
-      const coldStart = this.initial;
       if (this.initial) {
         const listed = new Map(
           disk
@@ -333,8 +357,18 @@ export class Cycle {
             dirty.add(file.path);
         }
       }
-      if (!coldStart)
-        await this.sweepUnchanged(signal, dirty, force, held, skipped);
+      const verifyAll = this.fullContentVerify;
+      this.fullContentVerify = false;
+      for (;;) {
+        sweepRemaining = await this.sweepUnchanged(
+          signal,
+          dirty,
+          force,
+          held,
+          skipped
+        );
+        if (!verifyAll || sweepRemaining === 0) break;
+      }
       const changes: Change[] = [];
       const createdPaths = new Set<string>();
       const overlay = new Map<
@@ -453,6 +487,11 @@ export class Cycle {
           done: changes.length,
           total: changes.length,
         });
+      const clearDirty = [
+        ...new Set([...persistedDirty, ...report.merged]),
+      ].filter((p) => !held.has(p) && !skipped.has(p));
+      if (clearDirty.length)
+        await e.state.commit({ removeDirtyPaths: clearDirty });
       onProgress?.({ phase: "snapshot" });
       await snapshotIfDue(e, signal, this.pending);
       const pushedChanges: SyncActivityChange[] = [];
@@ -484,6 +523,7 @@ export class Cycle {
         merged: [...this.carriedMerged],
         conflicts: [...this.carriedConflicts.values()],
         durationMs: Date.now() - startedAt,
+        ...(sweepRemaining > 0 ? { sweepRemaining } : {}),
       };
       this.carriedMerged.clear();
       this.carriedConflicts.clear();

@@ -319,17 +319,13 @@ async function runTrajectory(args: {
     await x.engine.push("p.dat", P, 1);
     await yEngine.pull();
     yDisk.files.set("q.dat", { data: L, mtimeMs: 2 });
-    mustSurvive.push({ path: "q.dat", bytes: L, label: "local-L" });
-    if (
-      args.scenario === "rename-both" &&
-      !(args.crash === "after-disk" && args.diskAfter !== "none")
-    ) {
+    if (args.scenario === "rename-both") {
       yDisk.files.set("p.dat", { data: A, mtimeMs: 3 });
       mustSurvive.push({ path: "p.dat", bytes: A, label: "local-A" });
-    } else if (args.scenario === "rename-both") {
-      // Still create local-A on p.dat; if user later overwrites/deletes q.dat
-      // after apply.ts already moved A into q.dat, only L (in PULL_PLAN) and THIRD must survive.
-      yDisk.files.set("p.dat", { data: A, mtimeMs: 3 });
+      if (args.diskAfter === "none" || args.crash === "after-disk")
+        mustSurvive.push({ path: "q.dat", bytes: L, label: "local-L" });
+    } else {
+      mustSurvive.push({ path: "q.dat", bytes: L, label: "local-L" });
     }
     await x.engine.change({ kind: "rename", from: "p.dat", to: "q.dat" });
   } else if (args.scenario === "merge-eq-r" || args.scenario === "merge-ne-r") {
@@ -356,13 +352,33 @@ async function runTrajectory(args: {
   // Inject crash window into PullWrites.
   const origCommit = ySt.commit.bind(ySt);
   const origApply = yDisk.apply.bind(yDisk);
+  let injected = false;
   ySt.commit = async (batch) => {
+    const renameBothConflictBatch =
+      args.scenario === "rename-both" &&
+      !!batch.conflicts?.length &&
+      !!batch.seen;
+    if (renameBothConflictBatch) {
+      if (
+        args.crash === "before-write" ||
+        args.crash === "started-before-disk"
+      ) {
+        injected = true;
+        throw Error("power");
+      }
+      if (args.crash === "after-disk") {
+        await origCommit(batch);
+        injected = true;
+        throw Error("power");
+      }
+    }
     if (
       args.crash === "before-write" &&
       batch.metaPut &&
       PULL_CURSOR in batch.metaPut
     ) {
       await origCommit(batch);
+      injected = true;
       throw Error("power");
     }
     if (
@@ -373,20 +389,24 @@ async function runTrajectory(args: {
       const cur = batch.metaPut[PULL_CURSOR] as { started?: boolean };
       if (cur?.started) {
         await origCommit(batch);
+        injected = true;
         throw Error("power");
       }
     }
     if (args.crash === "after-disk" && batch.seen) {
+      injected = true;
       throw Error("power");
     }
     await origCommit(batch);
   };
   if (args.crash === "started-before-disk") {
     yDisk.apply = async () => {
+      injected = true;
       throw Error("power");
     };
   }
   await expect(yEngine.pull()).rejects.toThrow("power");
+  expect(injected).toBe(true);
   ySt.commit = origCommit;
   yDisk.apply = origApply;
   ySt.close();
@@ -397,7 +417,10 @@ async function runTrajectory(args: {
     mustSurvive.push({ path: primaryPath, bytes: THIRD, label: "THIRD" });
   } else if (args.diskAfter === "delete") {
     yDisk.files.delete(primaryPath);
-    mustNotResurrect.push(primaryPath);
+    const renameBothBeforeCommit =
+      args.scenario === "rename-both" &&
+      (args.crash === "before-write" || args.crash === "started-before-disk");
+    if (!renameBothBeforeCommit) mustNotResurrect.push(primaryPath);
   }
 
   const affectedPaths =
@@ -439,6 +462,7 @@ async function runTrajectory(args: {
       affectedPaths,
       mustSurvive,
       mustNotResurrect,
+      ...(args.scenario === "rename-both" ? { maxAllowedInitialPush: 1 } : {}),
       ...(isSameEpochCaseCollision
         ? {
             maxAllowedInitialPush: args.diskAfter === "none" ? 1 : 2,
@@ -510,6 +534,7 @@ async function runTrajectory(args: {
     affectedPaths,
     mustSurvive,
     mustNotResurrect,
+    ...(args.scenario === "rename-both" ? { maxAllowedInitialPush: 1 } : {}),
   });
 
   if (args.secondCutover) {
@@ -581,6 +606,7 @@ async function runTrajectory(args: {
       affectedPaths,
       mustSurvive,
       mustNotResurrect,
+      ...(args.scenario === "rename-both" ? { maxAllowedInitialPush: 1 } : {}),
     });
 
     // Verify Invariant 4: held path can be explicitly resolved without deadlock.

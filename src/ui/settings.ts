@@ -27,12 +27,7 @@ import {
   type ConfigSelectionSubmitMeta,
 } from "./config-selection";
 import { type ConfigBundle, exportConfig } from "./config-transfer";
-import {
-  type Credentials,
-  type Keychain,
-  resolveCredentials,
-  writeCredential,
-} from "./credentials";
+import type { Credentials } from "./credentials";
 import { copyToClipboard } from "./export-actions";
 import {
   classifyError,
@@ -276,23 +271,9 @@ const providerOptions: Record<string, string> = {
   r2: "Cloudflare R2",
   webdav: "WebDAV",
 };
-
-const credentialKeys = ["accessKeyId", "secretAccessKey"] as const;
 function isCredentialKey(key: string): key is keyof Credentials {
   return key === "accessKeyId" || key === "secretAccessKey";
 }
-
-function keychain(app: App): Keychain | undefined {
-  const candidate: unknown = Reflect.get(app, "secretStorage");
-  if (
-    typeof candidate === "object" &&
-    candidate !== null &&
-    typeof Reflect.get(candidate, "getSecret") === "function" &&
-    typeof Reflect.get(candidate, "setSecret") === "function"
-  )
-    return candidate as Keychain;
-}
-
 function cloneSettingsPatch(patch: Partial<Settings>): Partial<Settings> {
   const out: Partial<Settings> = { ...patch };
   if (patch.ignorePrefixes) out.ignorePrefixes = [...patch.ignorePrefixes];
@@ -348,8 +329,6 @@ function isElementActuallyVisible(el: HTMLElement | undefined): boolean {
 export class SettingsTab extends PluginSettingTab {
   private draft: Settings;
   private credentials: Credentials;
-  private refs: Credentials;
-  private fixedRefs: Credentials;
   private rawRules: {
     ignorePrefixes: string;
     ignoreSuffixes: string;
@@ -413,32 +392,15 @@ export class SettingsTab extends PluginSettingTab {
         .toLowerCase()
         .replace(/[^a-z0-9]/g, "")
         .slice(0, 24) || "vault";
-    this.fixedRefs = {
-      accessKeyId: `wugan-${key}-access-key-id`,
-      secretAccessKey: `wugan-${key}-secret-access-key`,
-    };
     this.cardIds = {
       connection: `wugan-${key}-connection-card`,
       scopeRules: `wugan-${key}-scope-rules-card`,
       epochSecurity: `wugan-${key}-epoch-security-card`,
     };
-    this.refs = { ...this.fixedRefs };
-    this.syncSecrets();
-    this.credentials = this.resolvedCredentials();
-  }
-
-  private syncSecrets() {
-    const store = keychain(this.app);
-    if (!store) return;
-    for (const key of credentialKeys) {
-      const value = this.credentials[key];
-      if (!value) continue;
-      writeCredential(store, this.refs[key], value);
-    }
   }
 
   private resolvedCredentials(): Credentials {
-    return resolveCredentials(keychain(this.app), this.refs, this.credentials);
+    return { ...this.credentials };
   }
 
   private updateCredential(key: keyof Credentials, value: string) {
@@ -447,7 +409,6 @@ export class SettingsTab extends PluginSettingTab {
       this.credentials.accessKeyId !== this.actions.credentials.accessKeyId ||
       this.credentials.secretAccessKey !==
         this.actions.credentials.secretAccessKey;
-    writeCredential(keychain(this.app), this.refs[key], value);
     this.syncConnectionDirtyUi();
   }
 
@@ -465,14 +426,11 @@ export class SettingsTab extends PluginSettingTab {
       ...cloneSettingsPatch(this.actions.settings),
     };
     this.credentials = { ...this.actions.credentials };
-    this.refs = { ...this.fixedRefs };
     this.credentialsDirty = false;
     this.importedExplicitFields = null;
     this.fieldDraftSeq.clear();
     this.fieldCommitSeq.clear();
     this.syncRawRulesFromDraft();
-    this.syncSecrets();
-    this.credentials = this.resolvedCredentials();
   }
 
   private bumpDraftSeq(keys: readonly string[]) {
@@ -508,10 +466,7 @@ export class SettingsTab extends PluginSettingTab {
       (d.root ?? "").trim() !== (a.root ?? "").trim() ||
       Boolean(d.virtualHost) !== Boolean(a.virtualHost) ||
       (d.vaultMode ?? "2skd") !== (a.vaultMode ?? "2skd");
-    const refsDirty =
-      this.refs.accessKeyId !== this.fixedRefs.accessKeyId ||
-      this.refs.secretAccessKey !== this.fixedRefs.secretAccessKey;
-    return fieldsDirty || refsDirty || this.credentialsDirty;
+    return fieldsDirty || this.credentialsDirty;
   }
 
   private clearLiveRefs() {
@@ -684,7 +639,7 @@ export class SettingsTab extends PluginSettingTab {
   }
 
   getControlValue(key: string): unknown {
-    if (isCredentialKey(key)) return this.refs[key];
+    if (isCredentialKey(key)) return this.credentials[key];
     if (key === "provider") return this.draft.provider;
     if (key === "endpoint") return this.draft.endpoint;
     if (key === "region") return this.draft.region;
@@ -709,8 +664,7 @@ export class SettingsTab extends PluginSettingTab {
 
   setControlValue(key: string, value: unknown): void {
     if (isCredentialKey(key)) {
-      this.refs[key] = typeof value === "string" ? value : "";
-      this.syncConnectionDirtyUi();
+      this.updateCredential(key, typeof value === "string" ? value : "");
       return;
     }
     if (key === "provider") {
@@ -931,10 +885,8 @@ export class SettingsTab extends PluginSettingTab {
       ...cloneSettingsPatch(bundle.settings),
     };
     this.syncRawRulesFromDraft();
-    this.credentials = bundle.credentials;
-    this.refs = { ...this.fixedRefs };
+    this.credentials = { ...bundle.credentials };
     this.credentialsDirty = true;
-    this.syncSecrets();
     this.refresh();
     new Notice("已导入配置，请输入同步口令解锁并开始同步");
     window.setTimeout(() => this.openEnable(), 0);

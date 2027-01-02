@@ -135,6 +135,15 @@ export function epochSweepStatusText(s: EpochSweepCopyStatus): string {
 export function classifyError(err: unknown): ClassifiedError {
   const raw = message(err);
   const errName = err instanceof Error ? err.name : "";
+  if (errName === "CredentialPersistError") {
+    return {
+      kind: "fatal",
+      code: "credential-persist",
+      userMessage: raw,
+      action: "open-settings",
+      notifyInBackground: true,
+    };
+  }
   if (errName === "EpochFrozenError") {
     const st = (err as { status?: string }).status;
     return {

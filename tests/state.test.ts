@@ -1,6 +1,10 @@
 import { expect, test, vi } from "vitest";
-import { gzip, utf8 } from "../src/crypto/bytes";
-import { type SecretStore, StateStore } from "../src/local/state-store";
+import { gzip, sha256, utf8 } from "../src/crypto/bytes";
+import {
+  CredentialPersistError,
+  type SecretStore,
+  StateStore,
+} from "../src/local/state-store";
 
 const hash = "0".repeat(64);
 const file = {
@@ -238,8 +242,16 @@ test("IndexedDB credentials are encrypted with non-extractable key and migrate l
   await reopened.setCredentials(null);
   expect(await reopened.getCredentials()).toBeUndefined();
   reopened.close();
-  expect(await rawMeta(appId, "credentials")).toBeUndefined();
-  expect(await rawMeta(appId, "credKey")).toBeUndefined();
+  const tombstone = (await rawMeta(appId, "credentials")) as Record<
+    string,
+    unknown
+  >;
+  expect(tombstone.v).toBe(1);
+  expect(tombstone.secretAccessKey).toBeUndefined();
+  expect(
+    ((await rawMeta(appId, "credKey")) as { extractable?: boolean } | undefined)
+      ?.extractable
+  ).toBe(false);
 
   await putRawMeta(appId, "credentials", {
     accessKeyId: "legacy-ak",
@@ -291,13 +303,23 @@ test("SecretStorage isolates vaults by appId, migrates IDB credentials, and fall
   await a.setCredentials({ accessKeyId: "ak-A", secretAccessKey: "sk-A" });
   expect(await b.getCredentials()).toBeUndefined();
   expect(secrets.map.size).toBe(1);
-  expect(await rawMeta("VaultA", "credentials")).toBeUndefined();
-  expect(await rawMeta("VaultA", "credKey")).toBeUndefined();
+  expect(
+    ((await rawMeta("VaultA", "credentials")) as { v?: number } | undefined)?.v
+  ).toBe(1);
+  expect(
+    (
+      (await rawMeta("VaultA", "credKey")) as
+        | { extractable?: boolean }
+        | undefined
+    )?.extractable
+  ).toBe(false);
   await a.setCredentials(null);
   expect(await a.getCredentials()).toBeUndefined();
-  expect(secrets.map.size).toBe(0);
+  expect(secrets.map.size).toBe(1);
+  expect(JSON.parse([...secrets.map.values()][0]).deleted).toBe(true);
   a.close();
   b.close();
+  secrets.map.clear();
 
   const legacyId = "cred-migrate-secret";
   const plainStore = await StateStore.open(legacyId);
@@ -314,8 +336,16 @@ test("SecretStorage isolates vaults by appId, migrates IDB credentials, and fall
   });
   upgraded.close();
   expect(secrets.map.size).toBe(1);
-  expect(await rawMeta(legacyId, "credentials")).toBeUndefined();
-  expect(await rawMeta(legacyId, "credKey")).toBeUndefined();
+  expect(
+    ((await rawMeta(legacyId, "credentials")) as { v?: number } | undefined)?.v
+  ).toBe(1);
+  expect(
+    (
+      (await rawMeta(legacyId, "credKey")) as
+        | { extractable?: boolean }
+        | undefined
+    )?.extractable
+  ).toBe(false);
 
   const broken: SecretStore = {
     getSecret() {
@@ -436,4 +466,355 @@ test("OSS risk and unknown versioning acknowledgements survive reset and clear o
   expect(await reset.getOssUnknownVersioningAck()).toBeUndefined();
   reset.close();
   b.close();
+});
+
+async function secretIdFor(appId: string) {
+  return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-creds`;
+}
+async function v2SecretIdFor(appId: string) {
+  return `wugan-sync-${(await sha256(utf8(appId))).slice(0, 16)}-v2sk`;
+}
+
+test("credential dual-write heals lost SecretStorage and resolves newest bundle by rev", async () => {
+  const appId = "cred-self-heal";
+  const secrets = memorySecrets();
+  const a = await StateStore.open(appId, undefined, secrets);
+  await a.setCredentials({ accessKeyId: "ak1", secretAccessKey: "sk1" });
+  a.close();
+  const id = await secretIdFor(appId);
+  const first = JSON.parse(secrets.map.get(id)!) as Record<string, unknown>;
+  expect(first.v).toBe(2);
+  expect(first.rev).toBe(1);
+  secrets.map.delete(id);
+
+  const b = await StateStore.open(appId, undefined, secrets);
+  expect(await b.getCredentials()).toEqual({
+    accessKeyId: "ak1",
+    secretAccessKey: "sk1",
+  });
+  expect(JSON.parse(secrets.map.get(id)!).rev).toBe(1);
+
+  await b.setCredentials({ accessKeyId: "ak2", secretAccessKey: "sk2" });
+  secrets.map.set(
+    id,
+    JSON.stringify({
+      v: 2,
+      rev: 1,
+      updatedAtMs: 0,
+      accessKeyId: "stale",
+      secretAccessKey: "stale",
+    })
+  );
+  expect(await b.getCredentials()).toEqual({
+    accessKeyId: "ak2",
+    secretAccessKey: "sk2",
+  });
+  expect(JSON.parse(secrets.map.get(id)!).accessKeyId).toBe("ak2");
+
+  secrets.map.set(
+    id,
+    JSON.stringify({
+      v: 2,
+      rev: 99,
+      updatedAtMs: 10,
+      accessKeyId: "ak3",
+      secretAccessKey: "sk3",
+    })
+  );
+  expect(await b.getCredentials()).toEqual({
+    accessKeyId: "ak3",
+    secretAccessKey: "sk3",
+  });
+  b.close();
+  const c = await StateStore.open(appId);
+  expect(await c.getCredentials()).toEqual({
+    accessKeyId: "ak3",
+    secretAccessKey: "sk3",
+  });
+  c.close();
+});
+
+test("credential tombstone prevents stale SecretStorage resurrection", async () => {
+  const appId = "cred-tombstone";
+  const secrets = memorySecrets();
+  const a = await StateStore.open(appId, undefined, secrets);
+  await a.setCredentials({ accessKeyId: "ak-old", secretAccessKey: "sk-old" });
+  const id = await secretIdFor(appId);
+  const staleSecret = JSON.stringify({
+    accessKeyId: "ak-old",
+    secretAccessKey: "sk-old",
+  });
+  await a.setCredentials(null);
+  secrets.map.set(id, staleSecret);
+  expect(await a.getCredentials()).toBeUndefined();
+  expect(JSON.parse(secrets.map.get(id)!).deleted).toBe(true);
+  a.close();
+
+  const b = await StateStore.open(appId, undefined, secrets);
+  secrets.map.set(id, staleSecret);
+  expect(await b.getCredentials()).toBeUndefined();
+  expect(JSON.parse(secrets.map.get(id)!).deleted).toBe(true);
+  b.close();
+});
+
+test("credential writes fall back to SecretStorage and raise CredentialPersistError when both fail", async () => {
+  const appId = "cred-idb-fail";
+  const secrets = memorySecrets();
+  const a = await StateStore.open(appId, undefined, secrets);
+  const put = vi
+    .spyOn(IDBObjectStore.prototype, "put")
+    .mockImplementationOnce(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+  try {
+    await a.setCredentials({
+      accessKeyId: "ak-fallback",
+      secretAccessKey: "sk-fallback",
+    });
+  } finally {
+    put.mockRestore();
+  }
+  const id = await secretIdFor(appId);
+  expect(JSON.parse(secrets.map.get(id)!).accessKeyId).toBe("ak-fallback");
+  a.close();
+  const reopened = await StateStore.open(appId, undefined, secrets);
+  expect(await reopened.getCredentials()).toEqual({
+    accessKeyId: "ak-fallback",
+    secretAccessKey: "sk-fallback",
+  });
+  reopened.close();
+
+  const both = await StateStore.open("cred-both-fail", undefined, secrets);
+  const putBoth = vi
+    .spyOn(IDBObjectStore.prototype, "put")
+    .mockImplementationOnce(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+  const setSecret = vi.spyOn(secrets, "setSecret").mockImplementation(() => {
+    throw new Error("keychain unavailable");
+  });
+  try {
+    await expect(
+      both.setCredentials({ accessKeyId: "ak", secretAccessKey: "sk" })
+    ).rejects.toBeInstanceOf(CredentialPersistError);
+  } finally {
+    putBoth.mockRestore();
+    setSecret.mockRestore();
+  }
+  both.close();
+
+  const secretThrows = memorySecrets();
+  const setThrows = vi
+    .spyOn(secretThrows, "setSecret")
+    .mockImplementation(() => {
+      throw new Error("keychain unavailable");
+    });
+  const idbOnly = await StateStore.open(
+    "cred-secret-throw",
+    undefined,
+    secretThrows
+  );
+  try {
+    await expect(
+      idbOnly.setCredentials({
+        accessKeyId: "ak-idb",
+        secretAccessKey: "sk-idb",
+      })
+    ).resolves.toBeUndefined();
+    expect(await idbOnly.getCredentials()).toEqual({
+      accessKeyId: "ak-idb",
+      secretAccessKey: "sk-idb",
+    });
+  } finally {
+    setThrows.mockRestore();
+  }
+  idbOnly.close();
+  const idbOnlyReopen = await StateStore.open("cred-secret-throw");
+  expect(await idbOnlyReopen.getCredentials()).toEqual({
+    accessKeyId: "ak-idb",
+    secretAccessKey: "sk-idb",
+  });
+  idbOnlyReopen.close();
+});
+
+test("legacy SecretStorage and per-field credentials migrate without mixing sources", async () => {
+  const appId = "cred-legacy-priority";
+  const secrets = memorySecrets();
+  const id = await secretIdFor(appId);
+  secrets.map.set(
+    id,
+    JSON.stringify({ accessKeyId: "secret-ak", secretAccessKey: "secret-sk" })
+  );
+  const seed = await StateStore.open(appId);
+  seed.close();
+  await putRawMeta(appId, "credentials", {
+    accessKeyId: "idb-ak",
+    secretAccessKey: "idb-sk",
+  });
+  const priority = await StateStore.open(appId, undefined, secrets);
+  expect(await priority.getCredentials()).toEqual({
+    accessKeyId: "secret-ak",
+    secretAccessKey: "secret-sk",
+  });
+  expect(JSON.parse(secrets.map.get(id)!).v).toBe(2);
+  const rawBox = (await rawMeta(appId, "credentials")) as Record<
+    string,
+    unknown
+  >;
+  expect(rawBox.v).toBe(1);
+  expect(rawBox.secretAccessKey).toBeUndefined();
+  priority.close();
+
+  const fields = memorySecrets();
+  const fieldApp = "Legacy Vault";
+  fields.map.set("wugan-legacyvault-access-key-id", "pair-ak");
+  fields.map.set("wugan-legacyvault-secret-access-key", "pair-sk");
+  const fromFields = await StateStore.open(fieldApp, undefined, fields);
+  expect(await fromFields.getCredentials()).toEqual({
+    accessKeyId: "pair-ak",
+    secretAccessKey: "pair-sk",
+  });
+  const fieldId = await secretIdFor(fieldApp);
+  expect(JSON.parse(fields.map.get(fieldId)!).accessKeyId).toBe("pair-ak");
+  fromFields.close();
+
+  const partial = memorySecrets();
+  partial.map.set("wugan-partialvault-access-key-id", "only-ak");
+  const partialState = await StateStore.open(
+    "PartialVault",
+    undefined,
+    partial
+  );
+  expect(await partialState.getCredentials()).toBeUndefined();
+  partialState.close();
+});
+
+test("v2 secret key dual-writes, heals and survives unbind tombstones", async () => {
+  const appId = "v2sk-dual";
+  const pin = { vaultId: "vault-1", genesisSha256: "a".repeat(64) };
+  const secrets = memorySecrets();
+  const a = await StateStore.open(appId, undefined, secrets);
+  await a.setV2SecretKey("encoded-1", pin);
+  const id = await v2SecretIdFor(appId);
+  const first = JSON.parse(secrets.map.get(id)!) as Record<string, unknown>;
+  expect(first.v).toBe(2);
+  expect(first.encoded).toBe("encoded-1");
+  expect(await rawMeta(appId, "v2SecretKeyBox")).toBeDefined();
+  const savedSecret = secrets.map.get(id)!;
+  secrets.map.delete(id);
+  expect(await a.getV2SecretKey(pin)).toBe("encoded-1");
+  expect(JSON.parse(secrets.map.get(id)!).encoded).toBe("encoded-1");
+  await a.setV2SecretKey("encoded-2", pin);
+  a.close();
+
+  const b = await StateStore.open(appId);
+  expect(await b.getV2SecretKey(pin)).toBe("encoded-2");
+  b.close();
+
+  const c = await StateStore.open(appId, undefined, secrets);
+  await c.unbindRemote();
+  expect(JSON.parse(secrets.map.get(id)!).deleted).toBe(true);
+  c.close();
+
+  secrets.map.set(id, savedSecret);
+  const d = await StateStore.open(appId, undefined, secrets);
+  expect(await d.getV2SecretKey(pin)).toBeUndefined();
+  expect(JSON.parse(secrets.map.get(id)!).deleted).toBe(true);
+  d.close();
+});
+
+test("migrateConfigPaths canonicalizes local state without touching unrelated paths and is idempotent", async () => {
+  const appId = "config-paths-migrate";
+  const state = await StateStore.open(appId);
+  const row = (path: string) => ({ ...file, path });
+  const version = (deviceId: string) => ({
+    deviceId,
+    createdAtMs: 1,
+    plainSha256: hash,
+    plainSize: 1,
+  });
+  await state.commit({
+    files: [
+      row(".custom/app.json"),
+      row(".custom/community-plugins.json"),
+      row(".custom/plugins/alpha/main.js"),
+      row(".custom/.platform/mobile/plugins/beta/data.json"),
+      row(".notes/app.json"),
+    ],
+    pending: [
+      {
+        opId: "p1",
+        op: { kind: "delete", path: ".custom/appearance.json" },
+        retries: 0,
+        createdAtMs: 1,
+      },
+      {
+        opId: "p2",
+        op: { kind: "delete", path: ".notes/keep.md" },
+        retries: 0,
+        createdAtMs: 1,
+      },
+    ],
+    conflicts: [
+      {
+        id: "c1",
+        path: ".custom/app.json",
+        kind: "edit",
+        mode: "local-held",
+        current: version("d1"),
+        other: version("d2"),
+        detectedAtMs: 1,
+      },
+    ],
+    addDirtyPaths: [".custom/app.json", ".notes/app.json"],
+  });
+  const migrated = await state.migrateConfigPaths(".custom", "desktop");
+  expect(migrated).toBeGreaterThan(0);
+  expect([...state.files.keys()].sort()).toEqual(
+    [
+      ".notes/app.json",
+      ".obsidian/.platform/desktop/community-plugins.json",
+      ".obsidian/.platform/desktop/plugins/alpha/main.js",
+      ".obsidian/.platform/mobile/plugins/beta/data.json",
+      ".obsidian/app.json",
+    ].sort()
+  );
+  expect(await state.getConflicts()).toEqual([
+    expect.objectContaining({ id: "c1", path: ".obsidian/app.json" }),
+  ]);
+  const pending = (await state.pending()).sort((a, b) =>
+    a.opId.localeCompare(b.opId)
+  );
+  expect(pending.map((row) => row.op)).toEqual([
+    { kind: "delete", path: ".obsidian/appearance.json" },
+    { kind: "delete", path: ".notes/keep.md" },
+  ]);
+  const dirty = await state.getDirtyPaths();
+  for (const path of [
+    ".obsidian/app.json",
+    ".obsidian/appearance.json",
+    ".obsidian/.platform/desktop/community-plugins.json",
+    ".obsidian/.platform/desktop/plugins/alpha/main.js",
+    ".obsidian/.platform/mobile/plugins/beta/data.json",
+    ".notes/app.json",
+  ])
+    expect(dirty).toContain(path);
+  expect(dirty.some((path) => path.startsWith(".custom/"))).toBe(false);
+  expect(await state.getMeta<string[]>("legacyConfigPrefixes")).toContain(
+    ".custom"
+  );
+  expect(await state.migrateConfigPaths(".custom", "desktop")).toBe(0);
+  state.close();
+
+  const reopened = await StateStore.open(appId);
+  expect([...reopened.files.keys()].sort()).toEqual(
+    [
+      ".notes/app.json",
+      ".obsidian/.platform/desktop/community-plugins.json",
+      ".obsidian/.platform/desktop/plugins/alpha/main.js",
+      ".obsidian/.platform/mobile/plugins/beta/data.json",
+      ".obsidian/app.json",
+    ].sort()
+  );
+  reopened.close();
 });

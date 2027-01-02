@@ -230,7 +230,7 @@ function createTab(app = { appId: "vault-test" } as unknown as App) {
   return { tab, update };
 }
 
-test("saving scope and reopening settings preserve the edited credential pair", async () => {
+test("editing credentials stays in the draft without writing SecretStorage", async () => {
   const secrets = new Map<string, string>();
   const setSecret = vi.fn((id: string, value: string) =>
     secrets.set(id, value)
@@ -245,7 +245,10 @@ test("saving scope and reopening settings preserve the edited credential pair", 
   const { tab } = createTab(app);
   const internal = tab as unknown as {
     draft: { endpoint: string };
-    actions: { credentials: { accessKeyId: string; secretAccessKey: string } };
+    actions: {
+      settings: { endpoint: string };
+      credentials: { accessKeyId: string; secretAccessKey: string };
+    };
     saveScope: () => void;
     resolvedCredentials: () => { accessKeyId: string; secretAccessKey: string };
     renderLegacy: () => void;
@@ -254,10 +257,12 @@ test("saving scope and reopening settings preserve the edited credential pair", 
     accessKeyId: "old-id",
     secretAccessKey: "old-secret",
   };
-  secrets.set("new-id-ref", "new-id");
-  secrets.set("new-secret-ref", "new-secret");
-  tab.setControlValue("accessKeyId", "new-id-ref");
-  tab.setControlValue("secretAccessKey", "new-secret-ref");
+  tab.setControlValue("accessKeyId", "new-id");
+  tab.setControlValue("secretAccessKey", "new-secret");
+  expect(internal.resolvedCredentials()).toEqual({
+    accessKeyId: "new-id",
+    secretAccessKey: "new-secret",
+  });
   internal.draft.endpoint = "https://new.example";
   internal.renderLegacy = vi.fn();
   internal.saveScope();
@@ -271,7 +276,7 @@ test("saving scope and reopening settings preserve the edited credential pair", 
   expect(setSecret).not.toHaveBeenCalled();
 });
 
-test("closing and reopening restores active credentials over stale fixed secrets", () => {
+test("closing and reopening restores saved credentials over stale fixed secrets without keychain writes", () => {
   const secrets = new Map<string, string>();
   const setSecret = vi.fn((id: string, value: string) =>
     secrets.set(id, value)
@@ -295,7 +300,7 @@ test("closing and reopening restores active credentials over stale fixed secrets
   };
   internal.renderLegacy = vi.fn();
   internal.draft.endpoint = "https://unsaved.example";
-  tab.setControlValue("accessKeyId", "unsaved-ref");
+  tab.setControlValue("accessKeyId", "unsaved-draft");
   tab.hide();
   internal.actions.settings = {
     ...internal.actions.settings,
@@ -312,14 +317,9 @@ test("closing and reopening restores active credentials over stale fixed secrets
   expect(internal.draft.endpoint).toBe("https://current.example");
   expect(internal.draft.ignorePrefixes).toEqual(["external"]);
   expect(internal.resolvedCredentials()).toEqual(internal.actions.credentials);
-  expect(setSecret).toHaveBeenCalledWith(
-    "wugan-vaulttest-access-key-id",
-    "current-id"
-  );
-  expect(setSecret).toHaveBeenCalledWith(
-    "wugan-vaulttest-secret-access-key",
-    "current-secret"
-  );
+  expect(setSecret).not.toHaveBeenCalled();
+  expect(secrets.get("wugan-vaulttest-access-key-id")).toBe("other-id");
+  expect(secrets.get("wugan-vaulttest-secret-access-key")).toBe("other-secret");
 });
 
 describe("SettingsTab grouped single-source schema", () => {

@@ -277,7 +277,7 @@ test("initial scan, no-op cycle, offline retry, rename and deletion", async () =
   expect(await remote.list("wugan/commits/")).toHaveLength(4);
   state.close();
 });
-test("cold start skips hashing unchanged files by mtime and size", async () => {
+test("cold start verifies unchanged files by content instead of trusting mtime and size", async () => {
   const { keys, meta } = await createVault("pw");
   const remote = new FakeRemoteStore();
   const session = { keys, vaultId: meta.vaultId };
@@ -301,7 +301,7 @@ test("cold start skips hashing unchanged files by mtime and size", async () => {
   expect(await remote.list("wugan/commits/")).toHaveLength(1);
   reads = [];
   await new Cycle(engine, disk).run(signal);
-  expect(reads).toEqual([]);
+  expect(reads).toContain("x.md");
   expect(await remote.list("wugan/commits/")).toHaveLength(1);
   reads = [];
   const notified = new Cycle(engine, disk);

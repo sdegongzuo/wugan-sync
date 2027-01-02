@@ -3,9 +3,11 @@ import { OssVaultMetaLogEntry, VaultMeta } from "../core/schema";
 import { decode, randomUUID, utf8 } from "../crypto/bytes";
 import { createVault, type Keys, rekeyMasterKey, unlock } from "../crypto/keys";
 import {
+  bucketVersioningFailureMessage,
   checkAbort,
   delay,
   isAppendPositionConflict,
+  probeRemoteBucketVersioning,
   RemoteError,
   type RemoteStore,
   withTimeout,
@@ -295,14 +297,21 @@ export async function connect(
     if (winner) return use(winner.meta);
     throw new Error("Missing vault metadata in non-empty repository");
   }
-  const versioning = await remote.bucketVersioning?.(signal);
+  const probe = await probeRemoteBucketVersioning(remote, signal);
+  const versioning = probe?.state;
   if (versioning === "enabled" || versioning === "suspended")
     throw new Error(
       `OSS 桶版本控制${versioning === "enabled" ? "已开启" : "已暂停"}，x-oss-forbid-overwrite 防覆盖保护无效，拒绝创建新仓库。请使用从未开启版本控制的桶`
     );
   if (versioning === "unknown")
     throw new Error(
-      "无法核实 OSS 桶版本控制状态，不能确认防覆盖保护有效，拒绝创建新仓库。请在 OSS 控制台核对版本控制为未开启，并确认具备 oss:GetBucketVersioning 权限后重试"
+      probe?.failure
+        ? `${bucketVersioningFailureMessage(
+            probe.failure,
+            probe.httpStatus,
+            probe.errorCode
+          )}，不能确认防覆盖保护有效，拒绝创建新仓库`
+        : "无法核实 OSS 桶版本控制状态，不能确认防覆盖保护有效，拒绝创建新仓库。请在 OSS 控制台核对版本控制为未开启，并确认具备 oss:GetBucketVersioning 权限后重试"
     );
   const { meta, keys } = await createVault(password);
   const write = () =>

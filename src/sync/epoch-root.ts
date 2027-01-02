@@ -460,6 +460,8 @@ export async function ensureEpochRootApplied(
   const target = new Map(picked.files.map((f) => [f.path, f]));
   const files: EpochTreeFile[] = [];
   const removeFiles: string[] = [];
+  const dirtyPaths = new Set<string>();
+  const pending: Awaited<ReturnType<typeof applyCommit>>["pending"] = [];
   for (const path of new Set([...target.keys(), ...state.files.keys()])) {
     const current = state.files.get(path);
     const next = target.get(path);
@@ -504,6 +506,8 @@ export async function ensureEpochRootApplied(
     if (appliedRes.scopeSkipped) scope.skipped = appliedRes.scopeSkipped;
     if (appliedRes.attachmentState)
       scope.attachments = appliedRes.attachmentState;
+    for (const p of appliedRes.dirtyPaths) dirtyPaths.add(p);
+    pending.push(...appliedRes.pending);
     if (next && appliedRes.files.length) files.push(next);
     removeFiles.push(...appliedRes.removeFiles);
     if (appliedRes.conflicts.length)
@@ -520,6 +524,8 @@ export async function ensureEpochRootApplied(
     attachmentState: scope.attachments,
     seen: { ...picked.seen },
     headEtags: {},
+    ...(pending.length ? { pending } : {}),
+    ...(dirtyPaths.size ? { addDirtyPaths: [...dirtyPaths] } : {}),
     metaPut: {
       appliedRootSha256: session.rootRecordSha256,
       admissionEnabled: true,
