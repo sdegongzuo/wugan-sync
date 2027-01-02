@@ -57,6 +57,7 @@ import {
   confirmInboundDeletes,
   reviewBatch,
 } from "./bulk-guard";
+import { shortConflictPath } from "./conflict-resolver";
 import { conflictId } from "./conflicts";
 import {
   readDeviceProfile,
@@ -85,6 +86,7 @@ import {
 import { sameLogicalRow } from "./logical-reduce";
 import { ensureOssHeadLogMigrated } from "./oss-migration";
 import { type Change, publish, publishMany, resume } from "./outbox";
+import { PhysicalOwnershipTable } from "./physical-ownership";
 import {
   blobId,
   blobKey,
@@ -465,6 +467,9 @@ export class SyncEngine {
       await this.guardWrite?.(signal);
       const { disk, state, remote, session } = this;
       if (!disk.read || !disk.ignored || !disk.exceedsLimit) return 0;
+      if (await state.getMeta(PULL_PLAN)) {
+        await recoverPull(this, { admittedSeq: {} }, signal);
+      }
       const skipped: ScopeSkipped = {
         ...(await state.getScopeSkipped()),
       };
@@ -488,6 +493,40 @@ export class SyncEngine {
           .map((entry) => entry.path)
       );
       for (const p of await getRetainedUnrecoveredPaths(state)) held.add(p);
+      const nextCaseAliases = { ...caseAliases };
+      let caseAliasesDirty = false;
+      const ownershipTable = PhysicalOwnershipTable.build({
+        caseAliases,
+        protectedPaths: held,
+      });
+      const trigger: Commit = {
+        formatVersion: 1,
+        vaultId: session.vaultId,
+        ...(session.epochId ? { epochId: session.epochId } : {}),
+        deviceId: this.deviceId,
+        seq: 1,
+        seen: {},
+        createdAtMs: Date.now(),
+        ops: [],
+      };
+      const writes = new PullWrites(this, {}, trigger);
+      const wdisk = writes.disk;
+      const downloadBlob = (blob: BlobRef) =>
+        unpackFile(
+          session.keys,
+          session.vaultId,
+          blob,
+          (hash, chunk) =>
+            required(
+              remote,
+              blobKey(hash, session.epochId),
+              signal,
+              undefined,
+              chunk
+            ),
+          this.chunkWidth,
+          session.epochId
+        );
       const conflicts: ConflictEntry[] = [];
       const conflictInlineBytes: Record<string, ConflictInlineBytes> = {};
       const local: { path: string; mtimeMs: number; size: number }[] = [];
@@ -509,14 +548,14 @@ export class SyncEngine {
         if (held.has(path) || disk.ignored?.(path)) return { skip: true };
         if (remoteSize !== undefined && disk.exceedsLimit?.(remoteSize, path))
           return { skip: true };
-        const size = await disk.size?.(path);
+        const size = await wdisk.size?.(path);
         if (
           size !== null &&
           size !== undefined &&
           disk.exceedsLimit?.(size, path)
         )
           return { skip: true };
-        const actual = await disk.read?.(path);
+        const actual = await wdisk.read?.(path);
         if (actual && disk.exceedsLimit?.(actual.data.length, path))
           return { skip: true };
         return { skip: false, actual };
@@ -525,21 +564,7 @@ export class SyncEngine {
         row: { path: string; mtimeMs: number; blob: BlobRef },
         expected: string | null
       ) => {
-        const bytes = await unpackFile(
-          session.keys,
-          session.vaultId,
-          row.blob,
-          (hash, chunk) =>
-            required(
-              remote,
-              blobKey(hash, session.epochId),
-              signal,
-              undefined,
-              chunk
-            ),
-          this.chunkWidth,
-          session.epochId
-        );
+        const bytes = await downloadBlob(row.blob);
         checkAbort(signal);
         const checked = await readSafe(row.path, row.blob.plainSize);
         if (checked.skip) return false;
@@ -547,7 +572,7 @@ export class SyncEngine {
           ? await sha256(checked.actual.data)
           : null;
         if (digest !== expected) return false;
-        await disk.apply?.(
+        await wdisk.apply(
           {
             kind: "put",
             path: row.path,
@@ -562,7 +587,55 @@ export class SyncEngine {
       };
       for (const [path, entry] of Object.entries(skipped)) {
         checkAbort(signal);
-        if (path in caseAliases || aliasLocals.has(path)) continue;
+        if (path in caseAliases) continue;
+        if (ownershipTable.isForeign(path, path)) {
+          const frow = state.files.get(path);
+          if (!frow) {
+            clearSkip(path);
+            continue;
+          }
+          if (
+            disk.ignored?.(path) ||
+            disk.exceedsLimit?.(frow.blob.plainSize, path) ||
+            attachmentState.entries[path]?.status === "evicted"
+          )
+            continue;
+          const bytes = await downloadBlob(frow.blob);
+          if ((await sha256(bytes)) !== frow.blob.plainSha256)
+            throw new Error("范围恢复物化目标摘要不匹配");
+          checkAbort(signal);
+          const preferred = shortConflictPath(path, Date.now());
+          const newPhys = await ownershipTable.reserveFree(
+            path,
+            preferred,
+            (base, n) => (n === 0 ? base : `${base} (${n})`),
+            async (name) =>
+              !state.files.has(name) &&
+              !state.findByFoldPath(normalizeSyncPath(name).foldPath) &&
+              !(name in nextCaseAliases) &&
+              !(name in skipped) &&
+              !(await wdisk.read?.(name))
+          );
+          await wdisk.apply(
+            {
+              kind: "put",
+              path: newPhys,
+              blob: frow.blob,
+              mtimeMs: frow.mtimeMs,
+            },
+            bytes,
+            null
+          );
+          nextCaseAliases[path] = {
+            localPath: newPhys,
+            materializedSha256: frow.blob.plainSha256,
+          };
+          caseAliasesDirty = true;
+          clearSkip(path);
+          restored++;
+          continue;
+        }
+        if (aliasLocals.has(path)) continue;
         const row = state.files.get(path);
         const attachment = attachmentState.entries[path];
         const reason =
@@ -679,34 +752,29 @@ export class SyncEngine {
           toDelete.map((item) => item.path),
           signal
         );
-        try {
-          for (const item of toDelete) {
-            checkAbort(signal);
-            if (disk.ignored?.(item.path)) continue;
-            const current = await disk.read?.(item.path);
-            const currentHash = current ? await sha256(current.data) : null;
-            if (currentHash !== item.expected) continue;
-            await disk.apply?.(
-              { kind: "delete", path: item.path },
-              undefined,
-              item.expected
-            );
-            clearSkip(item.path);
-          }
-        } finally {
-          if (skippedDirty || conflicts.length || attachmentDirty)
-            await state.commit({
-              ...(skippedDirty ? { scopeSkipped: skipped } : {}),
-              ...(attachmentDirty ? { attachmentState } : {}),
-              ...(conflicts.length ? { conflicts, conflictInlineBytes } : {}),
-            });
+        for (const item of toDelete) {
+          checkAbort(signal);
+          if (disk.ignored?.(item.path)) continue;
+          const current = await wdisk.read?.(item.path);
+          const currentHash = current ? await sha256(current.data) : null;
+          if (currentHash !== item.expected) continue;
+          await wdisk.apply(
+            { kind: "delete", path: item.path },
+            undefined,
+            item.expected
+          );
+          clearSkip(item.path);
         }
-      } else if (skippedDirty || conflicts.length || attachmentDirty)
-        await state.commit({
+      }
+      await writes.commit(
+        {
           ...(skippedDirty ? { scopeSkipped: skipped } : {}),
           ...(attachmentDirty ? { attachmentState } : {}),
           ...(conflicts.length ? { conflicts, conflictInlineBytes } : {}),
-        });
+          ...(caseAliasesDirty ? { caseAliases: nextCaseAliases } : {}),
+        },
+        signal
+      );
       checkAbort(signal);
       if (local.length)
         await publishMany(
@@ -803,6 +871,9 @@ export class SyncEngine {
           permit,
           onProgress
         );
+      if (!permit?.readOnlyRootLoad && (await state.getMeta(PULL_PLAN))) {
+        await recoverPull(this, { admittedSeq: {} }, signal);
+      }
       if (!readOnly) {
         await this.ensureOssMigrated(signal);
         await this.requireNoResolution();

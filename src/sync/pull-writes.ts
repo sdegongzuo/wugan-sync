@@ -93,7 +93,7 @@ export class PullWrites {
     private readonly trigger: Commit
   ) {
     const base = engine.disk;
-    const foldKey = (p: string) => p.toLowerCase();
+    const foldKey = (p: string) => normalizeSyncPath(p).foldPath;
     const setStaged = (p: string, value: Local | null) => {
       this.staged.set(p, value);
       this.folded.set(foldKey(p), { path: p, value });
@@ -122,7 +122,7 @@ export class PullWrites {
         if (expected !== undefined && expected !== before)
           throw Error("Local file changed");
         if (op.kind === "rename") {
-          const sameFold = op.from.toLowerCase() === op.to.toLowerCase();
+          const sameFold = foldKey(op.from) === foldKey(op.to);
           const dst = await read(op.to);
           if (!local || (dst && !sameFold)) throw Error("重命名前像已变化");
           this.steps.push({
@@ -208,7 +208,7 @@ export class PullWrites {
 
 export async function recoverPull(
   engine: SyncEngine,
-  admission: AdmissionState,
+  admission: Pick<AdmissionState, "admittedSeq">,
   signal?: AbortSignal
 ) {
   const { state, session } = engine;
@@ -253,12 +253,12 @@ async function execute(
     const { op, edges } = step;
     for (const edge of edges) {
       if (edge.target !== null) {
-        const fold = edge.path.toLowerCase();
+        const fold = normalizeSyncPath(edge.path).foldPath;
         for (const [prevPath, prevTarget] of expected) {
           if (
             !held.has(prevPath) &&
             prevPath !== edge.path &&
-            prevPath.toLowerCase() === fold &&
+            normalizeSyncPath(prevPath).foldPath === fold &&
             prevTarget === null
           )
             expected.delete(prevPath);

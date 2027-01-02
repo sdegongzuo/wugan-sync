@@ -31,6 +31,7 @@ import {
 } from "./epoch-join-guard";
 import { journalDisk } from "./epoch-materialization";
 import { deleteApplies } from "./logical-reduce";
+import { PhysicalOwnershipTable } from "./physical-ownership";
 import { blobId, blobKey, paths, required, updates } from "./protocol";
 
 export interface PullReport {
@@ -97,6 +98,16 @@ export async function applyCommit(
     Object.entries(scope?.caseAliases ?? (await state.getCaseAliases()))
   );
   let caseAliasesDirty = false;
+  const retainedPaths = await getRetainedUnrecoveredPaths(state);
+  const ownershipTable = PhysicalOwnershipTable.build({
+    caseAliases: Object.fromEntries(caseAliases),
+    protectedPaths: [
+      ...retainedPaths,
+      ...[...state.conflicts.values()]
+        .filter((entry) => entry.mode === "local-held")
+        .map((entry) => entry.path),
+    ],
+  });
   const attachmentState = cloneAttachmentState(
     scope?.attachments ?? (await state.getAttachmentState())
   );
@@ -149,9 +160,13 @@ export async function applyCommit(
   ) => {
     caseAliases.set(loserPath, { localPath, materializedSha256 });
     caseAliasesDirty = true;
+    ownershipTable.setLogicalPhys(loserPath, localPath);
   };
   const clearCaseAlias = (p: string) => {
-    if (caseAliases.delete(p)) caseAliasesDirty = true;
+    if (caseAliases.delete(p)) {
+      caseAliasesDirty = true;
+      ownershipTable.clearLogicalPhys(p);
+    }
   };
   const getCaseAlias = (p: string): CaseAliasEntry | null =>
     caseAliases.get(p) ?? null;
@@ -280,18 +295,16 @@ export async function applyCommit(
   async function available(path: string) {
     for (let n = 0; n < 1000; n++) {
       const name = n === 0 ? path : numbered(path, n);
-      const fold = name.toLowerCase();
+      const fold = normalizeSyncPath(name).foldPath;
       if (
+        !ownershipTable.isReserved(name) &&
         !state.files.has(name) &&
         !state.findByFoldPath(fold) &&
         !pending.some((row) =>
-          paths(row.op).some((p) => p.toLowerCase() === fold)
+          paths(row.op).some((p) => normalizeSyncPath(p).foldPath === fold)
         ) &&
         !accepted.some((op) =>
-          paths(op).some((p) => p.toLowerCase() === fold)
-        ) &&
-        ![...caseAliases.values()].some(
-          (entry) => entry.localPath.toLowerCase() === fold
+          paths(op).some((p) => normalizeSyncPath(p).foldPath === fold)
         ) &&
         !(await disk.read?.(name))
       )
@@ -359,7 +372,6 @@ export async function applyCommit(
   }
   const commitSeq = c.seq > 0 ? { seq: c.seq } : {};
   const prefetched = new Map<Op, Bytes>();
-  const retainedPaths = await getRetainedUnrecoveredPaths(state);
   for (const [index, op] of c.ops.entries()) {
     if (index % 16 === 0 && disk.size) {
       prefetched.clear();
@@ -1008,7 +1020,11 @@ export async function applyCommit(
     }
     // 16-12 全局物理路径唯一所有权：当新到独立 put/rename 的目标路径与现有别名占用的物理路径 fold 重叠时，
     // 绝不读/写原物理副本，而是为独立逻辑路径分配独立物理别名，与 epoch-join 共用同一唯一所有权不变量。
-    if (op.kind === "put" && findAliasOwnerByLocalFold(path, path) !== null) {
+    if (
+      op.kind === "put" &&
+      (findAliasOwnerByLocalFold(path, path) !== null ||
+        ownershipTable.isForeign(path, path))
+    ) {
       if (scopeIgnored(path)) {
         recordSkip(
           path,
@@ -1048,8 +1064,11 @@ export async function applyCommit(
         acceptApplied(op);
         continue;
       }
-      const conflictPath = await available(
-        shortConflictPath(path, c.createdAtMs)
+      const conflictPath = await ownershipTable.reserveFree(
+        path,
+        shortConflictPath(path, c.createdAtMs),
+        (base, n) => numbered(base, n),
+        async (name) => (await available(name)) === name
       );
       const incoming = prefetched.get(op) ?? (await load(op.blob, path));
       finishDownloadProgress(op.blob, path);
@@ -1073,18 +1092,19 @@ export async function applyCommit(
     }
     if (
       op.kind === "rename" &&
-      findAliasOwnerByLocalFold(op.to, op.from) !== null
+      (findAliasOwnerByLocalFold(op.to, op.from) !== null ||
+        ownershipTable.isForeign(op.to, op.to) ||
+        ownershipTable.isForeign(op.from, op.from))
     ) {
       const base = op.baseBlob ?? prior?.blob;
-      const conflictPath = await available(
-        shortConflictPath(op.to, c.createdAtMs)
-      );
       const fromSkipped =
         scopeIgnored(op.to) ||
         (!!base && scopeExceeds(base.plainSize, op.to)) ||
         retainedPaths.has(op.to) ||
         attachmentState.entries[op.from]?.status === "evicted";
-      const srcProtected = findAliasOwnerByLocalFold(op.from, op.from) !== null;
+      const srcProtected =
+        findAliasOwnerByLocalFold(op.from, op.from) !== null ||
+        ownershipTable.isForeign(op.from, op.from);
       const srcActual =
         scopeIgnored(op.from) || retainedPaths.has(op.from) || srcProtected
           ? null
@@ -1122,6 +1142,40 @@ export async function applyCommit(
         accepted.push(op);
         continue;
       }
+      const targetCollides =
+        findAliasOwnerByLocalFold(op.to, op.from) !== null ||
+        ownershipTable.isForeign(op.to, op.to);
+      if (!targetCollides && base && (await available(op.to)) === op.to) {
+        const bytes = await load(base, op.to);
+        finishDownloadProgress(base, op.to);
+        checkAbort(signal);
+        await disk.apply(
+          { kind: "put", path: op.to, blob: base, mtimeMs: c.createdAtMs },
+          bytes,
+          null
+        );
+        await cacheMd(engine, op.to, base, bytes);
+        clearAttachmentEntry(op.from);
+        clearAttachmentEntry(op.to);
+        changes.push(
+          prior
+            ? {
+                direction: "pull",
+                action: "rename",
+                from: op.from,
+                path: op.to,
+              }
+            : { direction: "pull", action: "create", path: op.to }
+        );
+        acceptApplied(op);
+        continue;
+      }
+      const conflictPath = await ownershipTable.reserveFree(
+        op.to,
+        shortConflictPath(op.to, c.createdAtMs),
+        (base, n) => numbered(base, n),
+        async (name) => (await available(name)) === name
+      );
       let nextMatSha: string | null = null;
       if (srcActual) {
         await disk.apply(
@@ -1422,6 +1476,12 @@ export async function applyCommit(
     }
     if (op.kind !== "rename" && retainedPaths.has(op.path)) {
       acceptApplied(op);
+      continue;
+    }
+    if (op.kind === "delete" && ownershipTable.isForeign(path, path)) {
+      clearSkipped(path);
+      clearAttachmentEntry(path);
+      accepted.push(op);
       continue;
     }
     let actual = await readDisk(path);
