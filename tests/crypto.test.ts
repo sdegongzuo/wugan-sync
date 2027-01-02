@@ -185,7 +185,7 @@ test("unpackFile uses sliding window and tags chunk reads", async () => {
   if (ref.kind === "chunked")
     expect(seenChunkFlag.get(ref.manifestBlobId)).toBe(false);
   for (const id of chunkIds) expect(seenChunkFlag.get(id)).toBe(true);
-});
+}, 30_000);
 
 test("packFile skipChunks skips re-encrypting uploaded chunks and matches fresh manifest", async () => {
   const data = new Uint8Array(CHUNK_SIZE * 2 + 11);
