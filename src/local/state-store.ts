@@ -105,6 +105,26 @@ export type CaseAliasEntry = {
   materializedSha256: string | null;
 };
 export type CaseAliases = Record<string, CaseAliasEntry>;
+export type BulkRestorePlanEntry = {
+  path: string;
+  beforeSha256: string | null;
+  targetBlob: BlobRef;
+  targetMtimeMs: number;
+  done: boolean;
+};
+export type BulkRestorePlan = {
+  version: 2;
+  txId: string;
+  entries: BulkRestorePlanEntry[];
+};
+export type BulkRestoreState = string[] | BulkRestorePlan;
+export function bulkRestorePaths(raw?: BulkRestoreState | null): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (raw.version === 2 && Array.isArray(raw.entries))
+    return raw.entries.map((entry) => entry.path);
+  return [];
+}
 export type ConflictSidecarTakeoverProof = {
   oldKey: string;
   plainSha256: string;
@@ -563,7 +583,7 @@ type Batch = {
   seen?: Seen;
   vaultId?: string;
   salvage?: SalvageState | null;
-  bulkRestore?: string[] | null;
+  bulkRestore?: BulkRestoreState | null;
   resolution?: PendingResolution | null;
   scopeSkipped?: ScopeSkipped;
   caseAliases?: CaseAliases;
@@ -1027,7 +1047,10 @@ function clearBlockReason(key: string, value: unknown): string | undefined {
     return "密钥撤销处于不可逆提交阶段，禁止清除本地状态";
   if ((key === "resolution" || key === "salvage") && value != null)
     return "存在未完成的冲突解决或数据恢复事务，请先完成同步恢复后再重置或解绑";
-  if (key === "bulkRestore" && Array.isArray(value) && value.length)
+  if (
+    key === "bulkRestore" &&
+    bulkRestorePaths(value as BulkRestoreState | null | undefined).length > 0
+  )
     return "存在未完成的批量恢复，请先完成恢复后再重置或解绑";
   if (
     (key === "conflicts" && Array.isArray(value) && value.length) ||
@@ -1635,7 +1658,7 @@ export class StateStore {
     return this.meta<SalvageState>("salvage");
   }
   getBulkRestore() {
-    return this.meta<string[]>("bulkRestore");
+    return this.meta<BulkRestoreState>("bulkRestore");
   }
   getResolution() {
     return this.meta<PendingResolution>("resolution");
@@ -2871,7 +2894,7 @@ export class StateStore {
     if (salvage?.affected.some(isLegacyConfigPath))
       throw new Error("存在未完成的旧配置目录恢复事务，暂不迁移配置路径");
     const bulkRestore = await this.getBulkRestore();
-    if (bulkRestore?.some(isLegacyConfigPath))
+    if (bulkRestorePaths(bulkRestore).some(isLegacyConfigPath))
       throw new Error("存在未完成的旧配置目录批量恢复，暂不迁移配置路径");
     const mapOp = (op: Op): Op => {
       if (op.kind === "rename") {
@@ -3191,6 +3214,7 @@ export class StateStore {
     snapshotCreatedAtMs: number;
     rootRecordSha256: string;
     scopeSkipped: ScopeSkipped;
+    caseAliases?: CaseAliases;
     attachmentState?: AttachmentState;
     admissionCursor?: unknown;
     admissionCursorPut?: AdmissionCursorPut;
@@ -3330,7 +3354,9 @@ export class StateStore {
         if (Object.keys(args.scopeSkipped).length)
           m.put(args.scopeSkipped, "scopeSkipped");
         else m.delete("scopeSkipped");
-        m.delete("caseAliases");
+        if (args.caseAliases && Object.keys(args.caseAliases).length)
+          m.put(args.caseAliases, "caseAliases");
+        else m.delete("caseAliases");
         m.delete("bulkRestore");
         m.delete("salvage");
         m.delete("resolution");
@@ -3394,6 +3420,7 @@ export class StateStore {
     retainedUnrecovered?: unknown;
     conflicts?: ConflictEntry[];
     conflictInlineBytes?: Record<string, ConflictInlineBytes>;
+    caseAliases?: CaseAliases;
     ready?: EpochReadyForSync;
     admissionCursorPut?: AdmissionCursorPut;
   }): Promise<void> {
@@ -3423,6 +3450,11 @@ export class StateStore {
       if (completeRetainedPlan)
         applyRetainedWritePlanInTx(m, completeRetainedPlan);
       if (conflictPlan) applyConflictWritePlanInTx(m, conflictPlan, true);
+      if (args.caseAliases !== undefined) {
+        if (Object.keys(args.caseAliases).length)
+          m.put(args.caseAliases, "caseAliases");
+        else m.delete("caseAliases");
+      }
       if (args.ready !== undefined) m.put(args.ready, "epochReadyForSync");
       if (args.admissionCursorPut)
         applyCursorMergeInTx(m, args.admissionCursorPut);

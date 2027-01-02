@@ -18,6 +18,7 @@ import {
 import { base64, from64 } from "../crypto/keys";
 import { parseSecretKey } from "../crypto/secret-key";
 import {
+  type CaseAliases,
   type ConflictInlineBytes,
   type ConflictRole,
   type ConflictSidecarTakeoverProof,
@@ -307,6 +308,7 @@ export type JoinPathPlan = {
   rFrontierRef: string;
   expectedLocalSha256: string | null;
   planDiskSha256: string | null;
+  physicalPath?: string;
   plannedBytesInlineBase64?: string;
   plannedMtimeMs?: number;
   deleteBaseBlob?: BlobRef;
@@ -405,6 +407,8 @@ export type EpochJoinTx = {
       target?: string;
     }
   >;
+  oldCaseAliases?: CaseAliases;
+  nextCaseAliases?: CaseAliases;
   rFrontier: Record<string, number>;
   rRows: Record<string, JoinBaseR>;
   rootSnapshotSeen: Record<string, number>;
@@ -1417,24 +1421,28 @@ async function preserveUnknownJoinPath(args: {
   session: VaultSession;
   engine: SyncEngine;
   p: string;
+  physicalPath?: string;
   save?: (opts?: {
     conflicts?: ConflictEntry[];
     removeConflicts?: string[];
   }) => Promise<void>;
 }): Promise<void> {
   const { tx, deps, session, p } = args;
+  const diskPath = args.physicalPath ?? p;
   const state = deps.state;
-  const read = (await deps.disk.read?.(p)) ?? null;
+  const read = (await deps.disk.read?.(diskPath)) ?? null;
   const lSha = read ? await sha256(read.data) : null;
   const remoteRow = tx.rRows[p] ?? null;
   const now = Date.now();
   const record: RetainedUnrecoveredRecord = {
-    path: p,
+    path: diskPath,
     txId: tx.txId,
     recordedAtMs: now,
     sourceKind: "uncertain-materialization",
     rawEntries: [
       JSON.stringify({
+        logicalPath: p,
+        physicalPath: diskPath,
         local: lSha,
         remote: remoteRow?.blob ?? null,
         localPresent: !!read,
@@ -1448,7 +1456,8 @@ async function preserveUnknownJoinPath(args: {
   };
   tx.retainedExtra = [
     ...(tx.retainedExtra ?? []).filter(
-      (r) => !(r.path === p && r.sourceKind === "uncertain-materialization")
+      (r) =>
+        !(r.path === diskPath && r.sourceKind === "uncertain-materialization")
     ),
     record,
   ];
@@ -1457,7 +1466,7 @@ async function preserveUnknownJoinPath(args: {
     const already = [
       ...state.conflicts.values(),
       ...deps.extraConflicts.values(),
-    ].some((c) => c.path === p && c.mode === "local-held");
+    ].some((c) => c.path === diskPath && c.mode === "local-held");
     if (!already) {
       let other: ConflictVersion = {
         blob: remoteRow.blob,
@@ -1482,13 +1491,13 @@ async function preserveUnknownJoinPath(args: {
         if ((await sha256(plain)) === remoteRow.blob.plainSha256)
           other = { ...other, inlineBase64: encodeBytesBase64(plain) };
       } catch {}
-      let cid = conflictId(p, tx.newDeviceId, "edit");
+      let cid = conflictId(diskPath, tx.newDeviceId, "edit");
       if (deps.allConflictsExistingIds.has(cid) || state.conflicts.has(cid))
         cid = `${cid}-${tx.txId.slice(0, 8)}`;
       deps.allConflictsExistingIds.add(cid);
       const entry: ConflictEntry = {
         id: cid,
-        path: p,
+        path: diskPath,
         kind: "edit",
         mode: "local-held",
         baseUnavailable: true,
@@ -1502,13 +1511,14 @@ async function preserveUnknownJoinPath(args: {
         other,
         detectedAtMs: now,
       };
-      deps.extraConflicts.set(`${cid}:${p}`, entry);
+      deps.extraConflicts.set(`${cid}:${diskPath}`, entry);
       conflictEntry = entry;
     }
   }
-  deps.heldPathSet.add(p);
-  if (!tx.heldConflictPaths.includes(p)) tx.heldConflictPaths.push(p);
-  tx.paths[p] = {
+  deps.heldPathSet.add(diskPath);
+  if (!tx.heldConflictPaths.includes(diskPath))
+    tx.heldConflictPaths.push(diskPath);
+  const heldPlan: JoinPathPlan = {
     baseR: remoteRow ? { ...remoteRow } : null,
     rFrontierRef: tx.txId,
     intent: "keep-conflict",
@@ -1517,6 +1527,19 @@ async function preserveUnknownJoinPath(args: {
     ...(read ? { plannedBytesInlineBase64: encodeBytesBase64(read.data) } : {}),
     stage: "done",
   };
+  if (diskPath !== p) {
+    tx.paths[p] = {
+      baseR: remoteRow ? { ...remoteRow } : null,
+      rFrontierRef: tx.txId,
+      intent: "skip",
+      expectedLocalSha256: null,
+      planDiskSha256: null,
+      stage: "done",
+    };
+    tx.paths[diskPath] = heldPlan;
+  } else {
+    tx.paths[p] = heldPlan;
+  }
   if (args.save)
     await args.save(conflictEntry ? { conflicts: [conflictEntry] } : undefined);
 }
@@ -1561,6 +1584,19 @@ async function executeJoinLoop(ctx: {
   }) => persistJoinBox(state, boxSess, tx, opts);
   const redecideCounts: Record<string, number> = {};
   const redecide = async (p: string) => {
+    const existingPlan = tx.paths[p];
+    if (existingPlan?.physicalPath) {
+      await preserveUnknownJoinPath({
+        tx,
+        deps,
+        session,
+        engine,
+        p,
+        physicalPath: existingPlan.physicalPath,
+        save,
+      });
+      return;
+    }
     redecideCounts[p] = (redecideCounts[p] ?? 0) + 1;
     if (redecideCounts[p] > 4)
       throw new EpochJoinGateError(
@@ -1680,7 +1716,8 @@ async function executeJoinLoop(ctx: {
           await save();
           break;
         }
-        const curDisk = (await disk.read?.(p)) ?? null;
+        const diskPath = plan.physicalPath ?? p;
+        const curDisk = (await disk.read?.(diskPath)) ?? null;
         const curSha = curDisk ? await sha256(curDisk.data) : null;
 
         if (plan.intent === "clean-align") {
@@ -1697,11 +1734,24 @@ async function executeJoinLoop(ctx: {
               session,
               engine,
               p,
+              ...(plan.physicalPath ? { physicalPath: plan.physicalPath } : {}),
               save,
             });
             break;
           }
           if (origin === "edited") {
+            if (plan.physicalPath) {
+              await preserveUnknownJoinPath({
+                tx,
+                deps,
+                session,
+                engine,
+                p,
+                physicalPath: plan.physicalPath,
+                save,
+              });
+              break;
+            }
             advancePriorToPlanTarget(deps, p, plan);
             await redecide(p);
             continue;
@@ -1715,7 +1765,7 @@ async function executeJoinLoop(ctx: {
               await disk.apply(
                 {
                   kind: "delete",
-                  path: p,
+                  path: diskPath,
                   ...(plan.deleteBaseBlob
                     ? { baseBlob: plan.deleteBaseBlob }
                     : {}),
@@ -1749,7 +1799,7 @@ async function executeJoinLoop(ctx: {
               await disk.apply(
                 {
                   kind: "put",
-                  path: p,
+                  path: diskPath,
                   blob: targetBlob,
                   mtimeMs:
                     plan.plannedMtimeMs ?? plan.baseR?.mtimeMs ?? Date.now(),
@@ -1760,7 +1810,7 @@ async function executeJoinLoop(ctx: {
             }
           } catch (err) {
             checkAbort(signal);
-            const after = (await disk.read?.(p)) ?? null;
+            const after = (await disk.read?.(diskPath)) ?? null;
             const afterSha = after ? await sha256(after.data) : null;
             const afterOrigin = materializationOrigin(
               plan.expectedLocalSha256,
@@ -1782,6 +1832,9 @@ async function executeJoinLoop(ctx: {
                 session,
                 engine,
                 p,
+                ...(plan.physicalPath
+                  ? { physicalPath: plan.physicalPath }
+                  : {}),
                 save,
               });
               break;
@@ -2425,6 +2478,7 @@ async function runEpochJoin(
     const oldConflicts = state.getConflicts();
     const oldResolution = await state.getResolution();
     const oldScopeSkipped = await state.getScopeSkipped();
+    const oldCaseAliases = await state.getCaseAliases();
     let oldAdmState: ReturnType<typeof computeAdmissionState> | null = null;
     if (args.priorSession && (oldOutbox.length || crossEpochPlanIdx)) {
       if (!args.priorSession.authKey || !args.priorSession.keys)
@@ -2711,6 +2765,11 @@ async function runEpochJoin(
     const effectiveOldPending = pullTakeover?.pending.length
       ? [...oldPending, ...pullTakeover.pending]
       : oldPending;
+    if (pullTakeover?.caseAliases) {
+      for (const [lp, entry] of Object.entries(pullTakeover.caseAliases)) {
+        if (!(lp in oldCaseAliases)) oldCaseAliases[lp] = { ...entry };
+      }
+    }
 
     let staleCapacity: CapacityPreservedEdit[] = [];
     const changedCapacity = new Map<
@@ -2848,6 +2907,8 @@ async function runEpochJoin(
       oldScopeSkipped: JSON.parse(
         JSON.stringify(oldScopeSkipped)
       ) as EpochJoinTx["oldScopeSkipped"],
+      oldCaseAliases: JSON.parse(JSON.stringify(oldCaseAliases)) as CaseAliases,
+      nextCaseAliases: {},
       rFrontier: { ...rRes.frontier },
       rRows,
       rootSnapshotSeen: rRes.rootSnapshotSeen,
@@ -3105,6 +3166,15 @@ async function runEpochJoin(
     for (const rawP of effectiveOldPending) {
       if (!isRecord(rawP) || !isRecord(rawP.op)) continue;
       const op = rawP.op as Op;
+      if (
+        op.kind === "rename" &&
+        oldCaseAliases[normalizeSyncPath(op.from).path]?.localPath ===
+          normalizeSyncPath(op.to).path
+      ) {
+        // 16-7 属于独立 caseAliases 正式所有权的待发改名交由跨纪元 caseAliases 统一契约收口，
+        // 严禁在 oldPending 分支按逻辑路径 op.from 读盘误采胜方字节或把胜方/落败方盲目转 held。
+        continue;
+      }
       const opPathsList = [
         ...new Set(opPaths(op).map((p) => normalizeSyncPath(p).path)),
       ];
@@ -3344,6 +3414,8 @@ async function runEpochJoin(
         ...Object.keys(rRows),
         ...listed.map((f) => normalizeSyncPath(f.path).path),
         ...Object.keys(oldScopeSkipped),
+        ...Object.keys(oldCaseAliases),
+        ...Object.values(oldCaseAliases).map((a) => a.localPath),
         ...unpublishedOutboxPaths,
         ...capacityEntries.keys(),
         ...effectivePrevRetainedPaths,
@@ -3369,7 +3441,8 @@ async function runEpochJoin(
         if (effectivePrevRetainedPaths.has(p)) continue;
         if (pi.intent !== "clean-align") continue;
         if (pi.expectedLocalSha256 === pi.planDiskSha256) continue;
-        const rd = await disk.read?.(p);
+        const diskPath = pi.physicalPath ?? p;
+        const rd = await disk.read?.(diskPath);
         const curSha = rd ? await sha256(rd.data) : null;
         const origin = materializationOrigin(
           pi.expectedLocalSha256,
@@ -3377,9 +3450,10 @@ async function runEpochJoin(
           curSha,
           pi.stage !== "decided"
         );
-        if (origin === "unknown") uncertainPaths.add(p);
-        else if (origin === "before") crossCleanExpected.set(p, curSha);
-        else advancePriorToPlanTarget(deps, p, pi);
+        if (origin === "unknown") uncertainPaths.add(diskPath);
+        else if (origin === "before" && !pi.physicalPath)
+          crossCleanExpected.set(p, curSha);
+        else if (!pi.physicalPath) advancePriorToPlanTarget(deps, p, pi);
       }
     }
     const attachCapacityBytes = (p: string) => {
@@ -3395,8 +3469,233 @@ async function runEpochJoin(
         pl.plannedBytesInlineBase64 = capE.localBytesBase64;
     };
     const attachmentState = await state.getAttachmentState();
+    // 16-6 跨纪元接管大小写别名所有权：严格按物理副本 alias.localPath 取证与规划，
+    // 严禁按逻辑路径 p 读/删磁盘误伤胜方；别名仅在转为已认证新纪元映射、持久 held 或确认退役后才在同一事务更新。
+    const nextCaseAliases: CaseAliases = {};
+    const aliasLocalToLogical = new Map<string, string>();
+    for (const [logicalPath, alias] of Object.entries(oldCaseAliases)) {
+      checkAbort(signal);
+      aliasLocalToLogical.set(alias.localPath, logicalPath);
+      const prior = priorFiles[logicalPath];
+      const baseR = rRows[logicalPath] ? { ...rRows[logicalPath] } : null;
+      const expectedMatSha =
+        alias.materializedSha256 ?? prior?.plainSha256 ?? null;
+      const copyIgnored = disk.ignored?.(alias.localPath) === true;
+      const copyActual = copyIgnored
+        ? null
+        : ((await disk.read?.(alias.localPath)) ?? null);
+      const copySha = copyActual ? await sha256(copyActual.data) : null;
+      const copyEdited =
+        !copyIgnored &&
+        copyActual !== null &&
+        (expectedMatSha === null || copySha !== expectedMatSha);
+      const copyClean =
+        !copyIgnored &&
+        copyActual !== null &&
+        expectedMatSha !== null &&
+        copySha === expectedMatSha;
+
+      const holdEditedCopy = () => {
+        if (!copyActual || !copySha) return;
+        const alreadyHeld = (tx.retainedExtra ?? []).some(
+          (r) =>
+            r.path === alias.localPath &&
+            r.sourceKind === "case-alias-join-edited-copy"
+        );
+        if (!alreadyHeld) {
+          tx.retainedExtra = [
+            ...(tx.retainedExtra ?? []),
+            {
+              path: alias.localPath,
+              txId: tx.txId,
+              recordedAtMs: Date.now(),
+              sourceKind: "case-alias-join-edited-copy",
+              rawEntries: [
+                JSON.stringify({
+                  logicalPath,
+                  physicalPath: alias.localPath,
+                  expectedMatSha,
+                  actualSha: copySha,
+                  remotePresent: !!baseR,
+                  remoteSha: baseR?.blob.plainSha256 ?? null,
+                }),
+              ],
+              inlineBytesBase64: encodeBytesBase64(copyActual.data),
+              unrecovered: false,
+            },
+          ];
+        }
+        deps.heldPathSet.add(alias.localPath);
+        if (!tx.heldConflictPaths.includes(alias.localPath))
+          tx.heldConflictPaths.push(alias.localPath);
+      };
+
+      if (!baseR) {
+        // 远端在新纪元已删除或已改名迁出 logicalPath：注销旧别名，但先确保物理副本所有权安全收口。
+        if (copyIgnored || !copyActual) {
+          tx.paths[logicalPath] = {
+            baseR: null,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+        } else if (copyEdited) {
+          holdEditedCopy();
+          tx.paths[logicalPath] = {
+            baseR: null,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+        } else if (copyClean && rRows[alias.localPath]) {
+          // 远端已将 logicalPath 改名为 alias.localPath（自收敛）：退役旧别名，由 alias.localPath 路径正常对账。
+          tx.paths[logicalPath] = {
+            baseR: null,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+        } else if (copyClean) {
+          tx.paths[logicalPath] = {
+            baseR: null,
+            rFrontierRef: tx.txId,
+            intent: "clean-align",
+            physicalPath: alias.localPath,
+            expectedLocalSha256: copySha,
+            planDiskSha256: null,
+            ...(prior ? { deleteBaseBlob: prior.blob } : {}),
+            stage: "decided",
+          };
+        } else {
+          tx.paths[logicalPath] = {
+            baseR: null,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+        }
+        continue;
+      }
+
+      // 远端在新纪元仍保留 logicalPath：继续保留新纪元别名所有权，按物理副本安全对齐。
+      if (copyIgnored) {
+        nextCaseAliases[logicalPath] = { ...alias };
+        tx.paths[logicalPath] = {
+          baseR,
+          rFrontierRef: tx.txId,
+          intent: "skip",
+          expectedLocalSha256: null,
+          planDiskSha256: null,
+          stage: "done",
+        };
+      } else if (copyActual && copySha === baseR.blob.plainSha256) {
+        nextCaseAliases[logicalPath] = {
+          localPath: alias.localPath,
+          materializedSha256: baseR.blob.plainSha256,
+        };
+        tx.paths[logicalPath] = {
+          baseR,
+          rFrontierRef: tx.txId,
+          intent: "skip",
+          expectedLocalSha256: copySha,
+          planDiskSha256: copySha,
+          stage: "done",
+        };
+      } else if (copyEdited) {
+        holdEditedCopy();
+        nextCaseAliases[logicalPath] = {
+          localPath: alias.localPath,
+          materializedSha256: expectedMatSha,
+        };
+        tx.paths[logicalPath] = {
+          baseR,
+          rFrontierRef: tx.txId,
+          intent: "skip",
+          expectedLocalSha256: null,
+          planDiskSha256: null,
+          stage: "done",
+        };
+      } else if (copyClean) {
+        nextCaseAliases[logicalPath] = {
+          localPath: alias.localPath,
+          materializedSha256: expectedMatSha,
+        };
+        tx.paths[logicalPath] = {
+          baseR,
+          rFrontierRef: tx.txId,
+          intent: "clean-align",
+          physicalPath: alias.localPath,
+          expectedLocalSha256: copySha,
+          planDiskSha256: baseR.blob.plainSha256,
+          plannedMtimeMs: baseR.mtimeMs,
+          stage: "decided",
+        };
+      } else {
+        // 物理副本缺失：远端未变时不静默复活，远端已更新则对齐到新版本
+        nextCaseAliases[logicalPath] = {
+          localPath: alias.localPath,
+          materializedSha256: expectedMatSha,
+        };
+        if (
+          expectedMatSha !== null &&
+          baseR.blob.plainSha256 === expectedMatSha
+        ) {
+          tx.paths[logicalPath] = {
+            baseR,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+        } else {
+          tx.paths[logicalPath] = {
+            baseR,
+            rFrontierRef: tx.txId,
+            intent: "clean-align",
+            physicalPath: alias.localPath,
+            expectedLocalSha256: null,
+            planDiskSha256: baseR.blob.plainSha256,
+            plannedMtimeMs: baseR.mtimeMs,
+            stage: "decided",
+          };
+        }
+      }
+    }
+    tx.nextCaseAliases = nextCaseAliases;
+
     for (const p of allPaths) {
       checkAbort(signal);
+      if (p in tx.paths) continue;
+      const aliasedFrom = aliasLocalToLogical.get(p);
+      if (aliasedFrom !== undefined) {
+        if (deps.heldPathSet.has(p) || tx.heldConflictPaths.includes(p)) {
+          tx.paths[p] = await buildHeldPlan(deps, p);
+          continue;
+        }
+        if (!rRows[p]) {
+          tx.paths[p] = {
+            baseR: null,
+            rFrontierRef: tx.txId,
+            intent: "skip",
+            expectedLocalSha256: null,
+            planDiskSha256: null,
+            stage: "done",
+          };
+          continue;
+        }
+        if (!priorFiles[p] && priorFiles[aliasedFrom]) {
+          priorFiles[p] = { ...priorFiles[aliasedFrom], path: p };
+        }
+      }
       const prior = priorFiles[p];
       const entry = attachmentState.entries[p];
       let observed: { data: Bytes; mtimeMs: number } | undefined;
@@ -3468,6 +3767,7 @@ async function runEpochJoin(
 
     // 17-3 只将明确跳过或无需保护本地编辑的空缺转为按需附件，保留删除与冲突计划。
     for (const [path, plan] of Object.entries(tx.paths)) {
+      if (path in oldCaseAliases) continue;
       const row = rRows[path];
       const priorEntry = attachmentState.entries[path];
       if (!row) {
@@ -3548,6 +3848,7 @@ async function runEpochJoin(
       attachmentState,
       scopeSkipped:
         tx.oldScopeSkipped as import("../local/state-store").ScopeSkipped,
+      caseAliases: tx.nextCaseAliases ?? {},
       admissionCursorPut: {
         mapKey: await admissionCursorMapKey(state, session),
         cursor: admissionCursorOf(adm.state),
@@ -3792,6 +4093,24 @@ async function runEpochJoin(
     { full: true, ...(signal ? { signal } : {}) }
   );
 
+  const finalCaseAliases: CaseAliases = {};
+  for (const [lp, entry] of Object.entries(tx.nextCaseAliases ?? {})) {
+    const pl = tx.paths[lp];
+    if (
+      pl?.intent === "clean-align" &&
+      pl.physicalPath === entry.localPath &&
+      pl.stage === "done" &&
+      pl.planDiskSha256 !== null
+    ) {
+      finalCaseAliases[lp] = {
+        localPath: entry.localPath,
+        materializedSha256: pl.planDiskSha256,
+      };
+    } else {
+      finalCaseAliases[lp] = { ...entry };
+    }
+  }
+
   await state.completeEpochJoin({
     boxMetaKey: EPOCH_JOIN_BOX_META_KEY,
     markerMetaKey: EPOCH_JOIN_MARKER_META_KEY,
@@ -3805,6 +4124,7 @@ async function runEpochJoin(
       EPOCH_LOCAL_SOURCE_META_KEY,
     ],
     retainedUnrecovered: retainedAll,
+    caseAliases: finalCaseAliases,
     ready: {
       vaultId: session.vaultId,
       epoch: session.epoch as number,

@@ -35,6 +35,7 @@ import { random, sha256, utf8 } from "../crypto/bytes";
 import { verifyKeys } from "../crypto/keys";
 import { formatRecoveryKey } from "../crypto/secret-key";
 import {
+  bulkRestorePaths,
   PULL_PLAN,
   type StateStore,
   V2PinConcurrentUpdateError,
@@ -1170,7 +1171,7 @@ export class Controller implements Actions {
     const salvage = await this.state.getSalvage();
     for (const p of salvage?.affected ?? []) addIfLegacyConfig(p);
     const bulkRestore = await this.state.getBulkRestore();
-    for (const p of bulkRestore ?? []) addIfLegacyConfig(p);
+    for (const p of bulkRestorePaths(bulkRestore)) addIfLegacyConfig(p);
     return allowed;
   }
   // 28 三阶段受控恢复出口：先在旧命名空间仅重放原持久化事务，再原子执行规范迁移，最后解除普通同步阻断。
@@ -1234,7 +1235,7 @@ export class Controller implements Actions {
       ) {
         await engine.recover(signal, false, recoveryPermit);
       }
-      if ((await this.state.getBulkRestore())?.length) {
+      if (bulkRestorePaths(await this.state.getBulkRestore()).length) {
         await recoverPendingBulkRestore(engine, signal);
       }
       this.applyDiskScope();

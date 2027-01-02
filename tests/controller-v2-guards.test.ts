@@ -2367,13 +2367,33 @@ describe("R2 P1-1 自定义配置目录升级受控恢复出口", () => {
     });
     await seedEngine.pull();
 
-    // 2. 模拟旧自定义目录存在未完成 bulkRestore（含旧配置路径 .custom/app.json 与 notes/restored.md，磁盘均待恢复）
+    // 2. 模拟旧自定义目录存在未完成 v2 bulkRestore 物化计划（原授权前像为 null，磁盘均待恢复）
     localFiles.delete("notes/restored.md");
     localFiles.delete(".custom/app.json");
     const appRow = must(st.files.get(".obsidian/app.json"));
+    const restoredRow = must(st.files.get("notes/restored.md"));
     await st.commit({
       files: [{ ...appRow, path: ".custom/app.json" }],
-      bulkRestore: [".custom/app.json", "notes/restored.md"],
+      bulkRestore: {
+        version: 2,
+        txId: "tx-bulk-scoped-1",
+        entries: [
+          {
+            path: ".custom/app.json",
+            beforeSha256: null,
+            targetBlob: appRow.blob,
+            targetMtimeMs: appRow.mtimeMs,
+            done: false,
+          },
+          {
+            path: "notes/restored.md",
+            beforeSha256: null,
+            targetBlob: restoredRow.blob,
+            targetMtimeMs: restoredRow.mtimeMs,
+            done: false,
+          },
+        ],
+      },
     });
 
     // 3. 远端 B 在本机恢复前又推了一条全新提交 notes/fresh-remote.md
@@ -2558,5 +2578,246 @@ describe("R2 P1-1 自定义配置目录升级受控恢复出口", () => {
         delete (globalThis as { window?: unknown }).window;
       st.close();
     }
+  }, 30_000);
+
+  test("R4 P0-2: bulkRestore 落账前/后断电与重新创建/修改/删除及旧版 string[] 全分支严格遵守 materializationOrigin，绝不重新授权覆盖新编辑", async () => {
+    const { recoverPendingBulkRestore, reviewBatch } = await import(
+      "../src/sync/bulk-guard"
+    );
+    const { sha256 } = await import("../src/crypto/bytes");
+
+    const remote = makeOssRemote();
+    const appId = `bulk-r4-p02-${crypto.randomUUID()}`;
+    const st = await StateStore.open(appId);
+    const { draft } = await createOssV2(remote, st, "pw1");
+    const unlocked = await unlockVaultV2({
+      remote,
+      state: st,
+      password: "pw1",
+      secretKeyText: draft.secretKeyEncoded,
+    });
+    const localFiles = new Map<string, { data: Bytes; mtimeMs: number }>();
+    let failOnPath: string | null = null;
+    const disk = {
+      ignored: () => false,
+      read: async (p: string) => localFiles.get(p) ?? null,
+      size: async (p: string) => localFiles.get(p)?.data.length ?? null,
+      apply: async (
+        op: { kind: string; path?: string; mtimeMs?: number },
+        data?: Bytes,
+        expected?: string | null
+      ) => {
+        if (op.kind === "put" && op.path && data) {
+          if (failOnPath === op.path) throw new Error("power-cut-mid-restore");
+          const cur = localFiles.get(op.path);
+          const curSha = cur ? await sha256(cur.data) : null;
+          if (expected !== undefined && curSha !== expected)
+            throw new Error("Local file changed");
+          localFiles.set(op.path, { data, mtimeMs: op.mtimeMs ?? 1 });
+        } else if (op.kind === "delete" && op.path) {
+          localFiles.delete(op.path);
+        }
+      },
+    };
+    const engine = await SyncEngine.open(remote, st, unlocked.session, disk);
+    const seedNames = [
+      "before-clean.md",
+      "before-recreated.md",
+      "before-modified.md",
+      "before-deleted.md",
+      "after-clean.md",
+      "after-edited.md",
+      "after-deleted.md",
+      "legacy-done.md",
+      "legacy-absent.md",
+      "legacy-edited.md",
+    ];
+    for (const p of seedNames) {
+      const bytes = utf8(`baseline-${p}`);
+      localFiles.set(p, { data: bytes, mtimeMs: 100 });
+      await engine.push(p, bytes, 100);
+    }
+
+    // 1. v2 计划：覆盖落盘前(done=false)与落盘后(done=true)的干净、重建、修改、删除全部 7 个分支
+    const modPre = utf8("authorized-modified-M");
+    const modPreSha = await sha256(modPre);
+    localFiles.delete("before-clean.md"); // 仍为原前像 null -> 允许恢复
+    localFiles.set("before-recreated.md", {
+      data: utf8("user-recreated-C"),
+      mtimeMs: 200,
+    }); // 重启间隙用户新建 C -> 绝不覆盖
+    localFiles.set("before-modified.md", {
+      data: utf8("user-edited-C2"),
+      mtimeMs: 200,
+    }); // 原前像 M 被用户再改为 C2 -> 绝不覆盖
+    localFiles.delete("before-deleted.md"); // 原前像 M 被用户删除 -> 绝不复活 A
+    // after-clean.md 磁盘保持 baseline-after-clean.md (target) -> 直接确认完成
+    localFiles.set("after-edited.md", {
+      data: utf8("user-after-write-edit-C3"),
+      mtimeMs: 210,
+    }); // 写盘后用户再改 C3 -> 绝不覆盖
+    localFiles.delete("after-deleted.md"); // 写盘后用户再删 -> 绝不复活 A
+
+    const entryOf = (
+      path: string,
+      beforeSha256: string | null,
+      done: boolean
+    ) => {
+      const row = must(st.files.get(path));
+      return {
+        path,
+        beforeSha256,
+        targetBlob: row.blob,
+        targetMtimeMs: row.mtimeMs,
+        done,
+      };
+    };
+    await st.commit({
+      bulkRestore: {
+        version: 2,
+        txId: "tx-v2-matrix",
+        entries: [
+          entryOf("before-clean.md", null, false),
+          entryOf("before-recreated.md", null, false),
+          entryOf("before-modified.md", modPreSha, false),
+          entryOf("before-deleted.md", modPreSha, false),
+          entryOf("after-clean.md", null, true),
+          entryOf("after-edited.md", null, true),
+          entryOf("after-deleted.md", null, true),
+        ],
+      },
+    });
+    // v2 bulkRestore 存在时 assertResettable 必须阻断重置/解绑
+    await expect(st.assertResettable()).rejects.toThrow("未完成的批量恢复");
+
+    await recoverPendingBulkRestore(engine);
+    expect(await st.getBulkRestore()).toBeUndefined();
+    // 已证明原前像的恢复成功，其余新编辑/删除全部原地保全
+    expect(localFiles.get("before-clean.md")?.data).toEqual(
+      utf8("baseline-before-clean.md")
+    );
+    expect(localFiles.get("after-clean.md")?.data).toEqual(
+      utf8("baseline-after-clean.md")
+    );
+    expect(localFiles.get("before-recreated.md")?.data).toEqual(
+      utf8("user-recreated-C")
+    );
+    expect(localFiles.get("before-modified.md")?.data).toEqual(
+      utf8("user-edited-C2")
+    );
+    expect(localFiles.has("before-deleted.md")).toBe(false);
+    expect(localFiles.get("after-edited.md")?.data).toEqual(
+      utf8("user-after-write-edit-C3")
+    );
+    expect(localFiles.has("after-deleted.md")).toBe(false);
+
+    const diverged = st
+      .getRetainedUnrecovered()
+      .filter((r) => r.sourceKind === "bulk-restore-diverged");
+    expect(diverged.map((r) => r.path).sort()).toEqual([
+      "after-deleted.md",
+      "after-edited.md",
+      "before-deleted.md",
+      "before-modified.md",
+      "before-recreated.md",
+    ]);
+    expect(
+      await st.readRetainedBytes(
+        must(diverged.find((r) => r.path === "before-recreated.md")),
+        "inline"
+      )
+    ).toEqual(utf8("user-recreated-C"));
+    expect(
+      await st.readRetainedBytes(
+        must(diverged.find((r) => r.path === "after-edited.md")),
+        "inline"
+      )
+    ).toEqual(utf8("user-after-write-edit-C3"));
+    expect(
+      must(diverged.find((r) => r.path === "before-deleted.md")).deleted
+    ).toBe(true);
+    expect(
+      must(diverged.find((r) => r.path === "after-deleted.md")).deleted
+    ).toBe(true);
+
+    // 2. 旧版 string[]：仅已完成项(legacy-done.md)自动核销，缺盘与已改项绝不写入且转入 held
+    localFiles.delete("legacy-absent.md");
+    localFiles.set("legacy-edited.md", {
+      data: utf8("legacy-user-C"),
+      mtimeMs: 220,
+    });
+    await st.commit({
+      bulkRestore: ["legacy-done.md", "legacy-absent.md", "legacy-edited.md"],
+    });
+    await recoverPendingBulkRestore(engine);
+    expect(await st.getBulkRestore()).toBeUndefined();
+    expect(localFiles.get("legacy-done.md")?.data).toEqual(
+      utf8("baseline-legacy-done.md")
+    );
+    expect(localFiles.has("legacy-absent.md")).toBe(false);
+    expect(localFiles.get("legacy-edited.md")?.data).toEqual(
+      utf8("legacy-user-C")
+    );
+    const legacyHeld = st
+      .getRetainedUnrecovered()
+      .filter((r) => r.sourceKind === "legacy-bulk-restore-unproven");
+    expect(legacyHeld.map((r) => r.path).sort()).toEqual([
+      "legacy-absent.md",
+      "legacy-edited.md",
+    ]);
+    expect(
+      await st.readRetainedBytes(
+        must(legacyHeld.find((r) => r.path === "legacy-edited.md")),
+        "inline"
+      )
+    ).toEqual(utf8("legacy-user-C"));
+    expect(
+      must(legacyHeld.find((r) => r.path === "legacy-absent.md")).deleted
+    ).toBe(true);
+
+    // 3. 真实 reviewBatch 落盘中途断电：持久化 v2 计划精准记录 done=true/false，重启间隙新建 C 不被覆盖
+    const crashBatch = [
+      "before-clean.md",
+      "after-clean.md",
+      "legacy-done.md",
+      "before-recreated.md",
+      "before-modified.md",
+    ];
+    for (const p of crashBatch) localFiles.delete(p);
+    engine.bulkGuard = async () => "restore";
+    failOnPath = "after-clean.md";
+    await expect(
+      reviewBatch(
+        engine,
+        crashBatch.map((path) => ({ kind: "delete" as const, path })),
+        false
+      )
+    ).rejects.toThrow("power-cut-mid-restore");
+    failOnPath = null;
+    const savedPlan = await st.getBulkRestore();
+    expect(savedPlan && !Array.isArray(savedPlan) && savedPlan.version).toBe(2);
+    if (savedPlan && !Array.isArray(savedPlan)) {
+      expect(
+        savedPlan.entries.find((e) => e.path === "before-clean.md")?.done
+      ).toBe(true);
+      expect(
+        savedPlan.entries.find((e) => e.path === "after-clean.md")?.done
+      ).toBe(false);
+    }
+    // 重启间隙用户在未写盘的 after-clean.md 上新建独有内容 C4
+    localFiles.set("after-clean.md", {
+      data: utf8("mid-crash-new-C4"),
+      mtimeMs: 300,
+    });
+    await recoverPendingBulkRestore(engine);
+    expect(await st.getBulkRestore()).toBeUndefined();
+    expect(localFiles.get("after-clean.md")?.data).toEqual(
+      utf8("mid-crash-new-C4")
+    );
+    expect(localFiles.get("legacy-done.md")?.data).toEqual(
+      utf8("baseline-legacy-done.md")
+    );
+
+    st.close();
   }, 30_000);
 });

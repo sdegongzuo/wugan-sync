@@ -9,6 +9,7 @@ import type { Seen } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, randomUUID, sha256 } from "../crypto/bytes";
 import {
+  type CaseAliases,
   type ConflictInlineBytes,
   PULL_CURSOR,
   PULL_PLAN,
@@ -67,6 +68,7 @@ export type PullPlanTakeover = {
   conflicts: ConflictEntry[];
   conflictInlineBytes: Record<string, ConflictInlineBytes>;
   pending: PendingItem[];
+  caseAliases?: CaseAliases;
   heldPaths: Set<string>;
   retained: RetainedUnrecoveredRecord[];
   advancePrior: Map<string, PullPlanAdvancePrior | null>;
@@ -249,7 +251,21 @@ async function execute(
   const expected = new Map<string, string | null>();
   for (const [i, step] of plan.steps.entries()) {
     const { op, edges } = step;
-    for (const edge of edges) expected.set(edge.path, edge.target);
+    for (const edge of edges) {
+      if (edge.target !== null) {
+        const fold = edge.path.toLowerCase();
+        for (const [prevPath, prevTarget] of expected) {
+          if (
+            !held.has(prevPath) &&
+            prevPath !== edge.path &&
+            prevPath.toLowerCase() === fold &&
+            prevTarget === null
+          )
+            expected.delete(prevPath);
+        }
+      }
+      expected.set(edge.path, edge.target);
+    }
     if (i < cursor.next) continue;
     checkAbort(signal);
     const observations = await Promise.all(edges.map((e) => actual(e.path)));
@@ -756,10 +772,16 @@ export async function takeoverPullPlanForJoin(args: {
   }
 
   // 26-4 接管 plan.batch.pending（例如大小写碰撞生成的待办重命名）。
+  const planAliases = plan.batch.caseAliases ?? {};
   for (const item of plan.batch.pending ?? []) {
     if (!isPlainObject(item) || !isPlainObject(item.op))
       throw Error("拉取物化计划待办操作损坏，已保留现场");
-    for (const p of paths(item.op)) heldPaths.add(normalizeSyncPath(p).path);
+    const isAliasedCaseRename =
+      item.op.kind === "rename" &&
+      planAliases[normalizeSyncPath(item.op.from).path]?.localPath ===
+        normalizeSyncPath(item.op.to).path;
+    if (!isAliasedCaseRename)
+      for (const p of paths(item.op)) heldPaths.add(normalizeSyncPath(p).path);
     pending.push(item);
   }
 
@@ -980,6 +1002,7 @@ export async function takeoverPullPlanForJoin(args: {
     conflicts,
     conflictInlineBytes,
     pending,
+    ...(plan.batch.caseAliases ? { caseAliases: plan.batch.caseAliases } : {}),
     heldPaths,
     retained,
     advancePrior,

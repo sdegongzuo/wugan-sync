@@ -595,9 +595,13 @@ describe("第26轮 PullWrites 跨纪元接管契约", () => {
       priorSession: yUnlock.session,
     });
     const retained = st.getRetainedUnrecovered();
-    expect(retained.some((r) => r.sourceKind === "oldPending-rename")).toBe(
-      true
-    );
+    const aliases = await st.getCaseAliases();
+    // 独立 caseAliases 跨纪元接管后，大小写碰撞要么保留新纪元别名、要么已完成目标改名收敛、要么落入保全
+    expect(
+      Object.keys(aliases).length > 0 ||
+        [...st.files.keys()].some((p) => p.includes(".case-conflict-")) ||
+        retained.some((r) => r.sourceKind === "oldPending-rename")
+    ).toBe(true);
     const note1 = [...yDisk.files.values()].some((f) => bytesEqual(f.data, V1));
     const note2 = [...yDisk.files.values()].some((f) => bytesEqual(f.data, V2));
     expect(

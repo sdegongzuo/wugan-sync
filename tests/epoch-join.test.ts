@@ -1180,4 +1180,323 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     expect(preservedBase).toEqual(uniqueBase);
     v.st.close();
   }, 30_000);
+
+  it("R4 P0-1: 独立 caseAliases 跨纪元 join 全矩阵保持物理所有权（删除/改名/保留 × 干净/编辑/缺失 × 忽略/不忽略），零误伤胜方且零额外 admit", async () => {
+    function winMemDisk(initialIgnored?: (p: string) => boolean) {
+      const files = new Map<string, { data: Bytes; mtimeMs: number }>();
+      let ignoredFn = initialIgnored ?? (() => false);
+      const find = (p: string) =>
+        [...files.keys()].find((k) => k.toLowerCase() === p.toLowerCase());
+      return {
+        files,
+        setIgnored(fn: (p: string) => boolean) {
+          ignoredFn = fn;
+        },
+        ignored: (p: string) => ignoredFn(p),
+        list: () =>
+          [...files.entries()].map(([path, v]) => ({
+            path,
+            size: v.data.length,
+            mtimeMs: v.mtimeMs,
+          })),
+        async read(p: string) {
+          const k = find(p);
+          return k === undefined ? null : (files.get(k) ?? null);
+        },
+        async size(p: string) {
+          const k = find(p);
+          return k === undefined ? null : (files.get(k)?.data.length ?? null);
+        },
+        async apply(op: Op, content?: Bytes, expected?: string | null) {
+          if (op.kind === "put") {
+            const k = find(op.path);
+            const cur = k === undefined ? null : (files.get(k) ?? null);
+            const curSha = cur ? await sha256(cur.data) : null;
+            if (expected !== undefined && curSha !== expected)
+              throw new Error("Local file changed");
+            if (k !== undefined && k !== op.path) files.delete(k);
+            files.set(op.path, {
+              data: content ?? new Uint8Array(),
+              mtimeMs: op.mtimeMs,
+            });
+          } else if (op.kind === "delete") {
+            const k = find(op.path);
+            const cur = k === undefined ? null : (files.get(k) ?? null);
+            const curSha = cur ? await sha256(cur.data) : null;
+            if (expected !== undefined && curSha !== expected)
+              throw new Error("Local file changed");
+            if (k !== undefined) files.delete(k);
+          } else {
+            const fromKey = find(op.from);
+            const cur =
+              fromKey === undefined ? null : (files.get(fromKey) ?? null);
+            const curSha = cur ? await sha256(cur.data) : null;
+            if (expected !== undefined && curSha !== expected)
+              throw new Error("Local file changed");
+            if (fromKey === undefined || !cur)
+              throw new Error("missing rename source");
+            files.delete(fromKey);
+            const toKey = find(op.to);
+            if (toKey !== undefined) files.delete(toKey);
+            files.set(op.to, cur);
+          }
+        },
+      };
+    }
+
+    type RemoteAction = "delete" | "rename-other" | "rename-self" | "keep";
+    type CopyState = "clean" | "edited" | "missing";
+
+    const cases: Array<{
+      remoteAction: RemoteAction;
+      copyState: CopyState;
+      copyIgnored: boolean;
+    }> = [
+      { remoteAction: "delete", copyState: "clean", copyIgnored: false },
+      { remoteAction: "delete", copyState: "clean", copyIgnored: true },
+      { remoteAction: "delete", copyState: "edited", copyIgnored: false },
+      { remoteAction: "delete", copyState: "edited", copyIgnored: true },
+      { remoteAction: "delete", copyState: "missing", copyIgnored: false },
+      { remoteAction: "delete", copyState: "missing", copyIgnored: true },
+      { remoteAction: "rename-other", copyState: "clean", copyIgnored: false },
+      { remoteAction: "rename-other", copyState: "clean", copyIgnored: true },
+      { remoteAction: "rename-other", copyState: "edited", copyIgnored: false },
+      { remoteAction: "rename-other", copyState: "edited", copyIgnored: true },
+      {
+        remoteAction: "rename-other",
+        copyState: "missing",
+        copyIgnored: false,
+      },
+      { remoteAction: "rename-self", copyState: "clean", copyIgnored: false },
+      { remoteAction: "rename-self", copyState: "edited", copyIgnored: false },
+      { remoteAction: "keep", copyState: "clean", copyIgnored: true },
+      { remoteAction: "keep", copyState: "edited", copyIgnored: false },
+    ];
+
+    for (const tc of cases) {
+      const label = `${tc.remoteAction}/${tc.copyState}/ignored=${tc.copyIgnored}`;
+      const v = await createE1Vault("pw-e1-alias");
+      const stB1 = await StateStore.open(`alias-b1-${crypto.randomUUID()}`);
+      const diskB1 = memDisk();
+      const engB1 = await SyncEngine.open(
+        v.remote,
+        stB1,
+        v.session,
+        diskB1 as unknown as Disk,
+        false
+      );
+      const stC = await StateStore.open(`alias-c-${crypto.randomUUID()}`);
+      const diskC = winMemDisk();
+      const engC = await SyncEngine.open(
+        v.remote,
+        stC,
+        v.session,
+        diskC as unknown as Disk,
+        false
+      );
+
+      let now = 2000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        now = 2000;
+        await pushLocal(v, "Shared.md", "胜方-A", 2000);
+        now = 3000;
+        diskB1.files.set("shared.md", { data: utf8("落败-B"), mtimeMs: 3000 });
+        await engB1.push("shared.md", utf8("落败-B"), 3000);
+      } finally {
+        clock.mockRestore();
+      }
+
+      await engC.pull();
+      const copyPath = (await stC.getCaseAliases())["shared.md"]?.localPath;
+      expect(copyPath, label).toContain(".case-conflict-");
+      expect(decode(diskC.files.get("Shared.md")!.data), label).toBe("胜方-A");
+      expect(decode(diskC.files.get(copyPath!)!.data), label).toBe("落败-B");
+
+      if (tc.copyIgnored) {
+        diskC.setIgnored((p) => p === copyPath);
+        const { Cycle } = await import("../src/sync/cycle");
+        const s = await new Cycle(engC, diskC).run(
+          new AbortController().signal
+        );
+        expect(s.pushed, label).toBe(0);
+        expect(await stC.pending(), label).toEqual([]);
+        expect(
+          (await stC.getCaseAliases())["shared.md"]?.localPath,
+          label
+        ).toBe(copyPath);
+      }
+      if (tc.copyState === "edited") {
+        diskC.files.set(copyPath!, {
+          data: utf8("本地编辑-L"),
+          mtimeMs: 3500,
+        });
+      } else if (tc.copyState === "missing") {
+        diskC.files.delete(copyPath!);
+      }
+
+      if (tc.remoteAction === "delete") {
+        diskB1.files.delete("shared.md");
+        await engB1.change({ kind: "delete", path: "shared.md" });
+      } else if (tc.remoteAction === "rename-other") {
+        diskB1.files.delete("shared.md");
+        diskB1.files.set("moved-loser.md", {
+          data: utf8("落败-B"),
+          mtimeMs: 3600,
+        });
+        await engB1.change({
+          kind: "rename",
+          from: "shared.md",
+          to: "moved-loser.md",
+        });
+      } else if (tc.remoteAction === "rename-self") {
+        diskB1.files.delete("shared.md");
+        diskB1.files.set(copyPath!, { data: utf8("落败-B"), mtimeMs: 3600 });
+        await engB1.change({
+          kind: "rename",
+          from: "shared.md",
+          to: copyPath!,
+        });
+      } else if (tc.remoteAction === "keep") {
+        // 切钥端忽略 shared.md 以保持自身 C7 干净，使 E2 根快照仍同时保留 Shared.md 与 shared.md
+        v.disk.ignored = (p) => p === "shared.md";
+      }
+      await v.engine.pull();
+      const { skE, finalCardJson } = await activateE2(v, "pw-e2-alias");
+
+      const unlockedC = await unlockVaultV2({
+        remote: v.remote,
+        state: stC,
+        password: "pw-e2-alias",
+        recoveryCard: finalCardJson,
+      });
+      const engCE2 = await SyncEngine.open(
+        v.remote,
+        stC,
+        unlockedC.session,
+        diskC as unknown as Disk,
+        false
+      );
+      const joinRes = await joinEpoch({
+        engine: engCE2,
+        password: "pw-e2-alias",
+        secretKeyEncoded: skE,
+        priorSession: v.session,
+      });
+      expect(joinRes.status, label).toBe("completed");
+
+      const admE2 = await readAdmission(
+        { remote: v.remote, state: stC, session: unlockedC.session },
+        { full: true }
+      );
+      expect(admE2.state.admittedSeq[engCE2.deviceId] ?? 0, label).toBe(0);
+
+      expect(decode(diskC.files.get("Shared.md")!.data), label).toBe("胜方-A");
+      expect(stC.files.get("Shared.md")?.blob.plainSha256, label).toBe(
+        await sha256(utf8("胜方-A"))
+      );
+
+      if (tc.remoteAction === "delete" || tc.remoteAction === "rename-other") {
+        expect(stC.files.has("shared.md"), label).toBe(false);
+        expect(
+          (await stC.getCaseAliases())["shared.md"],
+          label
+        ).toBeUndefined();
+        if (tc.remoteAction === "rename-other") {
+          expect(stC.files.has("moved-loser.md"), label).toBe(true);
+          expect(decode(diskC.files.get("moved-loser.md")!.data), label).toBe(
+            "落败-B"
+          );
+        }
+        if (tc.copyIgnored) {
+          if (tc.copyState === "clean")
+            expect(decode(diskC.files.get(copyPath!)!.data), label).toBe(
+              "落败-B"
+            );
+          else if (tc.copyState === "edited")
+            expect(decode(diskC.files.get(copyPath!)!.data), label).toBe(
+              "本地编辑-L"
+            );
+          else expect(diskC.files.has(copyPath!), label).toBe(false);
+        } else if (tc.copyState === "clean") {
+          expect(diskC.files.has(copyPath!), label).toBe(false);
+        } else if (tc.copyState === "edited") {
+          expect(decode(diskC.files.get(copyPath!)!.data), label).toBe(
+            "本地编辑-L"
+          );
+          const rec = stC
+            .getRetainedUnrecovered()
+            .find(
+              (r) =>
+                r.path === copyPath &&
+                r.sourceKind === "case-alias-join-edited-copy"
+            );
+          expect(rec, label).toBeDefined();
+          expect(await stC.readRetainedBytes(rec!, "inline"), label).toEqual(
+            utf8("本地编辑-L")
+          );
+        } else {
+          expect(diskC.files.has(copyPath!), label).toBe(false);
+        }
+      } else if (tc.remoteAction === "rename-self") {
+        expect(stC.files.has("shared.md"), label).toBe(false);
+        expect(stC.files.has(copyPath!), label).toBe(true);
+        expect(
+          (await stC.getCaseAliases())["shared.md"],
+          label
+        ).toBeUndefined();
+        if (tc.copyState === "clean") {
+          expect(decode(diskC.files.get(copyPath!)!.data), label).toBe(
+            "落败-B"
+          );
+        } else {
+          expect(decode(diskC.files.get(copyPath!)!.data), label).toBe(
+            "本地编辑-L"
+          );
+          const rec = stC
+            .getRetainedUnrecovered()
+            .find(
+              (r) =>
+                r.path === copyPath &&
+                r.sourceKind === "case-alias-join-edited-copy"
+            );
+          expect(rec, label).toBeDefined();
+          expect(await stC.readRetainedBytes(rec!, "inline"), label).toEqual(
+            utf8("本地编辑-L")
+          );
+        }
+      } else {
+        expect(stC.files.has("shared.md"), label).toBe(true);
+        expect(
+          (await stC.getCaseAliases())["shared.md"]?.localPath,
+          label
+        ).toBe(copyPath);
+        if (tc.copyState === "edited") {
+          expect(decode(diskC.files.get(copyPath!)!.data), label).toBe(
+            "本地编辑-L"
+          );
+          const rec = stC
+            .getRetainedUnrecovered()
+            .find(
+              (r) =>
+                r.path === copyPath &&
+                r.sourceKind === "case-alias-join-edited-copy"
+            );
+          expect(rec, label).toBeDefined();
+        }
+        const { Cycle } = await import("../src/sync/cycle");
+        const postCycle = await new Cycle(engCE2, diskC).run(
+          new AbortController().signal
+        );
+        expect(postCycle.pushed, label).toBe(0);
+        expect(decode(diskC.files.get("Shared.md")!.data), label).toBe(
+          "胜方-A"
+        );
+      }
+
+      v.st.close();
+      stB1.close();
+      stC.close();
+    }
+  }, 30_000);
 });
