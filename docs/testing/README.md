@@ -87,8 +87,9 @@ afterAll(() => {
 ## 4. 常见陷阱（Gotchas）
 
 - **v1 `connect()` 有 `delay(500)`**：每次在空桶上调 `src/sync/vault.ts` 的 `connect()` 会真实等待 500ms。除明确测 v1 初始化契约的用例外，统一走 `createV2VaultSnapshot()` 或 `beforeAll` 单次 `createVault()` 复用 `wugan/vault.json`。
-- **保持 `isolate: true`**：62/84 个 L1 文件依赖 `vi.mock("obsidian")` 或 `fake-indexeddb`，全局关闭隔离会串扰状态。
+- **保持 `isolate: true`**：大多数 L1 文件依赖 `vi.mock("obsidian")` 或 `fake-indexeddb`，全局关闭隔离会串扰状态。
 - **测时单独跑 L1**：同时并行跑 L1 + L2 + `esbuild` 会争抢 CPU，导致耗时虚高（例如 25s 涨到 36s）。
 - **桌面 E2E 单步依赖**：`pnpm test:e2e:obsidian --only 12`（WebDAV）复用第 1 步生成的 v2 S3 种子，单跑 WebDAV 需传 `--only 1,12`。
 - **CI 避免重复编译**：[ci.yml](../../.github/workflows/ci.yml) 已拆开 `pnpm typecheck` → `pnpm build:only` 与 `pnpm build:export` → `pnpm test:e2e:http:nobuild`，新增 CI 步骤勿再混用完整 `pnpm build` / `pnpm test:e2e:http`。
 - **RTK 过滤 `pnpm check` 报错时**：用 `rtk bypass pnpm exec biome check --diagnostic-level=error .` 查看原始诊断。
+- **拆/删测试或改 CI 后的收尾检查**：用 `rg` 扫 `docs/` 清掉旧文件名/旧计数引用；修改 `.github/workflows/ci.yml` 后用 `gh run list -L 3` / `gh run view <id> --log-failed` 核实远端 runner 结果，勿仅凭本地通过宣称 CI 已绿。
