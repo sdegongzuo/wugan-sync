@@ -802,7 +802,7 @@ describe("P1-2 会话完整性门禁覆盖手动写与启动/重启路径", () =
     f.st.close();
   }, 30000);
 
-  test("v1 会话手动写不依赖 verified 缓存：远端后来出现 v2 创世立即阻断", async () => {
+  test("v1-only 远端仓库经 controller.enable 取消升级时零远端写且拒绝启动常规同步", async () => {
     const remote = makeS3Remote();
     await connect(remote, "v1pw");
     const st = await StateStore.open(`p12-v1-${crypto.randomUUID()}`);
@@ -813,31 +813,12 @@ describe("P1-2 会话完整性门禁覆盖手动写与启动/重启路径", () =
       remote,
       settings
     );
-    await controller.enable(settings, creds, "v1pw");
-    await stopScheduler(internal);
-    const engine = must(internal.engine);
-    // 先在干净 v1 状态做一次校验确保门禁原本通过
-    await expect(
-      engine.push("v1-ok.md", utf8("ok"), 111)
-    ).resolves.toBeDefined();
-
-    // 远端随后出现 v2 创世对象
-    const tmp = await StateStore.open(`p12-tmp-${crypto.randomUUID()}`);
-    const d = await prepareVaultV2Draft({
-      state: tmp,
-      password: "x",
-      updateMode: "if-match-object",
-    });
-    tmp.close();
-    await remote.put(
-      vaultV2GenesisPath,
-      utf8(d.draft.genesisJson).buffer as ArrayBuffer,
-      "application/json"
-    );
+    controller.confirmV2RecoveryCard = async () => false;
     const writesBefore = countWrites(remote, 0);
-    await expect(
-      engine.push("v1-blocked.md", utf8("no"), 222)
-    ).rejects.toThrow();
+    await expect(controller.enable(settings, creds, "v1pw")).rejects.toThrow(
+      "已停止 v1 常规同步"
+    );
+    expect(internal.engine).toBeUndefined();
     expect(countWrites(remote, 0)).toBe(writesBefore);
     st.close();
   }, 30000);
@@ -1721,7 +1702,7 @@ describe("本轮 P1-4 网络临时错误非 sticky 与真篡改持久阻断区�
     f.st.close();
   }, 30000);
 
-  test("v1 会话 vault.json 读取 503 不 sticky、保留 RemoteError，网络恢复后继续同步", async () => {
+  test("v1 会话在 verifySessionIntegrity 阶段直接拒绝常规同步（零远端写）", async () => {
     const remote = makeS3Remote();
     await connect(remote, "v1pw");
     const st = await StateStore.open(`p14-v1-net-${crypto.randomUUID()}`);
@@ -1732,29 +1713,13 @@ describe("本轮 P1-4 网络临时错误非 sticky 与真篡改持久阻断区�
       remote,
       settings
     );
-    await controller.enable(settings, creds, "v1pw");
-    await stopScheduler(internal);
-    const engine = must(internal.engine);
-    let failNet = true;
-    remote.before = (call) => {
-      if (failNet && call.method === "get" && call.key.endsWith("vault.json"))
-        throw new RemoteError(503);
-    };
-    let caught: unknown;
-    try {
-      await engine.push("notes/net-v1.md", utf8("v1 data"), 6001);
-    } catch (err) {
-      caught = err;
-    }
-    expect(caught).toBeInstanceOf(RemoteError);
-    expect(must(caught as RemoteError | undefined).status).toBe(503);
-    expect(internal.sessionIntegrityError).toBeUndefined();
-    expect(engine.writeBlockedReason).toBeUndefined();
-    failNet = false;
-    await expect(
-      engine.push("notes/net-v1.md", utf8("v1 data"), 6002)
-    ).resolves.toBeDefined();
-    await controller.lock();
+    controller.confirmV2RecoveryCard = async () => false;
+    const writesBefore = countWrites(remote, 0);
+    await expect(controller.enable(settings, creds, "v1pw")).rejects.toThrow(
+      "已停止 v1 常规同步"
+    );
+    expect(internal.engine).toBeUndefined();
+    expect(countWrites(remote, 0)).toBe(writesBefore);
     st.close();
   }, 30000);
 

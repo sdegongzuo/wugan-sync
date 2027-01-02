@@ -391,7 +391,6 @@ describe("SettingsTab grouped single-source schema", () => {
       "root",
       "accessKeyId",
       "secretAccessKey",
-      "vaultMode",
     ];
     const inspectState = () => {
       const items = flatten(tab.getSettingDefinitions());
@@ -645,7 +644,7 @@ describe("SettingsTab grouped single-source schema", () => {
       actions
     );
     const items = flatten(tab.getSettingDefinitions());
-    expect(items.some((i) => i.control?.key === "vaultMode")).toBe(true);
+    expect(items.some((i) => i.control?.key === "vaultMode")).toBe(false);
     expect(visible(items.find((i) => i.id === "upgrade-v2"))).toBe(true);
     expect(visible(items.find((i) => i.id === "recovery-v2"))).toBe(true);
 

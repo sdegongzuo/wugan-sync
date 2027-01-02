@@ -690,10 +690,14 @@ describe("P1-3: 清扫计划 prepared 与 authorized 分离", () => {
   });
 });
 
-describe("P2: vaultMode 脏状态、事件驱动清扫状态与可访问性", () => {
-  it("vaultMode 纳入 isConnectionDirty 且切换后更新脏状态", () => {
+describe("P2: 移除 vaultMode、事件驱动清扫状态与可访问性", () => {
+  it("已移除 password-only/vaultMode 选项且兼容忽略旧 data.json 中的字段", () => {
+    const legacy = publicSettings({
+      ...({ vaultMode: "password-only" } as Partial<Settings>),
+    });
+    expect("vaultMode" in legacy).toBe(false);
     const actions: Actions = {
-      settings: publicSettings({ vaultMode: "2skd" }),
+      settings: legacy,
       credentials: { accessKeyId: "", secretAccessKey: "" },
       desktop: true,
       isLocked: () => false,
@@ -713,11 +717,11 @@ describe("P2: vaultMode 脏状态、事件驱动清扫状态与可访问性", ()
       {} as Plugin,
       actions
     );
-    const encBefore = flatten(tab.getSettingDefinitions()).find(
-      (i) => i.id === "encryption-unlock"
-    );
+    const items = flatten(tab.getSettingDefinitions());
+    expect(items.some((i) => i.control?.key === "vaultMode")).toBe(false);
+    const encBefore = items.find((i) => i.id === "encryption-unlock");
     expect(String(encBefore?.desc ?? "")).not.toContain("有未保存");
-    tab.setControlValue("vaultMode", "password-only");
+    tab.setControlValue("root", "next-prefix");
     const encAfter = flatten(tab.getSettingDefinitions()).find(
       (i) => i.id === "encryption-unlock"
     );

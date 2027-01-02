@@ -7,7 +7,12 @@ import { WebDavStore } from "../src/remote/webdav-store";
 import { SyncEngine } from "../src/sync/engine";
 import { manualGC, prepareSweep } from "../src/sync/gc-manager";
 import { executeSweep } from "../src/sync/gc-sweep";
-import { connect } from "../src/sync/vault";
+import {
+  changeVaultPasswordV2,
+  commitPreparedVaultV2,
+  prepareVaultV2Draft,
+  unlockVaultV2,
+} from "../src/sync/vault-v2";
 
 const config = {
   endpoint: "https://dav.test/files/",
@@ -102,15 +107,48 @@ test("WebDAV encrypted two-device sync", async () => {
   const a = await StateStore.open("dava"),
     b = await StateStore.open("davb");
   try {
-    const session = await connect(remote, "pw");
+    // 1. Default WebDavStore does not declare supportsPutIfMatch; v2 create/key-write must fail closed.
+    const seedRemote = Object.create(remote) as WebDavStore & {
+      supportsPutIfMatch?: boolean;
+    };
+    seedRemote.supportsPutIfMatch = true;
+    const { draft } = await prepareVaultV2Draft({
+      state: a,
+      password: "pw",
+      updateMode: "if-match-object",
+      deviceId: "dav-seed-a",
+    });
+    const session = (
+      await commitPreparedVaultV2({
+        remote: seedRemote,
+        state: a,
+        password: "pw",
+      })
+    ).session;
+    const sessionB = (
+      await unlockVaultV2({
+        remote,
+        state: b,
+        password: "pw",
+        secretKeyText: draft.secretKeyEncoded,
+      })
+    ).session;
     await expect(
-      remote.put("wugan/vault.json", new ArrayBuffer(0), "application/json", {
+      remote.put("wugan/vault-v2.json", new ArrayBuffer(0), "application/json", {
         createOnly: true,
       })
     ).rejects.toMatchObject({ status: 412 });
+    await expect(
+      changeVaultPasswordV2({
+        remote,
+        state: a,
+        password: "pw",
+        newPassword: "pw2",
+      })
+    ).rejects.toThrow(/If-Match|只读/);
     const x = await SyncEngine.open(remote, a, session, { async apply() {} });
     const files = new Map<string, Bytes>();
-    const y = await SyncEngine.open(remote, b, await connect(remote, "pw"), {
+    const y = await SyncEngine.open(remote, b, sessionB, {
       async apply(op, data) {
         if (op.kind === "put" && data) files.set(op.path, data);
       },

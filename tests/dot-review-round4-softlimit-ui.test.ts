@@ -979,7 +979,7 @@ describe("dot 第 4 轮 P1-1：准入软限下显式保全切钥与严格 C7 保
           ? await v.st.readRetainedBytes(docRec, "inline")
           : undefined;
         expect(
-          docBytes ? Buffer.from(docBytes).toString("base64") : undefined
+          docBytes ? btoa(String.fromCharCode(...docBytes)) : undefined
         ).toBe(
           preserve!.entries.find((e) => e.path === "doc.md")?.localBytesBase64
         );

@@ -1912,49 +1912,78 @@ export async function runObsidian({ scenario, settings = {}, only } = {}) {
             secretAccessKey: dav.password,
           },
         });
-        // 2SKD requires explicit supportsPutIfMatch; WebDAV intentionally defaults read-only for v2, so create a classic v1 WebDAV vault.
-        await importConfigViaUI(dPageA, davBundle, "", null);
-        await expandConnectionCard(dPageA);
-        await dPageA.call(() => {
-          const container =
-            window.app?.setting?.activeTab?.containerEl ?? document;
-          const setting = Array.from(
-            container.querySelectorAll(".setting-item")
-          ).find((el) =>
-            (
-              el.querySelector(".setting-item-name")?.textContent ?? ""
-            ).includes("新建仓库密钥协议")
-          );
-          const select = setting?.querySelector("select");
-          if (!select) throw new Error("vaultMode dropdown missing");
-          select.value = "password-only";
-          select.dispatchEvent(new Event("change", { bubbles: true }));
+        // 1. Default WebDAV lacks supportsPutIfMatch: creating a new v2 vault on empty prefix must fail closed with zero writes.
+        const davEmptyBundle = JSON.stringify({
+          format: "wugan-sync-config",
+          version: 1,
+          settings: {
+            provider: "webdav",
+            endpoint: dav.endpoint,
+            bucket: "",
+            region: "",
+            root: "obsidian-dav-empty",
+            background: true,
+          },
+          credentials: {
+            accessKeyId: dav.username,
+            secretAccessKey: dav.password,
+          },
         });
+        await importConfigViaUI(dPageA, davEmptyBundle, "", null);
+        await clearNotices(dPageA);
+        await expandConnectionCard(dPageA);
         await clickButton(dPageA, "保存连接并解锁");
         await submitPromptModal(dPageA, "解锁或创建仓库", ["dav-pw-1"]);
-        await completeRecoveryCardIfPresent(dPageA, 25_000);
-        await closeAllModals(dPageA);
-        await waitStatusContains(dPageA, "✓ 已同步", 25_000);
-        await importConfigViaUI(dPageB, davBundle, "", "dav-pw-1");
+        await waitNoticeContains(dPageA, "If-Match", 15_000);
+        assert(
+          dav.files.size === 0,
+          `WebDAV empty-prefix create must write zero objects, got ${dav.files.size}`
+        );
 
-        await dPageA.call(async () => {
-          await window.app.vault.create(
-            "WebDAV实测.md",
-            "来自真实 Obsidian requestUrl -> WebDavStore 的加密同步内容。"
-          );
-        });
+        // 2. Seed a pre-existing v2 vault from the S3 server objects into WebDAV and verify read-only unlock & pull.
+        const seedPrefix = "desktop-e2e/";
+        const davRoot = "obsidian-dav-e2e/";
+        const ensureDavParents = (rel) => {
+          const parts = rel.split("/");
+          for (let i = 1; i < parts.length; i += 1) {
+            dav.dirs.add(parts.slice(0, i).join("/"));
+          }
+        };
+        let copiedObjects = 0;
+        for (const [k, entry] of s3.objects.entries()) {
+          if (!k.startsWith(seedPrefix)) continue;
+          const rel = `${davRoot}${k.slice(seedPrefix.length)}`;
+          ensureDavParents(rel);
+          dav.files.set(rel, {
+            body: Buffer.from(entry.body),
+            etag: entry.etag,
+            contentType: entry.contentType || "application/octet-stream",
+            lastModified: entry.lastModified,
+          });
+          copiedObjects += 1;
+        }
+        assert(copiedObjects > 0, "Expected pre-seeded v2 S3 objects to copy to WebDAV");
+        assert(s3SecretKey, "Expected s3SecretKey from S3 v2 setup step");
+
+        await importConfigViaUI(dPageA, davBundle, "", null);
+        await expandConnectionCard(dPageA);
+        await clickButton(dPageA, "保存连接并解锁");
+        await submitPromptModal(dPageA, "解锁或创建仓库", [
+          "pw-e2e-v2",
+          s3SecretKey,
+        ]);
+        await closeAllModals(dPageA);
+        await waitStatusContains(dPageA, "只读", 25_000);
+        await importConfigViaUI(dPageB, davBundle, "", "pw-e2e-v2", s3SecretKey);
+        await waitStatusContains(dPageB, "只读", 25_000);
         await syncAndWait(dPageA, 20_000);
         await syncAndWait(dPageB, 20_000);
-        await dPageB.waitFor(
-          () => !!window.app.vault.getAbstractFileByPath("WebDAV实测.md"),
-          [],
-          { timeoutMs: 20_000, label: "Vault B pulls WebDAV note" }
-        );
+        await waitSyncSettled(dPageA, 20_000);
         await waitSyncSettled(dPageB, 20_000);
         assertHashMapsEqual(
           await snapshotVaultFiles(davA),
           await snapshotVaultFiles(davB),
-          "Obsidian WebDAV dual-vault sync"
+          "Obsidian WebDAV dual-vault read-only v2 pull"
         );
         assert(
           dPageA.exceptions.length === 0 && dPageB.exceptions.length === 0,

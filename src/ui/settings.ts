@@ -65,7 +65,6 @@ export type Settings = Omit<
     mobileMaxAttachmentMb?: number;
     syncObsidianConfig?: boolean;
     configScopeConsent?: ConfigScopeConsent;
-    vaultMode?: "2skd" | "password-only";
   };
 
 const scopeDefaults = {
@@ -147,7 +146,6 @@ export function publicSettings(c: Partial<Settings>): Settings {
     virtualHost: c.virtualHost === true,
     ...scopeSettings(c),
     ...(consent ? { configScopeConsent: consent } : {}),
-    vaultMode: c.vaultMode === "password-only" ? "password-only" : "2skd",
   };
 }
 
@@ -245,8 +243,6 @@ const encryptionDesc =
   "连接配置修改后请点击「保存连接并解锁」以生效。2SKD 仓库首次解锁后本机会加密保存 Secret Key；恢复卡须离线保管，不要与云存储 AK 放在一起。";
 const connectionDirtyDesc =
   "有未保存的连接配置修改，请点击「保存连接并解锁」以保存并生效。";
-const vaultModeDesc =
-  "仅对空前缀新建仓库生效；已有远端仓库自动按其原协议识别，切换不会改变现有仓库。";
 const keyManagementDesc = "管理当前仓库的同步口令与本地会话锁定。";
 const recoveryV2Summary =
   "仅限 2SKD：用恢复密钥重置口令，或轮换新恢复卡（轮换不撤销旧恢复密钥）。";
@@ -313,7 +309,6 @@ const connectionPatchKeys = [
   "bucket",
   "root",
   "virtualHost",
-  "vaultMode",
 ] as const;
 
 function isElementActuallyVisible(el: HTMLElement | undefined): boolean {
@@ -464,8 +459,7 @@ export class SettingsTab extends PluginSettingTab {
       (d.region ?? "").trim() !== (a.region ?? "").trim() ||
       (d.bucket ?? "").trim() !== (a.bucket ?? "").trim() ||
       (d.root ?? "").trim() !== (a.root ?? "").trim() ||
-      Boolean(d.virtualHost) !== Boolean(a.virtualHost) ||
-      (d.vaultMode ?? "2skd") !== (a.vaultMode ?? "2skd");
+      Boolean(d.virtualHost) !== Boolean(a.virtualHost);
     return fieldsDirty || this.credentialsDirty;
   }
 
@@ -645,7 +639,6 @@ export class SettingsTab extends PluginSettingTab {
     if (key === "region") return this.draft.region;
     if (key === "bucket") return this.draft.bucket;
     if (key === "root") return this.draft.root;
-    if (key === "vaultMode") return this.draft.vaultMode ?? "2skd";
     if (key === "virtualHost") return this.draft.virtualHost;
     if (key === "background") return this.draft.background;
     if (key === "confirmIncomingDeletes")
@@ -677,12 +670,6 @@ export class SettingsTab extends PluginSettingTab {
     }
     if (key === "virtualHost") {
       this.draft.virtualHost = value === true;
-      this.syncConnectionDirtyUi();
-      return;
-    }
-    if (key === "vaultMode") {
-      this.draft.vaultMode =
-        value === "password-only" ? "password-only" : "2skd";
       this.syncConnectionDirtyUi();
       return;
     }
@@ -1344,19 +1331,6 @@ export class SettingsTab extends PluginSettingTab {
               this.draft.provider !== "webdav" &&
               this.draft.provider !== "oss",
             control: { type: "toggle", key: "virtualHost" },
-          },
-          {
-            name: "新建仓库密钥协议",
-            visible: () => this.connectionOpen,
-            desc: vaultModeDesc,
-            control: {
-              type: "dropdown",
-              key: "vaultMode",
-              options: {
-                "2skd": "2SKD 双秘密派生（推荐，新建默认）",
-                "password-only": "经典单口令 v1（仅兼容旧库）",
-              },
-            },
           },
           {
             id: "encryption-unlock",

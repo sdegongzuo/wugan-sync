@@ -336,6 +336,75 @@ describe("v1 与导出回归", () => {
     );
     expect((await parseSecretKey(sk)).encoded).toBe(sk);
   });
+
+  test("v1-only 仓库连接时停止常规同步：取消升级零远端写，确认后原地升级 v2，不支持条件写后端拒绝", async () => {
+    const remote = makeRemote("s3");
+    await connect(remote, "v1pw");
+    const putsBefore = remote.calls.filter(
+      (c) => c.method === "put" || c.method === "appendObject"
+    ).length;
+
+    const stCancel = await StateStore.open(`v1-gate-cancel-${crypto.randomUUID()}`);
+    const settings = settingsFor("s3");
+    const cancelCtrl = makeController(
+      stCancel,
+      `app-${crypto.randomUUID()}`,
+      remote,
+      settings
+    ).controller;
+    cancelCtrl.confirmV2RecoveryCard = async () => false;
+    await expect(
+      cancelCtrl.enable(settings, creds, "v1pw")
+    ).rejects.toThrow("已取消升级老库到 2SKD");
+    expect(await remote.get(vaultV2GenesisPath)).toBeNull();
+    expect(
+      remote.calls.filter(
+        (c) => c.method === "put" || c.method === "appendObject"
+      ).length
+    ).toBe(putsBefore);
+    stCancel.close();
+
+    // 不支持条件写（If-Match）的后端无法原地升级，直接拒绝且零远端写
+    const roRemote = makeRemote("s3");
+    await connect(roRemote, "v1pw");
+    roRemote.supportsPutIfMatch = false;
+    const roPutsBefore = roRemote.calls.filter(
+      (c) => c.method === "put" || c.method === "appendObject"
+    ).length;
+    const stRo = await StateStore.open(`v1-gate-ro-${crypto.randomUUID()}`);
+    const roCtrl = makeController(
+      stRo,
+      `app-${crypto.randomUUID()}`,
+      roRemote,
+      settings
+    ).controller;
+    await expect(roCtrl.enable(settings, creds, "v1pw")).rejects.toThrow(
+      "已停止 v1 常规同步"
+    );
+    expect(
+      roRemote.calls.filter(
+        (c) => c.method === "put" || c.method === "appendObject"
+      ).length
+    ).toBe(roPutsBefore);
+    stRo.close();
+
+    // 确认升级后原地升级为 v2，保留 vault.json 锚点
+    const stOk = await StateStore.open(`v1-gate-ok-${crypto.randomUUID()}`);
+    const okCtrl = makeController(
+      stOk,
+      `app-${crypto.randomUUID()}`,
+      remote,
+      settings
+    ).controller;
+    okCtrl.confirmV2RecoveryCard = async () => true;
+    await okCtrl.enable(settings, creds, "v1pw");
+    expect(internalProtocol(okCtrl)).toBe(2);
+    expect(await remote.get(vaultV2GenesisPath)).not.toBeNull();
+    expect(await remote.get("wugan/vault.json")).not.toBeNull();
+    expect(await stOk.getProtocolVersion()).toBe(2);
+    await okCtrl.lock();
+    stOk.close();
+  });
 });
 
 describe("Controller 2SKD 生命周期", () => {

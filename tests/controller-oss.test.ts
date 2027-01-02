@@ -1,8 +1,14 @@
 import type { Plugin } from "obsidian";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { utf8 } from "../src/crypto/bytes";
 import { createVault } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
+import { FakeRemoteStore } from "../src/remote/fake-store";
+import {
+  commitPreparedVaultV2,
+  prepareVaultV2Draft,
+  vaultV2GenesisPath,
+} from "../src/sync/vault-v2";
 import { ossTargetKey } from "../src/ui/oss-gate";
 import { publicSettings, type Settings } from "../src/ui/settings";
 
@@ -112,15 +118,64 @@ function listXml(key: string, size: number) {
   return `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>${key}</Key><ETag>"vault-etag"</ETag><Size>${size}</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents></ListBucketResult>`;
 }
 
-function isVaultMetaLog(req: { method?: string; url: string }) {
+function isVaultV2Meta(req: { method?: string; url: string }) {
   const url = new URL(req.url);
   return (
-    req.method === "GET" && url.pathname.endsWith("/wugan/vault-meta.ndjson")
+    (req.method === "GET" || req.method === "HEAD") &&
+    url.pathname.endsWith(`/${vaultV2GenesisPath}`)
   );
 }
 
-const vaultMetaNotFound = () =>
-  response(404, "<Error><Code>NoSuchKey</Code></Error>");
+function isKeyWrapLog(req: { method?: string; url: string }) {
+  const url = new URL(req.url);
+  return (
+    req.method === "GET" && url.pathname.endsWith("/wugan/key-wrap-v2.ndjson")
+  );
+}
+
+const notFound = () => response(404, "<Error><Code>NoSuchKey</Code></Error>");
+
+let v2Seed: {
+  vaultId: string;
+  genesisJson: string;
+  secretKeyEncoded: string;
+  keys: Awaited<ReturnType<typeof commitPreparedVaultV2>>["session"]["keys"];
+  authKey: CryptoKey;
+  pin: NonNullable<Awaited<ReturnType<StateStore["getV2VaultPin"]>>>;
+};
+
+beforeAll(async () => {
+  const remote = new FakeRemoteStore() as FakeRemoteStore & {
+    bucketVersioning?: () => Promise<"disabled" | "enabled" | "suspended" | "unknown">;
+  };
+  remote.supportsAppendObject = true;
+  remote.bucketVersioning = async () => "disabled";
+  const st = await StateStore.open(`ctrl-oss-seed-${crypto.randomUUID()}`);
+  const { draft } = await prepareVaultV2Draft({
+    state: st,
+    password: "pw",
+    updateMode: "oss-append-log",
+    deviceId: "seed-dev",
+    targetKey: ossTargetKey(ossSettings),
+  });
+  const out = await commitPreparedVaultV2({
+    remote,
+    state: st,
+    password: "pw",
+  });
+  const pin = await st.getV2VaultPin();
+  const authKey = await st.getV2AuthKey();
+  if (!pin || !authKey) throw new Error("seed v2 pin/authKey missing");
+  v2Seed = {
+    vaultId: out.session.vaultId,
+    genesisJson: draft.genesisJson,
+    secretKeyEncoded: draft.secretKeyEncoded,
+    keys: out.session.keys,
+    authKey,
+    pin,
+  };
+  st.close();
+}, 30_000);
 
 function makeController(
   state: StateStore,
@@ -154,12 +209,54 @@ function makeController(
   return { controller, plugin, internal };
 }
 
-async function seedSession(state: StateStore) {
-  const { meta, keys } = await createVault("pw");
-  await state.commit({ vaultId: meta.vaultId });
-  await state.setKeys(keys);
+async function seedV2Session(state: StateStore) {
+  await state.commit({ vaultId: v2Seed.vaultId });
+  await state.setKeys(v2Seed.keys);
+  await state.setV2AuthKey(v2Seed.authKey);
+  await state.commitV2Pin({
+    vaultId: v2Seed.pin.vaultId,
+    genesisSha256: v2Seed.pin.genesisSha256,
+    keyVersion: v2Seed.pin.minKeyVersion,
+    effectiveWrapSha256: v2Seed.pin.effectiveWrapSha256,
+    ...(v2Seed.pin.wrapHistory ? { wrapHistory: v2Seed.pin.wrapHistory } : {}),
+    ...(v2Seed.pin.epoch !== undefined ? { epoch: v2Seed.pin.epoch } : {}),
+    ...(v2Seed.pin.epochId !== undefined
+      ? { epochId: v2Seed.pin.epochId }
+      : {}),
+    expectedPrior: null,
+  });
+  await state.setProtocolVersion(2);
   await state.setCredentials(credentials);
-  return { meta, keys };
+  return v2Seed;
+}
+
+function serveExistingV2(req: { method?: string; url: string }) {
+  const url = new URL(req.url);
+  if (
+    (req.method === "GET" || req.method === "HEAD") &&
+    url.pathname.endsWith("/wugan/vault.json")
+  )
+    return notFound();
+  if (
+    (req.method === "GET" || req.method === "HEAD") &&
+    url.pathname.endsWith("/wugan/admission.ndjson")
+  )
+    return notFound();
+  if (
+    (req.method === "GET" || req.method === "HEAD") &&
+    url.pathname.endsWith("/wugan/admission-bootstrap.lock")
+  )
+    return notFound();
+  if (isVaultV2Meta(req)) {
+    const bytes = utf8(v2Seed.genesisJson).buffer.slice(0);
+    return response(200, bytes, {
+      ETag: '"v2-etag"',
+      "Content-Length": String(bytes.byteLength),
+      "Last-Modified": "2026-01-01T00:00:00.000Z",
+    });
+  }
+  if (isKeyWrapLog(req)) return notFound();
+  return null;
 }
 
 async function waitForButton(label: string) {
@@ -186,9 +283,10 @@ afterEach(() => {
 
 test("OSS restore no longer requires removed experimental risk acknowledgement", async () => {
   const state = await StateStore.open(`ctrl-oss-risk-${crypto.randomUUID()}`);
-  const { meta } = await seedSession(state);
+  const { vaultId } = await seedV2Session(state);
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(200, versioningDisabledXml());
     throw new Error(`Unexpected request ${req.url}`);
@@ -205,7 +303,7 @@ test("OSS restore no longer requires removed experimental risk acknowledgement",
   expect(h.calls.some((call) => call.url.includes("versioning"))).toBe(true);
   expect(await state.getKeys()).toBeDefined();
   expect(await state.getCredentials()).toEqual(credentials);
-  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getVaultId()).toBe(vaultId);
   state.close();
 }, 15000);
 
@@ -213,9 +311,8 @@ test("OSS unknown versioning restore waits for confirmation and preserves state"
   const state = await StateStore.open(
     `ctrl-oss-unknown-${crypto.randomUUID()}`
   );
-  await seedSession(state);
+  await seedV2Session(state);
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
     throw new Error(`Unexpected request ${req.url}`);
@@ -239,12 +336,13 @@ test("OSS unknown versioning with matching target acknowledgement resumes experi
   const state = await StateStore.open(
     `ctrl-oss-unknown-ack-${crypto.randomUUID()}`
   );
-  await seedSession(state);
+  await seedV2Session(state);
   await state.setOssUnknownVersioningAck(
     ossTargetKey(publicSettings(ossSettings))
   );
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
     throw new Error(`Unexpected request ${req.url}`);
@@ -266,10 +364,11 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
     const state = await StateStore.open(
       `ctrl-oss-v-${status}-${crypto.randomUUID()}`
     );
-    await seedSession(state);
+    await seedV2Session(state);
     h.calls.length = 0;
     h.request = async (req) => {
-      if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+      const v2Resp = serveExistingV2(req);
+      if (v2Resp) return v2Resp;
       if (req.method === "GET" && req.url.includes("versioning"))
         return response(200, versioningXml(status));
       throw new Error(`Unexpected request ${req.url}`);
@@ -285,17 +384,17 @@ test("OSS enabled and suspended buckets unlock read-only and expose no write pat
     );
     expect(controller.statusSummary()).toContain("OSS 只读（暂停写入）");
     expect(controller.statusSummary()).toContain("只读，已暂停云端写入");
-    expect(h.calls).toHaveLength(1);
-    expect(h.calls[0].url).toContain("versioning");
+    expect(h.calls.some((c) => c.url.includes("versioning"))).toBe(true);
     state.close();
   }
 }, 15000);
 
 test("read-only OSS blocks change password without remote writes or pausing", async () => {
   const state = await StateStore.open(`ctrl-oss-pw-ro-${crypto.randomUUID()}`);
-  await seedSession(state);
+  await seedV2Session(state);
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     if (req.method === "GET" && req.url.includes("versioning"))
       return response(200, versioningXml("Enabled"));
     throw new Error(`Unexpected request ${req.url}`);
@@ -317,23 +416,16 @@ test("read-only OSS blocks change password without remote writes or pausing", as
   state.close();
 }, 15000);
 
-test("enable existing OSS repository no longer requires experimental risk acknowledgement", async () => {
+test("enable existing OSS v2 repository no longer requires experimental risk acknowledgement", async () => {
   const state = await StateStore.open(
     `ctrl-oss-enable-risk-${crypto.randomUUID()}`
   );
-  const { meta } = await createVault("pw");
-  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(200, versioningDisabledXml());
-    if (isVaultMetaLog(req)) return vaultMetaNotFound();
-    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
-      return response(200, metaBytes, {
-        ETag: '"vault-etag"',
-        "Last-Modified": "2026-01-01T00:00:00.000Z",
-      });
     throw new Error(`Unexpected request ${req.url}`);
   };
   const { controller, internal, plugin } = makeController(
@@ -341,33 +433,28 @@ test("enable existing OSS repository no longer requires experimental risk acknow
     "ctrl-oss-enable-risk",
     ossSettings
   );
-  await controller.enable(publicSettings(ossSettings), credentials, "pw");
+  await controller.enable(publicSettings(ossSettings), credentials, "pw", {
+    secretKeyText: v2Seed.secretKeyEncoded,
+  });
   expect(internal.engine).toBeDefined();
   expect(internal.engine?.writeBlockedReason).toBeUndefined();
   expect(plugin.saveData).toHaveBeenCalledTimes(1);
-  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getVaultId()).toBe(v2Seed.vaultId);
   expect(await state.getKeys()).toBeDefined();
   expect(h.notices.join("")).not.toContain("实验性");
   state.close();
 }, 15000);
 
-test("enable existing OSS repository in versioned bucket unlocks read-only", async () => {
+test("enable existing OSS v2 repository in versioned bucket unlocks read-only", async () => {
   const state = await StateStore.open(
     `ctrl-oss-enable-ro-${crypto.randomUUID()}`
   );
-  const { meta } = await createVault("pw");
-  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(200, versioningXml("Enabled"));
-    if (isVaultMetaLog(req)) return vaultMetaNotFound();
-    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
-      return response(200, metaBytes, {
-        ETag: '"vault-etag"',
-        "Last-Modified": "2026-01-01T00:00:00.000Z",
-      });
     throw new Error(`Unexpected request ${req.url}`);
   };
   const { controller, internal, plugin } = makeController(
@@ -375,35 +462,30 @@ test("enable existing OSS repository in versioned bucket unlocks read-only", asy
     "ctrl-oss-enable-ro",
     ossSettings
   );
-  await controller.enable(publicSettings(ossSettings), credentials, "pw");
+  await controller.enable(publicSettings(ossSettings), credentials, "pw", {
+    secretKeyText: v2Seed.secretKeyEncoded,
+  });
   expect(internal.engine?.writeBlockedReason).toContain("已开启");
   expect(controller.statusSummary()).toContain("只读");
   expect(plugin.saveData).toHaveBeenCalledTimes(1);
-  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getVaultId()).toBe(v2Seed.vaultId);
   expect(await state.getKeys()).toBeDefined();
   state.close();
 }, 15000);
 
-test("enable existing OSS repository with unknown versioning requires explicit confirmation", async () => {
+test("enable existing OSS v2 repository with unknown versioning requires explicit confirmation", async () => {
   const state = await StateStore.open(
     `ctrl-oss-enable-unknown-${crypto.randomUUID()}`
   );
-  const { meta } = await createVault("pw");
-  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
-  const size = metaBytes.byteLength;
+  const size = utf8(v2Seed.genesisJson).byteLength;
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
-    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.searchParams.get("list-type") === "2")
-      return response(200, listXml("wugan/vault.json", size));
-    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
-      return response(200, metaBytes, {
-        ETag: '"vault-etag"',
-        "Last-Modified": "2026-01-01T00:00:00.000Z",
-      });
+      return response(200, listXml(vaultV2GenesisPath, size));
     throw new Error(`Unexpected request ${req.url}`);
   };
   const { controller, internal } = makeController(
@@ -414,7 +496,8 @@ test("enable existing OSS repository with unknown versioning requires explicit c
   const enabling = controller.enable(
     publicSettings(ossSettings),
     credentials,
-    "pw"
+    "pw",
+    { secretKeyText: v2Seed.secretKeyEncoded }
   );
   const confirm = await waitForButton("了解风险并继续使用");
   confirm();
@@ -422,7 +505,7 @@ test("enable existing OSS repository with unknown versioning requires explicit c
   const ack = await state.getOssUnknownVersioningAck();
   expect(ack?.target).toBe(ossTargetKey(publicSettings(ossSettings)));
   expect(internal.engine?.writeBlockedReason).toBeUndefined();
-  expect(await state.getVaultId()).toBe(meta.vaultId);
+  expect(await state.getVaultId()).toBe(v2Seed.vaultId);
   expect(await state.getKeys()).toBeDefined();
   state.close();
 }, 15000);
@@ -431,22 +514,15 @@ test("cancel unknown versioning confirmation rejects enable without saving state
   const state = await StateStore.open(
     `ctrl-oss-enable-cancel-${crypto.randomUUID()}`
   );
-  const { meta } = await createVault("pw");
-  const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
-  const size = metaBytes.byteLength;
+  const size = utf8(v2Seed.genesisJson).byteLength;
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
+    const v2Resp = serveExistingV2(req);
+    if (v2Resp) return v2Resp;
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
-    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.searchParams.get("list-type") === "2")
-      return response(200, listXml("wugan/vault.json", size));
-    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
-      return response(200, metaBytes, {
-        ETag: '"vault-etag"',
-        "Last-Modified": "2026-01-01T00:00:00.000Z",
-      });
+      return response(200, listXml(vaultV2GenesisPath, size));
     throw new Error(`Unexpected request ${req.url}`);
   };
   const { controller, plugin } = makeController(
@@ -457,7 +533,8 @@ test("cancel unknown versioning confirmation rejects enable without saving state
   const enabling = controller.enable(
     publicSettings(ossSettings),
     credentials,
-    "pw"
+    "pw",
+    { secretKeyText: v2Seed.secretKeyEncoded }
   );
   const cancel = await waitForButton("取消");
   cancel();
@@ -470,54 +547,75 @@ test("cancel unknown versioning confirmation rejects enable without saving state
   state.close();
 }, 15000);
 
-test("unknown versioning race after empty probe still requires confirmation and preserves config on cancel", async () => {
-  const state = await StateStore.open(`ctrl-oss-race-${crypto.randomUUID()}`);
+test("OSS legacy v1 restore is fail-closed blocked without starting sync or remote calls", async () => {
+  const state = await StateStore.open(`ctrl-oss-v1-block-${crypto.randomUUID()}`);
+  const { meta, keys } = await createVault("pw");
+  await state.commit({ vaultId: meta.vaultId });
+  await state.setKeys(keys);
+  await state.setCredentials(credentials);
+  const { controller, internal } = makeController(
+    state,
+    "ctrl-oss-v1-block",
+    ossSettings
+  );
+  await internal.restore();
+  expect(internal.engine).toBeUndefined();
+  expect(controller.isLocked()).toBe(true);
+  expect(h.calls).toEqual([]);
+  expect(h.notices.join("")).toContain("已停止 v1 常规同步");
+  state.close();
+}, 15000);
+
+test("OSS v1-only enable rejects upgrade when versioning is unknown with zero remote writes", async () => {
+  const state = await StateStore.open(
+    `ctrl-oss-v1-unknown-${crypto.randomUUID()}`
+  );
   const { meta } = await createVault("pw");
   const metaBytes = utf8(JSON.stringify(meta)).buffer.slice(0);
   h.request = async (req) => {
-    if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
     const url = new URL(req.url);
     if (req.method === "GET" && url.searchParams.has("versioning"))
       return response(403, "<Error><Code>AccessDenied</Code></Error>");
-    if (isVaultMetaLog(req)) return vaultMetaNotFound();
     if (req.method === "GET" && url.searchParams.get("list-type") === "2")
-      return response(
-        200,
-        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
-      );
-    if (req.method === "GET" && url.pathname.endsWith("/wugan/vault.json"))
+      return response(200, listXml("wugan/vault.json", metaBytes.byteLength));
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      url.pathname.endsWith(`/${vaultV2GenesisPath}`)
+    )
+      return notFound();
+    if (
+      req.method === "GET" &&
+      url.pathname.endsWith("/wugan/vault-meta.ndjson")
+    )
+      return notFound();
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      url.pathname.endsWith("/wugan/vault.json")
+    )
       return response(200, metaBytes, {
         ETag: '"vault-etag"',
+        "Content-Length": String(metaBytes.byteLength),
         "Last-Modified": "2026-01-01T00:00:00.000Z",
       });
     throw new Error(`Unexpected request ${req.url}`);
   };
   const { controller, plugin } = makeController(
     state,
-    "ctrl-oss-race",
+    "ctrl-oss-v1-unknown",
     ossSettings
   );
-  const enabling = controller.enable(
-    publicSettings(ossSettings),
-    credentials,
-    "pw"
-  );
-  const cancel = await waitForButton("取消");
-  cancel();
-  await expect(enabling).rejects.toThrow("未确认 OSS 版本控制状态");
-  expect(await state.getOssUnknownVersioningAck()).toBeUndefined();
-  expect(await state.getKeys()).toBeUndefined();
-  expect(await state.getCredentials()).toBeUndefined();
-  expect(await state.getVaultId()).toBeUndefined();
-  expect(plugin.saveData).not.toHaveBeenCalled();
+  await expect(
+    controller.enable(publicSettings(ossSettings), credentials, "pw")
+  ).rejects.toThrow("已停止 v1 常规同步");
   expect(h.calls.some((call) => call.method === "PUT")).toBe(false);
+  expect(plugin.saveData).not.toHaveBeenCalled();
   state.close();
 }, 15000);
 
 test("OSS restore with missing credentials locks explicitly without probing versioning", async () => {
   const appId = `ctrl-oss-missing-cred-${crypto.randomUUID()}`;
   const state = await StateStore.open(appId);
-  await seedSession(state);
+  await seedV2Session(state);
   const { controller, internal } = makeController(state, appId, ossSettings);
   internal.credentials = { accessKeyId: "", secretAccessKey: "" };
   await internal.restore();
@@ -598,9 +696,8 @@ test.each([
   async (_label, reply, expected) => {
     const appId = `ctrl-oss-ver-fail-${crypto.randomUUID()}`;
     const state = await StateStore.open(appId);
-    await seedSession(state);
+    await seedV2Session(state);
     h.request = async (req) => {
-      if (req.url.includes("/wugan/vault-v2.json")) return vaultMetaNotFound();
       if (req.method === "GET" && req.url.includes("versioning"))
         return await reply();
       throw new Error(`Unexpected request ${req.url}`);

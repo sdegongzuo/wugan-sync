@@ -17,9 +17,8 @@ import {
   startLocalS3Server,
   startLocalWebDavServer,
 } from "../scripts/e2e/servers.mjs";
-import { CHUNK_SIZE, type Op, VaultMeta } from "../src/core/schema";
+import { CHUNK_SIZE, type Op } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
-import { rekeyMasterKey } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
 import { S3Store } from "../src/remote/s3-store";
 import { WebDavStore } from "../src/remote/webdav-store";
@@ -30,8 +29,11 @@ import {
   assertNoMixedGenesis,
   changeVaultPasswordV2,
   commitPreparedV1ToV2Upgrade,
+  commitPreparedVaultV2,
   prepareV1ToV2UpgradeDraft,
+  prepareVaultV2Draft,
   unlockVaultV2,
+  vaultV2GenesisPath,
 } from "../src/sync/vault-v2";
 import { restoreFiles } from "../tools/export";
 
@@ -110,8 +112,27 @@ test("local HTTP S3 end-to-end sync, rekey, conditional write and export CLI", a
     const remoteA = new S3Store(config, httpTransport);
     const remoteB = new S3Store(config, httpTransport);
 
-    const sessionA = await connect(remoteA, "pw-initial");
-    const sessionB = await connect(remoteB, "pw-initial");
+    const { draft: draftA } = await prepareVaultV2Draft({
+      state: stateA,
+      password: "pw-initial",
+      updateMode: "if-match-object",
+      deviceId: "http-s3-dev-a",
+    });
+    const sessionA = (
+      await commitPreparedVaultV2({
+        remote: remoteA,
+        state: stateA,
+        password: "pw-initial",
+      })
+    ).session;
+    const sessionB = (
+      await unlockVaultV2({
+        remote: remoteB,
+        state: stateB,
+        password: "pw-initial",
+        secretKeyText: draftA.secretKeyEncoded,
+      })
+    ).session;
     expect(sessionA.vaultId).toBe(sessionB.vaultId);
 
     const filesA = new Map<string, Bytes>();
@@ -178,31 +199,38 @@ test("local HTTP S3 end-to-end sync, rekey, conditional write and export CLI", a
     const probeMethods = server.requests
       .slice(reqCountBeforeProbe)
       .map((r) => r.method);
-    expect(probeMethods.every((m) => m === "GET")).toBe(true);
+    expect(probeMethods.every((m) => m === "GET" || m === "HEAD")).toBe(true);
 
-    const currentMeta = await remoteA.get("wugan/vault.json");
-    if (!currentMeta) throw new Error("missing vault.json");
-    const parsedMeta = parse(
-      VaultMeta,
-      JSON.parse(decode(new Uint8Array(currentMeta.body)))
-    );
-    const rekeyed = await rekeyMasterKey(parsedMeta, "pw-initial", "pw-next");
     await expect(
       remoteA.put(
-        "wugan/vault.json",
-        utf8(JSON.stringify(rekeyed)).buffer,
+        vaultV2GenesisPath,
+        utf8("{}").buffer,
         "application/json",
-        { ifMatch: '"stale-etag"' }
+        { createOnly: true }
       )
     ).rejects.toMatchObject({ status: 412 });
-    await remoteA.put(
-      "wugan/vault.json",
-      utf8(JSON.stringify(rekeyed)).buffer,
-      "application/json",
-      { ifMatch: currentMeta.etag }
-    );
-    await expect(connect(remoteB, "pw-initial")).rejects.toThrow();
-    const reopened = await connect(remoteB, "pw-next");
+    await changeVaultPasswordV2({
+      remote: remoteA,
+      state: stateA,
+      password: "pw-initial",
+      newPassword: "pw-next",
+    });
+    await expect(
+      unlockVaultV2({
+        remote: remoteB,
+        state: stateB,
+        password: "pw-initial",
+        secretKeyText: draftA.secretKeyEncoded,
+      })
+    ).rejects.toThrow();
+    const reopened = (
+      await unlockVaultV2({
+        remote: remoteB,
+        state: stateB,
+        password: "pw-next",
+        secretKeyText: draftA.secretKeyEncoded,
+      })
+    ).session;
     expect(reopened.vaultId).toBe(sessionA.vaultId);
 
     const exportScript = resolve("dist/export.mjs");
@@ -227,6 +255,7 @@ test("local HTTP S3 end-to-end sync, rekey, conditional write and export CLI", a
         WUGAN_USER: server.accessKeyId,
         WUGAN_SECRET: server.secretAccessKey,
         WUGAN_PASSWORD: "pw-next",
+        WUGAN_SECRET_KEY: draftA.secretKeyEncoded,
       },
     });
     const exportedPaths = await listDirFiles(outDir);
@@ -247,6 +276,7 @@ test("local HTTP S3 end-to-end sync, rekey, conditional write and export CLI", a
 
 test("local HTTP S3 rejects blind initialization when createOnly is unsupported", async () => {
   const server = await startLocalS3Server({ rejectCreateOnly: true });
+  const st = await StateStore.open(`http-s3-nocreate-${crypto.randomUUID()}`);
   try {
     const remote = new S3Store(
       {
@@ -259,11 +289,18 @@ test("local HTTP S3 rejects blind initialization when createOnly is unsupported"
       },
       httpTransport
     );
-    await expect(connect(remote, "pw")).rejects.toThrow(
-      /原子创建|createOnly|不支持/
-    );
+    await prepareVaultV2Draft({
+      state: st,
+      password: "pw",
+      updateMode: "if-match-object",
+      deviceId: "no-create-dev",
+    });
+    await expect(
+      commitPreparedVaultV2({ remote, state: st, password: "pw" })
+    ).rejects.toThrow(/原子创建|createOnly|不支持|501|NotImplemented/);
     expect(server.objects.size).toBe(0);
   } finally {
+    st.close();
     await server.close();
   }
 }, 15000);
@@ -281,8 +318,39 @@ test("local HTTP WebDAV end-to-end two-device convergence and read-only restore"
     };
     const remoteA = new WebDavStore(config, httpTransport);
     const remoteB = new WebDavStore(config, httpTransport);
-    const sessionA = await connect(remoteA, "dav-pw");
-    const sessionB = await connect(remoteB, "dav-pw");
+    const seedRemoteA = Object.create(remoteA) as WebDavStore & {
+      supportsPutIfMatch?: boolean;
+    };
+    seedRemoteA.supportsPutIfMatch = true;
+    const { draft: davDraft } = await prepareVaultV2Draft({
+      state: stateA,
+      password: "dav-pw",
+      updateMode: "if-match-object",
+      deviceId: "http-dav-dev-a",
+    });
+    const sessionA = (
+      await commitPreparedVaultV2({
+        remote: seedRemoteA,
+        state: stateA,
+        password: "dav-pw",
+      })
+    ).session;
+    const sessionB = (
+      await unlockVaultV2({
+        remote: remoteB,
+        state: stateB,
+        password: "dav-pw",
+        secretKeyText: davDraft.secretKeyEncoded,
+      })
+    ).session;
+    await expect(
+      changeVaultPasswordV2({
+        remote: remoteA,
+        state: stateA,
+        password: "dav-pw",
+        newPassword: "dav-pw-next",
+      })
+    ).rejects.toThrow(/If-Match|只读/);
 
     const filesA = new Map<string, Bytes>();
     const filesB = new Map<string, Bytes>();
@@ -310,7 +378,9 @@ test("local HTTP WebDAV end-to-end two-device convergence and read-only restore"
     expect(pullA.pulled).toBeGreaterThan(0);
 
     expect(filesA.get("目录/笔记.md")).toEqual(filesB.get("目录/笔记.md"));
-    const restored = await restoreFiles(remoteB, "dav-pw");
+    const restored = await restoreFiles(remoteB, "dav-pw", {
+      secretKeyText: davDraft.secretKeyEncoded,
+    });
     expect([...restored.keys()]).toEqual(["目录/笔记.md"]);
     expect(await sha256(restored.get("目录/笔记.md")?.data ?? utf8(""))).toBe(
       await sha256(filesA.get("目录/笔记.md") ?? utf8(""))
@@ -549,7 +619,23 @@ test("dist/export.mjs subprocess E2E: --verify-only, --include-config, --config-
       httpTransport
     );
 
-    const session = await connect(remote, "correct-pw");
+    const seedRemote = Object.create(remote) as WebDavStore & {
+      supportsPutIfMatch?: boolean;
+    };
+    seedRemote.supportsPutIfMatch = true;
+    const { draft: exportDraft } = await prepareVaultV2Draft({
+      state,
+      password: "correct-pw",
+      updateMode: "if-match-object",
+      deviceId: "export-e2e-dev",
+    });
+    const session = (
+      await commitPreparedVaultV2({
+        remote: seedRemote,
+        state,
+        password: "correct-pw",
+      })
+    ).session;
     const engine = await SyncEngine.open(remote, state, session, {
       async apply() {},
     });
@@ -579,6 +665,7 @@ test("dist/export.mjs subprocess E2E: --verify-only, --include-config, --config-
       WUGAN_USER: "u",
       WUGAN_SECRET: "p",
       WUGAN_PASSWORD: "correct-pw",
+      WUGAN_SECRET_KEY: exportDraft.secretKeyEncoded,
     };
 
     const verifyOut = join(work, "should-not-exist");
