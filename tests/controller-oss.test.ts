@@ -146,7 +146,9 @@ let v2Seed: {
 
 beforeAll(async () => {
   const remote = new FakeRemoteStore() as FakeRemoteStore & {
-    bucketVersioning?: () => Promise<"disabled" | "enabled" | "suspended" | "unknown">;
+    bucketVersioning?: () => Promise<
+      "disabled" | "enabled" | "suspended" | "unknown"
+    >;
   };
   remote.supportsAppendObject = true;
   remote.bucketVersioning = async () => "disabled";
@@ -548,7 +550,9 @@ test("cancel unknown versioning confirmation rejects enable without saving state
 }, 15000);
 
 test("OSS legacy v1 restore is fail-closed blocked without starting sync or remote calls", async () => {
-  const state = await StateStore.open(`ctrl-oss-v1-block-${crypto.randomUUID()}`);
+  const state = await StateStore.open(
+    `ctrl-oss-v1-block-${crypto.randomUUID()}`
+  );
   const { meta, keys } = await createVault("pw");
   await state.commit({ vaultId: meta.vaultId });
   await state.setKeys(keys);

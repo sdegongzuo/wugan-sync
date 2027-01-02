@@ -134,9 +134,14 @@ test("WebDAV encrypted two-device sync", async () => {
       })
     ).session;
     await expect(
-      remote.put("wugan/vault-v2.json", new ArrayBuffer(0), "application/json", {
-        createOnly: true,
-      })
+      remote.put(
+        "wugan/vault-v2.json",
+        new ArrayBuffer(0),
+        "application/json",
+        {
+          createOnly: true,
+        }
+      )
     ).rejects.toMatchObject({ status: 412 });
     await expect(
       changeVaultPasswordV2({

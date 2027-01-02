@@ -4,12 +4,12 @@
 
 ## 1. 放到哪一层、跑什么门禁
 
-| 层级 | 运行命令 | 包含范围 | 何时必须跑 |
-| :--- | :--- | :--- | :--- |
-| **L1 单元/集成** | `pnpm test` | `tests/**/*.test.ts`（排除 `e2e-http`/`webdav`），自动含 `fake-indexeddb/auto` | 每次改动默认必跑 |
-| **L2 本地 HTTP & CLI** | `pnpm test:e2e:http`（CI 预构建后用 `:nobuild`） | `tests/e2e-http.test.ts`、`tests/webdav.test.ts`、`dist/export.mjs` 子进程 | 改动网络层、WebDAV、S3/OSS、v1→v2 升级或导出 CLI |
-| **L3 真实 Obsidian** | `pnpm test:e2e:obsidian`（可加 `--skip-build`、`--only 1,12`） | `scripts/e2e/obsidian-e2e.mjs` 12 步双库 E2E | 改动默认建库、解锁、核心弹窗或发版前 |
-| **L4 真云黑盒** | 手工执行（见 [blackbox-testing-plan.md](blackbox-testing-plan.md)） | 真实 S3/OSS/WebDAV 账号，**永不进默认 `pnpm test` 或 CI** | 大版本发版或协议变更验收 |
+| 层级                   | 运行命令                                                            | 包含范围                                                                       | 何时必须跑                                       |
+| :--------------------- | :------------------------------------------------------------------ | :----------------------------------------------------------------------------- | :----------------------------------------------- |
+| **L1 单元/集成**       | `pnpm test`                                                         | `tests/**/*.test.ts`（排除 `e2e-http`/`webdav`），自动含 `fake-indexeddb/auto` | 每次改动默认必跑                                 |
+| **L2 本地 HTTP & CLI** | `pnpm test:e2e:http`（CI 预构建后用 `:nobuild`）                    | `tests/e2e-http.test.ts`、`tests/webdav.test.ts`、`dist/export.mjs` 子进程     | 改动网络层、WebDAV、S3/OSS、v1→v2 升级或导出 CLI |
+| **L3 真实 Obsidian**   | `pnpm test:e2e:obsidian`（可加 `--skip-build`、`--only 1,12`）      | `scripts/e2e/obsidian-e2e.mjs` 12 步双库 E2E                                   | 改动默认建库、解锁、核心弹窗或发版前             |
+| **L4 真云黑盒**        | 手工执行（见 [blackbox-testing-plan.md](blackbox-testing-plan.md)） | 真实 S3/OSS/WebDAV 账号，**永不进默认 `pnpm test` 或 CI**                      | 大版本发版或协议变更验收                         |
 
 > **归并原则**：审阅或修 bug 补测直接并入对应领域文件（如 `epoch-cutover.test.ts`、`settings.test.ts`、`controller-v2-guards.test.ts`）；单文件接近 **1200 行** 或单跑超过 **15s** 时按主题拆为并行文件，保持命名语义化（勿新建 `dot-review-round*.test.ts`）。
 
@@ -17,13 +17,13 @@
 
 先复用下列 helper，避免在测试文件内重写 DOM / 内存盘 / 假 KDF：
 
-| 文件 | 适用场景 | 关键导出 |
-| :--- | :--- | :--- |
-| [v2-fixture.ts](../../tests/helpers/v2-fixture.ts) | 新测试标准夹具（零 v1 `connect()`） | `createEnvelopeKeysOnly()`（纯加解密，不进 `SyncEngine`）、`createV2VaultSnapshot()`（`beforeAll` 建一次合法 v2 库并 `clone()`） |
-| [fast-kdf.ts](../../tests/helpers/fast-kdf.ts) | 非密码学重测试加速（跳过真 600k PBKDF2） | `createFastPbkdf2Mock(counter)` |
-| [obsidian-dom.ts](../../tests/helpers/obsidian-dom.ts) | UI / Modal / Setting 测试 | `FakeEl`、`createObsidianUiHarness()`、`sleep()`、`waitIdle()` |
-| [mem-disk.ts](../../tests/helpers/mem-disk.ts) | 内存 `Disk` 实现 | `createSimpleMemDisk()`、`createHookedMemDisk()`、`createAuditMemDisk()`、`createTextDisk()` |
-| [epoch-harness.ts](../../tests/helpers/epoch-harness.ts) | 纪元切钥与写入审计 | `setupE1Vault`、`activateCutover`、`openFreshE2Device`、`ossRemote`、`setVersioning`、`trackWrites`、`trustedDisk` |
+| 文件                                                     | 适用场景                                 | 关键导出                                                                                                                         |
+| :------------------------------------------------------- | :--------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| [v2-fixture.ts](../../tests/helpers/v2-fixture.ts)       | 新测试标准夹具（零 v1 `connect()`）      | `createEnvelopeKeysOnly()`（纯加解密，不进 `SyncEngine`）、`createV2VaultSnapshot()`（`beforeAll` 建一次合法 v2 库并 `clone()`） |
+| [fast-kdf.ts](../../tests/helpers/fast-kdf.ts)           | 非密码学重测试加速（跳过真 600k PBKDF2） | `createFastPbkdf2Mock(counter)`                                                                                                  |
+| [obsidian-dom.ts](../../tests/helpers/obsidian-dom.ts)   | UI / Modal / Setting 测试                | `FakeEl`、`createObsidianUiHarness()`、`sleep()`、`waitIdle()`                                                                   |
+| [mem-disk.ts](../../tests/helpers/mem-disk.ts)           | 内存 `Disk` 实现                         | `createSimpleMemDisk()`、`createHookedMemDisk()`、`createAuditMemDisk()`、`createTextDisk()`                                     |
+| [epoch-harness.ts](../../tests/helpers/epoch-harness.ts) | 纪元切钥与写入审计                       | `setupE1Vault`、`activateCutover`、`openFreshE2Device`、`ossRemote`、`setVersioning`、`trackWrites`、`trustedDisk`               |
 
 ### 最小代码模板
 
@@ -40,7 +40,10 @@ const session = { keys, vaultId: crypto.randomUUID() };
 
 ```ts
 import { beforeAll, test } from "vitest";
-import { createV2VaultSnapshot, type V2VaultSnapshot } from "./helpers/v2-fixture";
+import {
+  createV2VaultSnapshot,
+  type V2VaultSnapshot,
+} from "./helpers/v2-fixture";
 
 let snap: V2VaultSnapshot;
 beforeAll(async () => {

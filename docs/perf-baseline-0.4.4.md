@@ -152,19 +152,19 @@
 2. **`StateStore`（`src/local/state-store.ts`）**：
    - `rowsByFoldPath` 改为 `Map<string, string | Set<string>>`：无碰撞内联单路径字符串，碰撞升格 `Set`，删至 1 条降格回 `string`，删空删除键。
 
-| 指标 | M1 基线 (`d252161`) | M2 实测 | 变化 |
-| --- | ---: | ---: | ---: |
-| `webdav.list.d10.wide.rtt2` | 166.8 ms (`peak=1`) | **53.4 ms** (`peak=4`) | **3.12× 更快** |
-| `webdav.list.d100.wide.rtt2` | 1,557.0 ms (`peak=1`) | **404.0 ms** (`peak=4`) | **3.85× 更快** |
-| `webdav.list.d100.deep.rtt2` | 1,725.9 ms (`peak=1`) | **450.8 ms** (`peak=4`) | **3.83× 更快** |
-| `webdav.list.d300.wide.rtt2` | 4,677.2 ms (`peak=1`) | **1,186.3 ms** (`peak=4`) | **3.94× 更快** |
-| `webdav.list.d100.wide.rtt20` | 3,123.4 ms (`peak=1`) | **815.2 ms** (`peak=4`) | **3.83× 更快** |
-| `webdav.put.100x4k.cold_dirs` 总请求 | 250 | **223** | **-27 请求** |
-| `webdav.put.100x4k.cold_dirs` `MKCOL:405` | 28 | **1** | **-96.4%** |
-| `webdav.put.100x4k.cold_dirs` 耗时 | 3,921.9 ms | **3,499.6 ms** | **-10.8%** |
-| `webdav.list` `maxKeys` + `startAfter` | LIFO 未排序切片 | 严格字典序 oracle 一致 | **缺陷已修复** |
-| `rowsByFoldPath` 单例 `Set`（10k / 0.1% 碰撞） | 9,987 个 `Set` | **13 个 `Set`**（理论确定值） | **-99.87% 对象分配** |
-| `state.open` 10k / 25k（`fake-indexeddb`） | 35.7 / 91.4 ms (`α=0.95`) | 41.9 / 102.9 ms (`α=0.94`) | 线性斜率不变；`fake-indexeddb` 噪声主导，真实堆与耗时待 Tier 2 验证 |
+| 指标                                           |       M1 基线 (`d252161`) |                       M2 实测 |                                                                变化 |
+| ---------------------------------------------- | ------------------------: | ----------------------------: | ------------------------------------------------------------------: |
+| `webdav.list.d10.wide.rtt2`                    |       166.8 ms (`peak=1`) |        **53.4 ms** (`peak=4`) |                                                      **3.12× 更快** |
+| `webdav.list.d100.wide.rtt2`                   |     1,557.0 ms (`peak=1`) |       **404.0 ms** (`peak=4`) |                                                      **3.85× 更快** |
+| `webdav.list.d100.deep.rtt2`                   |     1,725.9 ms (`peak=1`) |       **450.8 ms** (`peak=4`) |                                                      **3.83× 更快** |
+| `webdav.list.d300.wide.rtt2`                   |     4,677.2 ms (`peak=1`) |     **1,186.3 ms** (`peak=4`) |                                                      **3.94× 更快** |
+| `webdav.list.d100.wide.rtt20`                  |     3,123.4 ms (`peak=1`) |       **815.2 ms** (`peak=4`) |                                                      **3.83× 更快** |
+| `webdav.put.100x4k.cold_dirs` 总请求           |                       250 |                       **223** |                                                        **-27 请求** |
+| `webdav.put.100x4k.cold_dirs` `MKCOL:405`      |                        28 |                         **1** |                                                          **-96.4%** |
+| `webdav.put.100x4k.cold_dirs` 耗时             |                3,921.9 ms |                **3,499.6 ms** |                                                          **-10.8%** |
+| `webdav.list` `maxKeys` + `startAfter`         |           LIFO 未排序切片 |        严格字典序 oracle 一致 |                                                      **缺陷已修复** |
+| `rowsByFoldPath` 单例 `Set`（10k / 0.1% 碰撞） |            9,987 个 `Set` | **13 个 `Set`**（理论确定值） |                                                **-99.87% 对象分配** |
+| `state.open` 10k / 25k（`fake-indexeddb`）     | 35.7 / 91.4 ms (`α=0.95`) |    41.9 / 102.9 ms (`α=0.94`) | 线性斜率不变；`fake-indexeddb` 噪声主导，真实堆与耗时待 Tier 2 验证 |
 
 > **仍待后续里程碑验证**：
 > - **Tier 2**：隔离真实 Obsidian Electron Vault 的 10k `open()`、长任务与二次 `disk.list()` 占比；iOS/Android 真机表现。
@@ -174,19 +174,20 @@
 
 ### 8.1 真实 Aliyun OSS 黑盒实测（临时前缀探测后立即 `DELETE` 并 `HEAD 404` 核验）
 
-| 场景 | 请求头 | 真实 OSS 响应 | 结论 |
-| --- | --- | --- | --- |
-| 精确 EOF（100 B，`bytes=100-`） | 无 `If-None-Match` | **`200 OK`**，100 B 全量返回，`content-range: null` | 与 `FakeRemoteStore` 一致；旧版每次无增长 `readAdmission` 均全量重下并全量 HMAC 验签 |
-| 超过 EOF（100 B，`bytes=101-`） | 无 `If-None-Match` | **`200 OK`**，100 B 全量返回 | 同上 |
-| 精确 EOF（100 B，`bytes=100-`） | `If-None-Match: "<strong-etag>"` | **`304 Not Modified`**，**0 B**，`etag` 匹配，`x-oss-next-append-position: 100`，`x-oss-object-type: Appendable` | 保留实时远端探测，同时省掉 100% 下载字节与 HMAC 复验 CPU |
-| 追加 50 B 后（150 B，`bytes=100-`） | `If-None-Match: "<old-etag>"` | **`206 Partial Content`**，仅 **50 B** 增量尾字节，`content-range: bytes 100-149/150`，新强 `etag` | 立即观测新行（如 `freeze` / `admit`） |
-| `DELETE` 后以相同 100 B 重建再 `append` | `If-None-Match: "<old-etag>"` | `etag` 改变 → **`200 OK`** 全量返回 | 不会误返回 `304` |
-| `PUT` 覆盖（不同或相同 100 B） | `If-None-Match: "<old-etag>"` | `etag` 改变且 `x-oss-object-type: Normal` → **`200 OK`** | 不会误返回 `304` |
-| 弱 ETag（`W/"..."`） | `If-None-Match: W/"..."` | **`200 OK`**（OSS 按强比较拒绝弱匹配） | 实现层亦禁止发送或信任弱 ETag |
+| 场景                                    | 请求头                           | 真实 OSS 响应                                                                                                    | 结论                                                                                 |
+| --------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 精确 EOF（100 B，`bytes=100-`）         | 无 `If-None-Match`               | **`200 OK`**，100 B 全量返回，`content-range: null`                                                              | 与 `FakeRemoteStore` 一致；旧版每次无增长 `readAdmission` 均全量重下并全量 HMAC 验签 |
+| 超过 EOF（100 B，`bytes=101-`）         | 无 `If-None-Match`               | **`200 OK`**，100 B 全量返回                                                                                     | 同上                                                                                 |
+| 精确 EOF（100 B，`bytes=100-`）         | `If-None-Match: "<strong-etag>"` | **`304 Not Modified`**，**0 B**，`etag` 匹配，`x-oss-next-append-position: 100`，`x-oss-object-type: Appendable` | 保留实时远端探测，同时省掉 100% 下载字节与 HMAC 复验 CPU                             |
+| 追加 50 B 后（150 B，`bytes=100-`）     | `If-None-Match: "<old-etag>"`    | **`206 Partial Content`**，仅 **50 B** 增量尾字节，`content-range: bytes 100-149/150`，新强 `etag`               | 立即观测新行（如 `freeze` / `admit`）                                                |
+| `DELETE` 后以相同 100 B 重建再 `append` | `If-None-Match: "<old-etag>"`    | `etag` 改变 → **`200 OK`** 全量返回                                                                              | 不会误返回 `304`                                                                     |
+| `PUT` 覆盖（不同或相同 100 B）          | `If-None-Match: "<old-etag>"`    | `etag` 改变且 `x-oss-object-type: Normal` → **`200 OK`**                                                         | 不会误返回 `304`                                                                     |
+| 弱 ETag（`W/"..."`）                    | `If-None-Match: W/"..."`         | **`200 OK`**（OSS 按强比较拒绝弱匹配）                                                                           | 实现层亦禁止发送或信任弱 ETag                                                        |
 
 ### 8.2 `bootstrapEpoch1Admission` 重复调用核查结论（不裁剪）
 
 `admission.oss.reachability_counts` 测得的 `bootstrap` 计数为 `4 list + 4 get + 1 put + 1 appendObject + 2 bucketVersioning`：
+
 - 两次 `assertOssWritePreconditions`（`bucketVersioning`）：锁前防止在已开启版控的桶上写入永久迁移锁；锁后 `append(0)` 前防止迁移窗口内版控被开启。
 - 两次 `scanInitialHeadAdmits`（`list + get`）：锁前做只读可读性与因果闭包预检；锁后在永久屏障下重取权威 Head/commit 输入。
 - 均为一次性迁移（每仓库生命周期仅一次）的关键安全屏障，**不予合并或裁剪**。
@@ -214,15 +215,15 @@
 - 删除/替换冲突同事务清理旧 `conflict-bytes:*`（零孤儿）；`open()` 遇旧 `meta["conflicts"]` 时仅在全部条目合法且写事务成功后删除旧键（含损坏项时 fail-safe 保留）。
 - `clearBlockReason()` 与 `assertResettable()` 同步拦截 `conflict:` 与 `conflict-bytes:` 前缀。
 
-| 指标 | M1/M2 基线 | M3（方案 A1）实测 | 变化 |
-| --- | ---: | ---: | ---: |
-| `state.commit.unrelated.k0 / k50 / k500` 冲突键写入 | 0 | **0** | 保持 |
-| `state.commit.mutate_1_conflict.k50` 写入字节（相对 4 KiB） | 313,121 B (`76.45×`) | **4,800 B** (`1.17×`) | **-98.47%** |
-| `state.commit.mutate_1_conflict.k500` 写入字节（相对 4 KiB） | 3,076,923 B (`751.20×`) | **4,803 B** (`1.17×`) | **-99.84%** |
-| `state.commit.mutate_1_conflict.k500` 耗时 | 3.619 ms | **0.405 ms** | **8.9× 更快** |
-| `state.commit.mutate_1_conflict.k500` 受影响记录数 | 501 条整组重写 | **1 条**（1 元键 + 1 字节键） | **O(K) → O(1)** |
-| 4 MiB 二进制冲突落盘体积 | 5.59 MB（base64 +33.3%） | **4.19 MB**（原始 `Uint8Array`） | **-25.0%** |
-| `StateStore.open()` 是否载入大二进制载荷 | 全量载入（20×1 MiB = 26.7 MiB） | **不加载 `conflict-bytes:*`** | 按需懒读 |
+| 指标                                                         |                      M1/M2 基线 |                M3（方案 A1）实测 |            变化 |
+| ------------------------------------------------------------ | ------------------------------: | -------------------------------: | --------------: |
+| `state.commit.unrelated.k0 / k50 / k500` 冲突键写入          |                               0 |                            **0** |            保持 |
+| `state.commit.mutate_1_conflict.k50` 写入字节（相对 4 KiB）  |            313,121 B (`76.45×`) |            **4,800 B** (`1.17×`) |     **-98.47%** |
+| `state.commit.mutate_1_conflict.k500` 写入字节（相对 4 KiB） |         3,076,923 B (`751.20×`) |            **4,803 B** (`1.17×`) |     **-99.84%** |
+| `state.commit.mutate_1_conflict.k500` 耗时                   |                        3.619 ms |                     **0.405 ms** |   **8.9× 更快** |
+| `state.commit.mutate_1_conflict.k500` 受影响记录数           |                  501 条整组重写 |    **1 条**（1 元键 + 1 字节键） | **O(K) → O(1)** |
+| 4 MiB 二进制冲突落盘体积                                     |        5.59 MB（base64 +33.3%） | **4.19 MB**（原始 `Uint8Array`） |      **-25.0%** |
+| `StateStore.open()` 是否载入大二进制载荷                     | 全量载入（20×1 MiB = 26.7 MiB） |    **不加载 `conflict-bytes:*`** |        按需懒读 |
 
 > 范围说明：以上时间与写字节来自 Node + `fake-indexeddb`；`meta["retainedUnrecoveredConflicts"]` 详见 §10；真实 Obsidian Electron Vault 的 Tier 2 基准详见 §11。
 
@@ -237,10 +238,10 @@
 - `resetSyncIndex()` 显式保留 `retained:*` 与 `retained-bytes:*`（与原 `retainedUnrecoveredConflicts` 语义一致）；`unbindRemote()` 一并清除；`open()` 遇旧 `meta["retainedUnrecoveredConflicts"]` 时仅在全部条目合法且写事务成功后删除旧键（含损坏项时 fail-safe 保留）。
 - **增量 diff 与写放大实测**（`pnpm bench:m1`，Node + `fake-indexeddb`，4 KiB 原始不可压缩载荷）：
 
-| 场景 | 受影响记录数 | `legacy` 键写入 | 分键 `retained:*` 写入 | 字节键 `retained-bytes:*` 写入 | 实际写入字节（相对 4 KiB） | 中位耗时 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `state.commit.mutate_1_retained.k50` | **1**（其余 50 条零重写） | **0** | **1** | **1** | **4,394 B (`1.07×`)** | `0.514 ms` |
-| `state.commit.mutate_1_retained.k500` | **1**（其余 500 条零重写） | **0** | **1** | **1** | **4,398 B (`1.07×`)** | `4.202 ms` |
+| 场景                                  |               受影响记录数 | `legacy` 键写入 | 分键 `retained:*` 写入 | 字节键 `retained-bytes:*` 写入 | 实际写入字节（相对 4 KiB） |   中位耗时 |
+| ------------------------------------- | -------------------------: | --------------: | ---------------------: | -----------------------------: | -------------------------: | ---------: |
+| `state.commit.mutate_1_retained.k50`  |  **1**（其余 50 条零重写） |           **0** |                  **1** |                          **1** |      **4,394 B (`1.07×`)** | `0.514 ms` |
+| `state.commit.mutate_1_retained.k500` | **1**（其余 500 条零重写） |           **0** |                  **1** |                          **1** |      **4,398 B (`1.07×`)** | `4.202 ms` |
 
 - `state.commit.mutate_1_conflict.k50 / k500`（Phase 1 复测）：`4,800 B (1.17×)` / `4,803 B (1.17×)`，`0.206 ms` / `0.364 ms`，无关提交 `conflictsMetaPuts = 0`。
 - 注：`k500` 中位 `4.202 ms` 主要来自单次传入完整 501 条数组时 `normalizeRetainedWritePlan` 逐条做 `JSON.stringify` 等值比较；已将实际 IDB 写放大严格控制在 `O(1)`（`1.07×`），且 `open()` 零加载 `retained-bytes:*`。
@@ -254,26 +255,26 @@
 
 预置 `10,000` 个文件行 + `50 × 256 KiB` 冲突 + `20 × 256 KiB` 保全记录（共 `17.5 MiB` 原始 `Uint8Array` 旁键；随后 7 轮 × 10 文件提交后共 `10,070` 行 `files` 元数据）：
 
-| 指标 | 实测值 | Long Tasks (`>=50 ms`) | 说明 |
-| --- | ---: | ---: | --- |
-| `StateStore.open()`（`n=5`） | min `45.8 ms` / median **`47.4 ms`** / max `62.3 ms` | **`0`**（`maxMs=0`） | IDB 读取异步化，主线程未出现 >=50 ms 长任务 |
-| `open()` 旁键读取探测 | `conflictBytesHits = 0`，`retainedBytesHits = 0` | — | 真实 Chromium IDB 实证 **零**旁键字节加载 |
-| 10 文件 `commit()`（`n=7`） | min `2.8 ms` / median **`4.5 ms`** / max `6.2 ms` | **`0`**（`maxMs=0`） | 存在 50 条冲突与 20 条保全记录下依然为 `O(1)` |
+| 指标                         |                                               实测值 | Long Tasks (`>=50 ms`) | 说明                                          |
+| ---------------------------- | ---------------------------------------------------: | ---------------------: | --------------------------------------------- |
+| `StateStore.open()`（`n=5`） | min `45.8 ms` / median **`47.4 ms`** / max `62.3 ms` |   **`0`**（`maxMs=0`） | IDB 读取异步化，主线程未出现 >=50 ms 长任务   |
+| `open()` 旁键读取探测        |     `conflictBytesHits = 0`，`retainedBytesHits = 0` |                      — | 真实 Chromium IDB 实证 **零**旁键字节加载     |
+| 10 文件 `commit()`（`n=7`）  |    min `2.8 ms` / median **`4.5 ms`** / max `6.2 ms` |   **`0`**（`maxMs=0`） | 存在 50 条冲突与 20 条保全记录下依然为 `O(1)` |
 
 ### 11.2 大二进制冲突懒读与内存增量（`20 × 1 MiB + 1 × 4 MiB = 24 MiB`）
 
-| 指标 | 实测值 | Long Tasks (`>=50 ms`) | 备注 |
-| --- | ---: | ---: | --- |
-| `StateStore.open()`（24 MiB 旁键库） | **`2.0 ms`** | **`0`** | `heapDeltaOnOpenBytes = 0 B`（未将 24 MiB 载入堆） |
-| 懒读 4 MiB 冲突载荷（`n=5`） | min `7.9 ms` / median **`8.5 ms`** / max `9.8 ms` | **`0`** | `readConflictVersionBytes("big-4m", "current")` |
-| 对比：旧版同步 `encodeBytesBase64(4 MiB)` | **`67.1 ms`**（`5,592,408` 字符，+33.3%） | **`1`**（`76.0 ms`） | M3 已消除真实 Chromium 下的 >50 ms 长任务 |
+| 指标                                      |                                            实测值 | Long Tasks (`>=50 ms`) | 备注                                               |
+| ----------------------------------------- | ------------------------------------------------: | ---------------------: | -------------------------------------------------- |
+| `StateStore.open()`（24 MiB 旁键库）      |                                      **`2.0 ms`** |                **`0`** | `heapDeltaOnOpenBytes = 0 B`（未将 24 MiB 载入堆） |
+| 懒读 4 MiB 冲突载荷（`n=5`）              | min `7.9 ms` / median **`8.5 ms`** / max `9.8 ms` |                **`0`** | `readConflictVersionBytes("big-4m", "current")`    |
+| 对比：旧版同步 `encodeBytesBase64(4 MiB)` |         **`67.1 ms`**（`5,592,408` 字符，+33.3%） |   **`1`**（`76.0 ms`） | M3 已消除真实 Chromium 下的 >50 ms 长任务          |
 
 ### 11.3 `Cycle.run()` 二次 `disk.list()` 占比
 
-| 规模 | 稳态无提交 `listCalls` / `listMs` / 总耗时 | 远端 1 提交（`report.commits > 0`）`listCalls` / `listMs` / 总耗时 | `disk.list()` 占比 |
-| --- | --- | --- | ---: |
-| `N = 1,000` | `1` / `0.1 ms` / `6.5 ms` | **`2`** / `0.1 ms` / `17.2 ms` | **`0.6%`** |
-| `N = 10,000` | `1` / `0.3 ms` / `6.0 ms` | **`2`** / `0.5 ms` / `67.0 ms` | **`0.7%`** |
+| 规模         | 稳态无提交 `listCalls` / `listMs` / 总耗时 | 远端 1 提交（`report.commits > 0`）`listCalls` / `listMs` / 总耗时 | `disk.list()` 占比 |
+| ------------ | ------------------------------------------ | ------------------------------------------------------------------ | -----------------: |
+| `N = 1,000`  | `1` / `0.1 ms` / `6.5 ms`                  | **`2`** / `0.1 ms` / `17.2 ms`                                     |         **`0.6%`** |
+| `N = 10,000` | `1` / `0.3 ms` / `6.0 ms`                  | **`2`** / `0.5 ms` / `67.0 ms`                                     |         **`0.7%`** |
 
 > **边界说明**：
 > - `Cycle.run()` 在 `report.commits > 0` 时确实触发第 2 次 `disk.list()`（`1 → 2`），但本测试使用内存 `CycleDisk` 仅反映 JS 列表遍历开销（`< 1%`），未包含真实 `Vault.getFiles()` 与移动文件系统 I/O；因此当前暂不改动 `src/sync/cycle.ts` 安全扫描逻辑。
@@ -290,13 +291,13 @@
 
 使用 `mobile: false` 强制直发真实 `HEAD`（35 次：10 存在小对象 + 10 缺失 404 + 5 存在 4 MiB + 10 并发突发），并埋点拦截底层 `window.requestUrl` 异常：
 
-| 探测类型 | 次数 | `p50` | `p95` | 底层 `Stream closed` 拦截 | 最终误判 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 存在小对象（`HEAD 200`） | 10 | `60.7 ms` | `71.1 ms` | `0` | `0` |
-| 存在 4 MiB（`HEAD 200`） | 5 | `90.1 ms` | — | `0` | `0` |
-| **缺失对象（`HEAD 404`）** | **10** | **`2,158.4 ms`** | **`2,451.4 ms`** | **15 个 404 请求共 `60` 次（4× 重试）** | `0`（回退 List） |
-| 并发突发（5 存在 + 5 缺失） | 10 | — | `2,303.3 ms` | 计入上行 `60` 次 | `0` |
-| 对照：`mobile: true`（`lookupViaList`） | 5 | **`90.0 ms`** | **`90.7 ms`** | `0` | `0` |
+| 探测类型                                |   次数 |            `p50` |            `p95` |               底层 `Stream closed` 拦截 |         最终误判 |
+| --------------------------------------- | -----: | ---------------: | ---------------: | --------------------------------------: | ---------------: |
+| 存在小对象（`HEAD 200`）                |     10 |        `60.7 ms` |        `71.1 ms` |                                     `0` |              `0` |
+| 存在 4 MiB（`HEAD 200`）                |      5 |        `90.1 ms` |                — |                                     `0` |              `0` |
+| **缺失对象（`HEAD 404`）**              | **10** | **`2,158.4 ms`** | **`2,451.4 ms`** | **15 个 404 请求共 `60` 次（4× 重试）** | `0`（回退 List） |
+| 并发突发（5 存在 + 5 缺失）             |     10 |                — |     `2,303.3 ms` |                        计入上行 `60` 次 |              `0` |
+| 对照：`mobile: true`（`lookupViaList`） |      5 |    **`90.0 ms`** |    **`90.7 ms`** |                                     `0` |              `0` |
 
 > **结论**：Android `17` + Obsidian `1.16.2` + WebView `144.0.7559.132` 下，**缺失对象的 `HEAD 404` 仍 100% 触发 `Stream closed`**（4 次重试后回退 `ListObjectsV2`，耗时约 `2.2 s`，比直接 `lookupViaList` 慢 **24×**）。因此 `src/remote/s3-store.ts` **继续保留**移动端 `lookupViaList` 绕过。
 
@@ -312,10 +313,10 @@
 - **OSS `AppendObject` + 条件 `getRange`**：无增长返回 **`304`（`0 B`、`etagMatched=true`、`x-oss-next-append-position=17`、`89.1 ms`）**；过期 ETag 返回 `206`（`17 B`）；追加后返回 `206`（`32 B`，内容逐字节一致）；二次无增长返回 **`304`（`0 B`）**。
 - **12 MiB 加密分片（`3 × 4 MiB`）**：
 
-| 并发 | 上传耗时 / 吞吐 | 上传 Long Tasks (max) | 上传堆增量 | 下载耗时 / 吞吐 | 下载 Long Tasks (max) | 下载堆增量 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `c2`（当前移动默认） | `2,440.9 ms` / **`4.92 MiB/s`** | `2`（`529 ms`） | `0 MB` | `5,022.5 ms` / **`2.39 MiB/s`** | `2`（`99 ms`） | `0 MB` |
-| `c4`（对照） | `1,917.1 ms` / **`6.26 MiB/s`** | `1`（`371 ms`） | `0 MB` | `2,459.5 ms` / **`4.88 MiB/s`** | `2`（`101 ms`） | `0 MB` |
+| 并发                 |                 上传耗时 / 吞吐 | 上传 Long Tasks (max) | 上传堆增量 |                 下载耗时 / 吞吐 | 下载 Long Tasks (max) | 下载堆增量 |
+| -------------------- | ------------------------------: | --------------------: | ---------: | ------------------------------: | --------------------: | ---------: |
+| `c2`（当前移动默认） | `2,440.9 ms` / **`4.92 MiB/s`** |       `2`（`529 ms`） |     `0 MB` | `5,022.5 ms` / **`2.39 MiB/s`** |        `2`（`99 ms`） |     `0 MB` |
+| `c4`（对照）         | `1,917.1 ms` / **`6.26 MiB/s`** |       `1`（`371 ms`） |     `0 MB` | `2,459.5 ms` / **`4.88 MiB/s`** |       `2`（`101 ms`） |     `0 MB` |
 
   > 注：移动端默认分片并发暂保持 `2`（兼顾低内存 Android/iOS 与后台压力），仅记录 `c4` 的吞吐收益；后续若按机型分级可独立评估。
 
@@ -329,11 +330,11 @@
   - 真实 OSS 烟测：`conditional304` → **`304` / `0 B` / `etagMatched=true`**；追加 seq 2 后 `incremental206` → **`206` / `153 B`**；冷库 `Range: bytes=0-` → **`206` / `306 B`**。
 - **桌面 `4 MiB` 分片并发对比（`8 × 4 MiB = 32 MiB`）**：
 
-| 并发 | 上传耗时 / 吞吐 | 下载耗时 / 吞吐 |
-| --- | ---: | ---: |
+| 并发                     |                 上传耗时 / 吞吐 |                 下载耗时 / 吞吐 |
+| ------------------------ | ------------------------------: | ------------------------------: |
 | **`c4`（当前桌面默认）** | **`3,674.4 ms` / `8.71 MiB/s`** | **`6,436.0 ms` / `4.97 MiB/s`** |
-| `c6` | `6,208.8 ms` / `5.15 MiB/s` | `8,491.9 ms` / `3.77 MiB/s` |
-| `c8` | `3,840.3 ms` / `8.33 MiB/s` | `10,817.5 ms` / `2.96 MiB/s` |
+| `c6`                     |     `6,208.8 ms` / `5.15 MiB/s` |     `8,491.9 ms` / `3.77 MiB/s` |
+| `c8`                     |     `3,840.3 ms` / `8.33 MiB/s` |    `10,817.5 ms` / `2.96 MiB/s` |
 
   > **结论**：`c4` 上传与下载综合最优（`c8` 下载慢 40%），**维持桌面分片并发为 `4`**。
 

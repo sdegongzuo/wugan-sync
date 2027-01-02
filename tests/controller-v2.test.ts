@@ -344,7 +344,9 @@ describe("v1 与导出回归", () => {
       (c) => c.method === "put" || c.method === "appendObject"
     ).length;
 
-    const stCancel = await StateStore.open(`v1-gate-cancel-${crypto.randomUUID()}`);
+    const stCancel = await StateStore.open(
+      `v1-gate-cancel-${crypto.randomUUID()}`
+    );
     const settings = settingsFor("s3");
     const cancelCtrl = makeController(
       stCancel,
@@ -353,9 +355,9 @@ describe("v1 与导出回归", () => {
       settings
     ).controller;
     cancelCtrl.confirmV2RecoveryCard = async () => false;
-    await expect(
-      cancelCtrl.enable(settings, creds, "v1pw")
-    ).rejects.toThrow("已取消升级老库到 2SKD");
+    await expect(cancelCtrl.enable(settings, creds, "v1pw")).rejects.toThrow(
+      "已取消升级老库到 2SKD"
+    );
     expect(await remote.get(vaultV2GenesisPath)).toBeNull();
     expect(
       remote.calls.filter(

@@ -202,12 +202,9 @@ test("local HTTP S3 end-to-end sync, rekey, conditional write and export CLI", a
     expect(probeMethods.every((m) => m === "GET" || m === "HEAD")).toBe(true);
 
     await expect(
-      remoteA.put(
-        vaultV2GenesisPath,
-        utf8("{}").buffer,
-        "application/json",
-        { createOnly: true }
-      )
+      remoteA.put(vaultV2GenesisPath, utf8("{}").buffer, "application/json", {
+        createOnly: true,
+      })
     ).rejects.toMatchObject({ status: 412 });
     await changeVaultPasswordV2({
       remote: remoteA,

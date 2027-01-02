@@ -7,11 +7,6 @@ import { performance } from "node:perf_hooks";
 import { normalizeSyncPath } from "../../src/core/path";
 import { sha256, utf8 } from "../../src/crypto/bytes";
 import { StateStore } from "../../src/local/state-store";
-import { encodeBytesBase64 } from "../../src/sync/conflicts";
-import {
-  RETAINED_UNRECOVERED_META_KEY,
-  type RetainedUnrecoveredRecord,
-} from "../../src/sync/epoch-join-guard";
 import { FakeRemoteStore } from "../../src/remote/fake-store";
 import { S3Store } from "../../src/remote/s3-store";
 import { WebDavStore } from "../../src/remote/webdav-store";
@@ -24,6 +19,11 @@ import {
   confirmAndBootstrapAdmission,
   readAdmission,
 } from "../../src/sync/admission-io";
+import { encodeBytesBase64 } from "../../src/sync/conflicts";
+import {
+  RETAINED_UNRECOVERED_META_KEY,
+  type RetainedUnrecoveredRecord,
+} from "../../src/sync/epoch-join-guard";
 import { commitKeyFor } from "../../src/sync/epoch-ns";
 import type { VaultSession } from "../../src/sync/vault";
 import {
@@ -452,7 +452,8 @@ async function benchTopic1(scenarios: ScenarioResult[]) {
       makeScenario(`state.commit.mutate_1_retained.k${k}`, "ms", 0, [mutMs], {
         existingRetained: k,
         affectedRecords: retainedShardMetaPuts,
-        legacyRetainedMetaPuts: mutOps.metaPutKeys[RETAINED_UNRECOVERED_META_KEY] ?? 0,
+        legacyRetainedMetaPuts:
+          mutOps.metaPutKeys[RETAINED_UNRECOVERED_META_KEY] ?? 0,
         retainedShardMetaPuts,
         retainedBytePuts,
         actualWriteBytes,
