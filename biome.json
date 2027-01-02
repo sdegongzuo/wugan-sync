@@ -13,7 +13,8 @@
       "!**/main.js",
       "!**/node_modules",
       "!**/dist",
-      "!**/.vitest"
+      "!**/.vitest",
+      "!**/bench-results"
     ]
   },
   "formatter": {
