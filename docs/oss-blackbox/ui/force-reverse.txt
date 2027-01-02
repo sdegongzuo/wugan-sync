@@ -1,0 +1,23 @@
+wg-qa-7c19/uideep/1798822753365
+[1/2] 隔离双库启动、自动加载 main.js 与 appId 隔离校验 ... PASS (1891ms)
+[2/2] 真实 UI 导入配置、测试连接、空库解锁与加密配置跨库迁移 ... PASS (9971ms)
+2027-01-01T16:59:25.305Z ["force-reverse",["same.md","newtime.md"]]
+2027-01-01T16:59:32.627Z ["baseline",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["old","old"]]
+2027-01-01T16:59:32.629Z ["baseline",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["old","old"]]
+2027-01-01T16:59:34.675Z ["exit",1]
+same.md 1798821000000 1798821000000
+newtime.md 1798821000000 1798822774680.3186
+2027-01-01T16:59:39.879Z ["restart+4s",{"vault":"1","credentials":false,"status":["⚠ 需确认 OSS 版本控制","无法核实 OSS 桶版本控制状态，已暂停同步；请在无感同步设置中解锁并确认"]},["new","new"]]
+2027-01-01T16:59:39.881Z ["restart+4s",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+2027-01-01T16:59:45.891Z ["restart+10s",{"vault":"1","credentials":false,"status":["⚠ 需确认 OSS 版本控制"]},["new","new"]]
+2027-01-01T16:59:45.893Z ["restart+10s",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+2027-01-01T16:59:49.483Z ["OSS",0,["old","old"]]
+2027-01-01T16:59:51.989Z ["sync1",{"vault":"1","credentials":false,"status":["⚠ 需确认 OSS 版本控制","请先在无感同步设置中解锁"]},["new","new"]]
+2027-01-01T16:59:51.990Z ["sync1",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+2027-01-01T16:59:54.928Z ["sync2",{"vault":"1","credentials":false,"status":["⚠ 需确认 OSS 版本控制"]},["new","new"]]
+2027-01-01T16:59:54.930Z ["sync2",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["old","old"]]
+2027-01-01T16:59:58.901Z ["OSS",1,["old","old"]]
+2027-01-01T16:59:58.902Z ["end",{"vault":"1","credentials":false,"status":["⚠ 需确认 OSS 版本控制"]},["new","new"]]
+2027-01-01T16:59:58.904Z ["end",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+completed
+profile 8AFeLL

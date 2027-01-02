@@ -1,0 +1,44 @@
+variant ab-save limit 220
+wg-qa-7c19/confdeep/fbab3965
+a 2 0 0 36
+a {"a.md":"aa","b.md":"bb"} []
+b put a.md
+b put b.md
+b 0 2 0 52
+b {"a.md":"aa","b.md":"bb"} []
+publish
+a 1 0 0 67
+b delete Shared.md
+b rename a.md
+b 1 1 1 84
+check 0
+a delete b.md
+a 0 1 0 89
+a {"Shared.md":"aa"} []
+b 0 0 0 91
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+check 1
+a 0 0 0 93
+a {"Shared.md":"aa"} []
+b 0 0 0 95
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+fresh
+z put a.md
+z put b.md
+z rename a.md
+z delete b.md
+z 0 3 0 123
+z {"Shared.md":"aa"} []
+conflict b Shared.md current aa other bb
+resolve b save-copy Shared.md
+b put Shared (冲突 0102-0058).md
+done Shared (冲突 0102-0058).md
+a put Shared (冲突 0102-0058).md
+a 0 1 0 165
+a {"Shared.md":"aa","Shared (冲突 0102-0058).md":"bb"} []
+b 0 0 0 167
+b {"Shared.md":"aa","Shared (冲突 0102-0058).md":"bb"} []
+z put Shared (冲突 0102-0058).md
+z 0 1 0 174
+z {"Shared.md":"aa","Shared (冲突 0102-0058).md":"bb"} []
+total {"n":174,"up":4989,"down":68495,"objects":15,"counts":{"HEAD404":11,"GET404":52,"GET200":71,"PUT200":13,"HEAD200":4,"POST200":5,"GET206":18}}

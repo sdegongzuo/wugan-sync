@@ -1,0 +1,112 @@
+import 'fake-indexeddb/auto'
+import {StateStore} from './src/local/state-store'
+import {S3Store} from './src/remote/s3-store'
+import {Cycle} from './src/sync/cycle'
+import {SyncEngine} from './src/sync/engine'
+import {connect} from './src/sync/vault'
+import {utf8,decode,sha256} from './src/crypto/bytes'
+import {loadConflict} from './src/sync/conflicts'
+import {randomUUID} from 'node:crypto'
+function memoryDisk(files: Map<string, Bytes>) {
+  return {
+    list: () =>
+      [...files].map(([path, data]) => ({
+        path,
+        size: data.byteLength,
+        mtimeMs: stamp,
+      })),
+    async read(path: string) {
+      const data = files.get(path);
+      return data ? { data, mtimeMs: stamp } : null;
+    },
+    async apply(op: Op, data?: Bytes) {
+      if (op.kind === "put") {
+        if (!data) throw new Error("missing content");
+        files.set(op.path, data);
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const existing = files.get(op.from);
+        if (!existing) throw new Error("missing source");
+        files.delete(op.from);
+        files.set(op.to, existing);
+      }
+    },
+  };
+}
+process.loadEnvFile('.wugan-oss-test.local.env')
+const {ENDPOINT,REGION,BUCKET,ACCESS_KEY_ID,ACCESS_KEY_SECRET}=process.env
+let root='wg-qa-7c19/recdeep/'+randomUUID().slice(0,8),pw=randomUUID()
+const cfg={provider:'oss',endpoint:ENDPOINT,region:REGION,bucket:BUCKET,root,accessKeyId:ACCESS_KEY_ID,secretAccessKey:ACCESS_KEY_SECRET}
+const out=(...r)=>console.log(JSON.stringify(r))
+let n=0,down=0,up=0,writes=0,seen=new Set(),stamp=1700000000000
+async function transport(r){
+ const u=new URL(r.url),m=r.method,k=decodeURIComponent(u.pathname),body=r.body?.byteLength||0
+ if(u.searchParams.has('delete'))throw Error('forbidden')
+ if(!['GET','HEAD','PUT','POST'].includes(m)||u.protocol!='https:'||!u.host.endsWith('.aliyuncs.com')||!(k.startsWith('/'+root+'/wugan/')||m==='GET'&&k==='/'&&(u.searchParams.has('versioning')||u.searchParams.get('prefix')?.startsWith(root+'/wugan/')))||++n>1500||down>5000000)throw Error('guard')
+ const res=await fetch(r.url,{method:m,headers:r.headers,body:r.body,redirect:'error',signal:AbortSignal.timeout(7900)})
+ const a=await res.arrayBuffer();down+=a.byteLength;up+=body;const key=k.slice(root.length+2)
+ if(res.ok&&['PUT','POST'].includes(m)){writes++;seen.add(k)}
+ return {status:res.status,arrayBuffer:a,headers:Object.fromEntries(res.headers)}
+}
+async function device(caseId,id){
+ let files=new Map(),disk=memoryDisk(files),s,c,e
+ async function boot(){
+ s?.close();s=await StateStore.open(caseId+id)
+ const r=new S3Store(cfg,transport)
+ const session=await connect(r,pw)
+ e=await SyncEngine.open(r,s,session,disk);c=new Cycle(e,disk)
+ }
+ await boot()
+ return {boot,
+ set(k,v,notify=true){if(v==null)files.delete(k);else files.set(k,utf8(v));if(notify)c.notify(k)},
+ notify(k){c.notify(k)},rescan(){c.rescan()},
+ async sync(label){
+ const before=writes
+ let summary
+ try{const r=await c.run(new AbortController().signal);summary=[r.pushed,r.pulled]}catch(err){summary=['error',err.name,err.status]}
+ const versions=[]
+ for(const entry of s.getConflicts()){
+ try{const x=await loadConflict(e,entry);versions.push([decode(x.currentBytes),decode(x.otherBytes)])}
+ catch(err){versions.push(['error',err.name])}
+ }
+ out(caseId,id,label,{pushPull:summary,writes:writes-before,dirty:c.pending,pending:(await s.pending()).length,outbox:(await s.outbox()).length,files:[...files].map(([k,v])=>[k,decode(v)]),conflictPairs:versions})
+ }}
+}
+const baseRoot=root
+async function scene(name,kind,delayed=false){
+ root=baseRoot+'/'+name;cfg.root=root
+ const a=await device(name,'A'),b=await device(name,'B')
+ const file=kind==='bin'?'item.bin':'item.md'
+ const base=kind==='merge'?'alpha\nmid\nomega\n':'base'
+ const local=kind==='merge'?'ALPHA\nmid\nomega\n':'mine'
+ const remote=kind==='merge'?'alpha\nmid\nOMEGA\n':kind==='delete'?null:'peer'
+ a.set(file,base);await a.sync('seed');await b.sync('baseline')
+ a.set(file,local,false);await a.boot()
+ out(name,'offline',{base,local,stamp,remote:kind==='control'?null:remote})
+ if(kind==='control'){
+ await a.sync('cold');await b.sync('peer after cold')
+ a.rescan();await a.sync('rescan');await b.sync('peer after rescan')
+ await a.sync('warm');await b.sync('peer after warm')
+ a.set(file,'next',false);await a.boot();a.notify(file);await a.sync('cold notified');await b.sync('peer after notify')
+ return
+ }
+ if(delayed)await a.sync('cold before remote')
+ b.set(file,remote);await b.sync('publish remote')
+ await a.sync(delayed?'warm pulls remote':'cold pulls remote')
+ await b.sync('follow')
+ await a.boot();await a.sync('reopen')
+ await b.sync('settle')
+ const z=await device(name,'Z');await z.sync('fresh')
+}
+async function main(){
+ out('root',root)
+ await scene('control','control')
+ await scene('delete','delete')
+ await scene('overlap','edit')
+ await scene('separate','merge')
+ await scene('binary','bin')
+ await scene('lateDelete','delete',true)
+ await scene('lateEdit','edit',true)
+}
+main().catch(e=>{out('error',e.name,e.status);process.exitCode=1}).finally(()=>out({n,down,up,writes,objects:seen.size}))

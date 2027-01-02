@@ -1,0 +1,36 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const require = createRequire(path.join(process.cwd(), "package.json"));
+const source = fs.readFileSync(
+  new URL("./collision.ts", import.meta.url),
+  "utf8"
+);
+const bundle = require("esbuild").buildSync({
+  stdin: { contents: source, resolveDir: process.cwd(), loader: "ts" },
+  write: false,
+  bundle: true,
+  platform: "node",
+}).outputFiles[0].text;
+const variants = [
+  "keep-current",
+  "take-other",
+  "save-copy",
+  "custom",
+  "three",
+  "case",
+  "variants",
+  "edits",
+  "sequential",
+  "ab-save",
+  "ba-save",
+];
+if (!variants.includes(process.argv[2]))
+  throw new Error("Select one of " + variants);
+const result = spawnSync(process.execPath, ["-", process.argv[2]], {
+  input: bundle,
+  stdio: ["pipe", "inherit", "inherit"],
+});
+process.exitCode = result.status ?? 1;

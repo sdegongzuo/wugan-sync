@@ -1,0 +1,20 @@
+wg-qa-7c19/uideep/1798822862332
+[1/2] 隔离双库启动、自动加载 main.js 与 appId 隔离校验 ... PASS (1731ms)
+[2/2] 真实 UI 导入配置、测试连接、空库解锁与加密配置跨库迁移 ... PASS (10048ms)
+2027-01-01T17:01:14.195Z ["rename-control",["甲.md","乙.md","Shared.md","shared.md","checkA.md","checkB.md"]]
+2027-01-01T17:01:21.483Z ["baseline",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","乙","ENOENT","ENOENT","ENOENT","ENOENT"],[".obsidian","乙.md","甲.md"]]
+2027-01-01T17:01:21.485Z ["baseline",{"vault":"2","credentials":true,"status":["⟳ 拉取中","已是最新，无待同步变更"]},["甲","乙","ENOENT","ENOENT","ENOENT","ENOENT"],[".obsidian","乙.md","甲.md"]]
+2027-01-01T17:01:25.852Z ["before-case-change",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:01:25.854Z ["before-case-change",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:01:31.879Z ["round1",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","shared.md","乙.md"]]
+2027-01-01T17:01:31.882Z ["round1",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:01:37.894Z ["round2",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","shared.md","乙.md"]]
+2027-01-01T17:01:37.896Z ["round2",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","shared.md","乙.md"]]
+2027-01-01T17:01:43.907Z ["round3",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","shared.md","乙.md"]]
+2027-01-01T17:01:43.908Z ["round3",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","shared.md","乙.md"]]
+2027-01-01T17:01:48.938Z ["unrelated1",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲","alive","ENOENT"],[".obsidian","checkA.md","shared.md","乙.md"]]
+2027-01-01T17:01:48.940Z ["unrelated1",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲","ENOENT","alive"],[".obsidian","checkB.md","shared.md","乙.md"]]
+2027-01-01T17:01:53.959Z ["unrelated2",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","alive","alive"],[".obsidian","checkA.md","checkB.md","shared.md","乙.md"]]
+2027-01-01T17:01:53.960Z ["unrelated2",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["ENOENT","乙","甲","甲","alive","alive"],[".obsidian","checkA.md","checkB.md","shared.md","乙.md"]]
+2027-01-01T17:02:00.063Z ["OSS",0,["ENOENT","乙","甲","甲","alive","alive"]]
+profile zzb5VL

@@ -1,0 +1,23 @@
+const fs = require("node:fs")
+const path = require("node:path")
+const local = require("node:module").createRequire(path.resolve("package.json"))
+const source = fs.readFileSync(path.join(__dirname,"experiment.ts"),"utf8").split("async function main()")[0]
+const result = local("esbuild").buildSync({
+ stdin: {contents: source.replace("n>1500","n>300") + `
+async function probe(){
+ out('root',root)
+ const a=await device('probe','A'),b=await device('probe','B'),file='item.md'
+ a.set(file,'base');await a.sync('seed');await b.sync('baseline')
+ a.set(file,'mine',false);await a.boot()
+ b.set(file,null);await b.sync('delete')
+ await a.sync('pull deletion');await b.sync('observe')
+ await a.sync('warm');await b.sync('after warm')
+ await a.boot();await a.sync('reopen');await b.sync('after reopen')
+ a.notify(file);await a.sync('notify');await b.sync('after notify')
+ stamp+=5000;a.set(file,'newer');await a.sync('real edit');await b.sync('after edit')
+}
+probe().catch(e=>{out('error',e.name,e.status);process.exitCode=1}).finally(()=>out({n,down,up,writes,objects:seen.size}))
+`, loader:"ts", resolveDir:process.cwd()},
+ bundle:true, platform:"node",write:false
+})
+new Function("require","__dirname",result.outputFiles[0].text)(local,__dirname)

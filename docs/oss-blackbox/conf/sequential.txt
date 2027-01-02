@@ -1,0 +1,33 @@
+variant sequential limit 220
+wg-qa-7c19/confdeep/219a1aaf
+a 2 0 0 36
+a {"a.md":"aa","b.md":"bb"} []
+b put a.md
+b put b.md
+b 0 2 0 52
+b {"a.md":"aa","b.md":"bb"} []
+publish
+a 1 0 0 67
+b delete Shared.md
+b rename a.md
+b 1 1 1 84
+check 0
+a delete b.md
+a 0 1 0 89
+a {"Shared.md":"aa"} []
+b 0 0 0 91
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+check 1
+a 0 0 0 93
+a {"Shared.md":"aa"} []
+b 0 0 0 95
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+fresh
+z put a.md
+z put b.md
+z rename a.md
+z delete b.md
+z 0 3 0 123
+z {"Shared.md":"aa"} []
+conflict b Shared.md current aa other bb
+total {"n":123,"up":3646,"down":46458,"objects":11,"counts":{"HEAD404":9,"GET404":35,"GET200":53,"PUT200":9,"HEAD200":2,"POST200":3,"GET206":12}}

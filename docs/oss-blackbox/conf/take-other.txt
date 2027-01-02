@@ -1,0 +1,46 @@
+variant take-other limit 220
+wg-qa-7c19/confdeep/f7c22f15
+a 2 0 0 36
+a {"a.md":"aa","b.md":"bb"} []
+b put a.md
+b put b.md
+b 0 2 0 52
+b {"a.md":"aa","b.md":"bb"} []
+publish
+b 1 0 0 79
+a 1 0 0 81
+check 0
+a delete Shared.md
+a rename b.md
+a 0 1 1 86
+a {"Shared.md":"bb"} [ [ 'Shared.md', 'converged' ] ]
+b delete Shared.md
+b rename a.md
+b 0 1 1 91
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+check 1
+a 0 0 0 93
+a {"Shared.md":"bb"} [ [ 'Shared.md', 'converged' ] ]
+b 0 0 0 95
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+fresh
+z put a.md
+z put b.md
+z delete a.md
+z put Shared.md
+z delete b.md
+z 0 3 1 122
+z {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+conflict a Shared.md current bb other aa
+conflict b Shared.md current aa other bb
+conflict z Shared.md current aa other bb
+resolve a take-other Shared.md
+a put Shared.md
+done 
+a 0 0 0 142
+a {"Shared.md":"aa"} []
+b 0 1 0 147
+b {"Shared.md":"aa"} []
+z 0 1 0 155
+z {"Shared.md":"aa"} []
+total {"n":155,"up":4389,"down":61191,"objects":13,"counts":{"HEAD404":10,"GET404":45,"GET200":66,"PUT200":11,"HEAD200":3,"POST200":4,"GET206":16}}

@@ -1,0 +1,90 @@
+import 'fake-indexeddb/auto'
+import {createScopePolicy} from './src/core/scope'
+import {StateStore} from './src/local/state-store'
+import {VaultAdapter} from './src/local/vault-adapter'
+import {Cycle} from './src/sync/cycle'
+import {connect} from './src/sync/vault'
+import {SyncEngine} from './src/sync/engine'
+import {S3Store} from './src/remote/s3-store'
+import {readFileSync} from 'node:fs'
+import {parseEnv} from 'node:util'
+global.window=global
+let v=parseEnv(readFileSync('.wugan-oss-test.local.env','utf8')),root='wg-qa-7c19/cfgdeep/'+crypto.randomUUID().slice(0,8),pw=crypto.randomUUID(),metrics={root,n:0,up:0,down:0,methods:{}}
+let cfg={provider:'oss',endpoint:v.ENDPOINT,region:v.REGION,bucket:v.BUCKET,accessKeyId:v.ACCESS_KEY_ID,secretAccessKey:v.ACCESS_KEY_SECRET,root}
+async function send({method='GET',url,headers,body}){
+ let u=new URL(url)
+ if(!['HEAD','GET','PUT','POST'].includes(method)||(!u.pathname.startsWith('/'+root+'/')&&!(u.pathname==='/'&&method==='GET'&&(u.searchParams.has('versioning')||u.searchParams.get('prefix')?.startsWith(root+'/'))))||u.searchParams.has('delete')||metrics.n>=750||metrics.down>3e6) throw Error('guard')
+ metrics.n++;metrics.methods[method]=(metrics.methods[method]||0)+1;metrics.up+=body?.byteLength||0
+ let r=await fetch(url,{method,headers,body,redirect:'error'})
+ let arrayBuffer=await r.arrayBuffer();metrics.down+=arrayBuffer.byteLength
+ if(r.status>=400&&r.status!=404) console.log('status',r.status)
+ return {status:r.status,headers:Object.fromEntries(r.headers),arrayBuffer}
+}
+const signal=new AbortController().signal
+async function device(name,mobile=false,options={},configDir=".obsidian"){
+ const conf=configDir+"/"
+ const files=new Map(),dirs=new Set([configDir]),f=p=>conf+p
+ let i=Date.now()
+ function put(path,b){for(let x=path.lastIndexOf('/');x>0;x=path.lastIndexOf('/',x-1)) dirs.add(path.slice(0,x));files.set(path,{mtime:++i,b})}
+ const adapter={
+ async list(path){let pred=p=>p.slice(0,Math.max(0,p.lastIndexOf('/')))===path;return {files:[...files.keys()].filter(pred),folders:[...dirs].filter(pred)}},
+ async stat(p){let a=files.get(p);return a?{mtime:a.mtime,type:'file',size:a.b.byteLength}:dirs.has(p)?{type:'folder'}:null},
+ async mkdir(p){dirs.add(p)},async readBinary(p){return files.get(p).b.slice(0)},async writeBinary(p,b){put(p,b)},async remove(p){files.delete(p)},async rename(a,b){put(b,files.get(a).b);files.delete(a)}
+ }
+ const disk=new VaultAdapter({vault:{adapter,configDir,getFiles:()=>[],getAbstractFileByPath:()=>null},workspace:{getActiveFile:()=>null}})
+ function scope(o){disk.setScope(createScopePolicy({configDir,mobile,...o}))}
+ scope(options)
+ let remote=new S3Store({...cfg,mobile},send)
+ let engine=await SyncEngine.open(remote,await StateStore.open(crypto.randomUUID()),await connect(remote,pw),disk,mobile)
+ let cycle=new Cycle(engine,disk)
+ return {name,scope,files,engine,write(p,s){put(f(p),new TextEncoder().encode(s).buffer)},read(p){return files.has(f(p))?new TextDecoder().decode(files.get(f(p)).b):null},del(p){files.delete(f(p))},async run(){await disk.refreshHidden();cycle.rescan();let r=await cycle.run(signal);console.log(JSON.stringify({device:name,configDir,mobile,pushed:r.pushed,pulled:r.pulled,conflicts:r.conflicts.length,files:Object.fromEntries([...files].map(([path,item])=>[path,new TextDecoder().decode(item.b)])),requests:metrics.n}))}}
+}
+
+import {exportConfig,encryptConfig,importConfigText} from './src/ui/config-transfer'
+import {configSelection} from './src/core/scope'
+let totals=[]
+async function begin(label){
+ if(metrics.n)await close()
+ root='wg-qa-7c19/cfgdeep/'+crypto.randomUUID().slice(0,8)
+ cfg.root=root
+ metrics={root,n:0,up:0,down:0,methods:{}}
+ console.log(label,root)
+}
+async function close(){
+ let all=await new S3Store(cfg,send).list('wugan/')
+ console.log('usage',JSON.stringify({...metrics,objects:all.length,bytes:all.reduce((s,o)=>s+o.size,0)}))
+ totals.push(metrics)
+}
+let alpha='plugins/alpha/data.json',beta='plugins/beta/data.json',main='plugins/alpha/main.js',app='app.json',comm='community-plugins.json'
+let only={syncObsidianConfig:true,configGroups:{desktop:[app],mobile:[]},pluginIds:{desktop:['alpha'],mobile:['beta']}}
+let off={syncObsidianConfig:false}
+function fill(d,tag){for(let key of [app,alpha,beta,main,comm,'plugins/alpha/.secret','plugins/alpha/.hidden/meta.json','plugins/wugan-sync/data.json','workspace.json'])d.write(key,tag)}
+async function run(){
+ console.log('runtime',process.version,new Date().toISOString())
+ await begin('TRANSFER')
+ let d=await device('desktop'),m=await device('mobile',true)
+ fill(d,'D');await d.run();await m.run()
+ for(let k of [alpha,beta,main,comm])m.write(k,'M')
+ await m.run()
+ let plain=exportConfig({...cfg,...only},cfg)
+ let pass=crypto.randomUUID()
+ let a=await importConfigText(plain),b=await importConfigText(await encryptConfig(plain,pass),pass)
+ console.log('transfer',JSON.stringify({source:only,plain:configSelection(a.settings),encrypted:configSelection(b.settings),match:JSON.stringify(a)===JSON.stringify(b)}))
+ let current={desktop:['beta'],mobile:['alpha']}
+ let n=await device('new-import',false,a.settings),existing=await device('existing-import',false,{pluginIds:current,...b.settings}),mob=await device('existing-mobile-import',true,{pluginIds:current,...b.settings})
+ await n.run();await existing.run();await mob.run()
+ let local=await device('local-selection',false,only)
+ await local.run()
+ local.write(main,'DENIED');local.write(beta,'DENIED');local.write(alpha,'PERMITTED');await local.run();await d.run()
+ local.scope({...only,pluginIds:{desktop:['beta'],mobile:[]}})
+ await local.engine.reconcileScope(signal);await local.run();await d.run()
+ await begin('CUSTOM')
+ let c=await device('custom-desktop',false,{},'.custom')
+ fill(c,'CUSTOM');await c.run()
+ let same=await device('same-config-mobile-off',true,off,'.custom');await same.run()
+ let other=await device('default-mobile-off',true,off);await other.run();await other.run()
+ let check=await device('fresh-custom-desktop',false,{},'.custom');await check.run()
+ await c.run()
+ await close()
+}
+run().catch(e=>{console.log('aborted',e.name,e.status||'');process.exitCode=1})

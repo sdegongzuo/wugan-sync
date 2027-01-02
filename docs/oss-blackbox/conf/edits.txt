@@ -1,0 +1,30 @@
+variant edits limit 220
+wg-qa-7c19/confdeep/c4ca323c
+a 1 0 0 34
+a {"Shared.md":"base"} []
+b put Shared.md
+b 0 1 0 49
+b {"Shared.md":"base"} []
+publish
+b 1 0 0 76
+a 1 0 0 82
+check 0
+a 0 1 1 88
+a {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+b put Shared.md
+b 0 1 1 94
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+check 1
+a 0 0 0 96
+a {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+b 0 0 0 98
+b {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+fresh
+z put Shared.md
+z put Shared.md
+z 0 1 1 124
+z {"Shared.md":"aa"} [ [ 'Shared.md', 'converged' ] ]
+conflict a Shared.md current aa other bb
+conflict b Shared.md current aa other bb
+conflict z Shared.md current aa other bb
+total {"n":124,"up":3198,"down":46935,"objects":11,"counts":{"HEAD404":8,"GET404":34,"GET200":55,"PUT200":9,"HEAD200":3,"POST200":3,"GET206":12}}

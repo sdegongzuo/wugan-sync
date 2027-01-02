@@ -1,0 +1,244 @@
+import "fake-indexeddb/auto";
+import "./tests/setup";
+import { decode, sha256, utf8 } from "./src/crypto/bytes";
+import { StateStore } from "./src/local/state-store";
+import { S3Store } from "./src/remote/s3-store";
+import { loadConflict, resolveConflict } from "./src/sync/conflicts";
+import { Cycle } from "./src/sync/cycle";
+import { SyncEngine } from "./src/sync/engine";
+import { connect } from "./src/sync/vault";
+
+const e = require("node:util").parseEnv(
+  require("fs").readFileSync(".wugan-oss-test.local.env", "utf8")
+);
+const variant = process.argv[2],
+  budget = variant === "three" ? 390 : 220;
+console.log("variant", variant, "limit", budget);
+const root = "wg-qa-7c19/confdeep/" + crypto.randomUUID().slice(0, 8),
+  pw = crypto.randomUUID();
+console.log(root);
+let n = 0,
+  down = 0,
+  up = 0,
+  writes = new Set(),
+  counts = {};
+function clean(err) {
+  let msg = String(err);
+  for (const x of [...Object.values(e), pw]) msg = msg.replaceAll(x, "***");
+  return msg.slice(0, 200);
+}
+async function send(q) {
+  const u = new URL(q.url),
+    m = q.method;
+  if (
+    !["GET", "HEAD", "POST", "PUT"].includes(m) ||
+    !(
+      u.pathname.startsWith("/" + root + "/") ||
+      (m === "GET" &&
+        (u.searchParams.has("versioning") ||
+          u.searchParams.get("prefix")?.startsWith(root + "/")))
+    )
+  )
+    throw Error("scope denied " + m + " " + [...u.searchParams.keys()]);
+  if (n >= budget || down > 490000) throw Error("budget");
+  n++;
+  const res = await fetch(q.url, {
+    method: m,
+    headers: q.headers,
+    body: q.body,
+    redirect: "error",
+    signal: AbortSignal.timeout(12000),
+  });
+  const arrayBuffer = await res.arrayBuffer();
+  down += arrayBuffer.byteLength;
+  up += q.body?.byteLength || 0;
+  if (res.ok && ["PUT", "POST"].includes(m)) writes.add(u.pathname);
+  const k = m + res.status;
+  counts[k] = (counts[k] || 0) + 1;
+  return {
+    status: res.status,
+    headers: Object.fromEntries(res.headers),
+    arrayBuffer,
+  };
+}
+const sig = new AbortController().signal;
+async function device(name, files = new Map()) {
+  const remote = new S3Store(
+    {
+      provider: "oss",
+      root,
+      endpoint: e.ENDPOINT,
+      bucket: e.BUCKET,
+      region: e.REGION,
+      accessKeyId: e.ACCESS_KEY_ID,
+      secretAccessKey: e.ACCESS_KEY_SECRET,
+    },
+    send
+  );
+  const s = await connect(remote, pw);
+  const state = await StateStore.open(root + name);
+  const disk = {
+    list: () =>
+      [...files].map(([path, v]) => ({
+        path,
+        size: v.data.length,
+        mtimeMs: v.mtimeMs,
+      })),
+    read: async (path) => files.get(path) ?? null,
+    async apply(op, data, expected) {
+      console.log(name, op.kind, op.path ?? op.from);
+      if (op.kind === "rename" && (!files.has(op.from) || files.has(op.to)))
+        throw Error("Rename collision");
+      const prev = files.get(op.from ?? op.path);
+      if (
+        expected !== undefined &&
+        expected !== (prev ? await sha256(prev.data) : null)
+      )
+        throw Error("Local file changed");
+      if (op.kind === "put") files.set(op.path, { data, mtimeMs: Date.now() });
+      else if (op.kind === "delete") files.delete(op.path);
+      else {
+        files.set(op.to, files.get(op.from));
+        files.delete(op.from);
+      }
+    },
+  };
+  const engine = await SyncEngine.open(remote, state, s, disk),
+    cycle = new Cycle(engine, disk);
+  return {
+    name,
+    state,
+    files,
+    engine,
+    move(from, to) {
+      files.set(to, files.get(from));
+      files.delete(from);
+      cycle.notify(to, from);
+    },
+    edit(path, str) {
+      if (str === null) files.delete(path);
+      else files.set(path, { data: utf8(str), mtimeMs: Date.now() });
+      cycle.notify(path);
+    },
+    async run() {
+      const r = await cycle.run(sig);
+      console.log(name, r.pushed, r.pulled, r.conflicts.length, n);
+    },
+    show() {
+      console.log(
+        name,
+        JSON.stringify(
+          Object.fromEntries([...files].map(([p, v]) => [p, decode(v.data)]))
+        ),
+        state.getConflicts().map((c) => [c.path, c.mode])
+      );
+    },
+  };
+}
+
+async function main() {
+  const a = await device("a"),
+    b = await device("b");
+  const many = variant === "three";
+  const team = many ? [a, b, await device("c")] : [a, b];
+  const dest = "Shared.md";
+  if (variant === "variants") {
+    for (const p of [
+      "moveEdit",
+      "moveDelete",
+      "sameSource",
+      "targetCreate",
+      "same-contentA",
+      "same-contentB",
+    ])
+      a.edit(p + ".md", p.startsWith("same-content") ? "equal" : p);
+  } else if (variant === "edits") {
+    a.edit(dest, "base");
+  } else for (const x of team) a.edit(x.name + ".md", x.name + x.name);
+  for (const x of team) {
+    await x.run();
+    x.show();
+  }
+  if (variant === "variants") {
+    for (const p of ["moveEdit", "moveDelete", "sameSource", "targetCreate"])
+      a.move(p + ".md", p + "A.md");
+    b.edit("moveEdit.md", "B-edited");
+    b.edit("moveDelete.md", null);
+    b.move("sameSource.md", "sameSourceB.md");
+    b.edit("targetCreateA.md", "B-created");
+    a.move("same-contentA.md", dest);
+    b.move("same-contentB.md", dest);
+  } else if (variant === "edits") {
+    a.edit(dest, "aa");
+    b.edit(dest, "bb");
+  } else
+    for (const x of team)
+      x.move(
+        x.name + ".md",
+        variant === "case" && x === b ? "shared.md" : dest
+      );
+  console.log("publish");
+  if (variant === "ba-save") {
+    await b.run();
+    await a.run();
+  } else if (variant === "sequential" || variant === "ab-save") {
+    await a.run();
+    await b.run();
+  } else await Promise.all(team.map((x) => x.run()));
+  for (let i = 0; i < 2; i++) {
+    console.log("check", i);
+    for (const x of team) {
+      await x.run();
+      x.show();
+    }
+  }
+  console.log("fresh");
+  const z = await device("z");
+  await z.run();
+  z.show();
+  for (const x of [...team, z]) {
+    for (const entry of x.state.getConflicts()) {
+      const l = await loadConflict(x.engine, entry);
+      console.log(
+        "conflict",
+        x.name,
+        entry.path,
+        "current",
+        l.currentText,
+        "other",
+        l.otherText
+      );
+    }
+  }
+  const owner = variant === "ab-save" ? b : a;
+  const kind = many || variant.endsWith("-save") ? "save-copy" : variant;
+  if (!["keep-current", "take-other", "save-copy", "custom"].includes(kind))
+    return;
+  for (const entry of [...owner.state.getConflicts()]) {
+    console.log("resolve", owner.name, kind, entry.path);
+    try {
+      const r = await resolveConflict(
+        owner.engine,
+        entry.id,
+        kind === "custom" ? { kind, text: "both aa bb" } : { kind }
+      );
+      console.log("done", r.copyPath ?? "");
+    } catch (err) {
+      console.log("resolve error", clean(err));
+    }
+  }
+  for (const x of [...team, z]) {
+    await x.run();
+    x.show();
+  }
+}
+main()
+  .catch((err) =>
+    console.log("error", clean(err), err.status, err.code, clean(err.cause))
+  )
+  .finally(() =>
+    console.log(
+      "total",
+      JSON.stringify({ n, up, down, objects: writes.size, counts })
+    )
+  );

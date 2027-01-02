@@ -1,0 +1,61 @@
+variant variants limit 220
+wg-qa-7c19/confdeep/96460e1e
+a 6 0 0 44
+a {"moveEdit.md":"moveEdit","moveDelete.md":"moveDelete","sameSource.md":"sameSource","targetCreate.md":"targetCreate","same-contentA.md":"equal","same-contentB.md":"equal"} []
+b put moveEdit.md
+b put moveDelete.md
+b put sameSource.md
+b put targetCreate.md
+b put same-contentA.md
+b put same-contentB.md
+b 0 6 0 64
+b {"moveEdit.md":"moveEdit","moveDelete.md":"moveDelete","sameSource.md":"sameSource","targetCreate.md":"targetCreate","same-contentA.md":"equal","same-contentB.md":"equal"} []
+publish
+a 5 0 0 95
+b 5 0 0 97
+check 0
+a put sameSourceB.md
+a delete Shared.md
+a rename same-contentB.md
+a put moveEdit.md
+a 0 3 1 105
+a {"moveEditA.md":"moveEdit","moveDeleteA.md":"moveDelete","sameSourceA.md":"sameSource","targetCreateA.md":"targetCreate","sameSourceB.md":"sameSource","Shared.md":"equal","moveEdit.md":"B-edited"} [ [ 'targetCreateA.md', 'converged' ] ]
+b put moveEditA.md
+b put moveDeleteA.md
+b put sameSourceA.md
+b delete targetCreateA.md
+b rename targetCreate.md
+b delete Shared.md
+b rename same-contentA.md
+b 0 5 1 113
+b {"moveEdit.md":"B-edited","sameSourceB.md":"sameSource","moveEditA.md":"moveEdit","moveDeleteA.md":"moveDelete","sameSourceA.md":"sameSource","targetCreateA.md":"targetCreate","Shared.md":"equal"} [ [ 'targetCreateA.md', 'converged' ] ]
+check 1
+a 0 0 0 115
+a {"moveEditA.md":"moveEdit","moveDeleteA.md":"moveDelete","sameSourceA.md":"sameSource","targetCreateA.md":"targetCreate","sameSourceB.md":"sameSource","Shared.md":"equal","moveEdit.md":"B-edited"} [ [ 'targetCreateA.md', 'converged' ] ]
+b 0 0 0 117
+b {"moveEdit.md":"B-edited","sameSourceB.md":"sameSource","moveEditA.md":"moveEdit","moveDeleteA.md":"moveDelete","sameSourceA.md":"sameSource","targetCreateA.md":"targetCreate","Shared.md":"equal"} [ [ 'targetCreateA.md', 'converged' ] ]
+fresh
+z put moveEdit.md
+z put moveDelete.md
+z put sameSource.md
+z put targetCreate.md
+z put same-contentA.md
+z put same-contentB.md
+z put moveEditA.md
+z delete moveDelete.md
+z put moveDeleteA.md
+z delete sameSource.md
+z put sameSourceA.md
+z delete targetCreate.md
+z put targetCreateA.md
+z delete same-contentA.md
+z put Shared.md
+z put sameSourceB.md
+z delete same-contentB.md
+z put moveEdit.md
+z 0 12 1 154
+z {"moveEdit.md":"B-edited","moveEditA.md":"moveEdit","moveDeleteA.md":"moveDelete","sameSourceA.md":"sameSource","targetCreateA.md":"targetCreate","Shared.md":"equal","sameSourceB.md":"sameSource"} [ [ 'targetCreateA.md', 'converged' ] ]
+conflict a targetCreateA.md current targetCreate other B-created
+conflict b targetCreateA.md current targetCreate other B-created
+conflict z targetCreateA.md current targetCreate other B-created
+total {"n":154,"up":5409,"down":49844,"objects":16,"counts":{"HEAD404":8,"GET404":34,"GET200":75,"PUT200":14,"HEAD200":8,"POST200":3,"GET206":12}}

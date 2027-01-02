@@ -1,0 +1,26 @@
+wg-qa-7c19/cfg/f9c7254c
+A 3 0 0 3 41
+B 0 3 0 3 58
+B 0 0 0 3 60
+A 3 0 0 2 79
+B 0 1 0 3 84
+B 0 0 0 3 100
+B 0 0 0 3 102
+held [
+  [ '.obsidian/app.json', 'local-held' ],
+  [ '.obsidian/.platform/desktop/plugins/foo/data.json', 'local-held' ]
+]
+C 0 3 0 3 131
+A 0 1 0 3 137
+objects 15 4627
+{
+  n: 12,
+  fail: 0,
+  metrics: {
+    root: 'wg-qa-7c19/cfg/f9c7254c',
+    n: 138,
+    up: 4627,
+    down: 52269,
+    methods: { HEAD: 15, GET: 107, PUT: 13, POST: 3 }
+  }
+}

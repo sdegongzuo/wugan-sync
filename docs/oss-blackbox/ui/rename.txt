@@ -1,0 +1,17 @@
+wg-qa-7c19/uideep/1798822668508
+[1/2] 隔离双库启动、自动加载 main.js 与 appId 隔离校验 ... PASS (2234ms)
+[2/2] 真实 UI 导入配置、测试连接、空库解锁与加密配置跨库迁移 ... PASS (10389ms)
+2027-01-01T16:58:01.226Z ["rename",["甲.md","乙.md","共同目标.md"]]
+2027-01-01T16:58:08.862Z ["baseline",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","乙","ENOENT"]]
+2027-01-01T16:58:08.864Z ["baseline",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","乙","ENOENT"]]
+2027-01-01T16:58:14.887Z ["round1",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲"]]
+2027-01-01T16:58:14.889Z ["round1",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","ENOENT","乙"]]
+2027-01-01T16:58:20.897Z ["round2",{"vault":"1","credentials":true,"status":["⚠ 1 个冲突","「共同目标.md」存在冲突，未生成多余副本 [立即对比处理]"]},["ENOENT","ENOENT","乙"]]
+2027-01-01T16:58:20.899Z ["round2",{"vault":"2","credentials":true,"status":["⚠ 1 个冲突","「共同目标.md」存在冲突，未生成多余副本 [立即对比处理]"]},["ENOENT","ENOENT","甲"]]
+2027-01-01T16:58:26.909Z ["round3",{"vault":"1","credentials":true,"status":["⚠ 1 个冲突"]},["ENOENT","ENOENT","乙"]]
+2027-01-01T16:58:26.911Z ["round3",{"vault":"2","credentials":true,"status":["⚠ 1 个冲突"]},["ENOENT","ENOENT","甲"]]
+2027-01-01T16:58:30.866Z ["OSS",0,["ENOENT","ENOENT","乙"]]
+2027-01-01T16:58:43.624Z ["resolved",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["ENOENT","ENOENT","甲\n\n乙"]]
+2027-01-01T16:58:43.625Z ["resolved",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["ENOENT","ENOENT","甲\n\n乙"]]
+2027-01-01T16:58:47.597Z ["OSS",1,["ENOENT","ENOENT","甲\n\n乙"]]
+profile dLO3Uz

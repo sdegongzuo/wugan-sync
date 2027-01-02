@@ -1,0 +1,31 @@
+variant case limit 220
+wg-qa-7c19/confdeep/2d61689b
+a 2 0 0 36
+a {"a.md":"aa","b.md":"bb"} []
+b put a.md
+b put b.md
+b 0 2 0 52
+b {"a.md":"aa","b.md":"bb"} []
+publish
+b 1 0 0 78
+a 1 0 0 81
+check 0
+a rename b.md
+a 0 1 0 86
+a {"Shared.md":"aa","shared.md":"bb"} []
+b rename a.md
+b 0 1 0 91
+b {"shared.md":"bb","Shared.md":"aa"} []
+check 1
+a 0 0 0 93
+a {"Shared.md":"aa","shared.md":"bb"} []
+b 0 0 0 95
+b {"shared.md":"bb","Shared.md":"aa"} []
+fresh
+z put a.md
+z put b.md
+z rename a.md
+z rename b.md
+z 0 4 0 123
+z {"Shared.md":"aa","shared.md":"bb"} []
+total {"n":123,"up":3770,"down":47175,"objects":11,"counts":{"HEAD404":9,"GET404":35,"GET200":53,"PUT200":9,"HEAD200":2,"POST200":3,"GET206":12}}

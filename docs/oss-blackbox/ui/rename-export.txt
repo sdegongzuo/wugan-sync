@@ -1,0 +1,20 @@
+wg-qa-7c19/uideep/1798822924267
+[1/2] 隔离双库启动、自动加载 main.js 与 appId 隔离校验 ... PASS (1842ms)
+[2/2] 真实 UI 导入配置、测试连接、空库解锁与加密配置跨库迁移 ... PASS (11230ms)
+2027-01-01T17:02:17.411Z ["rename-export",["甲.md","乙.md","Shared.md","shared.md","checkA.md","checkB.md"]]
+2027-01-01T17:02:24.904Z ["baseline",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","乙","ENOENT","ENOENT","ENOENT","ENOENT"],[".obsidian","乙.md","甲.md"]]
+2027-01-01T17:02:24.906Z ["baseline",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","乙","ENOENT","ENOENT","ENOENT","ENOENT"],[".obsidian","乙.md","甲.md"]]
+2027-01-01T17:02:30.934Z ["round1",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:02:30.936Z ["round1",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["甲","ENOENT","乙","乙","ENOENT","ENOENT"],[".obsidian","shared.md","甲.md"]]
+2027-01-01T17:02:36.952Z ["round2",{"vault":"1","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:02:36.955Z ["round2",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙","ENOENT","ENOENT"],[".obsidian","shared.md","甲.md"]]
+2027-01-01T17:02:42.967Z ["round3",{"vault":"1","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["ENOENT","乙","甲","甲","ENOENT","ENOENT"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:02:42.969Z ["round3",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙","ENOENT","ENOENT"],[".obsidian","shared.md","甲.md"]]
+2027-01-01T17:02:47.999Z ["unrelated1",{"vault":"1","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["ENOENT","乙","甲","甲","alive","ENOENT"],[".obsidian","checkA.md","Shared.md","乙.md"]]
+2027-01-01T17:02:48.001Z ["unrelated1",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙","ENOENT","alive"],[".obsidian","checkB.md","shared.md","甲.md"]]
+2027-01-01T17:02:53.019Z ["unrelated2",{"vault":"1","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["ENOENT","乙","甲","甲","alive","ENOENT"],[".obsidian","checkA.md","Shared.md","乙.md"]]
+2027-01-01T17:02:53.022Z ["unrelated2",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙","ENOENT","alive"],[".obsidian","checkB.md","shared.md","甲.md"]]
+2027-01-01T17:02:57.742Z ["CLI",0,"已导出 2 个文件到 <out>（已跳过 1 个 .obsidian 配置（如需一并导出请加 --include-config））",[["Shared.case-conflict-c5484297-48b7-47a1-8cdd-a1758931e8a3.md","甲"],["shared.md","乙"]]]
+2027-01-01T17:03:01.639Z ["CLI",1,"已导出 2 个文件到 <out>（已跳过 1 个 .obsidian 配置（如需一并导出请加 --include-config））",[["Shared.case-conflict-c5484297-48b7-47a1-8cdd-a1758931e8a3.md","甲"],["shared.md","乙"]]]
+2027-01-01T17:03:05.194Z ["CLI",2,"已导出 2 个文件到 <out>（已跳过 1 个 .obsidian 配置（如需一并导出请加 --include-config））",[["Shared.case-conflict-c5484297-48b7-47a1-8cdd-a1758931e8a3.md","甲"],["shared.md","乙"]]]
+profile IKzcEi

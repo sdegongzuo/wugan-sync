@@ -1,0 +1,23 @@
+wg-qa-7c19/uideep/1798822737115
+[1/2] 隔离双库启动、自动加载 main.js 与 appId 隔离校验 ... PASS (2348ms)
+[2/2] 真实 UI 导入配置、测试连接、空库解锁与加密配置跨库迁移 ... PASS (10130ms)
+2027-01-01T16:59:09.676Z ["close-B",["same.md","newtime.md"]]
+2027-01-01T16:59:16.830Z ["baseline",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["old","old"]]
+2027-01-01T16:59:16.831Z ["baseline",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["old","old"]]
+2027-01-01T16:59:21.857Z ["exit",0]
+same.md 1798821000000 1798821000000
+newtime.md 1798821000000 1798822761861.4758
+2027-01-01T16:59:27.187Z ["restart+4s",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["new","new"]]
+2027-01-01T16:59:27.189Z ["restart+4s",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+2027-01-01T16:59:33.198Z ["restart+10s",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["new","new"]]
+2027-01-01T16:59:33.200Z ["restart+10s",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+2027-01-01T16:59:36.879Z ["OSS",0,["old","new"]]
+2027-01-01T16:59:39.385Z ["sync1",{"vault":"1","credentials":true,"status":["⟳ 上传 1/1","正在上传 · 1 / 1 个文件 · same.md"]},["new","new"]]
+2027-01-01T16:59:39.386Z ["sync1",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["old","old"]]
+2027-01-01T16:59:42.311Z ["sync2",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["new","new"]]
+2027-01-01T16:59:42.313Z ["sync2",{"vault":"2","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["new","new"]]
+2027-01-01T16:59:46.518Z ["OSS",1,["new","new"]]
+2027-01-01T16:59:46.520Z ["end",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["new","new"]]
+2027-01-01T16:59:46.521Z ["end",{"vault":"2","credentials":true,"status":["✓ 已同步"]},["new","new"]]
+completed
+profile wQeZU1

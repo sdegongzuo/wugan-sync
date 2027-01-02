@@ -1,0 +1,8 @@
+const fs = require("node:fs")
+const path = require("node:path")
+const local = require("node:module").createRequire(path.resolve("package.json"))
+const result = local("esbuild").buildSync({
+ stdin: {contents: fs.readFileSync(path.join(__dirname,"experiment.ts"), "utf8"), loader:"ts", resolveDir:process.cwd()},
+ bundle:true, platform:"node",write:false
+})
+new Function("require","__dirname",result.outputFiles[0].text)(local,__dirname)

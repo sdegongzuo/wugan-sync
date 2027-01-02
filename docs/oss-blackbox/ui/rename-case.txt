@@ -1,0 +1,22 @@
+wg-qa-7c19/uideep/1798822799173
+[1/2] 隔离双库启动、自动加载 main.js 与 appId 隔离校验 ... PASS (1915ms)
+[2/2] 真实 UI 导入配置、测试连接、空库解锁与加密配置跨库迁移 ... PASS (10249ms)
+2027-01-01T17:00:11.413Z ["rename-case",["甲.md","乙.md","Shared.md","shared.md"]]
+2027-01-01T17:00:20.546Z ["baseline",{"vault":"1","credentials":true,"status":["✓ 已同步"]},["甲","乙","ENOENT","ENOENT"],[".obsidian","乙.md","甲.md"]]
+2027-01-01T17:00:20.548Z ["baseline",{"vault":"2","credentials":true,"status":["⟳ 拉取中","已是最新，无待同步变更"]},["甲","乙","ENOENT","ENOENT"],[".obsidian","乙.md","甲.md"]]
+2027-01-01T17:00:26.565Z ["round1",{"vault":"1","credentials":true,"status":["✓ 已同步","已是最新，无待同步变更"]},["ENOENT","乙","甲","甲"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:00:26.566Z ["round1",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙"],[".obsidian","shared.md","甲.md"]]
+2027-01-01T17:00:32.573Z ["round2",{"vault":"1","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["ENOENT","乙","甲","甲"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:00:32.576Z ["round2",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙"],[".obsidian","shared.md","甲.md"]]
+2027-01-01T17:00:38.587Z ["round3",{"vault":"1","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["ENOENT","乙","甲","甲"],[".obsidian","Shared.md","乙.md"]]
+2027-01-01T17:00:38.590Z ["round3",{"vault":"2","credentials":true,"status":["⚠ 需处理","同步失败：Destination file already exists!"]},["甲","ENOENT","乙","乙"],[".obsidian","shared.md","甲.md"]]
+2027-01-01T17:00:42.501Z ["OSS",0,["ENOENT","ENOENT","乙","乙"]]
+Error: TypeError: Cannot read properties of null (reading 'containerEl')
+    at <anonymous>:1:39
+    at <anonymous>:1:101
+    at CdpPage.eval (file:///D:/Temp/wg-oss-7c19/ui/scripts/e2e/cdp.mjs:90:13)
+    at async clickButton (file:///D:/Temp/wg-oss-7c19/ui/scripts/e2e/case.mjs:258:28)
+    at async runObsidian (file:///D:/Temp/wg-oss-7c19/ui/scripts/e2e/case.mjs:906:19)
+,,,,,⚠ 需处理
+,,,,,⟳ 拉取中,无感同步状态
+profile bKkk3K
