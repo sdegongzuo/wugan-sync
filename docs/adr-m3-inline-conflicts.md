@@ -1,6 +1,6 @@
 # ADR：M3 内联二进制冲突存储格式
 
-- **状态**：Proposed（待拍板）
+- **状态**：Accepted & Implemented（2027-01-02 已按 **方案 A1** 落地：分键 + 原始 `Uint8Array` 旁键 + 一次性原子迁移删旧键）
 - **日期**：2027-01-02
 - **关联文档**：[`docs/perf-benchmark-plan.md`](perf-benchmark-plan.md) §4.2、[`docs/perf-baseline-0.4.4.md`](perf-baseline-0.4.4.md) §2.3 & §3、[`docs/design.md`](design.md) §L4（`:357`）与 `:766-767`
 - **硬约束**：IndexedDB 维持 **恰好 5 张表**（`meta`、`files`、`pending`、`outbox`、`textBaseCache`）；`src/` 零 Node/Electron 依赖；离线与冻结纪元下不得丢失唯一副本。

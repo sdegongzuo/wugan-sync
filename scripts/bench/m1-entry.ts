@@ -347,25 +347,42 @@ async function benchTopic1(scenarios: ScenarioResult[]) {
 
     if (k > 0) {
       idb.reset();
+      const extraBytes = makeIncompressibleBytes(4096, prng);
       const extra = createConflictEntry(
         `c-${k}`,
         `docs/conf-${k}.bin`,
-        makeIncompressibleBytes(4096, prng),
+        new Uint8Array(0),
         prng
       );
+      delete extra.current.inlineBase64;
+      extra.current.plainSize = extraBytes.length;
       const t0 = performance.now();
-      await store.commit({ conflicts: [extra] });
+      await store.commit({
+        conflicts: [extra],
+        conflictInlineBytes: { [extra.id]: { current: extraBytes } },
+      });
       const mutMs = performance.now() - t0;
       const mutOps = idb.snapshot();
-      const rewriteBytes = jsonUtf8Bytes([...conflicts, extra]);
+      const metaPutKeys = Object.keys(mutOps.metaPutKeys);
+      const conflictMetaPuts = metaPutKeys.filter((x) =>
+        x.startsWith("conflict:")
+      ).length;
+      const conflictBytePuts = metaPutKeys.filter((x) =>
+        x.startsWith("conflict-bytes:")
+      ).length;
+      const storedEntry = store.conflicts.get(extra.id);
+      const actualWriteBytes =
+        (storedEntry ? jsonUtf8Bytes(storedEntry) : 0) + extraBytes.length;
       scenarios.push(
         makeScenario(`state.commit.mutate_1_conflict.k${k}`, "ms", 0, [mutMs], {
           existingConflicts: k,
-          affectedRecords: k + 1,
+          affectedRecords: conflictMetaPuts,
           conflictsMetaPuts: mutOps.metaPutKeys.conflicts ?? 0,
-          rewriteJsonUtf8Bytes: rewriteBytes,
+          conflictShardMetaPuts: conflictMetaPuts,
+          conflictBytePuts,
+          actualWriteBytes,
           newEntryRawBytes: 4096,
-          writeAmpRatio: Number((rewriteBytes / 4096).toFixed(2)),
+          writeAmpRatio: Number((actualWriteBytes / 4096).toFixed(2)),
         })
       );
     }

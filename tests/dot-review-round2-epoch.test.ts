@@ -660,9 +660,7 @@ describe("dot 复审第 2 轮：fresh init / 导出 / 清扫 / join / owner", ()
     );
     expect(rRaceHeld.length).toBeGreaterThanOrEqual(1);
     expect(
-      rRaceHeld.some(
-        (c) => (c.current as { inlineBase64?: string }).inlineBase64
-      )
+      rRaceHeld.some((c) => c.current.inlineBytesKey || c.current.inlineBase64)
     ).toBe(true);
 
     // 已 admit 旧 Outbox 路径不因 Outbox 而凭空重放成新纪元文件

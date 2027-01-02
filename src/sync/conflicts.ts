@@ -9,7 +9,11 @@ import type {
 import { versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, sha256, utf8 } from "../crypto/bytes";
-import { type PendingResolution, PULL_PLAN } from "../local/state-store";
+import {
+  type ConflictRole,
+  type PendingResolution,
+  PULL_PLAN,
+} from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import type { AdmissionState } from "./admission";
 import { admitHashKey } from "./admission";
@@ -191,7 +195,8 @@ export async function loadVersionBytes(
   version: ConflictVersion,
   preferDisk: boolean,
   signal?: AbortSignal,
-  diskSnapshot?: { data: Bytes } | null
+  diskSnapshot?: { data: Bytes } | null,
+  conflictRef?: { id: string; role: ConflictRole }
 ): Promise<Bytes> {
   if (preferDisk) {
     if (diskSnapshot !== undefined) {
@@ -203,6 +208,13 @@ export async function loadVersionBytes(
   }
   if (version.inlineBase64 !== undefined)
     return decodeBytesBase64(version.inlineBase64);
+  if (conflictRef) {
+    const raw = await engine.state.readConflictVersionBytes(
+      conflictRef.id,
+      conflictRef.role
+    );
+    if (raw !== undefined) return raw;
+  }
   if (version.blob) return loadBlob(engine, version.blob, signal);
   const live = await engine.disk.read?.(path);
   if (live) return live.data;
@@ -238,7 +250,9 @@ export async function loadConflictBaseBytes(
         entry.path,
         entry.baseVersion,
         false,
-        signal
+        signal,
+        undefined,
+        { id: entry.id, role: "base" }
       );
     if (!entry.baseUnavailable && entry.baseBlob)
       return await loadBlob(engine, entry.baseBlob, signal);
@@ -260,14 +274,17 @@ export async function loadConflict(
     entry.current,
     entry.mode === "local-held",
     signal,
-    diskSnapshot
+    diskSnapshot,
+    { id: entry.id, role: "current" }
   );
   const otherBytes = await loadVersionBytes(
     engine,
     entry.path,
     entry.other,
     false,
-    signal
+    signal,
+    undefined,
+    { id: entry.id, role: "other" }
   );
   const currentText = tryDecodeText(entry.path, currentBytes);
   const otherText = tryDecodeText(entry.path, otherBytes);

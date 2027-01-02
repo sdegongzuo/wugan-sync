@@ -15,6 +15,7 @@ import type {
 import { compareStamp, versionCovered } from "../core/vector";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256, utf8 } from "../crypto/bytes";
+import type { ConflictInlineBytes } from "../local/state-store";
 import { checkAbort } from "../remote/store";
 import { caseCollision, mergeText } from "./conflict-resolver";
 import {
@@ -146,6 +147,7 @@ export async function applyCommit(
   const dirtyPaths = new Set<string>();
   const canPush = !engine.writeBlockedReason;
   const conflicts = new Map<string, ConflictEntry>();
+  const conflictInlineBytes: Record<string, ConflictInlineBytes> = {};
   const removeConflicts = new Set<string>();
   const load = (blob: BlobRef, path?: string) => {
     const chunkTotal = blob.kind === "chunked" ? blob.chunkCount : 1;
@@ -229,6 +231,7 @@ export async function applyCommit(
     const existing = [...state.conflicts.values(), ...conflicts.values()];
     for (const id of supersededConflicts(existing, path, c, diskDigest)) {
       conflicts.delete(id);
+      delete conflictInlineBytes[id];
       removeConflicts.add(id);
     }
   }
@@ -500,7 +503,9 @@ export async function applyCommit(
         if (!targetCommitted) {
           clearSuperseded(op.to, targetSha);
           const otherVer: ConflictVersion = {
-            inlineBase64: encodeBytesBase64(targetActual.data),
+            ...(staged
+              ? { inlineBase64: encodeBytesBase64(targetActual.data) }
+              : {}),
             deviceId: engine.deviceId,
             createdAtMs: targetActual.mtimeMs,
             plainSha256: targetSha,
@@ -524,8 +529,19 @@ export async function applyCommit(
             other: otherVer,
             detectedAtMs: Date.now(),
           };
+          if (!staged)
+            conflictInlineBytes[entry.id] = {
+              ...conflictInlineBytes[entry.id],
+              other: targetActual.data,
+            };
           recordConflict(entry);
-          if (!staged) await state.commit({ conflicts: [entry] });
+          if (!staged)
+            await state.commit({
+              conflicts: [entry],
+              conflictInlineBytes: {
+                [entry.id]: { other: targetActual.data },
+              },
+            });
         }
       }
       const bytes = await load(base);
@@ -778,7 +794,9 @@ export async function applyCommit(
             }
           } else {
             const localVer: ConflictVersion = {
-              inlineBase64: encodeBytesBase64(targetActual.data),
+              ...(staged
+                ? { inlineBase64: encodeBytesBase64(targetActual.data) }
+                : {}),
               deviceId: engine.deviceId,
               createdAtMs: targetActual.mtimeMs,
               plainSha256: targetHash,
@@ -794,9 +812,20 @@ export async function applyCommit(
               other: remoteVer,
               detectedAtMs: Date.now(),
             };
+            if (!staged)
+              conflictInlineBytes[entry.id] = {
+                ...conflictInlineBytes[entry.id],
+                current: targetActual.data,
+              };
             recordConflict(entry);
             checkAbort(signal);
-            if (!staged) await state.commit({ conflicts: [entry] });
+            if (!staged)
+              await state.commit({
+                conflicts: [entry],
+                conflictInlineBytes: {
+                  [entry.id]: { current: targetActual.data },
+                },
+              });
             const expected =
               base?.plainSha256 ?? prior?.blob.plainSha256 ?? null;
             if (actual && (expected === null || digest === expected)) {
@@ -1134,6 +1163,7 @@ export async function applyCommit(
     pending,
     merged: [...mergedPaths],
     conflicts: [...conflicts.values()],
+    ...(Object.keys(conflictInlineBytes).length ? { conflictInlineBytes } : {}),
     removeConflicts: [...removeConflicts],
     dirtyPaths: [...dirtyPaths],
     ...(skippedDirty ? { scopeSkipped: Object.fromEntries(skipped) } : {}),

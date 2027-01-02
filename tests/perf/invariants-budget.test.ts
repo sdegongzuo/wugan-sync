@@ -22,7 +22,6 @@ import {
   prepareVaultV2Draft,
 } from "../../src/sync/vault-v2";
 import {
-  base64EncodedLength,
   createConflictEntry,
   createCountingRemote,
   createCountingTransport,
@@ -30,7 +29,6 @@ import {
   createIdbCounter,
   createInMemoryWebDavTransport,
   DEFAULT_BENCH_SEED,
-  jsonUtf8Bytes,
   makeIncompressibleBytes,
   mulberry32,
 } from "./counting-transport";
@@ -69,45 +67,157 @@ describe("Tier 0 性能与资源确定性不变量", () => {
     expect(reopened.findByFoldPath(sample.foldPath)?.path).toBeDefined();
   });
 
-  test("StateStore.commit() 无冲突变更时不重写 meta.conflicts", async () => {
+  test("StateStore.commit() 无冲突变更零写入，且单条冲突增删为 O(1) 分键与原始字节存储", async () => {
     const prng = mulberry32(DEFAULT_BENCH_SEED);
     const dbId = `perf-noco-${crypto.randomUUID()}`;
     const idb = createIdbCounter();
     const state = await idb.openWithCounter(() => StateStore.open(dbId));
+    const rawSize = 4096;
     const conflicts = Array.from({ length: 50 }, (_, i) =>
       createConflictEntry(
         `c-${i}`,
         `docs/conflict-${i}.bin`,
-        makeIncompressibleBytes(4096, prng),
+        makeIncompressibleBytes(rawSize, prng),
         prng
       )
     );
     await state.commit({ conflicts });
+    expect(await state.getMeta("conflicts")).toBeUndefined();
     idb.reset();
 
     const smallRow = createFileRows(1, prng)[0];
     await state.commit({ files: [smallRow] });
     const afterUnrelated = idb.snapshot();
     expect(afterUnrelated.metaPutKeys.conflicts ?? 0).toBe(0);
+    expect(
+      Object.keys(afterUnrelated.metaPutKeys).filter(
+        (k) => k.startsWith("conflict:") || k.startsWith("conflict-bytes:")
+      )
+    ).toEqual([]);
 
-    // 5 验证新增 1 条冲突确实触发整包重写，记录精确 JSON 字节口径
-    const rawSize = 4096;
-    const expectedB64 = base64EncodedLength(rawSize);
-    expect(conflicts[0].current.inlineBase64?.length).toBe(expectedB64);
-    const allBytesBefore = jsonUtf8Bytes(conflicts);
-
+    // 5 M3 方案 A1：新增 1 条冲突仅写该条元键与原始字节旁键（O(1)，不重写其余 50 条）
     idb.reset();
+    const extraRaw = makeIncompressibleBytes(rawSize, prng);
     const extra = createConflictEntry(
       "c-50",
       "docs/conflict-50.bin",
-      makeIncompressibleBytes(rawSize, prng),
+      new Uint8Array(0),
       prng
     );
-    await state.commit({ conflicts: [extra] });
+    delete extra.current.inlineBase64;
+    extra.current.plainSize = extraRaw.length;
+    await state.commit({
+      conflicts: [extra],
+      conflictInlineBytes: { [extra.id]: { current: extraRaw } },
+    });
     const afterConflictMut = idb.snapshot();
-    expect(afterConflictMut.metaPutKeys.conflicts).toBe(1);
-    const allBytesAfter = jsonUtf8Bytes([...conflicts, extra]);
-    expect(allBytesAfter).toBeGreaterThan(allBytesBefore + expectedB64);
+    expect(afterConflictMut.metaPutKeys.conflicts ?? 0).toBe(0);
+    const conflictMetaPuts = Object.entries(
+      afterConflictMut.metaPutKeys
+    ).filter(([k]) => k.startsWith("conflict:"));
+    const conflictBytePuts = Object.entries(
+      afterConflictMut.metaPutKeys
+    ).filter(([k]) => k.startsWith("conflict-bytes:"));
+    expect(conflictMetaPuts).toEqual([[`conflict:${extra.id}`, 1]]);
+    expect(conflictBytePuts).toEqual([
+      [`conflict-bytes:${extra.id}:current`, 1],
+    ]);
+
+    const stored = state.conflicts.get(extra.id);
+    expect(stored?.current.inlineBase64).toBeUndefined();
+    expect(stored?.current.inlineBytesKey).toBe(
+      `conflict-bytes:${extra.id}:current`
+    );
+    const readBack = await state.readConflictVersionBytes(extra.id, "current");
+    expect(readBack).toEqual(extraRaw);
+
+    // 15 冲突删除同步清理 metadata 与全部 conflict-bytes:* 旁键，零孤儿残留
+    await state.commit({ removeConflicts: [extra.id] });
+    expect(await state.getMeta(`conflict:${extra.id}`)).toBeUndefined();
+    expect(
+      await state.getMeta(`conflict-bytes:${extra.id}:current`)
+    ).toBeUndefined();
+    expect(
+      await state.getMeta(`conflict-bytes:${extra.id}:other`)
+    ).toBeUndefined();
+    expect(
+      await state.getMeta(`conflict-bytes:${extra.id}:base`)
+    ).toBeUndefined();
+  });
+
+  test("StateStore M3 分键存储：4 MiB 懒加载、legacy 原子迁移与重置拦截", async () => {
+    const prng = mulberry32(DEFAULT_BENCH_SEED + 77);
+    const dbId = `perf-m3-mig-${crypto.randomUUID()}`;
+    const bigBytes = makeIncompressibleBytes(4 * 1024 * 1024, prng);
+    const legacyEntry = createConflictEntry(
+      "legacy-1",
+      "assets/big.bin",
+      bigBytes,
+      prng
+    );
+
+    // 16 模拟旧版本遗留 meta["conflicts"] 数组
+    const seed = await StateStore.open(dbId);
+    await seed.commit({ metaPut: { conflicts: [legacyEntry] } });
+    seed.close();
+
+    // 17 重新打开时原子迁移为分键 + 原始 Uint8Array，并删除旧键；open 绝不读取 conflict-bytes:*
+    const idb = createIdbCounter();
+    const reopened = await idb.openWithCounter(() => StateStore.open(dbId));
+    expect(await reopened.getMeta("conflicts")).toBeUndefined();
+    const migrated = reopened.conflicts.get("legacy-1");
+    expect(migrated?.current.inlineBase64).toBeUndefined();
+    expect(migrated?.current.inlineBytesKey).toBe(
+      "conflict-bytes:legacy-1:current"
+    );
+    const rawInDb = await reopened.getMeta<unknown>(
+      "conflict-bytes:legacy-1:current"
+    );
+    expect(rawInDb).toBeInstanceOf(Uint8Array);
+    expect((rawInDb as Uint8Array).byteLength).toBe(bigBytes.length);
+    expect(
+      await reopened.readConflictVersionBytes("legacy-1", "current")
+    ).toEqual(bigBytes);
+    await expect(reopened.assertResettable()).rejects.toThrow("未解决的冲突");
+    reopened.close();
+
+    // 18 再次 open() 验证不加载 conflict-bytes:*（仅读轻量 metadata）
+    const idb2 = createIdbCounter();
+    const reopened2 = await idb2.openWithCounter(() => StateStore.open(dbId));
+    expect(reopened2.conflicts.size).toBe(1);
+    expect(
+      reopened2.conflicts.get("legacy-1")?.current.inlineBase64
+    ).toBeUndefined();
+    const snap2 = idb2.snapshot();
+    expect(snap2.metaPutKeys.conflicts ?? 0).toBe(0);
+    expect(
+      Object.keys(snap2.metaPutKeys).filter((k) =>
+        k.startsWith("conflict-bytes:")
+      )
+    ).toEqual([]);
+    reopened2.close();
+
+    // 19 legacy 数组含损坏项时 fail-safe：绝不删除 meta["conflicts"]
+    const badDbId = `perf-m3-bad-${crypto.randomUUID()}`;
+    const badSeed = await StateStore.open(badDbId);
+    await badSeed.commit({
+      metaPut: {
+        conflicts: [
+          { broken: true },
+          createConflictEntry(
+            "ok-1",
+            "docs/ok.bin",
+            makeIncompressibleBytes(64, prng),
+            prng
+          ),
+        ],
+      },
+    });
+    badSeed.close();
+    const badReopen = await StateStore.open(badDbId);
+    expect(Array.isArray(await badReopen.getMeta("conflicts"))).toBe(true);
+    expect(badReopen.conflicts.has("ok-1")).toBe(true);
+    badReopen.close();
   });
 
   test("WebDavStore.put() 缺失父目录时走 PUT(409)->MKCOL->PUT(201)->HEAD(200)", async () => {

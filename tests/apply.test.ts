@@ -281,7 +281,12 @@ test("rename-target conflict is persisted before disk changes and survives crash
   expect(inbox).toHaveLength(1);
   expect(inbox[0].kind).toBe("rename-target");
   expect(inbox[0].mode).toBe("local-held");
-  expect(inbox[0].current.inlineBase64).toBeTruthy();
+  expect(inbox[0].current.inlineBytesKey).toBeTruthy();
+  const inboxBytes = await a.state.readConflictVersionBytes(
+    inbox[0].id,
+    "current"
+  );
+  expect(inboxBytes).toEqual(new TextEncoder().encode("b"));
   expect(inbox[0].other.blob).toBeTruthy();
   expect(a.files.get("B.md")).toBe("b");
   expect(a.files.get("A.md")).toBe("a");
@@ -1104,7 +1109,7 @@ test("staggered rename collision holds local content on the later device and res
   expect(held).toHaveLength(1);
   expect(held[0].kind).toBe("rename-target");
   expect(held[0].mode).toBe("local-held");
-  expect(held[0].current.inlineBase64).toBeTruthy();
+  expect(held[0].current.inlineBytesKey).toBeTruthy();
   expect(held[0].other.blob).toBeTruthy();
   const loaded = await loadConflict(b.engine, held[0]);
   expect(loaded.currentText).toBe("乙");

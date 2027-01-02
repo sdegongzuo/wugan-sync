@@ -18,6 +18,7 @@ import {
 import { base64, from64 } from "../crypto/keys";
 import { parseSecretKey } from "../crypto/secret-key";
 import {
+  type ConflictRole,
   EPOCH_LOCAL_SOURCE_META_KEY,
   isEpochLocalSource,
   type PendingResolution,
@@ -625,6 +626,7 @@ type ConflictPreservation = {
 
 async function preserveOldConflicts(args: {
   oldConflicts: ConflictEntry[];
+  state: StateStore;
   disk: JoinDiskLike;
   remote: RemoteStore;
   priorSession?: VaultSession;
@@ -634,6 +636,7 @@ async function preserveOldConflicts(args: {
 }): Promise<ConflictPreservation> {
   const {
     oldConflicts,
+    state,
     disk,
     remote,
     priorSession,
@@ -664,13 +667,20 @@ async function preserveOldConflicts(args: {
     v: ConflictVersion,
     path: string,
     preferDisk: boolean,
-    detectedAtMs: number
+    detectedAtMs: number,
+    entryId?: string,
+    role?: ConflictRole
   ): Promise<Bytes | null> => {
     checkAbort(signal);
     if (v.inlineBase64 !== undefined) {
       try {
         const b = decodeBytesBase64(v.inlineBase64);
         if ((await sha256(b)) === v.plainSha256) return b;
+      } catch {}
+    } else if (entryId && role && v.inlineBytesKey) {
+      try {
+        const b = await state.readConflictVersionBytes(entryId, role);
+        if (b && (await sha256(b)) === v.plainSha256) return b;
       } catch {}
     }
     if (preferDisk) {
@@ -709,13 +719,17 @@ async function preserveOldConflicts(args: {
       entry.current,
       entry.path,
       entry.mode === "local-held",
-      entry.detectedAtMs
+      entry.detectedAtMs,
+      entry.id,
+      "current"
     );
     const othB = await readVersion(
       entry.other,
       entry.path,
       false,
-      entry.detectedAtMs
+      entry.detectedAtMs,
+      entry.id,
+      "other"
     );
     let baseB: Bytes | null = null;
     if (entry.baseVersion) {
@@ -723,7 +737,9 @@ async function preserveOldConflicts(args: {
         entry.baseVersion,
         entry.path,
         false,
-        entry.detectedAtMs
+        entry.detectedAtMs,
+        entry.id,
+        "base"
       );
     } else if (entry.baseBlob) {
       const oldEpoch = entry.baseBlob.epochId ?? priorSession?.epochId;
@@ -2630,6 +2646,7 @@ async function runEpochJoin(
 
     const preservation = await preserveOldConflicts({
       oldConflicts: effectiveOldConflicts,
+      state,
       disk,
       remote,
       ...(args.priorSession ? { priorSession: args.priorSession } : {}),

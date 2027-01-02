@@ -472,8 +472,11 @@ describe("joinEpoch 三方对账与单事务恢复", () => {
     expect(kept?.baseBlob).toBeUndefined();
     expect(kept?.current.blob).toBeUndefined();
     expect(kept?.other.blob).toBeUndefined();
-    expect(kept?.other.inlineBase64).toBeTruthy();
-    expect(kept?.baseVersion?.inlineBase64).toBeTruthy();
+    if (!kept) throw new Error("expected kept conflict");
+    expect(kept.other.inlineBytesKey).toBeTruthy();
+    expect(kept.baseVersion?.inlineBytesKey).toBeTruthy();
+    expect(await v.st.readConflictVersionBytes(kept.id, "other")).toBeTruthy();
+    expect(await v.st.readConflictVersionBytes(kept.id, "base")).toBeTruthy();
     // 不可恢复的 badEntry 绝不写入新纪元 state.conflicts
     expect(v.st.getConflicts().some((c) => c.id === "bad-unrec-1")).toBe(false);
     // 已迁移到独立持久人工恢复记录

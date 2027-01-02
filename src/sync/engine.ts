@@ -17,7 +17,11 @@ import {
 } from "../core/schema";
 import { unpackFile } from "../crypto/blob";
 import { type Bytes, decode, randomUUID, sha256 } from "../crypto/bytes";
-import type { ScopeSkipped, StateStore } from "../local/state-store";
+import type {
+  ConflictInlineBytes,
+  ScopeSkipped,
+  StateStore,
+} from "../local/state-store";
 import { PULL_PLAN } from "../local/state-store";
 import {
   checkAbort,
@@ -53,7 +57,7 @@ import {
   confirmInboundDeletes,
   reviewBatch,
 } from "./bulk-guard";
-import { conflictId, encodeBytesBase64 } from "./conflicts";
+import { conflictId } from "./conflicts";
 import {
   readDeviceProfile,
   readDeviceRetirement,
@@ -447,6 +451,7 @@ export class SyncEngine {
       );
       for (const p of await getRetainedUnrecoveredPaths(state)) held.add(p);
       const conflicts: ConflictEntry[] = [];
+      const conflictInlineBytes: Record<string, ConflictInlineBytes> = {};
       const local: { path: string; mtimeMs: number; size: number }[] = [];
       const toDelete: { path: string; expected: string | null }[] = [];
       let skippedDirty = false;
@@ -582,13 +587,13 @@ export class SyncEngine {
             continue;
           }
           const id = conflictId(path, row.lastCommit.deviceId, "edit");
+          conflictInlineBytes[id] = { current: actual.data };
           conflicts.push({
             id,
             path,
             kind: "edit",
             mode: "local-held",
             current: {
-              inlineBase64: encodeBytesBase64(actual.data),
               deviceId: this.deviceId,
               createdAtMs: actual.mtimeMs,
               plainSha256: digest ?? (await sha256(actual.data)),
@@ -647,14 +652,14 @@ export class SyncEngine {
             await state.commit({
               ...(skippedDirty ? { scopeSkipped: skipped } : {}),
               ...(attachmentDirty ? { attachmentState } : {}),
-              ...(conflicts.length ? { conflicts } : {}),
+              ...(conflicts.length ? { conflicts, conflictInlineBytes } : {}),
             });
         }
       } else if (skippedDirty || conflicts.length || attachmentDirty)
         await state.commit({
           ...(skippedDirty ? { scopeSkipped: skipped } : {}),
           ...(attachmentDirty ? { attachmentState } : {}),
-          ...(conflicts.length ? { conflicts } : {}),
+          ...(conflicts.length ? { conflicts, conflictInlineBytes } : {}),
         });
       checkAbort(signal);
       if (local.length)
@@ -1008,6 +1013,9 @@ export class SyncEngine {
             pending: applied.pending,
             conflicts: applied.conflicts,
             removeConflicts: applied.removeConflicts,
+            ...(applied.conflictInlineBytes
+              ? { conflictInlineBytes: applied.conflictInlineBytes }
+              : {}),
             ...(applied.scopeSkipped
               ? { scopeSkipped: applied.scopeSkipped }
               : {}),
@@ -1267,6 +1275,9 @@ export class SyncEngine {
         pending: applied.pending,
         conflicts: applied.conflicts,
         removeConflicts: applied.removeConflicts,
+        ...(applied.conflictInlineBytes
+          ? { conflictInlineBytes: applied.conflictInlineBytes }
+          : {}),
         ...(applied.scopeSkipped ? { scopeSkipped: applied.scopeSkipped } : {}),
         ...(applied.attachmentState
           ? { attachmentState: applied.attachmentState }

@@ -258,6 +258,7 @@ export type GcState = v.InferOutput<typeof GcState>;
 export const ConflictVersion = v.strictObject({
   blob: v.optional(BlobRef),
   inlineBase64: v.optional(v.string()),
+  inlineBytesKey: v.optional(v.pipe(v.string(), v.minLength(1))),
   deviceId: id,
   seq: v.optional(int(1)),
   createdAtMs: int(),

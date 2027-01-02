@@ -81,9 +81,9 @@ async function collectRecoverableDigests(
   }
   for (const c of st.getConflicts()) {
     if (c.path !== path) continue;
-    for (const v of [c.current, c.other, c.baseVersion]) {
-      if (v?.inlineBase64)
-        out.add(await shaOf(decodeBytesBase64(v.inlineBase64) as Bytes));
+    for (const role of ["current", "other", "base"] as const) {
+      const got = await st.readConflictVersionBytes(c.id, role);
+      if (got) out.add(await shaOf(got));
     }
   }
   return out;

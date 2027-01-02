@@ -74,9 +74,16 @@ async function conflictsContainExactBytes(
   const expectedSha = await sha256(expected);
   for (const c of st.getConflicts()) {
     if (c.path !== path) continue;
-    for (const v of [c.current, c.other, c.baseVersion]) {
-      if (!v?.inlineBase64) continue;
-      const got = decodeBytesBase64(v.inlineBase64) as Bytes;
+    for (const role of ["current", "other", "base"] as const) {
+      const v =
+        role === "current"
+          ? c.current
+          : role === "other"
+            ? c.other
+            : c.baseVersion;
+      if (!v) continue;
+      const got = await st.readConflictVersionBytes(c.id, role);
+      if (!got) continue;
       if (bytesEqual(got, expected) && (await sha256(got)) === expectedSha)
         return true;
     }

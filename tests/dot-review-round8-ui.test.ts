@@ -477,8 +477,13 @@ describe("dot 第 8 轮复审：真实 UI/controller 恢复与归档导出", () 
     ).toBe(1);
     expect(decode(disk.files.get(path)!.data)).toBe("C");
     expect(st.files.get(path)?.blob.plainSha256).toBe(await sha256(utf8("B")));
-    expect(st.getConflicts().some((x) => x.path === path)).toBe(true);
-    expect(JSON.stringify(st.getConflicts())).toContain("Qw==");
+    const docConflicts = st.getConflicts().filter((x) => x.path === path);
+    expect(docConflicts.length).toBeGreaterThanOrEqual(1);
+    const curBytes = await st.readConflictVersionBytes(
+      docConflicts[0].id,
+      "current"
+    );
+    expect(curBytes ? decode(curBytes) : undefined).toBe("C");
     expect(await st.getMeta("epochReadyForSync")).toBeTruthy();
     expect(await admissionCount({ remote: v.remote, state: st, session })).toBe(
       before

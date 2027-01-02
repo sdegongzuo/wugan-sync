@@ -203,3 +203,25 @@
   - 条件 EOF：HTTP `304`，下载 **`0 B`**，`nextAppendPosition: 120`
   - 追加 `45 B` 后以旧 ETag 探测：HTTP `206`，仅下载 **`45 B`**，`totalSize: 165`，ETag 更新
   - 新 EOF 条件探测：HTTP `304`，下载 **`0 B`**，`nextAppendPosition: 165`
+
+## 9. M3 实施结果与前后对照（方案 A1，同 seed `20270101`）
+
+依据 [`docs/adr-m3-inline-conflicts.md`](adr-m3-inline-conflicts.md)（方案 A1），已将冲突持久化从单一 `meta["conflicts"]` 数组 + `inlineBase64` 升级为 **5 表内分键 + 原始 `Uint8Array` 旁键 + 一次性原子迁移**：
+
+- 元数据键：`conflict:<id>`（轻量 `ConflictEntry`，不含 `inlineBase64`、`open()` 仅读元数据）。
+- 载荷键：`conflict-bytes:<id>:<role>`（`current` / `other` / `base`，原生结构化克隆 `Uint8Array`，`state.readConflictVersionBytes(id, role)` 按需懒读）。
+- `engine.ts` `local-held` 与 `apply.ts` 非 staged `rename-target` 冲突直写路径改为直接传递 `conflictInlineBytes`（跳过 `encodeBytesBase64()`）；`staged` 拉取物化计划（`PULL_PLAN`）保持原 `inlineBase64` 以保留既有篡改检测与 `retainedUnrecoveredConflicts` 契约，落账进入 `StateStore` 时自动转为原始字节旁键。
+- 删除/替换冲突同事务清理旧 `conflict-bytes:*`（零孤儿）；`open()` 遇旧 `meta["conflicts"]` 时仅在全部条目合法且写事务成功后删除旧键（含损坏项时 fail-safe 保留）。
+- `clearBlockReason()` 与 `assertResettable()` 同步拦截 `conflict:` 与 `conflict-bytes:` 前缀。
+
+| 指标 | M1/M2 基线 | M3（方案 A1）实测 | 变化 |
+| --- | ---: | ---: | ---: |
+| `state.commit.unrelated.k0 / k50 / k500` 冲突键写入 | 0 | **0** | 保持 |
+| `state.commit.mutate_1_conflict.k50` 写入字节（相对 4 KiB） | 313,121 B (`76.45×`) | **4,800 B** (`1.17×`) | **-98.47%** |
+| `state.commit.mutate_1_conflict.k500` 写入字节（相对 4 KiB） | 3,076,923 B (`751.20×`) | **4,803 B** (`1.17×`) | **-99.84%** |
+| `state.commit.mutate_1_conflict.k500` 耗时 | 3.619 ms | **0.405 ms** | **8.9× 更快** |
+| `state.commit.mutate_1_conflict.k500` 受影响记录数 | 501 条整组重写 | **1 条**（1 元键 + 1 字节键） | **O(K) → O(1)** |
+| 4 MiB 二进制冲突落盘体积 | 5.59 MB（base64 +33.3%） | **4.19 MB**（原始 `Uint8Array`） | **-25.0%** |
+| `StateStore.open()` 是否载入大二进制载荷 | 全量载入（20×1 MiB = 26.7 MiB） | **不加载 `conflict-bytes:*`** | 按需懒读 |
+
+> 范围说明：以上时间与写字节来自 Node + `fake-indexeddb`；`meta["retainedUnrecoveredConflicts"]` 仍按 ADR 留作 Phase 2 独立跟进；真实 Obsidian Electron Vault 的 Tier 2 基准待补测。
