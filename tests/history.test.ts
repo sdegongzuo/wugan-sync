@@ -3,7 +3,11 @@ import { CHUNK_SIZE } from "../src/core/schema";
 import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import type { Keys } from "../src/crypto/keys";
 import { StateStore } from "../src/local/state-store";
+import { createFileDraft, packFile } from "../src/crypto/blob";
+import { encodeMetadata } from "../src/crypto/envelope";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { listHeadRefs } from "../src/sync/head-store";
+import { blobKey, commitKey } from "../src/sync/protocol";
 import { type Disk, SyncEngine } from "../src/sync/engine";
 import {
   availableRestorePath,
@@ -433,3 +437,129 @@ test("restore cancels when the target changes during blob download", async () =>
   }
   a.state.close();
 }, 15000);
+
+
+function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+  read: NonNullable<Disk["read"]>;
+  size: NonNullable<Disk["size"]>;
+  list: () => { path: string; size: number; mtimeMs: number }[];
+} {
+  return {
+    list() {
+      return [...files.entries()].map(([path, file]) => ({
+        path,
+        size: file.data.length,
+        mtimeMs: file.mtimeMs,
+      }));
+    },
+    async size(path) {
+      return files.get(path)?.data.length ?? null;
+    },
+    async read(path) {
+      const f = files.get(path);
+      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
+    },
+    async apply(op, data) {
+      if (op.kind === "put") {
+        if (!data) throw new Error("missing data");
+        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const f = files.get(op.from);
+        if (!f) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, f);
+      }
+    },
+  };
+}
+
+test("history and deletedHistory read commits under epoch namespace", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const epochId = "ep-audit-2";
+  const session = { keys, vaultId: meta.vaultId, epochId };
+  const deviceId = "dev-a";
+  const state = await StateStore.open(`audit-hist-${crypto.randomUUID()}`);
+  try {
+    const engine = await SyncEngine.open(
+      remote,
+      state,
+      session,
+      auditMemDisk(new Map())
+    );
+    const putBlob = async (text: string) => {
+      const data = utf8(text);
+      const draft = await createFileDraft(data);
+      return packFile(
+        keys,
+        meta.vaultId,
+        data,
+        draft,
+        async (obj) => {
+          await remote.put(
+            blobKey(obj.blobId, epochId),
+            obj.bytes.buffer,
+            "application/octet-stream"
+          );
+        },
+        4,
+        epochId
+      );
+    };
+    const putCommit = async (
+      seq: number,
+      createdAtMs: number,
+      seen: Record<string, number>,
+      ops: unknown[]
+    ) => {
+      const encoded = await encodeMetadata(
+        keys.metaKey,
+        meta.vaultId,
+        4,
+        {
+          formatVersion: 1,
+          vaultId: meta.vaultId,
+          epochId,
+          deviceId,
+          seq,
+          seen,
+          createdAtMs,
+          ops,
+        },
+        epochId
+      );
+      await remote.put(
+        commitKey(deviceId, seq, epochId),
+        encoded.buffer,
+        "application/octet-stream"
+      );
+    };
+
+    const b1 = await putBlob("v1");
+    const b2 = await putBlob("v2");
+    await putCommit(1, 100, {}, [
+      { kind: "put", path: "note.md", blob: b1, mtimeMs: 100 },
+    ]);
+    await putCommit(2, 200, { [deviceId]: 1 }, [
+      { kind: "put", path: "note.md", blob: b2, mtimeMs: 200, baseBlob: b1 },
+    ]);
+    await putCommit(3, 300, { [deviceId]: 2 }, [
+      { kind: "delete", path: "note.md", baseBlob: b2 },
+    ]);
+
+    const versions = await pathHistory(engine, "note.md");
+    expect(versions.map((v) => v.kind)).toEqual(["delete", "put", "put"]);
+    if (!versions[2].blob) throw new Error("missing oldest blob");
+    expect(decode(await readVersion(engine, versions[2].blob))).toBe("v1");
+
+    const deleted = await deletedHistory(engine);
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0].path).toBe("note.md");
+    expect(deleted[0].restorable).toBe(true);
+  } finally {
+    state.close();
+  }
+});

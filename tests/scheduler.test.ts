@@ -419,3 +419,96 @@ test("Scheduler.now(manualHooks) during active now() waits for replay and fires 
     state.close();
   }
 });
+
+
+test("scheduler.now(hooks) during active task or run waits until replay settles", async () => {
+  const state = await StateStore.open(`audit-sched-${crypto.randomUUID()}`);
+  let sched: Scheduler | undefined;
+  try {
+    let runCount = 0;
+    let releaseTask!: () => void;
+    let releaseReplay!: () => void;
+    let markReplayEntered!: () => void;
+    const replayEntered = new Promise<void>((r) => {
+      markReplayEntered = r;
+    });
+    let markTaskEntered!: () => void;
+    const taskEntered = new Promise<void>((r) => {
+      markTaskEntered = r;
+    });
+    const scheduler = new Scheduler(
+      `audit-sched-${crypto.randomUUID()}`,
+      state,
+      async () => {
+        runCount++;
+        markReplayEntered();
+        await new Promise<void>((r) => {
+          releaseReplay = r;
+        });
+        return { pushed: 1, pulled: 0 };
+      },
+      () => false
+    );
+    sched = scheduler;
+
+    const taskPromise = scheduler.task(async () => {
+      markTaskEntered();
+      await new Promise<void>((r) => {
+        releaseTask = r;
+      });
+    });
+    await taskEntered;
+
+    let manualSucceeded = false;
+    let manualPromiseSettled = false;
+    const manualPromise = scheduler
+      .now({
+        manual: true,
+        onSuccess: () => {
+          manualSucceeded = true;
+        },
+      })
+      .then(() => {
+        manualPromiseSettled = true;
+      });
+
+    // Finish background task; manual replay starts but hasn't finished yet
+    releaseTask();
+    await taskPromise;
+    await replayEntered;
+    expect(runCount).toBe(1);
+    expect(manualSucceeded).toBe(false);
+    expect(manualPromiseSettled).toBe(false);
+
+    // Finish replay; only now should hooks fire and promise settle
+    releaseReplay();
+    await manualPromise;
+    expect(manualSucceeded).toBe(true);
+    expect(manualPromiseSettled).toBe(true);
+
+    // Verify stop() resolves pending replay waiters cleanly
+    let markSecondRun!: () => void;
+    const secondRunEntered = new Promise<void>((r) => {
+      markSecondRun = r;
+    });
+    const scheduler2 = new Scheduler(
+      `audit-sched2-${crypto.randomUUID()}`,
+      state,
+      async (signal) => {
+        markSecondRun();
+        await new Promise<void>((r) => {
+          signal.addEventListener("abort", () => r(), { once: true });
+        });
+      },
+      () => false
+    );
+    const active = scheduler2.now();
+    await secondRunEntered;
+    const waiting = scheduler2.now({ manual: true });
+    await scheduler2.stop();
+    await Promise.all([active, waiting]);
+  } finally {
+    await sched?.stop();
+    state.close();
+  }
+});

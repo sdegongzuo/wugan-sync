@@ -1,4 +1,10 @@
 import { expect, test } from "vitest";
+import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
+import { StateStore } from "../src/local/state-store";
+import { FakeRemoteStore } from "../src/remote/fake-store";
+import { canConcatConflict, isStructuredTextPath, loadConflict, resolveConflict } from "../src/sync/conflicts";
+import { type Disk, SyncEngine } from "../src/sync/engine";
+import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 import {
   caseCollision,
   concurrentAction,
@@ -122,3 +128,127 @@ test("case collision converges, short conflict path is readable, and modify wins
   expect(concurrentAction("delete", "put")).toBe("restore");
   expect(concurrentAction("put", "rename")).toBe("copy-before-rename");
 });
+
+
+function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+  read: NonNullable<Disk["read"]>;
+  size: NonNullable<Disk["size"]>;
+  list: () => { path: string; size: number; mtimeMs: number }[];
+} {
+  return {
+    list() {
+      return [...files.entries()].map(([path, file]) => ({
+        path,
+        size: file.data.length,
+        mtimeMs: file.mtimeMs,
+      }));
+    },
+    async size(path) {
+      return files.get(path)?.data.length ?? null;
+    },
+    async read(path) {
+      const f = files.get(path);
+      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
+    },
+    async apply(op, data) {
+      if (op.kind === "put") {
+        if (!data) throw new Error("missing data");
+        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const f = files.get(op.from);
+        if (!f) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, f);
+      }
+    },
+  };
+}
+
+test("structured text conflicts forbid concat in predicate and backend while markdown allows it", async () => {
+  for (const path of [
+    "a.json",
+    "board.canvas",
+    "cfg.yaml",
+    "cfg.yml",
+    "a.toml",
+    "a.xml",
+    "icon.svg",
+    "view.base",
+  ]) {
+    expect(isStructuredTextPath(path)).toBe(true);
+  }
+  for (const path of ["note.md", "readme.txt"]) {
+    expect(isStructuredTextPath(path)).toBe(false);
+  }
+
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const session = { keys, vaultId: meta.vaultId };
+  const filesA = new Map<string, { data: Bytes; mtimeMs: number }>();
+  const filesB = new Map<string, { data: Bytes; mtimeMs: number }>();
+  const stateA = await StateStore.open(`audit-conf-a-${crypto.randomUUID()}`);
+  const stateB = await StateStore.open(`audit-conf-b-${crypto.randomUUID()}`);
+  try {
+    const a = await SyncEngine.open(remote, stateA, session, auditMemDisk(filesA));
+    const b = await SyncEngine.open(remote, stateB, session, auditMemDisk(filesB));
+
+    // Seed shared base for structured files and markdown
+    for (const [path, base] of [
+      ["cfg.json", '{"v":0}'],
+      ["board.canvas", '{"nodes":[]}'],
+      ["meta.yaml", "k: 0"],
+      ["note.md", "base"],
+    ] as const) {
+      filesA.set(path, { data: utf8(base), mtimeMs: 1 });
+      await a.push(path, utf8(base), 1);
+    }
+    await b.pull();
+
+    // Concurrent edits from A and B
+    for (const [path, va, vb] of [
+      ["cfg.json", '{"v":1}', '{"v":2}'],
+      ["board.canvas", '{"nodes":[{"id":"1"}]}', '{"nodes":[{"id":"2"}]}'],
+      ["meta.yaml", "k: 1", "k: 2"],
+      ["note.md", "alpha", "beta"],
+    ] as const) {
+      filesA.set(path, { data: utf8(va), mtimeMs: 10 });
+      await a.push(path, utf8(va), 10);
+      filesB.set(path, { data: utf8(vb), mtimeMs: 20 });
+      await b.push(path, utf8(vb), 20);
+    }
+    await a.pull();
+
+    const byPath = new Map(
+      stateA.getConflicts().map((entry) => [entry.path, entry])
+    );
+    for (const path of ["cfg.json", "board.canvas", "meta.yaml"]) {
+      const entry = byPath.get(path);
+      if (!entry) throw new Error(`missing conflict for ${path}`);
+      const loaded = await loadConflict(a, entry);
+      expect(loaded.isText).toBe(true);
+      expect(loaded.canConcat).toBe(false);
+      expect(canConcatConflict(loaded)).toBe(false);
+      await expect(
+        resolveConflict(a, entry.id, { kind: "concat" })
+      ).rejects.toThrow("结构化文件不支持上下拼接");
+    }
+
+    const mdEntry = byPath.get("note.md");
+    if (!mdEntry) throw new Error("missing conflict for note.md");
+    const mdLoaded = await loadConflict(a, mdEntry);
+    expect(mdLoaded.canConcat).toBe(true);
+    await resolveConflict(a, mdEntry.id, { kind: "concat" });
+    const mergedFile = filesA.get("note.md");
+    if (!mergedFile) throw new Error("missing merged note.md");
+    const mergedText = decode(mergedFile.data);
+    expect(mergedText).toContain("alpha");
+    expect(mergedText).toContain("beta");
+  } finally {
+    stateA.close();
+    stateB.close();
+  }
+});
+

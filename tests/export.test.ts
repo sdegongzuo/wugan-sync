@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { beforeAll, expect, test } from "vitest";
 import { type Bytes, decode, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
@@ -11,7 +11,8 @@ import {
   prepareV1ToV2UpgradeDraft,
   prepareVaultV2Draft,
 } from "../src/sync/vault-v2";
-import { exportPath, restoreFiles } from "../tools/export";
+import { DEFAULT_EXPORT_CONFIG_DIR, exportConfigPath, exportPath, exportToSink, restoreFiles } from "../tools/export";
+import { createV2VaultSnapshot } from "./helpers/v2-fixture";
 
 test("export rejects unsafe paths", () => {
   for (const path of [
@@ -208,3 +209,89 @@ test("read-only export allows v1->v2 migrated vault.json anchor and rejects tamp
     mixedState.close();
   }
 }, 30_000);
+
+
+let v2AuditSnap: Awaited<ReturnType<typeof createV2VaultSnapshot>>;
+beforeAll(async () => {
+  v2AuditSnap = await createV2VaultSnapshot({ password: "pw" });
+}, 30_000);
+
+test("export handles synced .obsidian configs safely with skip reporting and isolated export", async () => {
+  expect(() => exportPath(".obsidian/app.json")).toThrow();
+  expect(() => exportConfigPath("../evil.json")).toThrow();
+  expect(() => exportConfigPath("notes/a.md")).toThrow();
+  expect(exportConfigPath(".obsidian/plugins/foo/data.json")).toBe(
+    `${DEFAULT_EXPORT_CONFIG_DIR}/plugins/foo/data.json`
+  );
+
+  const cloned = await v2AuditSnap.clone(`audit-exp-${crypto.randomUUID()}`);
+  const remote = cloned.remote;
+  const state = cloned.state;
+  const exportOpts = { secretKeyText: cloned.secretKeyEncoded };
+  try {
+    const engine = await SyncEngine.open(remote, state, cloned.session, {
+      ignored: () => false,
+      async apply() {},
+    });
+    await engine.push("note.md", utf8("hello"), 1000);
+    await engine.push(
+      ".obsidian/plugins/foo/data.json",
+      utf8('{"token":"x"}'),
+      2000
+    );
+
+    const written = new Map<string, Bytes>();
+    const skippedSummary = await exportToSink(
+      remote,
+      "pw",
+      {
+        async write(path, data) {
+          written.set(path, data);
+        },
+        async rename(from, to) {
+          const d = written.get(from);
+          if (d) {
+            written.set(to, d);
+            written.delete(from);
+          }
+        },
+        async remove(path) {
+          written.delete(path);
+        },
+      },
+      exportOpts
+    );
+    expect([...written.keys()]).toEqual(["note.md"]);
+    expect(skippedSummary.exportedCount).toBe(1);
+    expect(skippedSummary.exportedConfigCount).toBe(0);
+    expect(skippedSummary.skippedConfigCount).toBe(1);
+    expect(skippedSummary.skippedConfigPaths).toEqual([
+      ".obsidian/plugins/foo/data.json",
+    ]);
+
+    const withCfg = await restoreFiles(remote, "pw", {
+      ...exportOpts,
+      includeConfig: true,
+    });
+    expect(withCfg.has(".obsidian/plugins/foo/data.json")).toBe(false);
+    const exportedCfg = withCfg.get(
+      `${DEFAULT_EXPORT_CONFIG_DIR}/plugins/foo/data.json`
+    );
+    const exportedNote = withCfg.get("note.md");
+    if (!exportedCfg || !exportedNote) throw new Error("missing exported file");
+    expect(decode(exportedCfg.data)).toBe('{"token":"x"}');
+    expect(decode(exportedNote.data)).toBe("hello");
+
+    // Collision between normal note under configDir and --include-config must fail
+    await engine.push(
+      `${DEFAULT_EXPORT_CONFIG_DIR}/plugins/foo/data.json`,
+      utf8("collision"),
+      3000
+    );
+    await expect(
+      restoreFiles(remote, "pw", { ...exportOpts, includeConfig: true })
+    ).rejects.toThrow("collision");
+  } finally {
+    state.close();
+  }
+});

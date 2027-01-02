@@ -4,10 +4,12 @@ import { type Bytes, decode, sha256, utf8 } from "../src/crypto/bytes";
 import { encodeMetadata } from "../src/crypto/envelope";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
+import { listHeadRefs } from "../src/sync/head-store";
 import { resolveConflict } from "../src/sync/conflicts";
-import { SyncEngine } from "../src/sync/engine";
+import { type Disk, SyncEngine } from "../src/sync/engine";
 import { commitKey, headBytes, headKey } from "../src/sync/protocol";
 import {
+  catchup,
   createSnapshot,
   selectSnapshot,
   snapshotBlockReason,
@@ -449,4 +451,86 @@ test("legacy snapshot without strict guard is rejected after history sweep", asy
   expect(await stateC.getSeen()).toBeUndefined();
   stateA.close();
   stateC.close();
+});
+
+
+function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+  read: NonNullable<Disk["read"]>;
+  size: NonNullable<Disk["size"]>;
+  list: () => { path: string; size: number; mtimeMs: number }[];
+} {
+  return {
+    list() {
+      return [...files.entries()].map(([path, file]) => ({
+        path,
+        size: file.data.length,
+        mtimeMs: file.mtimeMs,
+      }));
+    },
+    async size(path) {
+      return files.get(path)?.data.length ?? null;
+    },
+    async read(path) {
+      const f = files.get(path);
+      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
+    },
+    async apply(op, data) {
+      if (op.kind === "put") {
+        if (!data) throw new Error("missing data");
+        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const f = files.get(op.from);
+        if (!f) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, f);
+      }
+    },
+  };
+}
+
+test("catchUpSnapshot loads each valid snapshot only once without refetching best", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const session = { keys, vaultId: meta.vaultId };
+  const stateA = await StateStore.open(`audit-snap-a-${crypto.randomUUID()}`);
+  const stateB = await StateStore.open(`audit-snap-b-${crypto.randomUUID()}`);
+  try {
+    const a = await SyncEngine.open(
+      remote,
+      stateA,
+      session,
+      auditMemDisk(new Map())
+    );
+    const b = await SyncEngine.open(
+      remote,
+      stateB,
+      session,
+      auditMemDisk(new Map())
+    );
+    await a.push("a.md", utf8("snapshot content"), 1000);
+    await createSnapshot(a);
+
+    const gets = new Map<string, number>();
+    const origGet = remote.get.bind(remote);
+    vi.spyOn(remote, "get").mockImplementation(async (key, options) => {
+      if (key.includes("/snapshots/")) {
+        gets.set(key, (gets.get(key) ?? 0) + 1);
+      }
+      return origGet(key, options);
+    });
+
+    const refs = await listHeadRefs({ remote, state: stateB });
+    await catchup(b, refs, {}, false, true);
+    expect(gets.size).toBe(1);
+    for (const count of gets.values()) {
+      expect(count).toBe(1);
+    }
+  } finally {
+    vi.restoreAllMocks();
+    stateA.close();
+    stateB.close();
+  }
 });

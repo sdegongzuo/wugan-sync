@@ -1,11 +1,12 @@
 import { expect, test, vi } from "vitest";
-import { sha256, utf8 } from "../src/crypto/bytes";
+import { createFileDraft, packFile } from "../src/crypto/blob";
+import { type Bytes, sha256, utf8 } from "../src/crypto/bytes";
 import { StateStore } from "../src/local/state-store";
 import { FakeRemoteStore } from "../src/remote/fake-store";
 import { reviewBatch } from "../src/sync/bulk-guard";
 import { loadConflict, resolveConflict } from "../src/sync/conflicts";
 import { Cycle } from "../src/sync/cycle";
-import { SyncEngine } from "../src/sync/engine";
+import { type Disk, SyncEngine } from "../src/sync/engine";
 import { commitKey, readCommit } from "../src/sync/protocol";
 import { createEnvelopeKeysOnly } from "./helpers/v2-fixture";
 
@@ -948,4 +949,121 @@ test("CycleSummary reports push and pull file-level activity changes", async () 
 
   stateA.close();
   stateB.close();
+});
+
+
+function auditMemDisk(files: Map<string, { data: Bytes; mtimeMs: number }>): Disk & {
+  read: NonNullable<Disk["read"]>;
+  size: NonNullable<Disk["size"]>;
+  list: () => { path: string; size: number; mtimeMs: number }[];
+} {
+  return {
+    list() {
+      return [...files.entries()].map(([path, file]) => ({
+        path,
+        size: file.data.length,
+        mtimeMs: file.mtimeMs,
+      }));
+    },
+    async size(path) {
+      return files.get(path)?.data.length ?? null;
+    },
+    async read(path) {
+      const f = files.get(path);
+      return f ? { data: f.data.slice(), mtimeMs: f.mtimeMs } : null;
+    },
+    async apply(op, data) {
+      if (op.kind === "put") {
+        if (!data) throw new Error("missing data");
+        files.set(op.path, { data: data.slice(), mtimeMs: op.mtimeMs });
+      } else if (op.kind === "delete") {
+        files.delete(op.path);
+      } else {
+        const f = files.get(op.from);
+        if (!f) throw new Error("missing rename source");
+        files.delete(op.from);
+        files.set(op.to, f);
+      }
+    },
+  };
+}
+
+test("cycle reads changed file once and StateStore foldPath index stays consistent", async () => {
+  const remote = new FakeRemoteStore();
+  const keys = await createEnvelopeKeysOnly();
+  const meta = { vaultId: crypto.randomUUID() };
+  const session = { keys, vaultId: meta.vaultId };
+  const files = new Map<string, { data: Bytes; mtimeMs: number }>([
+    ["once.md", { data: utf8("single read payload"), mtimeMs: 1234 }],
+  ]);
+  const disk = auditMemDisk(files);
+  const readSpy = vi.spyOn(disk, "read");
+  const state = await StateStore.open(`audit-opt-${crypto.randomUUID()}`);
+  try {
+    const engine = await SyncEngine.open(remote, state, session, disk);
+    const cycle = new Cycle(engine, disk);
+    cycle.notify("once.md");
+    await cycle.run(new AbortController().signal);
+    const onceReads = readSpy.mock.calls.filter((c) => c[0] === "once.md");
+    expect(onceReads).toHaveLength(1);
+
+    // createFileDraft/packFile accept verified hash and still reject stale draft
+    const payload = utf8("verify me");
+    const hash = await sha256(payload);
+    const draft = await createFileDraft(payload, hash);
+    expect(draft.plainSha256).toBe(hash);
+    await expect(
+      packFile(
+        keys,
+        meta.vaultId,
+        payload,
+        draft,
+        async () => {},
+        4,
+        undefined,
+        "0".repeat(64)
+      )
+    ).rejects.toThrow("Stale file draft");
+
+    // foldPath index handles collisions and deletes cleanly
+    const onceRow = engine.state.files.get("once.md");
+    if (!onceRow) throw new Error("missing once.md row");
+    const blob = onceRow.blob;
+    await state.commit({
+      files: [
+        {
+          path: "Note.md",
+          mtimeMs: 1,
+          blob,
+          lastCommit: { deviceId: "d", seq: 1 },
+        },
+        {
+          path: "note.md",
+          mtimeMs: 2,
+          blob,
+          lastCommit: { deviceId: "d", seq: 2 },
+        },
+      ],
+    });
+    expect(state.findByFoldPath("NOTE.md")?.path).toBeDefined();
+    await state.commit({ removeFiles: ["Note.md"] });
+    expect(state.findByFoldPath("NOTE.md")?.path).toBe("note.md");
+    await state.commit({ removeFiles: ["note.md"] });
+    expect(state.findByFoldPath("NOTE.md")).toBeUndefined();
+    await state.commit({
+      files: [
+        {
+          path: "After.md",
+          mtimeMs: 3,
+          blob,
+          lastCommit: { deviceId: "d", seq: 3 },
+        },
+      ],
+    });
+    expect(state.findByFoldPath("after.md")?.path).toBe("After.md");
+    await state.commit({ replaceFiles: true, files: [] });
+    expect(state.findByFoldPath("after.md")).toBeUndefined();
+  } finally {
+    state.close();
+  }
 });
